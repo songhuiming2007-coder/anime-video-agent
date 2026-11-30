@@ -106,8 +106,37 @@ def test_evidence_gaps_are_reported(ep: Path, monkeypatch):
 
     monkeypatch.setattr(adv, "presence_lines", no_presence)
     ev = adv.gather_evidence(ep, "02-script.draft.md")
-    assert ev.gaps == ["没有《东京喰种》的番剧笔记"]
-    assert ev.segments[0].gaps == ["没有《东京喰种》S02E07 的字幕索引", "在场索引不可用：FAIL 没有《东京喰种》的角色在场索引"]
+    assert ev.gaps == ["没有《东京喰种》的番剧笔记", "在场索引不可用：FAIL 没有《东京喰种》的角色在场索引"]
+    assert ev.segments[0].gaps == ["没有《东京喰种》S02E07 的字幕索引"]
+
+
+def test_anime_presence_gap_reported_once_across_many_segments(ep: Path, monkeypatch):
+    """片级在场索引缺失在多锚点段下只进 ev.gaps 一次，输入提示词与报告各出现一次；段级字幕缺口照常单列。"""
+    multi = (
+        "## 段落 1\n\n配音：第一段旁白。\n\n画面：\n  锚点: S02E07 19:48, S02E07 19:54\n\n"
+        "## 段落 2\n\n配音：第二段旁白。\n\n画面：\n  锚点: S02E07 19:54\n\n"
+        "## 段落 3\n\n配音：第三段旁白。\n\n画面：\n  锚点: S02E08 01:00, S02E08 02:00\n"
+    )
+    (ep / "02-script.draft.md").write_text(multi, encoding="utf-8")
+    err = "FAIL 没有《东京喰种》的角色在场索引"
+
+    def no_presence(anime, key, start, end, cache):
+        raise adv.AdversarialError(err)
+
+    monkeypatch.setattr(adv, "presence_lines", no_presence)
+    ev = adv.gather_evidence(ep, "02-script.draft.md")
+    assert ev.gaps == [f"在场索引不可用：{err}"]
+    assert [s.gaps for s in ev.segments] == [[], [], ["没有《东京喰种》S02E08 的字幕索引"]]
+
+    user = adv.build_user_prompt(ev)
+    assert user.count(f"在场索引不可用：{err}") == 1
+    assert f"全局证据缺口：在场索引不可用：{err}" in user
+    assert "证据缺口：没有《东京喰种》S02E08 的字幕索引" in user
+
+    report = adv.render_report(ev, [], "m-test", datetime(2026, 11, 30, 19, 0))
+    assert report.count(f"在场索引不可用：{err}") == 1
+    assert f"- 在场索引不可用：{err}" in report
+    assert "- 段 3：没有《东京喰种》S02E08 的字幕索引" in report
 
 
 def test_prompt_carries_script_notes_and_per_segment_evidence(ep: Path):

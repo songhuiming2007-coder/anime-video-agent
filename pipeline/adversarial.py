@@ -49,6 +49,7 @@ PRIOR_NARRATION_MAX_CHARS = 40000
 FACT_VERDICTS = ("与证据矛盾", "无出处", "表述模糊")
 SOURCE_TYPES = ("字幕", "在场索引", "笔记", "无")
 NOTES_EXCERPT_MIN = 6
+_PRESENCE_GAP_PREFIX = "在场索引不可用："
 
 
 class AdversarialError(Exception):
@@ -111,7 +112,7 @@ def presence_lines(anime: str, key: str, start: float, end: float, cache: dict) 
         try:
             cache[anime] = (vindex.load_presence(anime), vindex.display_names(anime))
         except SystemExit as exc:
-            cache[anime] = AdversarialError(str(exc).splitlines()[0] if str(exc) else "在场索引不可用")
+            cache[anime] = AdversarialError(str(exc).splitlines()[0] if str(exc) else f"《{anime}》在场索引不可用")
     got = cache[anime]
     if isinstance(got, AdversarialError):
         raise got
@@ -146,6 +147,7 @@ def gather_evidence(ep: Path, script_name: str) -> Evidence:
 
     sub_cache: dict = {}
     pres_cache: dict = {}
+    pres_failed: set[str] = set()
     out: list[SegEvidence] = []
     for s in segs:
         se = SegEvidence(label=s.label, voice=s.text)
@@ -165,13 +167,19 @@ def gather_evidence(ep: Path, script_name: str) -> Evidence:
                 se.anchors.append(f"{anime} {key} {_mmss(t0)}")
                 lines = _subtitle_file_lines(anime, key, sub_cache)
                 if lines is None:
-                    se.gaps.append(f"没有《{anime}》{key} 的字幕索引")
+                    sub_gap = f"没有《{anime}》{key} 的字幕索引"
+                    if sub_gap not in se.gaps:
+                        se.gaps.append(sub_gap)
                 else:
                     se.subs.extend((key, st, ln) for st, ln in lines if w0 <= st <= w1)
                 try:
                     se.presence.extend(presence_lines(anime, key, w0, w1, pres_cache))
                 except AdversarialError as exc:
-                    se.gaps.append(f"在场索引不可用：{exc}")
+                    # 在场索引按番加载（vindex.load_presence），缺失是片级缺口；按番去重进 ev.gaps，
+                    # 避免有 N 个锚点段时在输入提示词与报告里各刷屏 N 遍
+                    if anime not in pres_failed:
+                        pres_failed.add(anime)
+                        gaps.append(f"{_PRESENCE_GAP_PREFIX}{exc}")
         out.append(se)
     prior = prior_volumes(ep, gaps)
     return Evidence(script_name=script_name, script_text=text, segments=out, notes=notes, gaps=gaps, prior=prior)
@@ -257,7 +265,9 @@ def build_user_prompt(ev: Evidence) -> str:
         if s.gaps:
             body.append("证据缺口：" + "；".join(s.gaps))
         seg_parts.append(head + ("\n" + "\n".join(body) if body else "\n（只有稿件与笔记）"))
-    parts.append("## 逐段证据\n\n" + "\n\n".join(seg_parts))
+    pres_gaps = [g for g in ev.gaps if g.startswith(_PRESENCE_GAP_PREFIX)]
+    seg_head = "## 逐段证据" + ("\n\n全局证据缺口：" + "；".join(pres_gaps) if pres_gaps else "")
+    parts.append(seg_head + "\n\n" + "\n\n".join(seg_parts))
     if ev.prior:
         parts.append(_prior_block(ev.prior))
     return "\n\n".join(parts)
