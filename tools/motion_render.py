@@ -23,9 +23,10 @@
 场景页约定（完整规范见 `skills/make-motion-asset/SKILL.md`）：
 - 定义全局 `renderFrame(t)`，t 是秒（可选异步 `initScene()` 在字体就绪后执行一次）；支持 Canvas 2D / WebGL2（`window.motionGL`）/ SVG。
 - 运行时拦截 `Math.random`、`Date`、`performance.now`、`requestAnimationFrame`、CSS 动画与过渡、联网请求。
-- `window.MOTION` 注入画幅、帧率、时长、逐句起点、`safeTop`/`safeBottom`、`hasChapters`、`fonts`、`params`。
+- `window.MOTION` 注入画幅、帧率、时长、逐句起点、`safeTop`/`safeBottom`、`hasChapters`、`fonts`、`params`、`assets`、`shutterSamples`。
 - `window.motion`（`tools/motion/runtime.js`）提供确定性缓动、弹簧、微震、2D 相机、离屏细颗粒与带种子随机数。
 - `window.motionGL`（`tools/motion/gl.js`）提供 WebGL2 上下文初始化、Shader 编译、全屏四边形与 `mat4`。
+- `window.cine`（`tools/motion/cine.js`）提供风格中立的 HDR 浮点目标、GPU 线性快门运动模糊、5 级 CoD 13-tap/9-tap Bloom、Anamorphic 光晕、可选 ACES 色调映射、各向异性纹理与 3D 展板盒体原语。
 """
 
 from __future__ import annotations
@@ -34,6 +35,7 @@ import argparse
 import hashlib
 import json
 import math
+import platform
 import re
 import subprocess
 import sys
@@ -77,6 +79,12 @@ FONT_SPECS: tuple[tuple[str, tuple[str, ...], bool], ...] = (
 
 RUNTIME_JS = Path(__file__).resolve().parent / "motion" / "runtime.js"
 GL_JS = Path(__file__).resolve().parent / "motion" / "gl.js"
+CINE_JS = Path(__file__).resolve().parent / "motion" / "cine.js"
+
+# 180° 快门线性 HDR 子采样上限：4–6 采样已消除 24fps 推镜/闪回频闪，设上限 16 防止误传大数拖死渲染。
+SHUTTER_SAMPLES_MAX = 16
+GPU_MODES: tuple[str, ...] = ("auto", "metal", "swiftshader")
+_RE_ASSET_KEY = re.compile(r"^[A-Za-z0-9_-]+$")
 
 # 素材在 06 还要再编一次码；平涂色块与细线在 crf 18 下就能看出色带与振铃，
 # 这里先留足质量，避免两代有损叠加。
@@ -311,13 +319,30 @@ def neighbor_clip_targets(
     """从 04-clips(.approved).json 解析切入前与切出后的真实相邻镜头时间点。
 
     若本段含多锚点且能定位动效片段，则优先取本段内的紧邻兄弟片段（同段音频偏移），
-    否则取 seg-1 末片尾部与 seg+1 首片头部。
+    否则取 seg-1 末片尾部与 seg+1 首片头部；同时提取当前段首个非 motion 片段作为 `cur`
+    （供「吃进本段开头几秒」的跨镜转场取真实目标首帧）。
+    - `frame_t`：色卡与预览图抽帧点（距切点 0.5s，避开切镜黑帧/转场残影）；
+    - `seam_t`：真实切点时刻（prev 取末帧 `start + dur - 1/FPS`，next/cur 取首帧 `start`）。
     """
     by_idx = {int(s["index"]): s for s in clips_data.get("segments", []) if "index" in s}
-    out: dict[str, dict[str, Any] | None] = {"prev": None, "next": None, "motion_clip": None}
+    out: dict[str, dict[str, Any] | None] = {"prev": None, "next": None, "cur": None, "motion_clip": None}
+    one_frame = float(1 / FPS)
 
     cur_seg = by_idx.get(seg)
     cur_clips = (cur_seg or {}).get("clips") or []
+    cur_orig = next((c for c in cur_clips if not str(c.get("source", "")).endswith("-motion.mp4")), None)
+    if cur_orig is not None:
+        c_start, c_dur = float(cur_orig["start"]), float(cur_orig["dur"])
+        out["cur"] = {
+            "seg": seg,
+            "same_seg": True,
+            "source": str(cur_orig["source"]),
+            "start": c_start,
+            "dur": c_dur,
+            "frame_t": c_start + min(0.5, c_dur / 2.0),
+            "seam_t": c_start,
+        }
+
     if len(cur_clips) > 1:
         k: int | None = None
         if motion_name:
@@ -345,6 +370,7 @@ def neighbor_clip_targets(
                     "start": start,
                     "dur": dur,
                     "frame_t": start + max(0.0, dur - min(0.5, dur / 2.0)),
+                    "seam_t": start + max(0.0, dur - one_frame),
                     "splice_start": start + max(0.0, dur - sp_dur),
                     "splice_dur": sp_dur,
                     "audio_offset": max(0.0, before_dur - sp_dur),
@@ -360,6 +386,7 @@ def neighbor_clip_targets(
                     "start": start,
                     "dur": dur,
                     "frame_t": start + min(0.5, dur / 2.0),
+                    "seam_t": start,
                     "splice_start": start,
                     "splice_dur": sp_dur,
                     "audio_offset": before_dur + cur_dur,
@@ -379,6 +406,7 @@ def neighbor_clip_targets(
                 "start": start,
                 "dur": dur,
                 "frame_t": start + max(0.0, dur - min(0.5, dur / 2.0)),
+                "seam_t": start + max(0.0, dur - one_frame),
                 "splice_start": start + max(0.0, dur - sp_dur),
                 "splice_dur": sp_dur,
                 "audio_offset": None,
@@ -398,6 +426,7 @@ def neighbor_clip_targets(
                 "start": start,
                 "dur": dur,
                 "frame_t": start + min(0.5, dur / 2.0),
+                "seam_t": start,
                 "splice_start": start,
                 "splice_dur": sp_dur,
                 "audio_offset": 0.0,
@@ -511,6 +540,102 @@ def discover_fonts(fonts_dir: Path) -> list[tuple[str, Path, bool]]:
     return found
 
 
+def parse_assets(raw_assets: list[str], *, base_dir: Path | None = None) -> dict[str, str]:
+    """解析并校验 `--asset KEY=PATH` 列表，返回 `{key: file:// URI}`（纯函数）。
+
+    相对路径优先按 `base_dir`（如 `--episode` 期目录）查找，不存在时回退当前工作目录，
+    兼容「从仓库根传 `--episode data/episodes/<ep> --asset cover=patch_assets/a.jpg`」与仓库根相对路径两种写法。
+    """
+    out: dict[str, str] = {}
+    for item in raw_assets:
+        if "=" not in item:
+            raise ValueError(f"--asset 参数缺少 '='：{item}（应为 KEY=PATH）")
+        k, raw_path = item.split("=", 1)
+        k = k.strip()
+        raw_path = raw_path.strip()
+        if not k or not _RE_ASSET_KEY.match(k):
+            raise ValueError(f"--asset 键名只允许字母/数字/下划线/短横：{item}")
+        if k in out:
+            raise ValueError(f"--asset 键名重复：{k}")
+        if not raw_path:
+            raise ValueError(f"--asset 文件路径不能为空：{item}")
+        p = Path(raw_path)
+        if not p.is_absolute() and base_dir is not None and (base_dir / p).is_file():
+            p = base_dir / p
+        resolved = p.resolve()
+        if not resolved.is_file():
+            hint = f"（已查 {base_dir / raw_path} 与 {Path(raw_path)}）" if (not Path(raw_path).is_absolute() and base_dir is not None) else ""
+            raise ValueError(f"--asset 找不到本地文件（{k}）：{p}{hint}")
+        out[k] = resolved.as_uri()
+    return out
+
+
+def validate_shutter_samples(samples: int) -> int:
+    """校验 `--shutter-samples` 采样数（1..SHUTTER_SAMPLES_MAX）。"""
+    if isinstance(samples, bool) or not isinstance(samples, int) or samples < 1 or samples > SHUTTER_SAMPLES_MAX:
+        raise ValueError(f"--shutter-samples 必须为 1–{SHUTTER_SAMPLES_MAX} 的整数（当前 {samples}）")
+    return samples
+
+
+def chromium_launch_args(
+    gpu: str = "auto",
+    *,
+    platform_name: str | None = None,
+    machine: str | None = None,
+) -> list[str]:
+    """根据 `--gpu` 与运行平台生成 Chromium 启动参数（纯函数）。
+
+    2026-11-30 在 Apple M4 实测：ANGLE Metal 较 SwiftShader 提速 ~2.3–3× 且 4/4 帧跨进程 SHA-256 一致；
+    其他平台与无头 CI 显式指定 ANGLE SwiftShader，不依赖 Chromium 版本隐式默认后端。
+    """
+    if gpu not in GPU_MODES:
+        raise ValueError(f"--gpu 仅支持 {' / '.join(GPU_MODES)}（当前 {gpu}）")
+    base = ["--allow-file-access-from-files"]
+    plat = sys.platform if platform_name is None else platform_name
+    arch = (platform.machine() if machine is None else machine).lower()
+    if gpu == "metal" and plat != "darwin":
+        raise ValueError(f"--gpu metal 仅支持 macOS（当前平台 {plat}）")
+    use_metal = gpu == "metal" or (gpu == "auto" and plat == "darwin" and arch in ("arm64", "aarch64"))
+    if use_metal:
+        return base + [
+            "--use-gl=angle",
+            "--use-angle=metal",
+            "--enable-webgl",
+            "--ignore-gpu-blocklist",
+        ]
+    return base + [
+        "--use-gl=angle",
+        "--use-angle=swiftshader",
+    ]
+
+
+def save_context_raw_frames(
+    out_dir: Path,
+    seg: int,
+    prev_img: Image.Image | None,
+    next_img: Image.Image | None,
+    cur_img: Image.Image | None = None,
+) -> dict[str, str | None]:
+    """将 `--context` 提取出的无水印切点原帧落盘，供跨镜光学焊缝或 2.5D 拆解直接引用。"""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    saved: dict[str, str | None] = {"prev": None, "next": None, "cur": None}
+    slots = (
+        ("prev", prev_img, out_dir / f"seg{seg}-prev-tail.png"),
+        ("next", next_img, out_dir / f"seg{seg}-next-head.png"),
+        ("cur", cur_img, out_dir / f"seg{seg}-cur-head.png"),
+    )
+    for key, img, dest in slots:
+        if img is not None:
+            img.convert("RGB").save(dest, format="PNG")
+            saved[key] = str(dest)
+        elif dest.exists():
+            try:
+                dest.unlink()
+            except OSError:
+                pass
+    return saved
+
+
 def build_motion_payload(
     *,
     duration: float,
@@ -518,6 +643,8 @@ def build_motion_payload(
     has_chapters: bool,
     params: dict[str, str],
     fonts: list[str] | None = None,
+    assets: dict[str, str] | None = None,
+    shutter_samples: int = 1,
     width: int = W,
     height: int = H,
     fps: Fraction = FPS,
@@ -525,6 +652,7 @@ def build_motion_payload(
     chapter_bar_h: int = CHAPTER_BAR_H,
 ) -> dict[str, Any]:
     """构造注入场景页的 `window.MOTION` 字典（纯函数）。"""
+    validate_shutter_samples(shutter_samples)
     return {
         "width": width,
         "height": height,
@@ -537,6 +665,8 @@ def build_motion_payload(
         "safeBottom": height - sub_band,
         "fonts": list(fonts or []),
         "params": dict(params),
+        "assets": dict(assets or {}),
+        "shutterSamples": shutter_samples,
     }
 
 
@@ -795,18 +925,43 @@ def _load_episode_clips(episode: Path) -> dict[str, Any] | None:
     return None
 
 
-def _extract_video_frame(source: Path, t: float) -> Image.Image | None:
+def _extract_video_frame(source: Path, t: float, *, normalize_canvas: bool = False) -> Image.Image | None:
     if not source.is_file():
         return None
-    r = subprocess.run(
-        ["ffmpeg", "-v", "error", "-ss", f"{max(0.0, t):.3f}", "-i", str(source),
-         "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"],
-        capture_output=True,
-    )
+    cmd = ["ffmpeg", "-v", "error", "-ss", f"{max(0.0, t):.3f}", "-i", str(source)]
+    if normalize_canvas:
+        cmd.extend([
+            "-vf",
+            f"scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:black,setsar=1",
+        ])
+    cmd.extend(["-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"])
+    r = subprocess.run(cmd, capture_output=True)
     if r.returncode != 0 or not r.stdout:
         return None
     from io import BytesIO
-    return Image.open(BytesIO(r.stdout)).convert("RGB")
+    with Image.open(BytesIO(r.stdout)) as raw:
+        return raw.convert("RGB")
+
+
+def _extract_seam_frame(source: Path, tgt: dict[str, Any], *, is_tail: bool) -> tuple[Image.Image | None, float | None]:
+    """抽取真实切点时刻的成片比例（W×H）归一化无水印原帧。
+
+    尾帧贴近源片 EOF 时若首抽返回空，安全回退 2 帧再试一次，避免越界丢帧。
+    """
+    seam_t = float(tgt["seam_t"])
+    im = _extract_video_frame(source, seam_t, normalize_canvas=True)
+    if im is not None:
+        return im, seam_t
+    if is_tail:
+        alt_t = max(float(tgt["start"]), seam_t - 2.0 / float(FPS))
+        im = _extract_video_frame(source, alt_t, normalize_canvas=True)
+        if im is not None:
+            return im, alt_t
+    fallback_t = float(tgt["frame_t"])
+    im = _extract_video_frame(source, fallback_t, normalize_canvas=True)
+    if im is not None:
+        return im, fallback_t
+    return None, None
 
 
 def _fallback_thumb(episode: Path, seg_idx: int, want_last: bool) -> Image.Image | None:
@@ -849,11 +1004,18 @@ def run_context(episode: Path, seg: int, out_dir: Path) -> int:
     ctx_info["sentences"] = seg_sentences
 
     clips_data = _load_episode_clips(episode)
-    targets = neighbor_clip_targets(clips_data, seg) if clips_data else {"prev": None, "next": None, "motion_clip": None}
+    targets = (
+        neighbor_clip_targets(clips_data, seg)
+        if clips_data
+        else {"prev": None, "next": None, "cur": None, "motion_clip": None}
+    )
 
     frames: dict[str, Image.Image | None] = {"prev": None, "next": None}
+    seam_frames: dict[str, Image.Image | None] = {"prev": None, "next": None, "cur": None}
+    seam_times: dict[str, float | None] = {"prev": None, "next": None, "cur": None}
     stats: dict[str, dict[str, Any] | None] = {"prev": None, "next": None}
-    sources_used: dict[str, str] = {"prev": "unavailable", "next": "unavailable"}
+    sources_used: dict[str, str] = {"prev": "unavailable", "next": "unavailable", "cur": "unavailable"}
+    is_fallback: dict[str, bool] = {"prev": False, "next": False}
 
     for key, want_last in (("prev", True), ("next", False)):
         tgt = targets[key]
@@ -866,33 +1028,75 @@ def run_context(episode: Path, seg: int, out_dir: Path) -> int:
             if img is not None:
                 tag = "同段兄弟镜头 " if tgt.get("same_seg") else ""
                 sources_used[key] = f"{tag}{tgt['source']} @ {tgt['frame_t']:.2f}s"
+            seam_im, used_seam_t = _extract_seam_frame(src_path, tgt, is_tail=want_last)
+            if seam_im is not None:
+                seam_frames[key] = seam_im
+                seam_times[key] = round(used_seam_t, 4) if used_seam_t is not None else None
+                if img is None:
+                    img = seam_im
+                    tag = "同段兄弟镜头 " if tgt.get("same_seg") else ""
+                    sources_used[key] = f"{tag}{tgt['source']} @ {used_seam_t:.2f}s"
         if img is None:
             neighbor_idx = seg - 1 if key == "prev" else seg + 1
             img = _fallback_thumb(episode, neighbor_idx, want_last=want_last)
             if img is not None:
                 sources_used[key] = f"04-thumbs (seg {neighbor_idx})"
+                is_fallback[key] = True
         frames[key] = img
         if img is not None:
             stats[key] = analyze_frame_palette(img)
+
+    cur_tgt = targets.get("cur")
+    if cur_tgt is not None:
+        cur_src = paths.ROOT / Path(cur_tgt["source"])
+        cur_im, cur_seam_t = _extract_seam_frame(cur_src, cur_tgt, is_tail=False)
+        if cur_im is not None:
+            seam_frames["cur"] = cur_im
+            seam_times["cur"] = round(cur_seam_t, 4) if cur_seam_t is not None else None
+            sources_used["cur"] = f"{cur_tgt['source']} @ {cur_seam_t:.2f}s"
 
     out_dir.mkdir(parents=True, exist_ok=True)
     png_path = out_dir / f"context-seg{seg}.png"
     json_path = out_dir / f"context-seg{seg}.json"
 
+    raw_frames = save_context_raw_frames(
+        out_dir, seg, seam_frames["prev"], seam_frames["next"], cur_img=seam_frames["cur"]
+    )
     render_context_sheet(ctx_info, frames["prev"], frames["next"], stats["prev"], stats["next"], png_path)
     payload = {
         **ctx_info,
         "safeTop": CHAPTER_BAR_H if ctx_info["has_chapters"] else 0,
         "safeBottom": H - SUB_BAND,
         "neighbors": {
-            "prev": {"source": sources_used["prev"], "stats": stats["prev"]},
-            "next": {"source": sources_used["next"], "stats": stats["next"]},
+            "prev": {
+                "source": sources_used["prev"],
+                "seam_t": seam_times["prev"],
+                "stats": stats["prev"],
+                "frame_path": raw_frames["prev"],
+                "is_fallback_thumb": is_fallback["prev"],
+            },
+            "next": {
+                "source": sources_used["next"],
+                "seam_t": seam_times["next"],
+                "stats": stats["next"],
+                "frame_path": raw_frames["next"],
+                "is_fallback_thumb": is_fallback["next"],
+            },
+            "cur": {
+                "source": sources_used["cur"],
+                "seam_t": seam_times["cur"],
+                "frame_path": raw_frames["cur"],
+                "is_fallback_thumb": False,
+            },
         },
         "sheet": str(png_path),
     }
     json_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"[OK] {png_path}")
     print(f"[OK] {json_path}")
+    for key in ("prev", "cur", "next"):
+        if raw_frames[key]:
+            print(f"[OK] {raw_frames[key]}")
     if seg_duration is not None:
         beats = ", ".join(f"{s['start']:.2f}s" for s in seg_sentences) if seg_sentences else "无分句明细"
         print(f"    TIME: {seg_duration:.3f}s ({len(seg_sentences)} 句，起点: {beats})")
@@ -902,7 +1106,8 @@ def run_context(episode: Path, seg: int, out_dir: Path) -> int:
         st = stats[key]
         if st:
             sw = " ".join(p["hex"] for p in st["palette"])
-            print(f"    {key.upper():4s}: {sources_used[key]}  luma={st['mean_luma']} ({st['tone']})  {sw}")
+            fb_note = "  [回退低清缩略图，未落盘高清切点帧]" if is_fallback[key] else ""
+            print(f"    {key.upper():4s}: {sources_used[key]}  luma={st['mean_luma']} ({st['tone']})  {sw}{fb_note}")
         else:
             print(f"    {key.upper():4s}: 无可用相邻画面帧")
     return 0
@@ -1231,20 +1436,25 @@ def segment_timing(episode: Path, seg: int) -> tuple[float, list[dict]]:
     return s["duration"], sentences
 
 
-def open_scene(p, scene: Path, motion: dict, debug: bool):
-    """起无头浏览器、装好禁令与运行时（Canvas 2D + WebGL2）、载入场景页与字体栈，返回 (browser, page, errors)。"""
+def open_scene(p, scene: Path, motion: dict, debug: bool, *, gpu: str = "auto"):
+    """起无头浏览器、装好禁令与运行时（Canvas 2D + WebGL2 + 光学底座）、载入场景页与字体栈，返回 (browser, page, errors)。"""
     errors: list[str] = []
     font_entries = discover_fonts(paths.DATA / "fonts")
     for _fam, fpath, required in font_entries:
         if required and not fpath.is_file():
             fail(f"找不到必需字体 {fpath}")
 
+    for js_lib in (RUNTIME_JS, GL_JS, CINE_JS):
+        if not js_lib.is_file():
+            fail(f"找不到动效运行时库 {js_lib}")
+    js_scripts = [js_lib.read_text(encoding="utf-8") for js_lib in (RUNTIME_JS, GL_JS, CINE_JS)]
+
     # 在 add_init_script 前预填预期可用字体族，确保顶层 <script> 探测 MOTION.fonts 时不为空数组；
     # 实际 FontFace 加载完毕后再同步精确列表，并调用可选 initScene() 钩子。
     available_fonts = [fam for fam, fpath, _ in font_entries if fpath.is_file()]
     init_motion = {**motion, "fonts": available_fonts}
 
-    browser = p.chromium.launch(args=["--allow-file-access-from-files"])
+    browser = p.chromium.launch(args=chromium_launch_args(gpu))
     try:
         page = browser.new_page(viewport={"width": W, "height": H}, device_scale_factor=1)
 
@@ -1259,9 +1469,8 @@ def open_scene(p, scene: Path, motion: dict, debug: bool):
         page.route("**/*", on_route)
         page.on("pageerror", lambda e: errors.append(f"页面异常 {e}"))
         page.add_init_script(GUARD_JS.replace("__MOTION__", json.dumps(init_motion, ensure_ascii=False)))
-        page.add_init_script(RUNTIME_JS.read_text(encoding="utf-8"))
-        if GL_JS.is_file():
-            page.add_init_script(GL_JS.read_text(encoding="utf-8"))
+        for script_src in js_scripts:
+            page.add_init_script(script_src)
         page.goto(scene.resolve().as_uri(), wait_until="load")
         page.add_style_tag(content="html,body{margin:0;overflow:hidden}")
 
@@ -1363,9 +1572,9 @@ def shoot(page, errors: list[str], t: float) -> bytes:
     return page.screenshot(type="png")
 
 
-def render_video(p, scene: Path, motion: dict, n: int, out: Path) -> list[str]:
+def render_video(p, scene: Path, motion: dict, n: int, out: Path, *, gpu: str = "auto") -> list[str]:
     """逐帧截图直接送 ffmpeg 合成，返回每帧 PNG 的 sha256（复现检查用）。"""
-    browser, page, errors = open_scene(p, scene, motion, debug=False)
+    browser, page, errors = open_scene(p, scene, motion, debug=False, gpu=gpu)
     cmd = ["ffmpeg", "-v", "error", "-y", "-f", "image2pipe", "-c:v", "png",
            "-framerate", str(FPS), "-i", "-",
            "-c:v", "libx264", "-preset", PRESET, "-crf", CRF, "-pix_fmt", "yuv420p",
@@ -1399,8 +1608,8 @@ def render_video(p, scene: Path, motion: dict, n: int, out: Path) -> list[str]:
     return hashes
 
 
-def frame_hashes(p, scene: Path, motion: dict, n: int) -> list[str]:
-    browser, page, errors = open_scene(p, scene, motion, debug=False)
+def frame_hashes(p, scene: Path, motion: dict, n: int, *, gpu: str = "auto") -> list[str]:
+    browser, page, errors = open_scene(p, scene, motion, debug=False, gpu=gpu)
     try:
         return [hashlib.sha256(shoot(page, errors, float(i / FPS))).hexdigest() for i in range(n)]
     finally:
@@ -1464,6 +1673,12 @@ def main() -> int:
     ap.add_argument("--verify-repro", action="store_true", help="再渲一遍，逐帧比对截图哈希")
     ap.add_argument("--param", action="append", default=[], metavar="KEY=VALUE",
                     help="传给页面 MOTION.params，同一场景出变体用，可重复")
+    ap.add_argument("--asset", action="append", default=[], metavar="KEY=PATH",
+                    help="离线注入本地图像到 MOTION.assets[KEY]（file:// URI），可重复")
+    ap.add_argument("--shutter-samples", type=int, default=1,
+                    help=f"180° 线性快门运动模糊子采样数（1–{SHUTTER_SAMPLES_MAX}，默认 1，快推/闪回推荐 4–6）")
+    ap.add_argument("--gpu", choices=GPU_MODES, default="auto",
+                    help="WebGL 后端：auto（Apple Silicon 自动 Metal，其余 SwiftShader）/ metal / swiftshader")
     a = ap.parse_args()
 
     if a.splice_pad <= 0 or not math.isfinite(a.splice_pad):
@@ -1502,6 +1717,9 @@ def main() -> int:
 
     try:
         params = parse_cli_params(a.param)
+        assets = parse_assets(a.asset, base_dir=a.episode)
+        shutter_samples = validate_shutter_samples(a.shutter_samples)
+        chromium_launch_args(a.gpu)
     except ValueError as exc:
         fail(str(exc))
     motion = build_motion_payload(
@@ -1509,6 +1727,8 @@ def main() -> int:
         sentences=sentences,
         has_chapters=has_chapters,
         params=params,
+        assets=assets,
+        shutter_samples=shutter_samples,
     )
     n = frame_count(duration)
 
@@ -1525,7 +1745,7 @@ def main() -> int:
         a.stills_dir.mkdir(parents=True, exist_ok=True)
         sheet_items: list[tuple[str, Image.Image]] = []
         with sync_playwright() as p:
-            browser, page, errors = open_scene(p, a.scene, motion, debug=a.debug)
+            browser, page, errors = open_scene(p, a.scene, motion, debug=a.debug, gpu=a.gpu)
             try:
                 from io import BytesIO
                 for t in times:
@@ -1559,13 +1779,13 @@ def main() -> int:
     # 先写隐藏的半成品，合约检查全过才改名：ingest_patch 跳过点开头的文件，
     # 不合格的产物不会被误登记进补丁池。
     partial = a.out.with_name(f".{a.out.name}.partial")
-    print(f"[*] {a.scene.name}: {duration:.3f}s → {n} 帧 @ {FPS}")
+    print(f"[*] {a.scene.name}: {duration:.3f}s → {n} 帧 @ {FPS}  (gpu={a.gpu}, shutter={shutter_samples})")
     with sync_playwright() as p:
-        hashes = render_video(p, a.scene, motion, n, partial)
+        hashes = render_video(p, a.scene, motion, n, partial, gpu=a.gpu)
         check_output(partial, n)
         if a.verify_repro:
             print("[*] 复现检查：再渲一遍逐帧比对")
-            again = frame_hashes(p, a.scene, motion, n)
+            again = frame_hashes(p, a.scene, motion, n, gpu=a.gpu)
             diff = [i for i, (x, y) in enumerate(zip(hashes, again)) if x != y]
             if diff:
                 fail(f"两次渲染不一致：{len(diff)} 帧不同，第一帧 #{diff[0]}"

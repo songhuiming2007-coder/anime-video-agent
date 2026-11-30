@@ -21,7 +21,7 @@
 - 人提到流水线已有某效果时，先查规程与 SKILL 现成写法再提方案。曲名报「曲目表里没有」时按报错改 `01-topic.md`，不重新登记。
 
 ## 排片、审片、渲染、质检、封面
-- 05 解封物是 `04-clips.approved.json`；排片后等人看审看页，改锚点重排不动配音。
+- 05 解封物是 `04-clips.approved.json`；排片后等人看审看页，改锚点重排不动配音。04 跑完 `clips`/`review` 移交 `04-review.html` 时，可顺带核对 `04-clips.json` 里的 `-still.mp4` 段与稿件大转折点，若发现静态核心物料或强转折处适合做动效，附 1–3 条一句话提案请人审片时一并定（平时回复提问不插播），获批走 `make-motion-asset`。
 - 局部缺料走 runbook 04.5：`scout` 看缺口 → 外部素材见 `skills/acquire-assets/SKILL.md`，动效见 `skills/make-motion-asset/SKILL.md`（贴合前后画面与情绪，连切核验）→ `ingest_patch`；有 short/no_source 先 `scout` 补料，不硬塞。
 - 渲染、质检不过就诊断修当期输入重渲，不调阈值绕门禁；成片交人前至少听开头和最长段。
 - 09 发布不自动化，交付清单以 `read_status` 为准。封面标题人定、叠字纪律见 director.md，出 16:9 / 9:14 / 4:3 三版；顶层定稿封面只在人点名后转，覆盖前先说一句。

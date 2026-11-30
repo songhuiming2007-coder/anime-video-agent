@@ -247,16 +247,23 @@ def test_neighbor_clip_targets_uses_prev_tail_and_next_head():
         ]
     }
     tgt = MR.neighbor_clip_targets(clips, 153, pad=3.0)
+    one_frame = float(1 / MR.FPS)
     assert tgt["prev"]["source"] == "prev_last.mp4"
     assert tgt["prev"]["same_seg"] is False
     assert tgt["prev"]["frame_t"] == pytest.approx(19.5)
+    assert tgt["prev"]["seam_t"] == pytest.approx(20.0 - one_frame)
     assert tgt["prev"]["splice_start"] == pytest.approx(17.0)
     assert tgt["prev"]["splice_dur"] == pytest.approx(3.0)
+
+    # 当前段首原片（供吃进段头形态取目标首帧）
+    assert tgt["cur"]["source"] == "mid.mp4"
+    assert tgt["cur"]["seam_t"] == pytest.approx(0.0)
 
     # 后段只有 2.0s < pad 3.0s，应钳制到 2.0s，不越界
     assert tgt["next"]["source"] == "next_first.mp4"
     assert tgt["next"]["same_seg"] is False
     assert tgt["next"]["frame_t"] == pytest.approx(5.5)
+    assert tgt["next"]["seam_t"] == pytest.approx(5.0)
     assert tgt["next"]["splice_start"] == pytest.approx(5.0)
     assert tgt["next"]["splice_dur"] == pytest.approx(2.0)
 
@@ -284,8 +291,12 @@ def test_neighbor_clip_targets_multi_anchor_intra_segment():
     assert tgt["next"]["seg"] == 7
     assert tgt["next"]["same_seg"] is True
     assert tgt["next"]["source"] == "ep07.mkv"
+    assert tgt["next"]["seam_t"] == pytest.approx(347.097)
     assert tgt["next"]["splice_start"] == pytest.approx(347.097)
     assert tgt["next"]["audio_offset"] == pytest.approx(11.264)
+    # cur 应跳过 -motion.mp4，指向同段首个非 motion 原片片段
+    assert tgt["cur"]["source"] == "ep07.mkv"
+    assert tgt["cur"]["seam_t"] == pytest.approx(347.097)
 
 
 def test_neighbor_clip_targets_handles_missing_neighbors():
@@ -447,9 +458,10 @@ def test_render_contact_sheet_and_context_sheet_without_system_font(tmp_path: Pa
 
 
 def test_motion_js_libraries_are_deterministic_and_free_of_banned_apis():
-    """runtime.js 与 gl.js 自身绝不调用被 GUARD_JS 拦截的非确定性 API。"""
+    """runtime.js、gl.js 与 cine.js 自身绝不调用被 GUARD_JS 拦截的非确定性 API。"""
     banned = re.compile(r"\b(Math\.random|Date\.now|new\s+Date|performance\.now|requestAnimationFrame)\b")
-    for js_path in (MR.RUNTIME_JS, MR.GL_JS):
+    node = shutil.which("node")
+    for js_path in (MR.RUNTIME_JS, MR.GL_JS, MR.CINE_JS):
         assert js_path.is_file(), f"缺少运行时库 {js_path}"
         # 去掉行注释再查（注释里可能解释为什么不用 Math.random）
         code_only = "\n".join(
@@ -457,6 +469,9 @@ def test_motion_js_libraries_are_deterministic_and_free_of_banned_apis():
         )
         m = banned.search(code_only)
         assert m is None, f"{js_path.name} 包含禁用非确定性调用: {m.group(0)}"
+        if node:
+            r = subprocess.run([node, "--check", str(js_path)], capture_output=True, text=True)
+            assert r.returncode == 0, f"{js_path.name} JS 语法错: {r.stderr}"
 
     rt_src = MR.RUNTIME_JS.read_text(encoding="utf-8")
     for sym in ("clamp", "lerp", "easeInOut", "easeOut", "prog", "rng", "spring", "impulse", "stagger", "camera2d", "makeGrainPattern"):
@@ -465,6 +480,189 @@ def test_motion_js_libraries_are_deterministic_and_free_of_banned_apis():
     gl_src = MR.GL_JS.read_text(encoding="utf-8")
     for sym in ("createContext", "compileShader", "createProgram", "createFullscreenQuad", "mat4", "preserveDrawingBuffer"):
         assert sym in gl_src, f"gl.js 缺少导出 {sym}"
+
+    cine_src = MR.CINE_JS.read_text(encoding="utf-8")
+    for sym in ("parseFps", "invertMat4", "createHDRTarget", "createTexture", "loadImage", "createSlabMesh", "createPostPipeline"):
+        assert sym in cine_src, f"cine.js 缺少导出 {sym}"
+
+
+def test_parse_assets_valid_and_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    ep = tmp_path / "ep"
+    cwd = tmp_path / "cwd"
+    ep.mkdir()
+    cwd.mkdir()
+    f1 = ep / "cover.jpg"
+    f2 = ep / "fg.png"
+    f_cwd = cwd / "from_cwd.png"
+    f1.write_bytes(b"jpg")
+    f2.write_bytes(b"png")
+    f_cwd.write_bytes(b"cwd")
+    monkeypatch.chdir(cwd)
+
+    res = MR.parse_assets([f"cover={f1}", "fg=fg.png", "bg=from_cwd.png"], base_dir=ep)
+    assert res["cover"] == f1.resolve().as_uri()
+    assert res["fg"] == f2.resolve().as_uri()
+    assert res["bg"] == f_cwd.resolve().as_uri()
+    assert res["cover"].startswith("file://")
+
+    with pytest.raises(ValueError, match="缺少 '='"):
+        MR.parse_assets(["baditem"])
+    with pytest.raises(ValueError, match="键名"):
+        MR.parse_assets([f"bad key={f1}"])
+    with pytest.raises(ValueError, match="键名重复"):
+        MR.parse_assets([f"cover={f1}", f"cover={f2}"])
+    with pytest.raises(ValueError, match="找不到本地文件"):
+        MR.parse_assets([f"missing={tmp_path / 'nope.png'}"])
+
+
+def test_validate_shutter_samples_bounds():
+    assert MR.validate_shutter_samples(1) == 1
+    assert MR.validate_shutter_samples(6) == 6
+    assert MR.validate_shutter_samples(MR.SHUTTER_SAMPLES_MAX) == MR.SHUTTER_SAMPLES_MAX
+    for bad in (0, -2, MR.SHUTTER_SAMPLES_MAX + 1, True, 1.5):
+        with pytest.raises(ValueError):
+            MR.validate_shutter_samples(bad)  # type: ignore[arg-type]
+
+
+def test_chromium_launch_args_gpu_modes():
+    sw_expected = ["--allow-file-access-from-files", "--use-gl=angle", "--use-angle=swiftshader"]
+    sw = MR.chromium_launch_args("swiftshader", platform_name="darwin", machine="arm64")
+    assert sw == sw_expected
+
+    metal_auto = MR.chromium_launch_args("auto", platform_name="darwin", machine="arm64")
+    assert "--use-angle=metal" in metal_auto
+    assert "--use-gl=angle" in metal_auto
+
+    intel_mac = MR.chromium_launch_args("auto", platform_name="darwin", machine="x86_64")
+    assert intel_mac == sw_expected
+
+    linux_ci = MR.chromium_launch_args("auto", platform_name="linux", machine="aarch64")
+    assert linux_ci == sw_expected
+
+    mac_force_metal = MR.chromium_launch_args("metal", platform_name="darwin", machine="x86_64")
+    assert "--use-angle=metal" in mac_force_metal
+
+    # 非 macOS 强传 metal 必须显式报错，而不是把无意义参数传给 Chromium
+    with pytest.raises(ValueError, match="macOS"):
+        MR.chromium_launch_args("metal", platform_name="linux", machine="x86_64")
+
+    with pytest.raises(ValueError):
+        MR.chromium_launch_args("vulkan")
+
+
+def test_save_context_raw_frames_three_cases(tmp_path: Path):
+    im_prev = Image.new("RGB", (32, 18), (10, 20, 30))
+    im_next = Image.new("RGB", (32, 18), (40, 50, 60))
+    im_cur = Image.new("RGB", (32, 18), (70, 80, 90))
+
+    both = MR.save_context_raw_frames(tmp_path / "both", 4, im_prev, im_next, cur_img=im_cur)
+    assert both["prev"] is not None and Path(both["prev"]).name == "seg4-prev-tail.png"
+    assert both["next"] is not None and Path(both["next"]).name == "seg4-next-head.png"
+    assert both["cur"] is not None and Path(both["cur"]).name == "seg4-cur-head.png"
+    with Image.open(both["prev"]) as chk_prev:
+        assert chk_prev.size == (32, 18)
+    with Image.open(both["next"]) as chk_next:
+        assert chk_next.getpixel((0, 0)) == (40, 50, 60)
+    with Image.open(both["cur"]) as chk_cur:
+        assert chk_cur.getpixel((0, 0)) == (70, 80, 90)
+
+    # 再次覆写且 prev=None 时应清理旧残余文件，防读错图
+    cleared = MR.save_context_raw_frames(tmp_path / "both", 4, None, im_next, cur_img=None)
+    assert cleared["prev"] is None and not (tmp_path / "both" / "seg4-prev-tail.png").exists()
+    assert cleared["cur"] is None and not (tmp_path / "both" / "seg4-cur-head.png").exists()
+    assert cleared["next"] is not None and Path(cleared["next"]).is_file()
+
+    only_prev = MR.save_context_raw_frames(tmp_path / "prev", 7, im_prev, None)
+    assert only_prev["prev"] is not None and Path(only_prev["prev"]).is_file()
+    assert only_prev["next"] is None
+
+    only_next = MR.save_context_raw_frames(tmp_path / "next", 8, None, im_next)
+    assert only_next["prev"] is None
+    assert only_next["next"] is not None and Path(only_next["next"]).is_file()
+
+
+def test_run_context_writes_seam_frames_cur_head_and_fallback_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """run_context 端到端契约：精确切点原帧（1920x1080 归一化）、当前段首帧、回退缩略图显式标记且不伪装高清帧。"""
+    ep = tmp_path / "ep"
+    ep.mkdir()
+    (ep / "02-script.md").write_text(
+        "## 段落 5\n配音：前段。\n\n## 段落 6\n配音：本段。\n\n## 段落 7\n配音：后段。\n",
+        encoding="utf-8",
+    )
+    clips = {
+        "segments": [
+            {"index": 5, "clips": [{"source": "prev.mp4", "start": 10.0, "dur": 5.0}]},
+            {"index": 6, "clips": [{"source": "cur.mp4", "start": 20.0, "dur": 6.0}]},
+            {"index": 7, "clips": [{"source": "missing_next.mp4", "start": 30.0, "dur": 4.0}]},
+        ]
+    }
+    (ep / "04-clips.json").write_text(json.dumps(clips), encoding="utf-8")
+    thumbs = ep / "04-thumbs"
+    thumbs.mkdir()
+    Image.new("RGB", (320, 180), (90, 90, 90)).save(thumbs / "s07c0-30.00-4.00-0.jpg", format="JPEG")
+
+    calls: list[tuple[str, float, bool]] = []
+
+    def fake_extract(source: Path, t: float, *, normalize_canvas: bool = False):
+        calls.append((source.name, t, normalize_canvas))
+        if source.name == "prev.mp4":
+            return Image.new("RGB", (1920, 1080) if normalize_canvas else (640, 360), (20, 40, 60))
+        if source.name == "cur.mp4":
+            return Image.new("RGB", (1920, 1080) if normalize_canvas else (640, 360), (100, 120, 140))
+        return None
+
+    monkeypatch.setattr(MR, "_extract_video_frame", fake_extract)
+    monkeypatch.setattr(MR, "FONT_FILE", tmp_path / "missing-font.otf")
+
+    out_dir = ep / "motion" / "_scratch"
+    rc = MR.run_context(ep, 6, out_dir)
+    assert rc == 0
+
+    meta = json.loads((out_dir / "context-seg6.json").read_text(encoding="utf-8"))
+    one_frame = float(1 / MR.FPS)
+    prev_n = meta["neighbors"]["prev"]
+    cur_n = meta["neighbors"]["cur"]
+    next_n = meta["neighbors"]["next"]
+
+    assert prev_n["is_fallback_thumb"] is False
+    assert prev_n["seam_t"] == pytest.approx(15.0 - one_frame, abs=1e-3)
+    assert prev_n["frame_path"] is not None and Path(prev_n["frame_path"]).name == "seg6-prev-tail.png"
+    with Image.open(prev_n["frame_path"]) as im_p:
+        assert im_p.size == (1920, 1080)
+
+    assert cur_n["is_fallback_thumb"] is False
+    assert cur_n["seam_t"] == pytest.approx(20.0, abs=1e-3)
+    assert cur_n["frame_path"] is not None and Path(cur_n["frame_path"]).name == "seg6-cur-head.png"
+
+    # next 源片缺失回退 04-thumbs：显式 is_fallback_thumb=True 且不落盘低清假高清帧
+    assert next_n["is_fallback_thumb"] is True
+    assert next_n["frame_path"] is None
+    assert not (out_dir / "seg6-next-head.png").exists()
+    assert next_n["stats"] is not None
+    # 确认切点抽帧均开启了成片比例归一化
+    assert any(name == "prev.mp4" and norm for name, _, norm in calls)
+    assert any(name == "cur.mp4" and norm for name, _, norm in calls)
+
+
+def test_build_motion_payload_includes_assets_and_shutter():
+    payload = MR.build_motion_payload(
+        duration=8.31,
+        sentences=[],
+        has_chapters=True,
+        params={"mode": "b"},
+        assets={"cover": "file:///tmp/cover.jpg"},
+        shutter_samples=4,
+    )
+    assert payload["assets"] == {"cover": "file:///tmp/cover.jpg"}
+    assert payload["shutterSamples"] == 4
+    with pytest.raises(ValueError):
+        MR.build_motion_payload(
+            duration=1.0,
+            sentences=[],
+            has_chapters=False,
+            params={},
+            shutter_samples=0,
+        )
 
 
 def test_motion_js_runtime_and_gl_math_and_safety():
@@ -510,9 +708,11 @@ global.document = {{
 
 eval(fs.readFileSync({json.dumps(str(MR.RUNTIME_JS))}, 'utf8'));
 eval(fs.readFileSync({json.dumps(str(MR.GL_JS))}, 'utf8'));
+eval(fs.readFileSync({json.dumps(str(MR.CINE_JS))}, 'utf8'));
 
 const m = window.motion;
 const g = window.motionGL;
+const cine = window.cine;
 
 // 1. spring 欠阻尼、临界、过阻尼与非法参数抛错
 assert.strictEqual(m.spring(0, 0), 0);
@@ -583,6 +783,234 @@ assert.throws(() => g.createProgram(fakeGL, 'vs', 'fs'), /FRAGMENT/);
 assert.deepStrictEqual(deleted, [2, 1], 'fs 失败时必须同时清理 fs 与已建 vs');
 assert.throws(() => g.createFullscreenQuad(fakeGL, {{}}, 'a_missing'), /找不到顶点属性/);
 assert.strictEqual(vaoCreated, 0, '找不到属性前不应分配 VAO');
+
+// 7. cine.js parseFps（分数字符串 / 数字 / 非法回退）与 invertMat4（正逆相乘为单位阵、奇异矩阵抛 RangeError）
+assert.ok(Math.abs(cine.parseFps('24000/1001') - 24000 / 1001) < 1e-9);
+assert.strictEqual(cine.parseFps(30), 30);
+assert.strictEqual(cine.parseFps('25'), 25);
+assert.ok(Math.abs(cine.parseFps('0/1', 24) - 24) < 1e-9);
+assert.ok(Math.abs(cine.parseFps('bad', 24) - 24) < 1e-9);
+assert.ok(Math.abs(cine.parseFps(NaN, 24) - 24) < 1e-9);
+
+const view = g.mat4.lookAt([0.7, 0.2, 3.2], [-0.2, 0.0, 0.0], [0, 1, 0]);
+const vp = g.mat4.multiply(persp, view);
+const invVP = cine.invertMat4(vp);
+const idCheck = g.mat4.multiply(vp, invVP);
+for (let r = 0; r < 4; r++) {{
+  for (let c = 0; c < 4; c++) {{
+    const want = r === c ? 1.0 : 0.0;
+    assert.ok(Math.abs(idCheck[c * 4 + r] - want) < 1e-4, `VP * invVP 偏差 (${{r}},${{c}})=${{idCheck[c * 4 + r]}}`);
+  }}
+}}
+assert.throws(() => cine.invertMat4(new Float32Array(16)), RangeError);
+assert.throws(() => cine.invertMat4([1, 2, 3]), RangeError);
+
+// 8. cine.js WebGL2 原语状态机测试（扩展 opt-in、FBO 失败防泄漏、无死 FBO、uniform 缓存、GL 状态与 TEXTURE0 防泄漏、零侵入默认基线、dispose）
+function makeCineFakeGL(opts = {{}}) {{
+  const state = {{
+    enabled: new Set([100]), // 默认 DEPTH_TEST 开启
+    blendFunc: [10, 11, 10, 11],
+    blendEq: [20, 20],
+    activeTex: 0x84C0,
+    boundTex: new Map(),
+    fbo: null,
+    prog: null,
+    extsCalled: [],
+    uniformLookups: 0,
+    uniformValues: new Map(),
+    created: {{ tex: 0, fbo: 0, rb: 0, prog: 0, vao: 0, buf: 0 }},
+    deleted: {{ tex: 0, fbo: 0, rb: 0, prog: 0, vao: 0, buf: 0 }},
+    drawCalls: [],
+  }};
+  let idSeq = 1;
+  const gl = {{
+    _state: state,
+    DEPTH_TEST: 100, BLEND: 101, CULL_FACE: 102, SCISSOR_TEST: 103, STENCIL_TEST: 104,
+    BLEND_SRC_RGB: 200, BLEND_DST_RGB: 201, BLEND_SRC_ALPHA: 202, BLEND_DST_ALPHA: 203,
+    BLEND_EQUATION_RGB: 204, BLEND_EQUATION_ALPHA: 205, ACTIVE_TEXTURE: 206,
+    ONE: 1, SRC_ALPHA: 10, ONE_MINUS_SRC_ALPHA: 11, FUNC_ADD: 20, FUNC_SUBTRACT: 21,
+    TEXTURE0: 0x84C0, TEXTURE1: 0x84C1, TEXTURE2: 0x84C2, TEXTURE_2D: 0x0DE1,
+    RGBA16F: 1, RGBA: 2, HALF_FLOAT: 3, LINEAR: 4, CLAMP_TO_EDGE: 5,
+    TEXTURE_MIN_FILTER: 6, TEXTURE_MAG_FILTER: 7, TEXTURE_WRAP_S: 8, TEXTURE_WRAP_T: 9,
+    FRAMEBUFFER: 30, COLOR_ATTACHMENT0: 31, RENDERBUFFER: 32, DEPTH_COMPONENT24: 33, DEPTH_ATTACHMENT: 34,
+    FRAMEBUFFER_COMPLETE: 0x8CD5, COLOR_BUFFER_BIT: 0x4000,
+    VERTEX_SHADER: 40, FRAGMENT_SHADER: 41, COMPILE_STATUS: 42, LINK_STATUS: 43,
+    ARRAY_BUFFER: 44, ELEMENT_ARRAY_BUFFER: 45, STATIC_DRAW: 46, FLOAT: 47,
+    TRIANGLES: 48, TRIANGLE_STRIP: 49, UNSIGNED_SHORT: 50,
+    getExtension(name) {{
+      state.extsCalled.push(name);
+      if (opts.noFloatExt && (name === 'EXT_color_buffer_float' || name === 'EXT_color_buffer_half_float')) return null;
+      return {{}};
+    }},
+    isEnabled(cap) {{ return state.enabled.has(cap); }},
+    enable(cap) {{ state.enabled.add(cap); }},
+    disable(cap) {{ state.enabled.delete(cap); }},
+    getParameter(p) {{
+      if (p === 200) return state.blendFunc[0];
+      if (p === 201) return state.blendFunc[1];
+      if (p === 202) return state.blendFunc[2];
+      if (p === 203) return state.blendFunc[3];
+      if (p === 204) return state.blendEq[0];
+      if (p === 205) return state.blendEq[1];
+      if (p === 206) return state.activeTex;
+      return 0;
+    }},
+    blendFunc(s, d) {{ state.blendFunc = [s, d, s, d]; }},
+    blendFuncSeparate(sr, dr, sa, da) {{ state.blendFunc = [sr, dr, sa, da]; }},
+    blendEquation(e) {{ state.blendEq = [e, e]; }},
+    blendEquationSeparate(er, ea) {{ state.blendEq = [er, ea]; }},
+    activeTexture(u) {{ state.activeTex = u; }},
+    bindTexture(t, obj) {{ state.boundTex.set(state.activeTex, obj); }},
+    bindFramebuffer(t, f) {{ state.fbo = f; }},
+    bindRenderbuffer() {{}},
+    viewport() {{}},
+    clearColor() {{}},
+    clear() {{}},
+    createTexture() {{ state.created.tex++; return {{ id: 'tex' + (idSeq++) }}; }},
+    deleteTexture() {{ state.deleted.tex++; }},
+    texImage2D() {{}},
+    texParameteri() {{}},
+    createFramebuffer() {{ state.created.fbo++; return {{ id: 'fbo' + (idSeq++) }}; }},
+    deleteFramebuffer() {{ state.deleted.fbo++; }},
+    framebufferTexture2D() {{}},
+    createRenderbuffer() {{ state.created.rb++; return {{ id: 'rb' + (idSeq++) }}; }},
+    deleteRenderbuffer() {{ state.deleted.rb++; }},
+    renderbufferStorage() {{}},
+    framebufferRenderbuffer() {{}},
+    checkFramebufferStatus() {{ return opts.fboStatus ?? 0x8CD5; }},
+    createShader(t) {{ return {{ kind: t }}; }},
+    shaderSource() {{}},
+    compileShader() {{}},
+    getShaderParameter() {{ return true; }},
+    deleteShader() {{}},
+    createProgram() {{ state.created.prog++; return {{ id: 'prog' + (idSeq++) }}; }},
+    attachShader() {{}},
+    linkProgram() {{}},
+    getProgramParameter() {{ return true; }},
+    deleteProgram() {{ state.deleted.prog++; }},
+    useProgram(p) {{ state.prog = p; }},
+    getAttribLocation() {{ return 0; }},
+    getUniformLocation(p, name) {{ state.uniformLookups++; return {{ prog: p.id, name }}; }},
+    uniform1i(loc, v) {{ if (loc) state.uniformValues.set(loc.name, v); }},
+    uniform1f(loc, v) {{ if (loc) state.uniformValues.set(loc.name, v); }},
+    uniform2f(loc, a, b) {{ if (loc) state.uniformValues.set(loc.name, [a, b]); }},
+    uniform3fv(loc, v) {{ if (loc) state.uniformValues.set(loc.name, Array.from(v)); }},
+    createVertexArray() {{ state.created.vao++; return {{ id: 'vao' + (idSeq++) }}; }},
+    deleteVertexArray() {{ state.deleted.vao++; }},
+    bindVertexArray() {{}},
+    createBuffer() {{ state.created.buf++; return {{ id: 'buf' + (idSeq++) }}; }},
+    deleteBuffer() {{ state.deleted.buf++; }},
+    bindBuffer() {{}},
+    bufferData() {{}},
+    enableVertexAttribArray() {{}},
+    vertexAttribPointer() {{}},
+    drawArrays() {{ state.drawCalls.push({{ prog: state.prog ? state.prog.id : null, fbo: state.fbo }}); }},
+    drawElements() {{ state.drawCalls.push({{ prog: state.prog ? state.prog.id : null, fbo: state.fbo }}); }},
+  }};
+  return gl;
+}}
+
+// 8a. createHDRTarget 独立调用必须主动 opt-in 扩展，缺扩展不建资源，FBO 失败必释放资源
+const glNoExt = makeCineFakeGL({{ noFloatExt: true }});
+assert.throws(() => cine.createHDRTarget(glNoExt, 32, 32, true), /EXT_color_buffer_float/);
+assert.strictEqual(glNoExt._state.created.fbo, 0);
+assert.strictEqual(glNoExt._state.created.tex, 0);
+
+const glBadFbo = makeCineFakeGL({{ fboStatus: 0x8CD6 }});
+assert.throws(() => cine.createHDRTarget(glBadFbo, 32, 32, true), /FBO 不完整/);
+assert.strictEqual(glBadFbo._state.deleted.fbo, 1);
+assert.strictEqual(glBadFbo._state.deleted.tex, 1);
+assert.strictEqual(glBadFbo._state.deleted.rb, 1);
+
+const glOkHdr = makeCineFakeGL();
+const hdr = cine.createHDRTarget(glOkHdr, 32, 32, true);
+assert.ok(glOkHdr._state.extsCalled.includes('EXT_color_buffer_float'));
+hdr.dispose();
+assert.strictEqual(glOkHdr._state.deleted.fbo, 1);
+assert.strictEqual(glOkHdr._state.deleted.tex, 1);
+assert.strictEqual(glOkHdr._state.deleted.rb, 1);
+
+// 8b. createSlabMesh count=36 且 dispose 完整清理
+const glSlab = makeCineFakeGL();
+const slab = cine.createSlabMesh(glSlab, 1, 1, 0.1);
+assert.strictEqual(slab.count, 36);
+slab.dispose();
+assert.strictEqual(glSlab._state.deleted.vao, 1);
+assert.strictEqual(glSlab._state.deleted.buf, 2);
+
+// 8c. createPostPipeline：无死 FBO（2 + 5 + 4 + 2 = 13 个 FBO）、uniform 初始化缓存、多采样零状态泄漏/反馈环路、shutterSamples:0 不回退、默认中性直通跳过 bloom/streak、dispose 全清
+window.MOTION = {{ fps: '30', shutterSamples: 4 }};
+const glPost = makeCineFakeGL();
+glPost.enable(glPost.DEPTH_TEST);
+glPost.disable(glPost.BLEND);
+glPost.enable(glPost.CULL_FACE);
+glPost.blendEquation(glPost.FUNC_SUBTRACT);
+glPost.activeTexture(glPost.TEXTURE1);
+
+const pipe = cine.createPostPipeline(glPost, 640, 360);
+assert.strictEqual(glPost._state.created.fbo, 13, '应为 scene+accum+5down+4up+2streak=13，无死 FBO');
+const lookupsAfterInit = glPost._state.uniformLookups;
+assert.ok(lookupsAfterInit > 20);
+
+const seenSamples = [];
+pipe.drawWithShutter(1.0, {{}}, (ts, s, total) => {{
+  seenSamples.push({{
+    s,
+    total,
+    depth: glPost.isEnabled(glPost.DEPTH_TEST),
+    blend: glPost.isEnabled(glPost.BLEND),
+    cull: glPost.isEnabled(glPost.CULL_FACE),
+    eq: glPost.getParameter(glPost.BLEND_EQUATION_RGB),
+    tex0: glPost._state.boundTex.get(glPost.TEXTURE0) || null,
+    activeTex: glPost.getParameter(glPost.ACTIVE_TEXTURE),
+  }});
+}});
+assert.strictEqual(seenSamples.length, 4);
+for (const snap of seenSamples) {{
+  assert.strictEqual(snap.depth, true, `s=${{snap.s}} DEPTH_TEST 被泄漏`);
+  assert.strictEqual(snap.blend, false, `s=${{snap.s}} BLEND 被泄漏`);
+  assert.strictEqual(snap.cull, true, `s=${{snap.s}} CULL_FACE 被泄漏`);
+  assert.strictEqual(snap.eq, glPost.FUNC_SUBTRACT, `s=${{snap.s}} blendEquation 被泄漏`);
+  assert.strictEqual(snap.tex0, null, `s=${{snap.s}} TEXTURE0 存在反馈环路泄漏`);
+  assert.strictEqual(snap.activeTex, glPost.TEXTURE1, `s=${{snap.s}} ACTIVE_TEXTURE 被泄漏`);
+}}
+// 退出后调用方 GL 状态完整恢复
+assert.strictEqual(glPost.isEnabled(glPost.DEPTH_TEST), true);
+assert.strictEqual(glPost.isEnabled(glPost.BLEND), false);
+assert.strictEqual(glPost.isEnabled(glPost.CULL_FACE), true);
+assert.strictEqual(glPost.getParameter(glPost.BLEND_EQUATION_RGB), glPost.FUNC_SUBTRACT);
+assert.strictEqual(glPost.getParameter(glPost.ACTIVE_TEXTURE), glPost.TEXTURE1);
+// drawWithShutter 期间零额外 getUniformLocation
+assert.strictEqual(glPost._state.uniformLookups, lookupsAfterInit);
+// 默认中性零侵入参数：toneMapMix=0、bloom/anamorphic/vignette/grain/chroma=0、frame=30（按 30fps）
+assert.strictEqual(glPost._state.uniformValues.get('u_toneMapMix'), 0);
+assert.strictEqual(glPost._state.uniformValues.get('u_exposure'), 1);
+assert.strictEqual(glPost._state.uniformValues.get('u_bloomStrength'), 0);
+assert.strictEqual(glPost._state.uniformValues.get('u_anamorphic'), 0);
+assert.strictEqual(glPost._state.uniformValues.get('u_vignette'), 0);
+assert.strictEqual(glPost._state.uniformValues.get('u_contrast'), 1);
+assert.strictEqual(glPost._state.uniformValues.get('u_saturation'), 1);
+assert.strictEqual(glPost._state.uniformValues.get('u_grain'), 0);
+assert.strictEqual(glPost._state.uniformValues.get('u_frame'), 30);
+// 4 次 accum + 1 次 final = 5 次后处理 draw（零 bloom/streak 空转）
+assert.strictEqual(glPost._state.drawCalls.length, 5);
+
+// 显式 shutterSamples: 0 与 NaN 均兜底为 1 次绘制（绝不回退 4 次或跳过绘制出黑帧）
+let zeroCount = 0;
+pipe.drawWithShutter(0.5, {{ shutterSamples: 0 }}, () => {{ zeroCount++; }});
+assert.strictEqual(zeroCount, 1);
+let nanCount = 0;
+pipe.drawWithShutter(0.5, {{ shutterSamples: NaN }}, () => {{ nanCount++; }});
+assert.strictEqual(nanCount, 1);
+
+// dispose 完整清理全部 GPU 资源
+pipe.dispose();
+assert.strictEqual(glPost._state.deleted.fbo, glPost._state.created.fbo);
+assert.strictEqual(glPost._state.deleted.tex, glPost._state.created.tex);
+assert.strictEqual(glPost._state.deleted.rb, glPost._state.created.rb);
+assert.strictEqual(glPost._state.deleted.prog, glPost._state.created.prog);
+assert.strictEqual(glPost._state.deleted.vao, glPost._state.created.vao);
+assert.strictEqual(glPost._state.deleted.buf, glPost._state.created.buf);
 """
     r = subprocess.run([node, "-e", probe], capture_output=True, text=True)
     assert r.returncode == 0, f"JS 行为单测失败:\nSTDOUT:\n{r.stdout}\nSTDERR:\n{r.stderr}"
