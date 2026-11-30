@@ -859,7 +859,7 @@ READ_ALLOWED_SUFFIXES = frozenset({
     ".yaml", ".yml", ".toml", ".csv", ".srt", ".ass", ".vtt",
 })
 _REPO_READ_DIRS = frozenset({"docs", "skills", "config", "tickets"})
-_REPO_READ_FILES = frozenset({"AGENTS.md", "README.md", "CONTRIBUTING.md", "pyproject.toml"})
+_REPO_READ_FILES = frozenset({"AGENTS.md", "README.md", "pyproject.toml"})
 
 MAX_READ_BYTES = 200_000      # read_artifact 单次读出上限
 MAX_NOTE_BYTES = 1_000_000    # search_notes 单文件扫描上限
