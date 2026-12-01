@@ -1603,3 +1603,32 @@ class TestVoiceField:
         )
         chk_bad = get(cs.run(bad_md), "音色在 voices 表内")
         assert not chk_bad.ok and "sunquan" in chk_bad.detail
+
+    def test_端到端_多音色漏标FAIL_显式default放行(self, tmp_path, monkeypatch):
+        cfg_dir = tmp_path / "cfg"
+        cfg_dir.mkdir()
+        (cfg_dir / "voice.json").write_text(json.dumps({
+            "emotions": {"平静叙述": {}},
+            "speed": {"中": 1.0},
+            "voices": {"caocao": {"ref_audio": "data/voice/reference/caocao.wav"}},
+        }), encoding="utf-8")
+        monkeypatch.setattr(paths, "CONFIG", cfg_dir)
+
+        partial_md = tmp_path / "partial.md"
+        partial_md.write_text(
+            "## 段落 1\n\n音色: caocao\n配音：吾观凡矢理高校。\n\n画面：\n  查询: 校门\n\n"
+            "## 段落 2\n\n配音：这一段手滑漏标音色。\n\n画面：\n  查询: 教室\n",
+            encoding="utf-8",
+        )
+        chk_miss = get(cs.run(partial_md), "多音色全段显式标注")
+        assert not chk_miss.ok and "2" in chk_miss.detail and "default" in chk_miss.detail
+
+        mixed_md = tmp_path / "mixed.md"
+        mixed_md.write_text(
+            "## 段落 1\n\n音色: caocao\n配音：吾观凡矢理高校。\n\n画面：\n  查询: 校门\n\n"
+            "## 段落 2\n\n音色: default\n配音：这一段有意使用默认旁白音色。\n\n画面：\n  查询: 教室\n",
+            encoding="utf-8",
+        )
+        checks_mixed = cs.run(mixed_md)
+        assert get(checks_mixed, "音色在 voices 表内").ok
+        assert get(checks_mixed, "多音色全段显式标注").ok

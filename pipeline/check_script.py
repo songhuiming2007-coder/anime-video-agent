@@ -706,10 +706,13 @@ def validate_voices(
     fields: list[tuple[str, str | None]],
     allowed_voices: set[str],
 ) -> list[tuple[str, str]]:
-    """返回不在 voice.json `voices` 表内的 [(段落号, 音色名)]（空列表 = 全部合法）。纯函数。"""
+    """返回不在 voice.json `voices` 表内的 [(段落号, 音色名)]（空列表 = 全部合法）。纯函数。
+
+    保留字 `'default'` 显式表示使用顶层默认 `ref_audio`，始终放行。
+    """
     bad: list[tuple[str, str]] = []
     for label, voice in fields:
-        if voice is not None and voice not in allowed_voices:
+        if voice is not None and voice != "default" and voice not in allowed_voices:
             bad.append((label, voice))
     return bad
 
@@ -778,6 +781,8 @@ def run(path: Path) -> list[Check]:
         + ("；表外：" + "、".join(f"段{l}的{f}={v!r}" for l, f, v in bad_es[:3]) if bad_es else ""))
 
     # 分段多音色机检：仅当稿件中实际声明了 `音色:` 时校验，未声明的常规单音色期零干扰。
+    # 一旦进入多音色稿件，顺带校验是否每段都显式标注音色，防手滑漏写某一段导致静默退回默认音色
+    # （有意混用默认音色时写 `音色: default`）。
     voice_fields = parse_voice_fields(text)
     declared_voices = sum(1 for _, v in voice_fields if v is not None)
     if declared_voices:
@@ -789,6 +794,12 @@ def run(path: Path) -> list[Check]:
         add("音色在 voices 表内", not bad_voices,
             f"{declared_voices}/{len(voice_fields)} 段声明了音色"
             + ("；未登记：" + "、".join(f"段{l}={v!r}" for l, v in bad_voices[:3]) if bad_voices else ""))
+        missing_voices = [label for label, v in voice_fields if v is None]
+        add("多音色全段显式标注", not missing_voices,
+            f"{len(voice_fields)}/{len(voice_fields)} 段均已标明音色"
+            if not missing_voices else
+            f"段 {'、'.join(missing_voices[:5])} 漏标音色——多音色稿件漏标会静默退回顶层默认音色；"
+            f"若有意使用默认音色，请显式写 `音色: default`")
 
     # 集号（ADR-0004，2026-08-09 加）：格式校验不依赖外部文件、永远可跑；
     # 存在性校验要番名 + 素材库，读不到就显式 FAIL「跳过不可判定」——

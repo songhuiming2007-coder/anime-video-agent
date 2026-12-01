@@ -1102,8 +1102,8 @@ class Engine:
         return profile
 
     def _get_voice_profile(self, voice: str | None) -> dict:
-        """取默认或命名音色的声学档案。`voice=None` 直接读实例默认字段（兼容裸测桩）。"""
-        if voice is None:
+        """取默认或命名音色的声学档案。`voice=None` 或 `'default'` 直接读实例默认字段（兼容裸测桩）。"""
+        if voice is None or voice == DEFAULT_VOICE:
             return {
                 "ref_audio": getattr(self, "ref_audio", None),
                 "ref_text": getattr(self, "ref_text", None),
@@ -1552,9 +1552,10 @@ def speakable(
     return speakable_traced(s, engine_kind, overlay=overlay, label=label)[0]
 
 
-# 默认情绪/语速（架构设计 3.3）：不写字段的段落落到这两个值，行为与 v1 一致。
+# 默认情绪/语速/音色：不写字段的段落落到这些默认值，行为与单音色期一致。
 DEFAULT_EMOTION = "平静叙述"
 DEFAULT_SPEED = "中"
+DEFAULT_VOICE = "default"
 
 
 def resolve_emotion(cfg: dict, emotion: str | None) -> tuple[str, dict]:
@@ -1588,12 +1589,12 @@ def resolve_speed(cfg: dict, speed: str | None) -> tuple[str, float]:
 def resolve_voice(cfg: dict, voice: str | None) -> dict:
     """音色名 → 归一化音色规格字典。纯函数。
 
-    `voice=None` 走顶层默认 `ref_audio` 与顶层 ICL 锚点；传命名音色名时从
-    `cfg["voices"]` 查表，**不继承顶层 `icl_anchor_*`**（避免默认音色的黄金锚点
-    串进别的说话人，与 `probe --ref` 清掉顶层锚点同源）。表外音色直接报错，
-    绝不静默回退到默认音色。
+    `voice=None` 或保留字 `'default'` 走顶层默认 `ref_audio` 与顶层 ICL 锚点；
+    传命名音色名时从 `cfg["voices"]` 查表，**不继承顶层 `icl_anchor_*`**
+    （避免默认音色的黄金锚点串进别的说话人，与 `probe --ref` 清掉顶层锚点同源）。
+    表外音色直接报错，绝不静默回退到默认音色。
     """
-    if voice is None:
+    if voice is None or voice == DEFAULT_VOICE:
         return {
             "name": None,
             "ref_audio": cfg["ref_audio"],
@@ -1634,13 +1635,18 @@ def resolve_voice(cfg: dict, voice: str | None) -> dict:
 
 
 def _voice_ref_key(cfg: dict, voice: str | None) -> str | None:
-    """命名音色进 manifest 与增量复用比对的参考干声键；默认音色返回 None（由顶层指纹兜住）。"""
-    if voice is None:
+    """命名音色进 manifest 与增量复用比对的参考干声键；默认音色（None / 'default'）返回 None。"""
+    if voice is None or voice == DEFAULT_VOICE:
         return None
     spec = resolve_voice(cfg, voice)
     if spec["icl_anchor_audio"]:
         return f"{spec['ref_audio']}@{spec['icl_anchor_audio']}"
     return spec["ref_audio"]
+
+
+def _norm_voice(voice: str | None) -> str | None:
+    """归一化音色名：保留字 `'default'` 与 None 统一归为 None（走顶层默认音色）。"""
+    return None if voice is None or voice == DEFAULT_VOICE else voice
 
 
 def split_sentences(text: str) -> list[str]:
@@ -1941,7 +1947,8 @@ def render_segment(engine: Engine, seg: Segment, dest: Path) -> Take:
         # 一个段落的声明对它内部每个句子都成立）；注入记录按段汇总去重。
         emo_name, _ = resolve_emotion(engine.cfg, seg.emotion)
         spd_name, _ = resolve_speed(engine.cfg, seg.speed)
-        voice_ref = _voice_ref_key(engine.cfg, seg.voice) if seg.voice is not None else None
+        eff_voice = _norm_voice(seg.voice)
+        voice_ref = _voice_ref_key(engine.cfg, eff_voice) if eff_voice is not None else None
         seg_injections = speakable_traced(
             seg.text, getattr(engine, "kind", "qwen3_tts"), overlay=overlay, label=seg.label
         )[1]
@@ -1957,7 +1964,7 @@ def render_segment(engine: Engine, seg: Segment, dest: Path) -> Take:
                     seed_pins=list(_seed_pins(seg, getattr(engine, "segment_seeds", {}))),
                     seeds_used=seeds_used or None,
                     seed_base=getattr(engine, "seed_offset", 0),
-                    voice=seg.voice, voice_ref=voice_ref)
+                    voice=eff_voice, voice_ref=voice_ref)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -2135,7 +2142,8 @@ def _render_one(
     # 静默回退会造出「写了但没生效」的安慰剂，而防这种安慰剂正是它们进 manifest 的目的。
     emo_name, emo_params = resolve_emotion(engine.cfg, seg.emotion)
     spd_name, _spd_coef = resolve_speed(engine.cfg, seg.speed)
-    voice_ref = _voice_ref_key(engine.cfg, seg.voice) if seg.voice is not None else None
+    eff_voice = _norm_voice(seg.voice)
+    voice_ref = _voice_ref_key(engine.cfg, eff_voice) if eff_voice is not None else None
     engine_kind = getattr(engine, "kind", "qwen3_tts")
     overlay = getattr(engine, "cfg", {}).get("overlay")
     eff_label = overlay_label if overlay_label is not None else seg.label
@@ -2157,9 +2165,9 @@ def _render_one(
             seg.text, engine_kind, overlay=overlay, label=eff_label
         )
         # 仅在段落显式声明了命名音色时传 `voice=`，保持对只收 5 参的历史单音色测桩兼容。
-        if seg.voice is not None:
+        if eff_voice is not None:
             engine.synthesize(
-                spk_text, tmp, attempt, seed=seed, emo_params=emo_params, voice=seg.voice
+                spk_text, tmp, attempt, seed=seed, emo_params=emo_params, voice=eff_voice
             )
         else:
             engine.synthesize(spk_text, tmp, attempt, seed=seed, emo_params=emo_params)
@@ -2208,7 +2216,7 @@ def _render_one(
                         g2p_injections=injections or None, asr_arbitrated=arbitrated,
                         synth_logic=SYNTH_LOGIC_VERSION,
                         seeds_used=[seed], seed_base=getattr(engine, "seed_offset", 0),
-                        voice=seg.voice, voice_ref=voice_ref)
+                        voice=eff_voice, voice_ref=voice_ref)
 
         why = []
         if not ok_gap:
@@ -2246,7 +2254,7 @@ def _render_one(
                         g2p_injections=injections or None,
                         synth_logic=SYNTH_LOGIC_VERSION,
                         seeds_used=[seed], seed_base=getattr(engine, "seed_offset", 0),
-                        voice=seg.voice, voice_ref=voice_ref)
+                        voice=eff_voice, voice_ref=voice_ref)
 
     # 3 次重试都用尽且全不达标。判是否 ASR 盲区：时长达标即豁免，不要求
     # 回读文本两两相似（2026-08-16 段落 5.1：三次回读 CER 60/60/30%、
@@ -2269,7 +2277,7 @@ def _render_one(
                     # 不能沿用循环里最后一次的值（选中的未必是最后一次）。
                     seeds_used=[_seed_for(engine, seg, seed_override, attempt)],
                     seed_base=getattr(engine, "seed_offset", 0),
-                    voice=seg.voice, voice_ref=voice_ref)
+                    voice=eff_voice, voice_ref=voice_ref)
 
     _cleanup_takes(dest, ATTEMPTS)
     raise SystemExit(
@@ -2387,7 +2395,7 @@ def _reusable(
         default_voice_changed.append("icl_anchor_audio")
     voice_changed = [*engine_changed, *default_voice_changed]
     all_voice_invalidated = bool(engine_changed) or (
-        bool(default_voice_changed) and all(s.voice is None for s in segs)
+        bool(default_voice_changed) and all(_norm_voice(s.voice) is None for s in segs)
     )
     if all_voice_invalidated:
         print(f"     音色配置变了（{'、'.join(voice_changed)}），旧配音全部重做")
@@ -2409,10 +2417,11 @@ def _reusable(
         seg = by_index[take.index]
         if engine_changed:
             continue
-        if default_voice_changed and seg.voice is None:
+        cur_voice = _norm_voice(seg.voice)
+        if default_voice_changed and cur_voice is None:
             continue
-        cur_vref = _voice_ref_key(cfg, seg.voice) if seg.voice is not None else None
-        if take.voice != seg.voice or take.voice_ref != cur_vref:
+        cur_vref = _voice_ref_key(cfg, cur_voice) if cur_voice is not None else None
+        if _norm_voice(take.voice) != cur_voice or take.voice_ref != cur_vref:
             seg_voice_changed.append(take.index)
             continue
         if not (out_dir / take.file).exists():
@@ -3069,7 +3078,8 @@ def _run_loaded(
                 _save_manifest()
                 corrections.mark_segment_done(episode, str(seg.label))
                 prog.finish(str(seg.label))
-                print(f"OK   段落 {seg.label}  {take.duration:5.1f}s  CER {take.cer:4.0%}  "
+                vtag = f" [{take.voice}]" if take.voice else ""
+                print(f"OK   段落 {seg.label}{vtag}  {take.duration:5.1f}s  CER {take.cer:4.0%}  "
                       f"{take.attempts} 次  {seg.text[:20]}…")
         except BaseException as ex:
             if prog is not None:

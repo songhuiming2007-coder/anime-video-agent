@@ -2954,6 +2954,8 @@ class TestMultiVoiceSupport:
         cfg = self._cfg(tmp_path)
         default_spec = t.resolve_voice(cfg, None)
         assert default_spec["icl_anchor_audio"] == cfg["icl_anchor_audio"]
+        assert t.resolve_voice(cfg, "default") == default_spec
+        assert t._voice_ref_key(cfg, "default") is None
 
         named_spec = t.resolve_voice(cfg, "caocao")
         assert named_spec["ref_audio"] == cfg["voices"]["caocao"]["ref_audio"]

@@ -3,7 +3,13 @@
 根据定稿脚本进行增量语音合成，确定各段真实物理时长。
 
 ## 执行
-agent 先问人，再经 `run_pipeline` 跑 `tts`（期目录自动补上）。云端无头 GPU 实例（ADR-0016）：agent 依次提议 `cloud up` → `cloud push <期目录>` → `cloud run <期目录> tts` → `cloud pull <期目录>`，其中 `connect`、`use`、`up`、`run`、`down`、`sync-code`、`clean-frames`、`relocate-data`、`lib-captions` 需弹审批卡（`push` / `pull` 不弹卡）。`cloud push` 会自动把 `config/voice.json` / `config/voice.cloud.json` 里配置的 `ref_audio` 与 `icl_anchor_audio`（位于 `data/` 下）一并同步到远端，换新实例或更换锚点无需手工上传；`icl_anchor_audio` 与 `icl_anchor_text` 必须成对配置（或同为 `null`），改动已生效锚点会使复配指纹失效，`tts probe --ref <音频>` 会自动清空旧锚点。合成阈值已放宽至 `MAX_SYNTH_CHARS = 90` 整句直出（端云对齐，ADR-0006）。跑完不立刻提议 `cloud down`，见下一节「配完不关机」。
+agent 先问人，再经 `run_pipeline` 跑 `tts`（期目录自动补上）。云端无头 GPU 实例（ADR-0016）：agent 依次提议 `cloud up` → `cloud push <期目录>` → `cloud run <期目录> tts` → `cloud pull <期目录>`，其中 `connect`、`use`、`up`、`run`、`down`、`sync-code`、`clean-frames`、`relocate-data`、`lib-captions` 需弹审批卡（`push` / `pull` 不弹卡）。`cloud push` 会自动把 `config/voice.json` / `config/voice.cloud.json` 里配置的顶层及 `voices` 表内全部 `ref_audio` 与 `icl_anchor_audio`（位于 `data/` 下）一并同步到远端，换新实例或更换锚点无需手工上传；`icl_anchor_audio` 与 `icl_anchor_text` 必须成对配置（或同为 `null`），改动已生效锚点会使复配指纹失效，`tts probe --ref <音频>` 会自动清空旧锚点。合成阈值已放宽至 `MAX_SYNTH_CHARS = 90` 整句直出（端云对齐，ADR-0006）。跑完不立刻提议 `cloud down`，见下一节「配完不关机」。
+
+## 分段多音色（对话 / 多角色期）
+- **配置方式**：在 `config/voice.json` 增加 `voices` 字典（模板见 `config/voice.example.json`），每项必填 `ref_audio`（相对仓库根），可选 `ref_text`、`icl_anchor_audio`/`icl_anchor_text`（须成对）、`lang_code`（默认继承顶层）。命名音色**不继承**顶层 `icl_anchor_*`，避免默认音色的声学锚点串入其他说话人。`voice.cloud.json` 经 `_extends` 继承并按名合并 `voices`。
+- **稿件标注**：在 `02-script.md` 段落块内写 `音色: <名>`（全角/半角冒号均可；混用顶层默认音色写 `音色: default`），写法与防漏标门禁见 `skills/write-script/SHOTLIST.md`「音色」节。
+- **试音与缓存**：模型权重全程只加载一次，各音色的说话人嵌入 / ICL 前缀按名缓存复用；单句试音可用 `python -m pipeline.tts probe "测试文本" --voice <名>`（与 `--ref` 互斥；本地 MLX 较慢，整期配音优先走云端 GPU）。
+- **段级增量复用**：`manifest.json` 逐段记录 `voice` 与 `voice_ref`；改某段 `音色:` 或换 `voices` 中单个音色的干声/锚点时，只重配受影响的段，其余音色的已配段落照常复用。
 
 ## 配完不关机与主动释放（AutoDL / Colab 通用）
 
