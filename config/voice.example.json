@@ -7,7 +7,7 @@
   "icl_anchor_audio": null,
   "icl_anchor_text": null,
   "voices": {
-    "_note": "可选的分段多音色表：02-script.md 段落写 `音色: <名>` 时按此表切换参考干声（写 `音色: default` 或全篇不写走顶层默认 `ref_audio`）。每项必填 `ref_audio`（相对仓库根），可选 `ref_text`、`icl_anchor_audio`/`icl_anchor_text`（须成对，不继承顶层锚点）、`lang_code`（默认继承顶层）。"
+    "_note": "可选的分段多音色表：02-script.md 段落写 `音色: <名>` 时按此表切换参考干声（写 `音色: default` 或全篇不写走顶层默认 `ref_audio`）。每项必填 `ref_audio`（相对仓库根），可选 `ref_text`、`icl_anchor_audio`/`icl_anchor_text`（须成对，不继承顶层锚点）、`lang_code`（默认继承顶层）、`cpm`（该音色实测语速字/分钟，未填回退全局 `script.cpm`）。"
   },
   "lang_code": "zh",
   "_seed_note": "种子规范：seed = attempt*1000 + 段index + seed_offset。`seed_offset` 为全局基准；`segment_seeds` 为按段号/句号（如 \"13.1\"）的局部纠偏。",

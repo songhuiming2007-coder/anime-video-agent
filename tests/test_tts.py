@@ -3141,3 +3141,45 @@ class TestMultiVoiceSupport:
         from pathlib import Path
         with pytest.raises(SystemExit, match="互斥"):
             t.probe("你好。", None, tmp_path / "out.wav", ref=Path("a.wav"), voice="caocao")
+
+    def test_每音色专属cpm生效于时长门禁(self, tmp_path, monkeypatch):
+        """慢腔音色（如 155 CPM）念 7 字需 ~3.3s，用全局 257 CPM 会被 2.0× 上限误杀，
+        配置该音色 cpm 后估算为 2.71s（1.22×）正常通过；非法 cpm 直接报错。"""
+        cfg = self._cfg(tmp_path)
+        cfg["voices"]["caocao"]["cpm"] = 155
+        assert t.resolve_voice(cfg, "caocao")["cpm"] == 155.0
+        assert t.resolve_voice(cfg, "liubei")["cpm"] is None
+
+        bad_cfg = {**cfg, "voices": {"bad": {"ref_audio": "a.wav", "cpm": 0}}}
+        with pytest.raises(SystemExit, match="必须大于 0"):
+            t.resolve_voice(bad_cfg, "bad")
+
+        text = "吾心有所属，久矣。"  # 7 个汉字
+        assert t.expected_duration(text, cpm=155) == pytest.approx(7 / 155 * 60, abs=1e-3)
+
+        class FakeSlowEngine:
+            kind = "qwen3_tts"
+            seed_offset = 7
+            segment_seeds: dict = {}
+
+            def __init__(self, c):
+                self.cfg = c
+
+            def synthesize(self, txt, dest, attempt, seed, emo_params=None, voice=None):
+                _write_wav(dest, [(3.3, 4000)])
+                return 24000
+
+        monkeypatch.setattr(t, "transcribe", lambda _p: text)
+        monkeypatch.setattr(t, "probe_duration", lambda _p: 3.3)
+        monkeypatch.setattr(t, "CPM", 257)
+
+        # 未配音色 cpm 时 3.3s / 1.63s = 2.02× 超限；配了 155 CPM 后 3.3s / 2.71s = 1.22× 一次过
+        take = t._render_one(
+            FakeSlowEngine(cfg), t.Segment(1, "1", text, voice="caocao"), tmp_path / "s.wav"
+        )
+        assert take.attempts == 1 and take.voice == "caocao"
+
+        with pytest.raises(SystemExit, match="时长"):
+            t._render_one(
+                FakeSlowEngine(cfg), t.Segment(2, "2", text, voice="liubei"), tmp_path / "s2.wav"
+            )

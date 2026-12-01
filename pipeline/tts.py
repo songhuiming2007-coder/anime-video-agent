@@ -478,7 +478,7 @@ def _latin_word_chars(word: str) -> float:
     return max(1, groups) * 1.1 + 0.4
 
 
-def expected_duration(text: str) -> float:
+def expected_duration(text: str, cpm: float | None = None) -> float:
     """估算一段话念多久。中文按 cpm 算，已实测歌名按实测秒数算，未实测拉丁词按音节估算。
 
     **歌名与长罗马音/英文词不能按字母数估算。** Qwen3-TTS 念英文/日文歌名比念中文快得多，
@@ -486,8 +486,11 @@ def expected_duration(text: str) -> float:
     估算 2.9s；2026-11-19 段落 33.2 叫「Nemurenai Yoru no Monogatari」实测 2.9s vs
     按字母估算 6.5s），导致实际/估算 < 0.5× 被时长门禁误杀。
     已实测歌名优先取 `config/voice.json` `titles` 的数值；其余未实测拉丁词按元音音节块与词边界
-    折算成等效字数再走 CPM。
+    折算成等效字数再走 CPM。多音色期若音色在 `voices` 中标定了专属 `cpm`，以它覆盖全局 `CPM`。
     """
+    eff_cpm = CPM if cpm is None else float(cpm)
+    if eff_cpm <= 0:
+        raise ValueError(f"cpm 必须大于 0，收到 {cpm!r}")
     measured_secs = 0.0
     rem = _unify_numbers(text).translate(_FOLD)
     drop_opt = _DROP.pattern[:-1] + "*" if _DROP.pattern.endswith("+") else ""
@@ -515,7 +518,7 @@ def expected_duration(text: str) -> float:
     rem_words = re.sub(r"[/\-~—]+", " ", rem)
     rem_words = re.sub(r"['’]", "", rem_words)
     no_latin = _LATIN.sub(_collect_latin, rem_words)
-    return measured_secs + (len(normalize(no_latin)) + latin_chars) / CPM * 60
+    return measured_secs + (len(normalize(no_latin)) + latin_chars) / eff_cpm * 60
 
 
 # ---------- 引擎 ----------
@@ -1602,6 +1605,7 @@ def resolve_voice(cfg: dict, voice: str | None) -> dict:
             "icl_anchor_audio": cfg.get("icl_anchor_audio"),
             "icl_anchor_text": cfg.get("icl_anchor_text"),
             "lang_code": cfg.get("lang_code", "auto"),
+            "cpm": None,
         }
     raw_table = cfg.get("voices")
     table = {
@@ -1624,6 +1628,15 @@ def resolve_voice(cfg: dict, voice: str | None) -> dict:
         raise SystemExit(
             f"FAIL 音色 '{voice}' 的 icl_anchor_audio 与 icl_anchor_text 必须成对配置"
         )
+    raw_cpm = entry.get("cpm")
+    voice_cpm: float | None = None
+    if raw_cpm is not None:
+        try:
+            voice_cpm = float(raw_cpm)
+        except (TypeError, ValueError) as exc:
+            raise SystemExit(f"FAIL 音色 '{voice}' 的 cpm 不是有效数字：{raw_cpm!r}") from exc
+        if voice_cpm <= 0:
+            raise SystemExit(f"FAIL 音色 '{voice}' 的 cpm 必须大于 0：{raw_cpm!r}")
     return {
         "name": voice,
         "ref_audio": ref_audio.strip(),
@@ -1631,6 +1644,7 @@ def resolve_voice(cfg: dict, voice: str | None) -> dict:
         "icl_anchor_audio": str(anc_audio).strip() if anc_audio else None,
         "icl_anchor_text": str(anc_text) if anc_text else None,
         "lang_code": str(entry.get("lang_code") or cfg.get("lang_code", "auto")),
+        "cpm": voice_cpm,
     }
 
 
@@ -2135,7 +2149,6 @@ def _render_one(
     跑飞风险由两道闸兜住：漏读/重复会改变时长（被 ok_dur 拦下）；豁免只保留
     音频并标 `qc_skip`，成片交人前必须人耳确认——跳过不是通过。
     """
-    want = expected_duration(seg.text)
     last = ""
     heard_all: list[str] = []
     # 情绪/语速/音色在循环外解析一次。表外词在这里报错而不是静默回退：
@@ -2143,7 +2156,14 @@ def _render_one(
     emo_name, emo_params = resolve_emotion(engine.cfg, seg.emotion)
     spd_name, _spd_coef = resolve_speed(engine.cfg, seg.speed)
     eff_voice = _norm_voice(seg.voice)
+    voice_spec = resolve_voice(engine.cfg, eff_voice) if eff_voice is not None else None
     voice_ref = _voice_ref_key(engine.cfg, eff_voice) if eff_voice is not None else None
+    voice_cpm = voice_spec["cpm"] if voice_spec else None
+    want = (
+        expected_duration(seg.text, cpm=voice_cpm)
+        if voice_cpm is not None
+        else expected_duration(seg.text)
+    )
     engine_kind = getattr(engine, "kind", "qwen3_tts")
     overlay = getattr(engine, "cfg", {}).get("overlay")
     eff_label = overlay_label if overlay_label is not None else seg.label
