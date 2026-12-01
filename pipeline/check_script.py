@@ -20,6 +20,7 @@ from pathlib import Path
 
 from . import bgm, paths
 from .keys import SP_NUM_LOOSE, key_sort, sp_key
+from .tts import parse_pause_value
 
 # 中文口播字/分钟，供章节顶栏预估宽度等粗算用。**真实时长一律以 03-audio/manifest.json 为准。**
 CPM = paths.conf("script.cpm", 380)
@@ -717,6 +718,34 @@ def validate_voices(
     return bad
 
 
+def parse_pause_fields(text: str) -> list[tuple[str, str | None]]:
+    """每个段落块的 `停顿:` 字段 → [(段落号, 原文或 None)]（未写为 None）。纯函数。
+
+    与 parse_voice_fields / tts.parse_script 同口径。
+    """
+    out: list[tuple[str, str | None]] = []
+    for m in _SEGMENT_BLOCK.finditer(text):
+        label, block = m.group(1), m.group(2)
+        pau = re.search(r"^停顿[：:]\s*(.+)$", block, re.M)
+        out.append((label, pau.group(1).strip() if pau else None))
+    return out
+
+
+def validate_pauses(
+    fields: list[tuple[str, str | None]],
+) -> list[tuple[str, str, str]]:
+    """返回格式或范围非法的 [(段落号, 原文, 原因)]（空列表 = 全部合法）。纯函数。"""
+    bad: list[tuple[str, str, str]] = []
+    for label, raw in fields:
+        if raw is None:
+            continue
+        try:
+            parse_pause_value(raw)
+        except ValueError as ex:
+            bad.append((label, raw, str(ex)))
+    return bad
+
+
 def parse_anchors(text: str) -> list[tuple[str, str | None]]:
     """每个段落块的 `锚点:` 字段 → [(段落号, 原文或 None)]。None = 没写这个字段。
 
@@ -800,6 +829,15 @@ def run(path: Path) -> list[Check]:
             if not missing_voices else
             f"段 {'、'.join(missing_voices[:5])} 漏标音色——多音色稿件漏标会静默退回顶层默认音色；"
             f"若有意使用默认音色，请显式写 `音色: default`")
+
+    # 段尾显式停顿机检：仅当稿件声明了 `停顿:` 时校验（常规不写时零干扰）。
+    pause_fields = parse_pause_fields(text)
+    declared_pauses = sum(1 for _, p in pause_fields if p is not None)
+    if declared_pauses:
+        bad_pauses = validate_pauses(pause_fields)
+        add("停顿字段合法", not bad_pauses,
+            f"{declared_pauses}/{len(pause_fields)} 段声明了显式停顿"
+            + ("；非法：" + "、".join(f"段{l}({r}：{why})" for l, r, why in bad_pauses[:3]) if bad_pauses else ""))
 
     # 集号（ADR-0004，2026-08-09 加）：格式校验不依赖外部文件、永远可跑；
     # 存在性校验要番名 + 素材库，读不到就显式 FAIL「跳过不可判定」——

@@ -9,7 +9,8 @@ agent 先问人，再经 `run_pipeline` 跑 `tts`（期目录自动补上）。�
 - **配置方式**：在 `config/voice.json` 增加 `voices` 字典（模板见 `config/voice.example.json`），每项必填 `ref_audio`（相对仓库根），可选 `ref_text`、`icl_anchor_audio`/`icl_anchor_text`（须成对）、`lang_code`（默认继承顶层）、`cpm`（该音色实测语速字/分钟，避免慢腔音色沿用快语速全局 `script.cpm` 触发时长门禁误杀）。命名音色**不继承**顶层 `icl_anchor_*`，避免默认音色的声学锚点串入其他说话人。`voice.cloud.json` 经 `_extends` 继承并按名合并 `voices`。
 - **稿件标注**：在 `02-script.md` 段落块内写 `音色: <名>`（全角/半角冒号均可；混用顶层默认音色写 `音色: default`），写法与防漏标门禁见 `skills/write-script/SHOTLIST.md`「音色」节。
 - **试音与缓存**：模型权重全程只加载一次，各音色的说话人嵌入 / ICL 前缀按名缓存复用；单句试音可用 `python -m pipeline.tts probe "测试文本" --voice <名>`（与 `--ref` 互斥；本地 MLX 较慢，整期配音优先走云端 GPU）。
-- **段级增量复用**：`manifest.json` 逐段记录 `voice` 与 `voice_ref`；改某段 `音色:` 或换 `voices` 中单个音色的干声/锚点时，只重配受影响的段，其余音色的已配段落照常复用。
+- **段级增量复用**：`manifest.json` 逐段记录 `voice`、`voice_ref` 与 `pause_after`；改某段 `音色:` 或换 `voices` 中单个音色的干声/锚点时，只重配受影响的段，其余音色的已配段落照常复用。
+- **换人停顿与原地重垫**：相邻两段切换说话人时，段尾默认补 `script.turn_gap`（默认 `1.08s`，可在 `config/project.json` 覆盖；同人续说或末段仍用 `script.para_gap = 0.72s`）；稿件段内写了 `停顿: <秒>` 时按显式值覆盖。已合成且记有 `pause_after` 的段在仅调整 `停顿:` 或 `turn_gap` 后，重跑 `tts` 会在原地无损重垫尾静音（不启动 TTS 模型、不改变语音本体），并提示重跑 `clips --refit` 对齐时长。
 
 ## 配完不关机与主动释放（AutoDL / Colab 通用）
 

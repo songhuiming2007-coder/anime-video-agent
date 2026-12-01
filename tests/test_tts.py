@@ -3183,3 +3183,246 @@ class TestMultiVoiceSupport:
             t._render_one(
                 FakeSlowEngine(cfg), t.Segment(2, "2", text, voice="liubei"), tmp_path / "s2.wav"
             )
+
+
+class TestTurnGapAndPause:
+    """多音色对话换人停顿（turn_gap）与段级显式 `停顿:` 字段 + 原地无损重垫。"""
+
+    def test_parse_pause_value_格式与边界(self):
+        assert t.parse_pause_value("0") == 0.0
+        assert t.parse_pause_value("0.35") == 0.35
+        assert t.parse_pause_value("1.5s") == 1.5
+        assert t.parse_pause_value("1.5S") == 1.5
+        assert t.parse_pause_value(" 1.25 秒 ") == 1.25
+        assert t.parse_pause_value("3.0") == 3.0
+
+        for bad in ("-0.1", "3.01", "abc", "", "nan", "inf"):
+            with pytest.raises(ValueError):
+                t.parse_pause_value(bad)
+
+    def test_parse_script_解析停顿与非法拒止(self, tmp_path):
+        md = tmp_path / "02-script.md"
+        md.write_text(
+            "## 段落 1\n\n音色: caocao\n停顿: 1.5\n配音：第一段。\n\n"
+            "## 段落 2\n\n音色：liubei\n停顿：0.35秒\n配音：第二段。\n\n"
+            "## 段落 3\n\n音色: caocao\n配音：第三段。\n",
+            encoding="utf-8",
+        )
+        segs = t.parse_script(md)
+        assert [s.pause for s in segs] == [1.5, 0.35, None]
+
+        bad = tmp_path / "bad.md"
+        bad.write_text("## 段落 1\n\n停顿: 9.9\n配音：越界。\n", encoding="utf-8")
+        with pytest.raises(SystemExit, match="停顿"):
+            t.parse_script(bad)
+
+    def test_resolve_tail_pause_优先级与配置覆盖(self, monkeypatch):
+        monkeypatch.setattr(t, "_para_gap", lambda: 0.72)
+        monkeypatch.setattr(t, "_turn_gap", lambda: 1.08)
+
+        s_def1 = t.Segment(1, "1", "甲")
+        s_def2 = t.Segment(2, "2", "乙", voice="default")
+        s_cao = t.Segment(3, "3", "丙", voice="caocao")
+        s_liu = t.Segment(4, "4", "丁", voice="liubei")
+        s_cao_explicit = t.Segment(5, "5", "戊", voice="caocao", pause=0.35)
+        s_last_explicit = t.Segment(6, "6", "己", voice="liubei", pause=1.6)
+
+        # 同人（含 None vs default 等价）→ para_gap
+        assert t.resolve_tail_pause(s_def1, s_def2) == 0.72
+        assert t.resolve_tail_pause(s_cao, s_cao) == 0.72
+        # 换人 → turn_gap
+        assert t.resolve_tail_pause(s_cao, s_liu) == 1.08
+        assert t.resolve_tail_pause(s_cao, s_def1) == 1.08
+        # 全片末段 → para_gap
+        assert t.resolve_tail_pause(s_cao, None) == 0.72
+        # 显式 `停顿:` 覆盖换人停顿与末段默认
+        assert t.resolve_tail_pause(s_cao_explicit, s_liu) == 0.35
+        assert t.resolve_tail_pause(s_last_explicit, None) == 1.6
+
+    def test_repad_tail_无损重垫尾静音_语音本体逐采样不变(self, tmp_path):
+        import struct
+        import wave
+
+        p = tmp_path / "seg.wav"
+        sr = 24000
+        _write_wav(p, [(0.5, 4000)], sr=sr)
+        with wave.open(str(p)) as w:
+            body_raw = w.readframes(w.getnframes())
+            body_samples = list(struct.unpack(f"<{len(body_raw)//2}h", body_raw))
+
+        t._pad_tail(p, 0.72)
+        t._repad_tail(p, 0.72, 1.50)
+        with wave.open(str(p)) as w:
+            n = w.getnframes()
+            got = list(struct.unpack(f"<{n}h", w.readframes(n)))
+        assert len(got) == len(body_samples) + int(round(sr * 1.50))
+        assert got[: len(body_samples)] == body_samples
+        assert all(x == 0 for x in got[len(body_samples) :])
+
+        t._repad_tail(p, 1.50, 0.30)
+        with wave.open(str(p)) as w:
+            n = w.getnframes()
+            got2 = list(struct.unpack(f"<{n}h", w.readframes(n)))
+        assert len(got2) == len(body_samples) + int(round(sr * 0.30))
+        assert got2[: len(body_samples)] == body_samples
+
+        t._repad_tail(p, 0.30, 0.0)
+        with wave.open(str(p)) as w:
+            n = w.getnframes()
+            got3 = list(struct.unpack(f"<{n}h", w.readframes(n)))
+        assert got3 == body_samples
+
+    def test_render_segment_单句与多句均按指定pause补尾并落盘pause_after(self, tmp_path, monkeypatch):
+        import wave
+
+        class FakeEng:
+            kind = "qwen3_tts"
+            seed_offset = 0
+            segment_seeds: dict = {}
+            cfg = {
+                "engine": "qwen3_tts",
+                "model": "m",
+                "emotions": {"平静叙述": {}},
+                "speed": {"中": 1.0},
+            }
+
+            def synthesize(self, txt, dest, attempt, seed, emo_params=None, voice=None):
+                _write_wav(dest, [(1.0, 4000)], sr=24000)
+                return 24000
+
+        monkeypatch.setattr(t, "transcribe", lambda _p: "第一句。")
+        monkeypatch.setattr(
+            t, "probe_duration",
+            lambda p: wave.open(str(p)).getnframes() / 24000.0,
+        )
+        monkeypatch.setattr(t, "expected_duration", lambda _txt, cpm=None: 1.0)
+
+        p1 = tmp_path / "seg-01.wav"
+        tk1 = t.render_segment(FakeEng(), t.Segment(1, "1", "第一句。", pause=1.45), p1)
+        assert tk1.pause_after == 1.45
+        assert tk1.duration == pytest.approx(2.45, abs=0.01)
+
+        monkeypatch.setattr(t, "transcribe", lambda _p: "第一句。")
+        p2 = tmp_path / "seg-02.wav"
+        tk2 = t.render_segment(
+            FakeEng(), t.Segment(2, "2", "第一句。第一句。", pause=1.20), p2
+        )
+        assert tk2.pause_after == 1.20
+        assert tk2.duration == pytest.approx(1.0 + t.SENT_GAP + 1.0 + 1.20, abs=0.02)
+
+    def test_run_换人自动turn_gap_改停顿原地repad不启引擎(self, tmp_path, monkeypatch):
+        import wave
+
+        ep = tmp_path / "ep"
+        ep.mkdir()
+        script = ep / "02-script.md"
+        script.write_text(
+            "## 段落 1\n\n音色: caocao\n配音：吾观凡矢理高校。\n\n"
+            "## 段落 2\n\n音色: liubei\n停顿: 1.6\n配音：吾乃凡夫。\n\n"
+            "## 段落 3\n\n音色: caocao\n配音：非英雄也。\n",
+            encoding="utf-8",
+        )
+        ref_a = tmp_path / "caocao.wav"
+        ref_b = tmp_path / "liubei.wav"
+        _write_wav(ref_a, [(0.2, 1000)])
+        _write_wav(ref_b, [(0.2, 1000)])
+        cfg_file = tmp_path / "voice.json"
+        cfg_file.write_text(json.dumps({
+            "engine": "qwen3_tts",
+            "model": "fake-model",
+            "ref_audio": str(ref_a),
+            "voices": {
+                "caocao": {"ref_audio": str(ref_a)},
+                "liubei": {"ref_audio": str(ref_b)},
+            },
+            "emotions": {"平静叙述": {}},
+            "speed": {"中": 1.0},
+        }), encoding="utf-8")
+
+        monkeypatch.setattr(t.paths, "require_data", lambda: None)
+        monkeypatch.setattr(t, "_para_gap", lambda: 0.72)
+        monkeypatch.setattr(t, "_turn_gap", lambda: 1.08)
+        monkeypatch.setattr(
+            t, "probe_duration",
+            lambda p: wave.open(str(p)).getnframes() / 24000.0,
+        )
+
+        class DummyEng:
+            def __init__(self, cfg):
+                self.cfg = cfg
+
+        seen_pauses: list[tuple[str, float | None]] = []
+
+        def fake_render(eng, seg, dest):
+            seen_pauses.append((seg.label, seg.pause))
+            p = seg.pause if seg.pause is not None else 0.72
+            _write_wav(dest, [(1.0, 4000)], sr=24000)
+            t._pad_tail(dest, p)
+            return t.Take(
+                seg.index, seg.label, seg.text, dest.name,
+                round(1.0 + p, 3), 0.0, 1,
+                speakable=t.speakable(seg.text, "qwen3_tts"),
+                synth_logic=t.SYNTH_LOGIC_VERSION,
+                seed_pins=[None],
+                voice=seg.voice,
+                voice_ref=t._voice_ref_key(eng.cfg, seg.voice),
+                pause_after=p,
+            )
+
+        monkeypatch.setattr(t, "Engine", DummyEng)
+        monkeypatch.setattr(t, "render_segment", fake_render)
+
+        mf_path = t.run(ep, cfg_path=cfg_file)
+        assert seen_pauses == [("1", 1.08), ("2", 1.6), ("3", 0.72)]
+        mf1 = json.loads(mf_path.read_text(encoding="utf-8"))
+        assert [s["pause_after"] for s in mf1["segments"]] == [1.08, 1.6, 0.72]
+        assert [s["duration"] for s in mf1["segments"]] == [2.08, 2.6, 1.72]
+
+        # 仅改段落 2 的 `停顿: 1.6` → `0.4`，二次运行绝不能实例化 Engine 或调用 render_segment
+        script.write_text(
+            "## 段落 1\n\n音色: caocao\n配音：吾观凡矢理高校。\n\n"
+            "## 段落 2\n\n音色: liubei\n停顿: 0.4\n配音：吾乃凡夫。\n\n"
+            "## 段落 3\n\n音色: caocao\n配音：非英雄也。\n",
+            encoding="utf-8",
+        )
+
+        def boom(*_a, **_kw):
+            raise AssertionError("仅调整停顿时不应重跑 TTS 引擎")
+
+        monkeypatch.setattr(t, "Engine", boom)
+        monkeypatch.setattr(t, "render_segment", boom)
+
+        t.run(ep, cfg_path=cfg_file)
+        mf2 = json.loads(mf_path.read_text(encoding="utf-8"))
+        assert [s["pause_after"] for s in mf2["segments"]] == [1.08, 0.4, 0.72]
+        assert [s["duration"] for s in mf2["segments"]] == [2.08, 1.4, 1.72]
+        assert mf2["total_duration"] == pytest.approx(5.2, abs=1e-3)
+
+    def test_reusable_旧manifest缺pause_after时加停顿触发重做_不加照常复用(self, tmp_path):
+        out_dir = tmp_path / "03-audio"
+        out_dir.mkdir()
+        _write_wav(out_dir / "seg-01.wav", [(1.0, 2000)])
+        _write_wav(out_dir / "seg-02.wav", [(1.0, 2000)])
+        cfg = {"engine": "qwen3_tts", "model": "m", "ref_audio": "r.wav"}
+        old = {
+            **t._voice_fingerprint(cfg),
+            "segments": [
+                {"index": 1, "label": "1", "text": "一", "file": "seg-01.wav",
+                 "duration": 1.72, "cer": 0.0, "attempts": 1, "speakable": "一"},
+                {"index": 2, "label": "2", "text": "二", "file": "seg-02.wav",
+                 "duration": 1.72, "cer": 0.0, "attempts": 1, "speakable": "二"},
+            ],
+        }
+        # 旧稿不带停顿 → 全复用
+        done_plain = t._reusable(
+            old, [t.Segment(1, "1", "一"), t.Segment(2, "2", "二")], out_dir, cfg
+        )
+        assert set(done_plain) == {1, 2}
+        # 给段落 1 显式加上停顿 → 仅段落 1 失效重做，段落 2 照常复用
+        done_paused = t._reusable(
+            old,
+            [t.Segment(1, "1", "一", pause=1.5), t.Segment(2, "2", "二")],
+            out_dir,
+            cfg,
+        )
+        assert set(done_paused) == {2}

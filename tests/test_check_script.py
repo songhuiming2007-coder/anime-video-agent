@@ -1632,3 +1632,42 @@ class TestVoiceField:
         checks_mixed = cs.run(mixed_md)
         assert get(checks_mixed, "音色在 voices 表内").ok
         assert get(checks_mixed, "多音色全段显式标注").ok
+
+
+class TestPauseCheck:
+    """段尾显式 `停顿:` 字段机检。"""
+
+    def test_parse_and_validate_pauses(self):
+        md = (
+            "## 段落 1\n\n停顿: 1.5\n配音：甲。\n\n"
+            "## 段落 2\n\n停顿：0.35秒\n配音：乙。\n\n"
+            "## 段落 3\n\n配音：丙。\n\n"
+            "## 段落 4\n\n停顿: 5.0\n配音：丁。\n\n"
+            "## 段落 5\n\n停顿: 很久\n配音：戊。\n"
+        )
+        fields = cs.parse_pause_fields(md)
+        assert fields == [("1", "1.5"), ("2", "0.35秒"), ("3", None), ("4", "5.0"), ("5", "很久")]
+        bad = cs.validate_pauses(fields)
+        assert [lbl for lbl, _, _ in bad] == ["4", "5"]
+
+    def test_端到端_无停顿静默跳过_合法PASS_非法FAIL(self, tmp_path):
+        plain = tmp_path / "plain.md"
+        plain.write_text("## 段落 1\n\n配音：普通单音色段落。\n\n画面：\n  查询: 校门\n", encoding="utf-8")
+        assert all(c.name != "停顿字段合法" for c in cs.run(plain))
+
+        ok = tmp_path / "ok.md"
+        ok.write_text(
+            "## 段落 1\n\n停顿: 1.5\n配音：悬念留白。\n\n画面：\n  查询: 校门\n\n"
+            "## 段落 2\n\n停顿：0.35s\n配音：紧接抢话。\n\n画面：\n  查询: 教室\n",
+            encoding="utf-8",
+        )
+        chk_ok = get(cs.run(ok), "停顿字段合法")
+        assert chk_ok.ok and "2/2 段声明" in chk_ok.detail
+
+        bad = tmp_path / "bad.md"
+        bad.write_text(
+            "## 段落 1\n\n停顿: 9.0\n配音：停太久。\n\n画面：\n  查询: 校门\n",
+            encoding="utf-8",
+        )
+        chk_bad = get(cs.run(bad), "停顿字段合法")
+        assert not chk_bad.ok and "段1" in chk_bad.detail and "9.0" in chk_bad.detail

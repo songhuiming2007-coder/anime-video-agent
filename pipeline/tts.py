@@ -37,7 +37,7 @@ import subprocess
 import sys
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, replace
 from functools import lru_cache
 from pathlib import Path
 
@@ -125,13 +125,43 @@ _DROP = re.compile(r"[\s，。、；：？！…—－·\-—\"'“”‘’《�
 _FOLD = str.maketrans({"她": "他", "它": "他", "牠": "他", "妳": "你"})
 
 
+# 显式段尾停顿（`停顿: <秒>`）的合法范围。
+# 下限 0.0 允许打断/抢话紧接（句首尾仍保留 TRIM_PAD_S×2 = 60ms 气口与余弦淡边，不会爆音）；
+# 上限 3.0 防止误把段号或毫秒填进停顿字段（如 `停顿: 15`）造成长时间冷场。
+PAUSE_MIN_S = 0.0
+PAUSE_MAX_S = 3.0
+# 相邻两段切换说话人（`音色` 不同）时的默认段尾停顿秒数（`config/project.json` 的 `script.turn_gap`）。
+# 单音色快腔独白（~257 CPM）的 `para_gap = 0.72s` 放到慢腔双人/多人对手戏（155–185 CPM）里
+# 几乎等于上一人尾音刚落、下一人立刻抢答；多出 0.36s（总段间呼吸约 1.14s）留出「听完再接」的对手戏节奏。
+DEFAULT_TURN_GAP = 1.08
+
+
+def parse_pause_value(raw: str) -> float:
+    """解析稿件 `停顿:` 字段值（支持 `1.5` / `1.5s` / `1.5秒`），越界或非数字抛 ValueError。纯函数。"""
+    cleaned = raw.strip()
+    if cleaned.endswith(("秒", "s", "S")):
+        cleaned = cleaned[:-1].strip()
+    try:
+        val = float(cleaned)
+    except ValueError as ex:
+        raise ValueError(f"无法解析为秒数：{raw!r}") from ex
+    if not math.isfinite(val):
+        raise ValueError(f"停顿秒数不能为非有限值：{raw!r}")
+    if val < PAUSE_MIN_S or val > PAUSE_MAX_S:
+        raise ValueError(
+            f"停顿 {val:g}s 超出允许范围 [{PAUSE_MIN_S:g}, {PAUSE_MAX_S:g}]s"
+        )
+    return round(val, 3)
+
+
 @dataclass
 class Segment:
     """稿件里的一段口播。label 是稿件标注的段落号，可能不连续。
 
-    `emotion`/`speed`/`voice` 是**可选**字段：不写时为 None，
+    `emotion`/`speed`/`voice`/`pause` 是**可选**字段：不写时为 None，
     `emotion`/`speed` 由 `resolve_emotion`/`resolve_speed` 落到默认值（平静叙述/中），
-    `voice` 为 None 时走 `config/voice.json` 顶层默认 `ref_audio`——旧稿零迁移。
+    `voice` 为 None 时走 `config/voice.json` 顶层默认 `ref_audio`，
+    `pause` 为 None 时由 `resolve_tail_pause` 按是否换人落到 `turn_gap`/`para_gap`——旧稿零迁移。
     """
 
     index: int      # 出现顺序，1-based，决定文件名与渲染顺序
@@ -140,6 +170,7 @@ class Segment:
     emotion: str | None = None   # 受控词表内的情绪名（check_script 已拦表外值）
     speed: str | None = None     # 慢/中/快（check_script 已拦表外值）
     voice: str | None = None     # 可选：voice.json `voices` 表内的音色名（不写走默认 ref_audio）
+    pause: float | None = None   # 可选：本段说完后的显式留白秒数（覆盖 para_gap / turn_gap）
 
 
 @dataclass
@@ -192,6 +223,9 @@ class Take:
     # 仅受影响段自动重做，其余段照常复用。
     voice: str | None = None
     voice_ref: str | None = None
+    # 本段末尾实际补上的纯静音秒数（来自显式 `停顿:`、换人默认 `turn_gap` 或 `para_gap`）。
+    # 落盘后若只调 `停顿:` 或 `turn_gap`，可按此值无损重垫尾静音（免重跑 TTS 模型）。
+    pause_after: float | None = None
 
 
 # ---------- 稿件解析 ----------
@@ -214,11 +248,19 @@ def parse_script(path: Path) -> list[Segment]:
         emo = re.search(r"^情绪[：:]\s*(.+)$", block, re.M)
         spd = re.search(r"^语速[：:]\s*(.+)$", block, re.M)
         voi = re.search(r"^音色[：:]\s*(.+)$", block, re.M)
+        pau = re.search(r"^停顿[：:]\s*(.+)$", block, re.M)
+        pause_val: float | None = None
+        if pau:
+            try:
+                pause_val = parse_pause_value(pau.group(1))
+            except ValueError as ex:
+                raise SystemExit(f"FAIL 段落 {label} 的 `停顿:` 字段无效：{ex}") from ex
         segs.append(Segment(
             len(segs) + 1, label, vo.group(1).strip(),
             emo.group(1).strip() if emo else None,
             spd.group(1).strip() if spd else None,
             voi.group(1).strip() if voi else None,
+            pause_val,
         ))
     if not segs:
         raise SystemExit(f"FAIL 没从 {path} 解析出任何「## 段落 N + 配音：」，检查稿件格式")
@@ -1852,17 +1894,29 @@ def _seed_pins(seg: Segment, seeds: dict | None) -> tuple[int | None, ...]:
                  for i in range(1, n + 1))
 
 
-def render_segment(engine: Engine, seg: Segment, dest: Path) -> Take:
-    """生成一段：逐句合成、裁静音、按固定停顿拼起来。"""
+def render_segment(
+    engine: Engine, seg: Segment, dest: Path, tail_pause: float | None = None
+) -> Take:
+    """生成一段：逐句合成、裁静音、按固定停顿拼起来。
+
+    段尾静音优先级：`tail_pause` 显式参数 > `seg.pause`（稿件 `停顿:` 或 `run()` 解析出的换人停顿）
+    > `_para_gap()` 默认值。
+    """
     overlay = getattr(engine, "cfg", {}).get("overlay")
+    pause = round(
+        float(tail_pause) if tail_pause is not None
+        else (float(seg.pause) if seg.pause is not None else _para_gap()),
+        3,
+    )
     sents = split_sentences(seg.text)
     if len(sents) <= 1:
         take = _render_one(engine, seg, dest, overlay_label=seg.label)
         speak = take.duration
-        _pad_tail(dest, _para_gap())
+        _pad_tail(dest, pause)
         take.duration = round(probe_duration(dest), 3)
         take.sentences = [{"text": seg.text, "start": 0.0, "duration": round(speak, 3)}]
         take.seed_pins = list(_seed_pins(seg, getattr(engine, "segment_seeds", {})))
+        take.pause_after = pause
         return take
 
     tmp_dir = dest.parent / f".{dest.stem}-sents"
@@ -1956,7 +2010,7 @@ def render_segment(engine: Engine, seg: Segment, dest: Path) -> Take:
                     f"（config/voice.json 的 segment_seeds，键 \"{seg.label}\"）。")
         seeds_used: list[int] = [s for s, _ in seeds if s is not None]
         _concat_with_gap(parts, dest, SENT_GAP)
-        _pad_tail(dest, _para_gap())
+        _pad_tail(dest, pause)
         # 段级 Take 的情绪/语速/音色按段落声明记录（与上面逐句渲染无关：
         # 一个段落的声明对它内部每个句子都成立）；注入记录按段汇总去重。
         emo_name, _ = resolve_emotion(engine.cfg, seg.emotion)
@@ -1978,7 +2032,7 @@ def render_segment(engine: Engine, seg: Segment, dest: Path) -> Take:
                     seed_pins=list(_seed_pins(seg, getattr(engine, "segment_seeds", {}))),
                     seeds_used=seeds_used or None,
                     seed_base=getattr(engine, "seed_offset", 0),
-                    voice=eff_voice, voice_ref=voice_ref)
+                    voice=eff_voice, voice_ref=voice_ref, pause_after=pause)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -2040,6 +2094,27 @@ def _para_gap() -> float:
     return float(paths.conf("script.para_gap", 0.72))
 
 
+def _turn_gap() -> float:
+    """相邻两段切换说话人时的默认段尾停顿秒数，`config/project.json` 的 `script.turn_gap`。"""
+    return float(paths.conf("script.turn_gap", DEFAULT_TURN_GAP))
+
+
+def resolve_tail_pause(seg: Segment, next_seg: Segment | None = None) -> float:
+    """计算本段末尾应补的纯静音秒数（纯函数）。
+
+    优先级：
+    1. 稿件显式 `停顿: <秒>` → 按声明值（用于抢话紧接或悬念留白）；
+    2. 相邻下一段切换了说话人（`_norm_voice(seg.voice) != _norm_voice(next_seg.voice)`）
+       → `_turn_gap()`（默认 1.08s）；
+    3. 同人续说、单音色独白或全片末段 → `_para_gap()`（默认 0.72s）。
+    """
+    if seg.pause is not None:
+        return round(float(seg.pause), 3)
+    if next_seg is not None and _norm_voice(seg.voice) != _norm_voice(next_seg.voice):
+        return round(_turn_gap(), 3)
+    return round(_para_gap(), 3)
+
+
 def _pad_tail(path: Path, secs: float) -> None:
     """段尾追加 `secs` 秒纯静音。必须在 `_trim_silence` / `_concat_with_gap` 之后调用，
     否则会被裁掉。纯数字零不会产生包络阶跃（见 SENT_FADE 注释）。
@@ -2055,6 +2130,32 @@ def _pad_tail(path: Path, secs: float) -> None:
     with wave.open(str(path), "wb") as w:
         w.setnchannels(1); w.setsampwidth(2); w.setframerate(sr)
         w.writeframes(data + struct.pack(f"<{extra}h", *([0] * extra)))
+
+
+def _repad_tail(path: Path, old_pause: float, new_pause: float) -> None:
+    """无损重垫段尾纯静音：只剥离尾部至多 `old_pause` 秒的精确零值采样，再追加 `new_pause` 秒纯静音。
+
+    用于调 `停顿:` 或 `script.turn_gap` 时原地生效，无需重跑 TTS 模型，语音本体逐采样不变。
+    """
+    import struct
+    import wave
+
+    with wave.open(str(path)) as w:
+        sr = w.getframerate()
+        n = w.getnframes()
+        samples = list(struct.unpack(f"<{n}h", w.readframes(n)))
+    trim_max = min(len(samples), int(round(sr * max(0.0, float(old_pause)))))
+    trimmed = 0
+    while trimmed < trim_max and samples[-1 - trimmed] == 0:
+        trimmed += 1
+    body = samples[: len(samples) - trimmed] if trimmed else samples
+    new_extra = int(round(sr * max(0.0, float(new_pause))))
+    out = body + ([0] * new_extra)
+    tmp = path.with_suffix(".repad.tmp.wav")
+    with wave.open(str(tmp), "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(sr)
+        w.writeframes(struct.pack(f"<{len(out)}h", *out))
+    os.replace(tmp, path)
 
 
 def _take_path(dest: Path, attempt: int) -> Path:
@@ -2430,6 +2531,7 @@ def _reusable(
     affected: list[int] = []
     seed_changed: list[int] = []
     seg_voice_changed: list[int] = []
+    pause_changed: list[int] = []
     for t in old.get("segments", []):
         take = Take(**{**t, "qc_skip": t.get("qc_skip")})
         if texts.get(take.index) != take.text:
@@ -2466,6 +2568,11 @@ def _reusable(
         if cur != old_pins:
             seed_changed.append(take.index)
             continue
+        # 显式 `停顿:` 变更：新 manifest（带 pause_after）留在 done，由 run() 原地无损重垫尾静音；
+        # 旧 manifest（无 pause_after）不知道原来补了多长尾静音，显式加了 `停顿:` 时不能静默复用。
+        if take.pause_after is None and seg.pause is not None:
+            pause_changed.append(take.index)
+            continue
         done[take.index] = take
     if inputs_changed and not all_voice_invalidated and old.get("segments"):
         if affected:
@@ -2476,6 +2583,8 @@ def _reusable(
         print(f"     钉种子变了，重做这些段：{'、'.join(map(str, sorted(seed_changed)))}")
     if seg_voice_changed:
         print(f"     段级音色变了，重做这些段：{'、'.join(map(str, sorted(seg_voice_changed)))}")
+    if pause_changed:
+        print(f"     旧产物未记 pause_after 且新增停顿声明，重做这些段：{'、'.join(map(str, sorted(pause_changed)))}")
     return done
 
 
@@ -3078,9 +3187,24 @@ def _run_loaded(
         prog = _Progress(out_dir / PROGRESS_FILE, queue) if queue else None
         _ACTIVE_PROGRESS = prog
         try:
-            for seg in segs:
+            for idx, seg in enumerate(segs):
+                next_seg = segs[idx + 1] if idx + 1 < len(segs) else None
+                target_pause = resolve_tail_pause(seg, next_seg)
                 if seg.index in done:
                     t = done[seg.index]
+                    if t.pause_after is not None and abs(t.pause_after - target_pause) > 1e-3:
+                        old_p = t.pause_after
+                        wav_path = out_dir / t.file
+                        _repad_tail(wav_path, old_p, target_pause)
+                        t.pause_after = target_pause
+                        t.duration = round(probe_duration(wav_path), 3)
+                        takes.append(t)
+                        _save_manifest()
+                        print(
+                            f"repad 段落 {seg.label}（停顿 {old_p:.2f}s → {target_pause:.2f}s，"
+                            f"免重配，{t.duration:.1f}s）"
+                        )
+                        continue
                     # 陈旧段也照旧复用，但跳过这一行必须把「这是旧逻辑产物」写在脸上——
                     # 2026-09-11 那次事故的现场日志就是一堆毫无区别的「skip 段落 N（已有 x 秒）」。
                     tag = ("，**旧合成逻辑产物 v%s**" % t.synth_logic
@@ -3093,7 +3217,10 @@ def _run_loaded(
                     engine = Engine(cfg)
                 dest = out_dir / f"seg-{seg.index:02d}.wav"
                 prog.begin(str(seg.label))
-                take = render_segment(engine, seg, dest)
+                seg_to_render = (
+                    seg if seg.pause == target_pause else replace(seg, pause=target_pause)
+                )
+                take = render_segment(engine, seg_to_render, dest)
                 takes.append(take)
                 _save_manifest()
                 corrections.mark_segment_done(episode, str(seg.label))

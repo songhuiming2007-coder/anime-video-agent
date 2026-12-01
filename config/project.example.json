@@ -85,11 +85,12 @@
     "true_peak_max": -1.0
   },
   "script": {
-    "_note": "口播稿参数。cpm 随音色和文风变，换音色应重测；min_anchors 为剧情锚点下限；para_gap 为段间停顿秒数。",
+    "_note": "口播稿参数。cpm 随音色和文风变，换音色应重测；min_anchors 为剧情锚点下限；para_gap 为同人/单音色段间停顿秒数；turn_gap 为多音色对话换人时的默认段尾停顿秒数。",
     "cpm": 257,
     "min_anchors": 3,
     "_cpm_note": "当前基准语速（字/分）。换引擎/换音色后经 `calibration set script.cpm` 回写并追加实测依据。",
-    "para_gap": 0.72
+    "para_gap": 0.72,
+    "turn_gap": 1.08
   },
   "visual": {
     "_note": "视觉索引（ADR-0003）机制参数与逐番标定容器。每部番的值经实测标定后通过 `calibration set` 写入本机 config/project.json。",
