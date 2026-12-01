@@ -15,8 +15,10 @@ AGENTS.md Code Freeze 的第二个窄口子（第一个是读音表，D51）：�
 | `visual.ccip_same.<番>`、`visual.ccip_margin.<番>` | project.json | 0–1 |
 | `visual.face_expand.<番>` | project.json | 1–3 |
 | `script.cpm` | project.json | 150–400 |
+| `script.turn_gap` | project.json | 0–3 秒 |
 | `scenes.<番>.no_match` | scenes.json | 0–1 |
 | `titles.<歌名>` | voice.json | 0.1–30 秒 |
+| `voices.<音色名>.cpm` | voice.json | 80–400 |
 """
 
 from __future__ import annotations
@@ -32,6 +34,7 @@ from pathlib import Path
 
 from . import paths
 from .keys import SP_NUM
+from .script_fields import DEFAULT_VOICE
 
 EVIDENCE_MIN_CHARS = 20
 
@@ -63,8 +66,11 @@ RULES: tuple[Rule, ...] = (
     Rule("project.json", "visual.face_expand.", "", ("visual", "face_expand"), ("visual", "_ccip_note"), None, 1, 3),
     Rule("project.json", "script.cpm", "", ("script",), ("script", "_cpm_note"), None, 150, 400,
          integer=True, named=False),
+    Rule("project.json", "script.turn_gap", "", ("script",), ("script", "_turn_gap_note"), None, 0.0, 3.0,
+         named=False),
     Rule("scenes.json", "scenes.", ".no_match", (), None, "_no_match_note", 0, 1),
     Rule("voice.json", "titles.", "", ("titles",), ("titles", "_note"), None, 0.1, 30),
+    Rule("voice.json", "voices.", ".cpm", ("voices",), ("voices", "_note"), None, 80, 400, integer=True),
 )
 
 #: 名字不许以 `_` 开头（下划线键是注释，写进去会覆盖 `_note`）、不许带换行与路径分隔符。
@@ -75,7 +81,7 @@ _NAME_SP = re.compile(rf"^([^_./\s][^/\n\r]*?)(/SP{SP_NUM})?$")
 @dataclass(frozen=True)
 class Target:
     rule: Rule
-    name: str        # 番 / 番/SPxx / 歌名；script.cpm 为 ""
+    name: str        # 番 / 番/SPxx / 歌名 / 音色名；script.* 为 ""
 
     @property
     def path(self) -> Path:
@@ -83,9 +89,11 @@ class Target:
 
     def key_path(self) -> tuple[str, ...]:
         if not self.rule.named:
-            return self.rule.container + ("cpm",)
-        if self.rule.file == "scenes.json":
-            return (self.name, "no_match")
+            leaf = self.rule.prefix.rsplit(".", 1)[-1]
+            return self.rule.container + (leaf,)
+        if self.rule.suffix:
+            leaf = self.rule.suffix.lstrip(".")
+            return self.rule.container + (self.name, leaf)
         return self.rule.container + (self.name,)
 
     def note_path(self) -> tuple[str, ...]:
@@ -107,6 +115,10 @@ def parse_target(key: str) -> Target:
             if not name or not ok or (rule.allow_sp and "/" in name and not ok.group(2)):
                 raise CalibrationError(f"名字「{name}」不合用：不能空、不能以 _ 开头（那是注释键）、不能含换行或 /"
                                        + ("（按集键覆盖写成 <番>/SPxx）" if rule.allow_sp else ""))
+            if rule.prefix == "voices." and name == DEFAULT_VOICE:
+                raise CalibrationError(
+                    f"音色名不能使用保留字 '{DEFAULT_VOICE}'；默认音色语速请标定 script.cpm"
+                )
             return Target(rule, name)
     allowed = "、".join(r.prefix + ("<名>" if r.named else "") + r.suffix for r in RULES)
     raise CalibrationError(f"键路径「{key}」不在标定白名单内（AGENTS.md Code Freeze 例外只放：{allowed}）")
@@ -195,6 +207,13 @@ def plan(key: str, raw_value: str, evidence: str, *, via_card: bool = False,
                                "写清测了什么、在哪集、看到什么、为什么取这个数")
     source = _source_text(via_card, approved_by)
     cfg, _raw = _load(target.path)
+    if target.rule.prefix == "voices.":
+        entry = _get(cfg, ("voices", target.name))
+        if not isinstance(entry, dict):
+            raise CalibrationError(
+                f"config/voice.json 的 voices 表里还没有音色「{target.name}」，"
+                f"请先登记 ref_audio 再标定其 cpm"
+            )
     old = _get(cfg, target.key_path())
     if isinstance(old, dict):
         raise CalibrationError(f"{key} 现在是一个对象，不是一个数——结构不认识，请人手改")
@@ -226,8 +245,12 @@ def impact(target: Target, value) -> list[str]:
         return ["改了要从 faces detect 起重跑这部番的整条人脸链（_ccip_note）"]
     if p == "script.cpm":
         return ["影响所有期的语速粗算（章节顶栏预估格宽与单句 TTS 时长估算）"]
+    if p == "script.turn_gap":
+        return ["影响多音色对话期的默认换人段尾停顿（已有新 manifest 的期重跑 tts 会原地无损重垫）"]
     if p == "scenes.":
         return ["影响这部番的画面检索门槛（no_match）与补丁池默认 floor"]
+    if p == "voices.":
+        return [f"影响音色「{target.name}」的 TTS 时长门禁估算与章节顶栏预估格宽"]
     return ["影响含这个歌名的段的时长估算与回读豁免"]
 
 

@@ -18,12 +18,15 @@ import json
 import re
 from pathlib import Path
 
+from .script_fields import find_single_line_fields, iter_segment_blocks
+
 # 台词哈希因果防线（Stale Artifact Guard）：
 # 保证 04-clips 与 06-render 消费的配音资产与 02-script.md 的配音台词保持因果一致。
 def compute_script_vo_hash(script_path: Path) -> str:
-    """计算 02-script.md 中所有配音台词纯文本的 SHA-256 前 16 位。
+    """计算 02-script.md 中所有配音台词（及可选 `音色:`/`停顿:` 声学声明）的 SHA-256 前 16 位。
 
-    只提取配音台词文本，忽略锚点、画面、注释及微调说明，保证改画面不误伤配音有效性。
+    只提取配音相关字段，忽略锚点、画面、注释及微调说明，保证改画面不误伤配音有效性；
+    仅当稿件存在 `音色:` 或 `停顿:` 声明时追加该段元数据，保持既有单音色期哈希 100% 兼容。
     """
     text = script_path.read_text(encoding="utf-8")
     vo_lines = []
@@ -35,6 +38,17 @@ def compute_script_vo_hash(script_path: Path) -> str:
     if not vo_lines:
         vo_lines = [m.group(1).strip() for m in re.finditer(r"^配音[：:]\s*(.+)$", text, re.M)]
     combined = "\n".join(vo_lines)
+
+    # 覆盖全部段落块的 `音色:` / `停顿:` 声学字段（含偶数段），改音色或改停顿后忘重跑 tts
+    # 立即触发 Stale Artifact Guard；单音色无停顿稿件 meta_lines 为空，不改变历史哈希。
+    meta_lines: list[str] = []
+    for label, block in iter_segment_blocks(text):
+        voi = find_single_line_fields(block, "音色")
+        pau = find_single_line_fields(block, "停顿")
+        if voi or pau:
+            meta_lines.append(f"{label}|v={','.join(voi)}|p={','.join(pau)}")
+    if meta_lines:
+        combined = combined + "\n#voice_pause\n" + "\n".join(meta_lines)
     return hashlib.sha256(combined.encode("utf-8")).hexdigest()[:16]
 
 

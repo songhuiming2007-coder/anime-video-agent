@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
+import math
 import re
 import subprocess
 from dataclasses import dataclass
@@ -45,6 +46,11 @@ FRAME_BOUND = 0.05                     # 成片位置相对排片的误差上界
                                         # ≤ n×0.05」放宽，那是在容忍 D145 的累积漂移，
                                         # 卷三第 177 片的窗口放到 ±8.9 s，等于不核。
 SILENCE_MAX = 2.0                      # 单段静音上限，秒
+PAUSE_EXEMPT_TOL = 0.15                # 显式段尾停顿（manifest.pause_after）豁免窗口的单侧容差，秒。
+                                        # 覆盖段尾 30ms 气口 + 淡出尾音 + 下段 30ms 起首气口 + AAC 帧量化（双侧 0.30s，
+                                        # 仅对声明停顿 ≥ 1.7s 的段生效，避免把 1.2s 普通停顿放宽成 2.0s 漏洞）；
+                                        # 静音区间必须整体落在 [seg_end - pause_after - tol, seg_end + tol] 内且
+                                        # 持续时长 ≤ pause_after + 2*tol，防止异常丢音被误豁免。
 BLACK_SRC_BUF = 0.3                    # 对照源片时前后各放宽的秒数
                                         # ffmpeg 快速 seek 会落在关键帧上，实际解码起点
                                         # 可能早于请求位置；不放宽会漏检紧贴边界的黑段。
@@ -294,7 +300,65 @@ def _parse_silences(stderr: str, *, end_dur: float | None = None) -> list[tuple[
     return out
 
 
-def _silence_exempt(start: float, end: float, song_ends, card_wins) -> bool:
+def _pause_exempt_wins(
+    audio: list[dict] | None,
+    seg_starts: dict[int, float] | None,
+) -> list[tuple[float, float, float]]:
+    """根据 manifest 中声明的段尾停顿（`pause_after`）计算允许豁免的成片静音窗口。
+
+    返回 `(lo, hi, max_dur)`：仅对有限且非负、且足以触及 `SILENCE_MAX` 的声明停顿（≥ 1.7s）
+    生成有界窗口；普通短停顿（如 0.72s / 1.08s / 1.2s）及非法 NaN/Inf 均不生成豁免窗口。
+    """
+    if not audio or not seg_starts:
+        return []
+    wins: list[tuple[float, float, float]] = []
+    for a in audio:
+        p = a.get("pause_after")
+        if not isinstance(p, (int, float)) or isinstance(p, bool):
+            continue
+        pause_s = float(p)
+        if not math.isfinite(pause_s) or pause_s < 0:
+            continue
+        max_dur = pause_s + 2 * PAUSE_EXEMPT_TOL
+        if max_dur < SILENCE_MAX:
+            continue
+        s0 = seg_starts.get(a["index"])
+        if s0 is None:
+            continue
+        dur = float(a["duration"])
+        if not (math.isfinite(float(s0)) and math.isfinite(dur)):
+            continue
+        seg_end = float(s0) + dur
+        wins.append((max(0.0, seg_end - pause_s - PAUSE_EXEMPT_TOL), seg_end + PAUSE_EXEMPT_TOL, max_dur))
+    return wins
+
+
+def _assembly_pause_exempt_wins(asm: dict) -> list[tuple[float, float, float]]:
+    """总装期汇总各分期 manifest 中声明的长段尾停顿窗口（按部件 offset 平移）。"""
+    wins: list[tuple[float, float, float]] = []
+    for part in asm.get("parts", []):
+        if part.get("kind") != "part" or not part.get("src"):
+            continue
+        ep = Path(part["src"])
+        mf_path = ep / "03-audio" / "manifest.json"
+        if not mf_path.is_file():
+            continue
+        try:
+            part_audio = json.loads(mf_path.read_text(encoding="utf-8")).get("segments") or []
+        except (OSError, ValueError):
+            continue
+        part_mplan = _music_plan(ep)
+        part_starts = _seg_starts(part_mplan, part_audio)
+        offset = float(part.get("offset") or 0.0)
+        part_end = offset + float(part.get("duration") or 0.0)
+        for lo, hi, max_dur in _pause_exempt_wins(part_audio, part_starts):
+            glo = offset + lo
+            if glo < part_end:
+                wins.append((glo, min(offset + hi, part_end + PAUSE_EXEMPT_TOL), max_dur))
+    return wins
+
+
+def _silence_exempt(start: float, end: float, song_ends, card_wins, pause_wins=()) -> bool:
     """这段静音是不是设计出来的。
 
     1. 歌曲自然收尾（fade 尾音 < -45dB）不是缺陷——静音区间尾部对齐某个
@@ -303,10 +367,20 @@ def _silence_exempt(start: float, end: float, song_ends, card_wins) -> bool:
     2. 总装期的章节卡是 3 秒**设计出来的**静音桥接，卡前后各一期的片尾淡出
        自然落进 -45dB 阈值内。桥接要能被声明（`04-assembly.json` 里 kind=card
        的部件窗口）才豁免：写死的豁免清单等于把门禁关掉。
+    3. 稿件显式声明的长段尾停顿（`停顿: 2.0`–`3.0` → manifest `pause_after`）：
+       在无 BGM 期会触及 2.0s 静音检测，仅当静音区间完整落入该段声明停顿窗口且
+       持续时长不超过 `pause_after + 2*PAUSE_EXEMPT_TOL` 时豁免。
     """
     if any(abs(end - x) <= 0.5 for x in song_ends):
         return True
-    return any(start < hi and end > lo for lo, hi in card_wins)
+    if any(start < hi and end > lo for lo, hi in card_wins):
+        return True
+    for win in pause_wins:
+        lo, hi = win[0], win[1]
+        max_dur = win[2] if len(win) >= 3 else (hi - lo)
+        if lo <= start and end <= hi and (end - start) <= max_dur + 1e-6:
+            return True
+    return False
 
 
 def assembly_ledger(episode: Path) -> dict | None:
@@ -522,6 +596,7 @@ def check(video: Path, plan: dict | None = None,
     # S03E12 台词开口处的转场黑场 0.71s，源片同样黑）。
     # 所以成片黑帧映射回源区间，源片同样黑 = 内容，通过；成片独有黑 = 渲染
     # 缺陷，拦截。没 plan 时退回旧行为：无源可对照，宁严勿松。
+    seg_starts = _seg_starts(mplan, audio)
     blacks = re.findall(r"black_start:([\d.]+) black_end:([\d.]+)", err_v) if rc_v == 0 else []
     probe_err = None if rc_v == 0 else f"ffmpeg 退出码 {rc_v}：{_tail(err_v)}"
     defects: list[tuple[str, float, float, float, float]] = []
@@ -533,7 +608,7 @@ def check(video: Path, plan: dict | None = None,
                 [(float(a), float(b)) for a, b in blacks], asm)
         elif plan:
             mapped = _map_black_to_sources(
-                [(float(a), float(b)) for a, b in blacks], plan, _seg_starts(mplan, audio))
+                [(float(a), float(b)) for a, b in blacks], plan, seg_starts)
             by_src: dict[str, list[tuple]] = {}
             for span in mapped:
                 by_src.setdefault(span[0], []).append(span)
@@ -578,14 +653,25 @@ def check(video: Path, plan: dict | None = None,
             song_ends.add(round(b["start"] + b["dur"], 1))
     card_wins = ([(p["offset"], p["offset"] + p["duration"])
                   for p in asm["parts"] if p["kind"] == "card"] if asm else [])
+    pause_wins = _assembly_pause_exempt_wins(asm) if asm else _pause_exempt_wins(audio, seg_starts)
     sils = _parse_silences(err_a, end_dur=adur) if rc_a == 0 else []
-    bad = [s for s, e in sils if not _silence_exempt(s, e, song_ends, card_wins)]
+    bad = [s for s, e in sils if not _silence_exempt(s, e, song_ends, card_wins, pause_wins)]
+    n_pause_exempt = sum(
+        1 for s, e in sils
+        if not _silence_exempt(s, e, song_ends, card_wins)
+        and _silence_exempt(s, e, (), (), pause_wins)
+    )
     if rc_a != 0:
         sil_detail = f"ffmpeg 退出码 {rc_a}：{_tail(err_a)}（静音检测没跑成，不判无静音）"
     elif bad:
         sil_detail = "、".join(f"{s:.1f}s" for s in bad[:3])
     else:
-        sil_detail = "无" + (f"（章节卡静音桥接豁免 {len(card_wins)} 处）" if card_wins else "")
+        exempt_notes: list[str] = []
+        if card_wins:
+            exempt_notes.append(f"章节卡静音桥接豁免 {len(card_wins)} 处")
+        if n_pause_exempt:
+            exempt_notes.append(f"显式段尾停顿豁免 {n_pause_exempt} 处")
+        sil_detail = "无" + (f"（{'；'.join(exempt_notes)}）" if exempt_notes else "")
     out.append(Check(f"无 >{SILENCE_MAX}s 静音", rc_a == 0 and not bad, sil_detail))
 
     # 字幕。烧录之后没法从成片反查，所以查它的来源。

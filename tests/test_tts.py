@@ -10,6 +10,7 @@
 - `normalize` 决定了上面两件事的「字数」口径：标点不算字。
 """
 
+import copy
 import json
 import os
 import numpy as np
@@ -3082,7 +3083,7 @@ class TestMultiVoiceSupport:
         take = t.render_segment(FakeEngine(cfg), seg, tmp_path / "seg-01.wav")
         assert seen_voices == ["caocao", "caocao"]
         assert take.voice == "caocao"
-        assert take.voice_ref == cfg["voices"]["caocao"]["ref_audio"]
+        assert take.voice_ref == t._voice_ref_key(cfg, "caocao")
 
     def test_段级复用仅重做音色或参考变动的段(self, tmp_path):
         cfg = self._cfg(tmp_path)
@@ -3103,19 +3104,22 @@ class TestMultiVoiceSupport:
                     "index": 1, "label": "1", "text": "甲句。", "file": "seg-01.wav",
                     "duration": 1.0, "cer": 0.0, "attempts": 1,
                     "speakable": t.speakable("甲句。"), "synth_logic": t.SYNTH_LOGIC_VERSION,
-                    "voice": "caocao", "voice_ref": cfg["voices"]["caocao"]["ref_audio"],
+                    "voice": "caocao", "voice_ref": t._voice_ref_key(cfg, "caocao"),
+                    "pause_after": 1.08,
                 },
                 {
                     "index": 2, "label": "2", "text": "乙句。", "file": "seg-02.wav",
                     "duration": 1.0, "cer": 0.0, "attempts": 1,
                     "speakable": t.speakable("乙句。"), "synth_logic": t.SYNTH_LOGIC_VERSION,
-                    "voice": "liubei", "voice_ref": cfg["voices"]["liubei"]["ref_audio"],
+                    "voice": "liubei", "voice_ref": t._voice_ref_key(cfg, "liubei"),
+                    "pause_after": 1.08,
                 },
                 {
                     "index": 3, "label": "3", "text": "默句。", "file": "seg-03.wav",
                     "duration": 1.0, "cer": 0.0, "attempts": 1,
                     "speakable": t.speakable("默句。"), "synth_logic": t.SYNTH_LOGIC_VERSION,
                     "voice": None, "voice_ref": None,
+                    "pause_after": 0.72,
                 },
             ],
         }
@@ -3132,6 +3136,10 @@ class TestMultiVoiceSupport:
             "voices": {**cfg["voices"], "caocao": {"ref_audio": str(tmp_path / "caocao_v2.wav")}},
         }
         assert set(t._reusable(old_mf, segs, out, cfg_caocao_v2)) == {2, 3}
+
+        # 4. 段 3 在 None ↔ "default" 间切换仍等价复用
+        segs_default_equiv = [segs[0], segs[1], t.Segment(3, "3", "默句。", voice="default")]
+        assert set(t._reusable(old_mf, segs_default_equiv, out, cfg)) == {1, 2, 3}
 
         # 4. 只换顶层默认 ref_audio → 仅默认音色段 3 失效，命名音色段 1/2 照常复用
         cfg_def_v2 = {**cfg, "ref_audio": str(tmp_path / "default_v2.wav")}
@@ -3426,3 +3434,622 @@ class TestTurnGapAndPause:
             cfg,
         )
         assert set(done_paused) == {2}
+
+    def test_P0_1_旧多音色manifest无pause_after时换人段不静默跳过(self, tmp_path):
+        """P0-1：旧多音色 manifest 缺 pause_after 时，换人段需要 turn_gap != para_gap，
+        不可静默复用留在旧 0.72s；末段 target_pause == para_gap 照常复用。"""
+        out_dir = tmp_path / "03-audio"
+        out_dir.mkdir()
+        _write_wav(out_dir / "seg-01.wav", [(1.0, 2000)])
+        _write_wav(out_dir / "seg-02.wav", [(1.0, 2000)])
+        cfg = {
+            "engine": "qwen3_tts",
+            "model": "m",
+            "ref_audio": "r.wav",
+            "lang_code": "zh",
+            "voices": {"a": {"ref_audio": "a.wav"}, "b": {"ref_audio": "b.wav"}},
+        }
+        old = {
+            **t._voice_fingerprint(cfg),
+            "segments": [
+                {
+                    "index": 1, "label": "1", "text": "甲", "file": "seg-01.wav",
+                    "duration": 1.72, "cer": 0.0, "attempts": 1, "speakable": "甲",
+                    "voice": "a", "voice_ref": t._voice_ref_key(cfg, "a"),
+                },
+                {
+                    "index": 2, "label": "2", "text": "乙", "file": "seg-02.wav",
+                    "duration": 1.72, "cer": 0.0, "attempts": 1, "speakable": "乙",
+                    "voice": "b", "voice_ref": t._voice_ref_key(cfg, "b"),
+                },
+            ],
+        }
+        done = t._reusable(
+            old,
+            [t.Segment(1, "1", "甲", voice="a"), t.Segment(2, "2", "乙", voice="b")],
+            out_dir,
+            cfg,
+        )
+        assert 1 not in done, "换人段缺 pause_after 不应静默复用"
+        assert 2 in done, "末段目标停顿等于 para_gap，可安全复用"
+
+    def test_P0_2_redo严守只动点名段契约不顺手repad其他段(self, tmp_path, monkeypatch, capsys):
+        """P0-2：--redo 2 时，即使段 1 改了 `停顿: 2.0`，也不能原地覆写 seg-01.wav（绕过 attic）。"""
+        monkeypatch.setattr(t.paths, "require_data", lambda *a, **k: None)
+        ep = tmp_path / "ep"
+        out_dir = ep / "03-audio"
+        out_dir.mkdir(parents=True)
+        cfg = {
+            "engine": "qwen3_tts",
+            "model": "m",
+            "ref_audio": "r.wav",
+            "lang_code": "zh",
+            "emotions": {"平静叙述": {}},
+            "speed": {"中": 1.0},
+        }
+        cfg_file = tmp_path / "voice.json"
+        cfg_file.write_text(json.dumps(cfg), encoding="utf-8")
+
+        wav1 = out_dir / "seg-01.wav"
+        wav2 = out_dir / "seg-02.wav"
+        _write_wav(wav1, [(1.0, 3000), (0.72, 0)])
+        _write_wav(wav2, [(1.0, 3000), (0.72, 0)])
+        orig_wav1_bytes = wav1.read_bytes()
+
+        (ep / "02-script.md").write_text(
+            "## 段落 1\n\n停顿: 2.0\n配音：第一段。\n\n"
+            "## 段落 2\n\n配音：第二段。\n",
+            encoding="utf-8",
+        )
+        orig_vo_hash = "old_hash_1234567"
+        (out_dir / "manifest.json").write_text(
+            json.dumps({
+                "script_vo_hash": orig_vo_hash,
+                **t._voice_fingerprint(cfg),
+                "segments": [
+                    {"index": 1, "label": "1", "text": "第一段。", "file": "seg-01.wav",
+                     "duration": 1.72, "cer": 0.0, "attempts": 1,
+                     "speakable": t.speakable("第一段。"), "pause_after": 0.72},
+                    {"index": 2, "label": "2", "text": "第二段。", "file": "seg-02.wav",
+                     "duration": 1.72, "cer": 0.0, "attempts": 1,
+                     "speakable": t.speakable("第二段。"), "pause_after": 0.72},
+                ],
+            }),
+            encoding="utf-8",
+        )
+
+        class FakeEng:
+            kind = "qwen3_tts"
+            def __init__(self, c): self.cfg = c
+
+        def fake_render(eng, seg, dest):
+            _write_wav(dest, [(1.0, 3000), (seg.pause or 0.72, 0)])
+            return t.Take(seg.index, seg.label, seg.text, dest.name, 1.72, 0.0, 1,
+                          speakable=t.speakable(seg.text), pause_after=seg.pause)
+
+        monkeypatch.setattr(t, "Engine", FakeEng)
+        monkeypatch.setattr(t, "render_segment", fake_render)
+
+        t.run(ep, cfg_path=cfg_file, redo=["2"])
+        assert wav1.read_bytes() == orig_wav1_bytes, "--redo 2 不许改动未点名的 seg-01.wav"
+        mf = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+        assert mf["segments"][0]["pause_after"] == 0.72
+        assert mf["script_vo_hash"] == orig_vo_hash, "R2-P2-1：存在被跳过重垫的段时不能提前刷新 script_vo_hash"
+        assert "未原地重垫" in capsys.readouterr().err
+
+    def test_P0_3_云端期本地仅调停顿原地repad放行并保留原引擎指纹(self, tmp_path, monkeypatch):
+        """P0-3：云端 qwen3_tts_cuda 产出的 manifest 在本地默认 qwen3_tts 配置下仅改停顿，
+        放行零合成原地重垫且保留顶层 engine/model 与 _mixed_engine；若同时改了台词则仍拦住。"""
+        monkeypatch.setattr(t.paths, "require_data", lambda *a, **k: None)
+        ep = tmp_path / "ep"
+        out_dir = ep / "03-audio"
+        out_dir.mkdir(parents=True)
+        cloud_cfg = {
+            "engine": "qwen3_tts_cuda",
+            "model": "/remote/Qwen3",
+            "ref_audio": "r.wav",
+            "lang_code": "zh",
+            "emotions": {"平静叙述": {}},
+            "speed": {"中": 1.0},
+        }
+        local_cfg = {**cloud_cfg, "engine": "qwen3_tts", "model": "mlx/Qwen3"}
+        local_cfg_file = tmp_path / "voice.json"
+        local_cfg_file.write_text(json.dumps(local_cfg), encoding="utf-8")
+
+        wav1 = out_dir / "seg-01.wav"
+        _write_wav(wav1, [(1.0, 3500), (0.72, 0)])
+        (ep / "02-script.md").write_text("## 段落 1\n\n停顿: 1.5\n配音：云端段。\n", encoding="utf-8")
+        (out_dir / "manifest.json").write_text(
+            json.dumps({
+                **t._voice_fingerprint(cloud_cfg),
+                "_mixed_engine": {"qwen3_tts_cuda": [1]},
+                "segments": [
+                    {"index": 1, "label": "1", "text": "云端段。", "file": "seg-01.wav",
+                     "duration": 1.72, "cer": 0.0, "attempts": 1,
+                     "speakable": t.speakable("云端段。", "qwen3_tts_cuda"),
+                     "pause_after": 0.72},
+                ],
+            }),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(t, "Engine", lambda *a, **k: pytest.fail("纯 repad 不应启动本地模型"))
+        monkeypatch.setattr(t, "probe_duration", lambda p: round(len(p.read_bytes()[:-44]) / (2 * 24000), 3))
+
+        t.run(ep, cfg_path=local_cfg_file)
+        mf = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+        assert mf["engine"] == "qwen3_tts_cuda"
+        assert mf["model"] == "/remote/Qwen3"
+        assert mf["_mixed_engine"] == {"qwen3_tts_cuda": [1]}
+        assert mf["segments"][0]["pause_after"] == 1.5
+        assert mf["segments"][0]["duration"] == pytest.approx(2.5, abs=0.01)
+
+        # 同时改动文本（需要真合成）时，引擎守卫必须照旧拦住
+        (ep / "02-script.md").write_text("## 段落 1\n\n停顿: 1.8\n配音：改了正文。\n", encoding="utf-8")
+        with pytest.raises(SystemExit, match="引擎/模型变了"):
+            t.run(ep, cfg_path=local_cfg_file)
+
+    def test_P0_5与P2_2与P2_3_块截断_空值重复拦截_跨前景音乐不加turn_gap与负零归一(self, tmp_path):
+        # 1. 块边界在 ## 音乐段 截断，且前景音乐段隔开的两段不同音色不触发 turn_gap
+        p = tmp_path / "music_gap.md"
+        p.write_text(
+            "## 段落 1\n\n音色: caocao\n配音：甲。\n\n"
+            "## 音乐段 M1\n停顿: 2.5\n音色: liubei\n音乐: `曲` 00:00-00:20\n\n"
+            "## 段落 2\n\n音色: liubei\n配音：乙。\n\n"
+            "## 音乐段 B1\n状态: 背景铺底\n音乐: `曲` 00:20\n\n"
+            "## 段落 3\n\n音色: caocao\n停顿: -0.0\n配音：丙。\n",
+            encoding="utf-8",
+        )
+        segs = t.parse_script(p)
+        assert [(s.label, s.voice, s.pause, s.followed_by_music) for s in segs] == [
+            ("1", "caocao", None, True),
+            ("2", "liubei", None, False),
+            ("3", "caocao", 0.0, False),
+        ]
+        import math as _m
+        assert _m.copysign(1.0, segs[2].pause) > 0, "-0.0 必须归一为正 0.0"
+        assert t.resolve_tail_pause(segs[0], segs[1]) == 0.72, "隔着前景音乐段不应按紧接换人补 turn_gap"
+        assert t.resolve_tail_pause(segs[1], segs[2]) == 1.08, "背景铺底块不阻断换人 turn_gap"
+
+        # 2. 空值不跨行吞噬、重复字段报错
+        for bad_md, pat in [
+            ("## 段落 1\n\n音色:\n配音：甲。\n", "为空"),
+            ("## 段落 1\n\n停顿:\n配音：甲。\n", "停顿"),
+            ("## 段落 1\n\n音色: a\n音色: b\n配音：甲。\n", "重复声明"),
+            ("## 段落 1\n\n停顿: 1.0\n停顿: 1.5\n配音：甲。\n", "重复声明"),
+        ]:
+            bp = tmp_path / "bad.md"
+            bp.write_text(bad_md, encoding="utf-8")
+            with pytest.raises(SystemExit, match=pat):
+                t.parse_script(bp)
+
+    def test_P1_1与P1_2与P1_4_指纹覆盖锚点文本语种_extends字段级合并与非法cpm锚点拦截(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(t.paths, "CONFIG", tmp_path)
+        # P1-2: _extends 字段级合并 voices（子配置只覆盖 cpm 时保留基配置 ref_audio 与锚点）
+        base_f = tmp_path / "voice.json"
+        cloud_f = tmp_path / "voice.cloud.json"
+        base_f.write_text(json.dumps({
+            "engine": "qwen3_tts", "model": "m1", "ref_audio": "base.wav", "lang_code": "zh",
+            "voices": {
+                "caocao": {
+                    "ref_audio": "caocao.wav",
+                    "icl_anchor_audio": "caocao_anc.wav",
+                    "icl_anchor_text": "锚点原文",
+                    "cpm": 155,
+                }
+            },
+        }, ensure_ascii=False), encoding="utf-8")
+        cloud_f.write_text(json.dumps({
+            "_extends": "voice.json",
+            "engine": "qwen3_tts_cuda",
+            "voices": {"caocao": {"cpm": 175}},
+        }, ensure_ascii=False), encoding="utf-8")
+        merged = t.load_config(cloud_f)
+        assert merged["voices"]["caocao"]["ref_audio"] == "caocao.wav"
+        assert merged["voices"]["caocao"]["icl_anchor_audio"] == "caocao_anc.wav"
+        assert merged["voices"]["caocao"]["cpm"] == 175
+
+        # P1-1: _voice_ref_key 随 icl_anchor_text / lang_code / ref_text 变化而变
+        k0 = t._voice_ref_key(merged, "caocao")
+        m_text = copy.deepcopy(merged); m_text["voices"]["caocao"]["icl_anchor_text"] = "改了锚点字"
+        m_lang = copy.deepcopy(merged); m_lang["voices"]["caocao"]["lang_code"] = "ja"
+        m_rt = copy.deepcopy(merged); m_rt["voices"]["caocao"]["ref_text"] = "参考转录"
+        assert len({k0, t._voice_ref_key(m_text, "caocao"), t._voice_ref_key(m_lang, "caocao"), t._voice_ref_key(m_rt, "caocao")}) == 4
+
+        # P1-4: bool / NaN / Inf cpm 与纯空白锚点与保留键 default 均被拒绝
+        for bad_cpm in (True, False, float("nan"), float("inf"), float("-inf"), 0, -5):
+            with pytest.raises(ValueError):
+                t.expected_duration("测试文本", cpm=bad_cpm)
+            bad_cfg = {**merged, "voices": {"v": {"ref_audio": "v.wav", "cpm": bad_cpm}}}
+            with pytest.raises(SystemExit):
+                t.resolve_voice(bad_cfg, "v")
+
+        ws_anc = {**merged, "voices": {"v": {"ref_audio": "v.wav", "icl_anchor_audio": "   ", "icl_anchor_text": "有字"}}}
+        with pytest.raises(SystemExit, match="成对配置"):
+            t.resolve_voice(ws_anc, "v")
+
+        reserved_cfg = {**merged, "voices": {"default": {"ref_audio": "x.wav"}}}
+        with pytest.raises(SystemExit, match="保留键"):
+            t.resolve_voice(reserved_cfg, "default")
+        bad_default_file = tmp_path / "bad_default.json"
+        bad_default_file.write_text(json.dumps(reserved_cfg), encoding="utf-8")
+        with pytest.raises(SystemExit, match="保留键"):
+            t.load_config(bad_default_file)
+
+    def test_P1_5_probe透传voice与命名音色自带ICL档案构建(self, tmp_path, monkeypatch):
+        ref_def = tmp_path / "def.wav"; ref_def.write_bytes(b"0")
+        ref_cc = tmp_path / "cc.wav"; ref_cc.write_bytes(b"0")
+        anc_cc = tmp_path / "cc_anc.wav"; anc_cc.write_bytes(b"0")
+        cfg = {
+            "engine": "qwen3_tts_cuda",
+            "model": "m",
+            "ref_audio": str(ref_def),
+            "lang_code": "zh",
+            "voices": {
+                "caocao": {
+                    "ref_audio": str(ref_cc),
+                    "icl_anchor_audio": str(anc_cc),
+                    "icl_anchor_text": "曹操锚点句",
+                }
+            },
+        }
+        cfg_file = tmp_path / "voice.json"
+        cfg_file.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+
+        # 1. probe --voice 透传 voice 到 Engine.synthesize，且拦截未知音色
+        seen: list[tuple[str, str | None]] = []
+
+        class FakeProbeEng:
+            kind = "qwen3_tts_cuda"
+            def __init__(self, c): self.cfg = c
+            def synthesize(self, text, dest, attempt, seed, emo_params=None, voice=None):
+                seen.append((text, voice))
+                _write_wav(dest, [(1.0, 2000)])
+                return 24000
+
+        with monkeypatch.context() as mp:
+            mp.setattr(t, "Engine", FakeProbeEng)
+            mp.setattr(t, "probe_duration", lambda _p: 1.0)
+            mp.setattr(t, "transcribe", lambda _p: "试音测试")
+            t.probe("试音测试", cfg_file, tmp_path / "out.wav", voice="caocao")
+            assert seen == [("试音测试", "caocao")]
+
+            with pytest.raises(SystemExit, match="不在 voice.json 的 voices 表内"):
+                t.probe("试音测试", cfg_file, tmp_path / "out.wav", voice="ghost")
+
+        # 2. CUDA 命名音色自带 ICL：xvec 用 ref_cc，icl 用 anc_cc + 锚点文本，且按名缓存
+        prompt_calls: list[dict] = []
+
+        class FakeCudaModel:
+            def create_voice_clone_prompt(self, **kw):
+                prompt_calls.append(kw)
+                return [{"ref_spk_embedding": f"emb:{kw['ref_audio']}", "x_vector_only_mode": kw["x_vector_only_mode"]}]
+
+        eng = t.Engine.__new__(t.Engine)
+        eng.kind = "qwen3_tts_cuda"
+        eng.cfg = cfg
+        eng.model = FakeCudaModel()
+        eng._voice_profiles = {}
+        prof1 = eng._get_voice_profile("caocao")
+        prof2 = eng._get_voice_profile("caocao")
+        assert prof1 is prof2 and prof1["use_icl"] is True
+        assert len(prompt_calls) == 2
+        assert prompt_calls[0]["x_vector_only_mode"] is True and prompt_calls[0]["ref_audio"] == str(ref_cc.resolve())
+        assert prompt_calls[1]["x_vector_only_mode"] is False and prompt_calls[1]["ref_audio"] == str(anc_cc.resolve())
+        assert prompt_calls[1]["ref_text"] == "曹操锚点句"
+        assert prof1["voice_prompt"][0]["ref_spk_embedding"] == f"emb:{ref_cc.resolve()}"
+
+        # 3. CLI `main()` 透传 --voice 到 probe
+        cli_calls: list[dict] = []
+        monkeypatch.setattr(t, "probe", lambda text, cfg_p, out, ref, seed, voice=None: cli_calls.append(
+            {"text": text, "voice": voice}
+        ))
+        monkeypatch.setattr(t.sys, "argv", ["tts", "probe", "测试", "--voice", "caocao"])
+        assert t.main() == 0
+        assert cli_calls == [{"text": "测试", "voice": "caocao"}]
+
+        # 4. MLX 命名音色自带 ICL：加载 ref_cc 提 spk_embed，加载 anc_cc 编 anchor_codes
+        import sys
+        import types
+
+        loaded_audio: list[str] = []
+
+        class _FakeArr:
+            ndim = 1
+            def __getitem__(self, _idx):
+                return self
+
+        fake_mx = types.ModuleType("mlx.core")
+        fake_mx.array = lambda v: _FakeArr()
+        fake_mx.eval = lambda *a: None
+        fake_mlx = types.ModuleType("mlx")
+        fake_mlx.core = fake_mx
+        fake_utils = types.ModuleType("mlx_audio.utils")
+        fake_utils.load_audio = lambda path, sample_rate=24000: (loaded_audio.append(path), _FakeArr())[1]
+        fake_mlx_audio = types.ModuleType("mlx_audio")
+        fake_mlx_audio.utils = fake_utils
+        monkeypatch.setitem(sys.modules, "mlx", fake_mlx)
+        monkeypatch.setitem(sys.modules, "mlx.core", fake_mx)
+        monkeypatch.setitem(sys.modules, "mlx_audio", fake_mlx_audio)
+        monkeypatch.setitem(sys.modules, "mlx_audio.utils", fake_utils)
+
+        class FakeMlxModel:
+            sample_rate = 24000
+            def extract_speaker_embedding(self, _wav):
+                return "spk_cc"
+            class speech_tokenizer:
+                @staticmethod
+                def encode(_wav):
+                    return "codes_cc"
+            class tokenizer:
+                @staticmethod
+                def encode(s):
+                    return list(range(len(s)))
+
+        eng_mlx = t.Engine.__new__(t.Engine)
+        eng_mlx.kind = "qwen3_tts"
+        eng_mlx.cfg = {**cfg, "engine": "qwen3_tts"}
+        eng_mlx.model = FakeMlxModel()
+        eng_mlx._voice_profiles = {}
+        prof_mlx = eng_mlx._get_voice_profile("caocao")
+        assert prof_mlx["use_icl"] is True
+        assert prof_mlx["_mlx_spk_embed"] == "spk_cc"
+        assert prof_mlx["_mlx_anchor_codes"] == "codes_cc"
+        assert loaded_audio == [str(ref_cc.resolve()), str(anc_cc.resolve())]
+
+    def test_P2_1与P2_4_repad_tail真实淡出与不同采样率_隐藏临时文件清理与rerun_labels停顿感知(self, tmp_path, monkeypatch):
+        import struct
+        import wave
+
+        # 1. 含末尾零采样淡出体 + 非 24kHz 采样率（16kHz）：无损重垫且正文逐采样保留
+        sr = 16000
+        body = [3000] * 8000 + [1000, 0]   # 末采样经淡出恰好为 0
+        old_pad = [0] * int(round(sr * 0.72))
+        wav = tmp_path / "seg-01.wav"
+        with wave.open(str(wav), "wb") as w:
+            w.setnchannels(1); w.setsampwidth(2); w.setframerate(sr)
+            w.writeframes(struct.pack(f"<{len(body) + len(old_pad)}h", *(body + old_pad)))
+
+        t._repad_tail(wav, 0.72, 1.25)
+        with wave.open(str(wav)) as w:
+            assert w.getframerate() == sr
+            got = list(struct.unpack(f"<{w.getnframes()}h", w.readframes(w.getnframes())))
+        assert len(got) == len(body) + int(round(sr * 1.25))
+        assert got[: len(body)] == body
+        assert all(x == 0 for x in got[len(body):])
+
+        # 2. 写盘失败时清理隐藏临时文件，不遗留 seg-*.wav 可匹配残件
+        def fail_replace(_src, _dst):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(t.os, "replace", fail_replace)
+        with pytest.raises(OSError, match="disk full"):
+            t._repad_tail(wav, 1.25, 0.5)
+        assert not (tmp_path / ".seg-01.repad.tmp.wav").exists()
+        assert list(tmp_path.glob("seg-*.wav")) == [wav]
+
+        # 3. 非单声道 WAV 报错
+        stereo = tmp_path / "stereo.wav"
+        with wave.open(str(stereo), "wb") as w:
+            w.setnchannels(2); w.setsampwidth(2); w.setframerate(24000)
+            w.writeframes(struct.pack("<4h", 0, 0, 0, 0))
+        with pytest.raises(ValueError, match="单声道 16-bit"):
+            t._repad_tail(stereo, 0.5, 1.0)
+
+        # 4. rerun_labels 感知仅调停顿的段
+        ep = tmp_path / "ep_rr"
+        (ep / "03-audio").mkdir(parents=True)
+        (ep / "03-audio" / "seg-01.wav").write_bytes(b"RIFF")
+        cfg = {"engine": "qwen3_tts", "model": "m", "ref_audio": "r.wav"}
+        cfg_file = tmp_path / "voice_rr.json"
+        cfg_file.write_text(json.dumps(cfg), encoding="utf-8")
+        (ep / "02-script.md").write_text("## 段落 1\n\n停顿: 1.5\n配音：甲。\n", encoding="utf-8")
+        (ep / "03-audio" / "manifest.json").write_text(json.dumps({
+            **t._voice_fingerprint(cfg),
+            "segments": [{
+                "index": 1, "label": "1", "text": "甲。", "file": "seg-01.wav",
+                "duration": 1.72, "cer": 0.0, "attempts": 1,
+                "speakable": t.speakable("甲。"), "pause_after": 0.72,
+            }],
+        }), encoding="utf-8")
+        assert t.rerun_labels(ep, cfg_path=cfg_file) == ["1"]
+
+    def test_P2_4_拆句段叠音色独立cpm(self, tmp_path, monkeypatch):
+        """慢腔音色（155 CPM）拆成两句时，每句的时长门禁都走该音色独立 cpm。"""
+        cfg = {
+            "engine": "qwen3_tts",
+            "model": "m",
+            "ref_audio": "r.wav",
+            "lang_code": "zh",
+            "emotions": {"平静叙述": {}},
+            "speed": {"中": 1.0},
+            "voices": {"slow": {"ref_audio": "s.wav", "cpm": 150}},
+        }
+        monkeypatch.setattr(t, "CPM", 300)
+        sents: list[str] = []
+
+        class FakeEng:
+            kind = "qwen3_tts"
+            seed_offset = 7
+            segment_seeds: dict = {}
+            def __init__(self, c): self.cfg = c
+            def synthesize(self, text, dest, attempt, seed, emo_params=None, voice=None):
+                sents.append(text)
+                # 每句 7 字：全局 300 CPM 估算 1.4s（实测 3.3s = 2.36× 超 2.0× 上限会被杀），
+                # 但音色专属 150 CPM 估算 2.8s（实测 3.3s = 1.18× 正常通过）
+                _write_wav(dest, [(3.3, 4000)])
+                return 24000
+
+        monkeypatch.setattr(t, "transcribe", lambda _p: sents[-1])
+        monkeypatch.setattr(t, "probe_duration", lambda _p: 3.3)
+        monkeypatch.setattr(t, "_pad_tail", lambda *a, **k: None)
+
+        seg = t.Segment(1, "1", "这是第一句七字。这是第二句七字。", voice="slow")
+        take = t.render_segment(FakeEng(cfg), seg, tmp_path / "seg-01.wav")
+        assert take.attempts == 1 and len(sents) == 2
+
+    def test_R2_P0_2_force_all清除mixed_engine与同引擎redo迁段并自动归并(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(t.paths, "require_data", lambda *a, **k: None)
+        ep = tmp_path / "ep_mix"
+        out_dir = ep / "03-audio"
+        out_dir.mkdir(parents=True)
+        cfg = {
+            "engine": "qwen3_tts_cuda",
+            "model": "/remote/Qwen3",
+            "ref_audio": "r.wav",
+            "lang_code": "zh",
+            "emotions": {"平静叙述": {}},
+            "speed": {"中": 1.0},
+        }
+        cfg_file = tmp_path / "voice.json"
+        cfg_file.write_text(json.dumps(cfg), encoding="utf-8")
+        (ep / "02-script.md").write_text(
+            "## 段落 1\n\n配音：甲。\n\n## 段落 2\n\n配音：乙。\n\n## 段落 3\n\n配音：丙。\n",
+            encoding="utf-8",
+        )
+        for i in (1, 2, 3):
+            _write_wav(out_dir / f"seg-0{i}.wav", [(1.0, 2000), (0.72, 0)])
+
+        def _seed_mixed_manifest():
+            (out_dir / "manifest.json").write_text(json.dumps({
+                **t._voice_fingerprint(cfg),
+                "_mixed_engine": {"qwen3_tts": [1, 3], "qwen3_tts_cuda": [2]},
+                "segments": [
+                    {"index": i, "label": str(i), "text": txt, "file": f"seg-0{i}.wav",
+                     "duration": 1.72, "cer": 0.0, "attempts": 1,
+                     "speakable": t.speakable(txt, "qwen3_tts_cuda"), "pause_after": 0.72}
+                    for i, txt in ((1, "甲。"), (2, "乙。"), (3, "丙。"))
+                ],
+            }), encoding="utf-8")
+
+        class FakeEng:
+            kind = "qwen3_tts_cuda"
+            def __init__(self, c): self.cfg = c
+
+        def fake_render(eng, seg, dest):
+            _write_wav(dest, [(1.0, 2000), (0.72, 0)])
+            return t.Take(seg.index, seg.label, seg.text, dest.name, 1.72, 0.0, 1,
+                          speakable=t.speakable(seg.text, "qwen3_tts_cuda"), pause_after=0.72)
+
+        monkeypatch.setattr(t, "Engine", FakeEng)
+        monkeypatch.setattr(t, "render_segment", fake_render)
+
+        # 1. --force-all 全量洗成单一引擎后，绝不残留旧 _mixed_engine
+        _seed_mixed_manifest()
+        t.run(ep, cfg_path=cfg_file, force_all=True)
+        mf_full = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+        assert "_mixed_engine" not in mf_full
+
+        # 2. 同引擎局部 --redo 1 把段 1 迁入 qwen3_tts_cuda；再 --redo 3 归并为单引擎后自动删除 _mixed_engine
+        _seed_mixed_manifest()
+        t.run(ep, cfg_path=cfg_file, redo=["1"])
+        mf_p1 = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+        assert mf_p1["_mixed_engine"] == {"qwen3_tts": [3], "qwen3_tts_cuda": [1, 2]}
+
+        t.run(ep, cfg_path=cfg_file, redo=["3"])
+        mf_p2 = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+        assert "_mixed_engine" not in mf_p2
+
+    def test_R2_P0_3_repad_only保留原指纹_支持cloud独有音色与旧版voice_ref兼容(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(t.paths, "require_data", lambda *a, **k: None)
+        cfg_dir = tmp_path / "cfg"
+        cfg_dir.mkdir()
+        monkeypatch.setattr(t.paths, "CONFIG", cfg_dir)
+
+        local_cfg_file = cfg_dir / "voice.json"
+        cloud_cfg_file = cfg_dir / "voice.cloud.json"
+        local_cfg = {
+            "engine": "qwen3_tts",
+            "model": "mlx/Qwen3",
+            "ref_audio": "data/NEW_LOCAL_DEFAULT.wav",
+            "icl_anchor_audio": "data/NEW_LOCAL_ANCHOR.wav",
+            "icl_anchor_text": "新锚点",
+            "lang_code": "zh",
+            "readings": {"无关词": "替代"},
+            "emotions": {"平静叙述": {}},
+            "speed": {"中": 1.0},
+            "voices": {
+                "caocao": {
+                    "ref_audio": "data/caocao.wav",
+                    "icl_anchor_audio": "data/caocao_anc.wav",
+                    "icl_anchor_text": "锚点句",
+                }
+            },
+        }
+        cloud_cfg = {
+            "_extends": "voice.json",
+            "engine": "qwen3_tts_cuda",
+            "model": "/remote/Qwen3",
+            "voices": {
+                "cloud_only": {"ref_audio": "data/cloud_only.wav"},
+            },
+        }
+        local_cfg_file.write_text(json.dumps(local_cfg, ensure_ascii=False), encoding="utf-8")
+        cloud_cfg_file.write_text(json.dumps(cloud_cfg, ensure_ascii=False), encoding="utf-8")
+
+        ep = tmp_path / "ep_cloud_repad"
+        out_dir = ep / "03-audio"
+        out_dir.mkdir(parents=True)
+        _write_wav(out_dir / "seg-01.wav", [(1.0, 3000), (1.08, 0)])
+        _write_wav(out_dir / "seg-02.wav", [(1.0, 3000), (0.72, 0)])
+
+        # 旧云端 manifest：既有旧顶层 ref_audio/icl_anchor_audio=None，又含 v1 旧格式 voice_ref（无 |lang:）与 cloud_only 音色
+        orig_fp = {
+            "engine": "qwen3_tts_cuda",
+            "model": "/remote/Qwen3",
+            "ref_audio": "data/OLD_CLOUD_DEFAULT.wav",
+            "icl_anchor_audio": None,
+            "readings": "0000000000000000",
+            "injections": "1111111111111111",
+            "synth_logic": 7,
+        }
+        (ep / "02-script.md").write_text(
+            "## 段落 1\n\n音色: caocao\n停顿: 1.6\n配音：甲。\n\n"
+            "## 段落 2\n\n音色: cloud_only\n配音：乙。\n",
+            encoding="utf-8",
+        )
+        (out_dir / "manifest.json").write_text(json.dumps({
+            **orig_fp,
+            "segments": [
+                {
+                    "index": 1, "label": "1", "text": "甲。", "file": "seg-01.wav",
+                    "duration": 2.08, "cer": 0.0, "attempts": 1,
+                    "speakable": t.speakable("甲。", "qwen3_tts_cuda"),
+                    "voice": "caocao",
+                    "voice_ref": "data/caocao.wav@data/caocao_anc.wav",   # v1 旧格式
+                    "pause_after": 1.08,
+                },
+                {
+                    "index": 2, "label": "2", "text": "乙。", "file": "seg-02.wav",
+                    "duration": 1.72, "cer": 0.0, "attempts": 1,
+                    "speakable": t.speakable("乙。", "qwen3_tts_cuda"),
+                    "voice": "cloud_only",
+                    "voice_ref": "data/cloud_only.wav",                   # v1 旧格式 + 仅云端音色
+                    "pause_after": 0.72,
+                },
+            ],
+        }), encoding="utf-8")
+
+        monkeypatch.setattr(t, "Engine", lambda *a, **k: pytest.fail("repad_only 不应启动模型"))
+        monkeypatch.setattr(t, "probe_duration", lambda p: round(len(p.read_bytes()[:-44]) / (2 * 24000), 3))
+
+        t.run(ep, cfg_path=local_cfg_file)
+        mf = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+        # 1. 停顿成功原地重垫
+        assert mf["segments"][0]["pause_after"] == 1.6
+        # 2. 原云端顶层指纹一字不改，绝不被本地 voice.json 污染
+        for k, v in orig_fp.items():
+            assert mf[k] == v, f"repad_only 污染了顶层指纹字段 {k}: {mf[k]!r} != {v!r}"
+
+    def test_R2_P1_3与P1_4_纯空白配音情绪跳过与末尾二级标题截断(self, tmp_path):
+        p = tmp_path / "ws_and_tail.md"
+        p.write_text(
+            "## 段落 1\n\n配音：   \n\n"
+            "## 段落 2\n\n情绪:   \n语速:   \n音色: a\n配音：有效正文。\n\n"
+            "## 角色对照表\n音色: b\n停顿: 9.9\n",
+            encoding="utf-8",
+        )
+        segs = t.parse_script(p)
+        assert len(segs) == 1
+        assert (segs[0].label, segs[0].text, segs[0].emotion, segs[0].speed, segs[0].voice, segs[0].pause) == (
+            "2", "有效正文。", None, None, "a", None
+        )

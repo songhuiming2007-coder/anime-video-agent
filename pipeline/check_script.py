@@ -20,7 +20,15 @@ from pathlib import Path
 
 from . import bgm, paths
 from .keys import SP_NUM_LOOSE, key_sort, sp_key
-from .tts import parse_pause_value
+from .script_fields import (
+    DEFAULT_VOICE,
+    SEGMENT_BLOCK_RE,
+    find_single_line_fields,
+    load_effective_voice_cfg,
+    parse_pause_value,
+    parse_voice_cpm_map,
+    validate_voice_entry,
+)
 
 # 中文口播字/分钟，供章节顶栏预估宽度等粗算用。**真实时长一律以 03-audio/manifest.json 为准。**
 CPM = paths.conf("script.cpm", 380)
@@ -83,7 +91,7 @@ BREATH_SPLIT = re.compile(r"[，,、；;：:。！？…—\s]+")
 #: `## 段落 N` 块的正文区间：到下一个 `## 段落`/`## 音乐段`/`## 章节`/`### 子节` 标题或文尾。
 #: 音乐段嵌在段落之间，不把 `## 音乐段` 当边界的话，试听块里的字段（`画面:`/未来的 `复用:` 等）
 #: 会被并进前一段落的块里——那块的 `复用:` 就变成「本段锚点里找不到」的错配（D137 试听块放行口）。
-_SEGMENT_BLOCK = re.compile(r"^##\s*段落\s*(\S+)\s*\n(.*?)(?=^##\s*(?:段落|音乐段|章节)|^###\s*子节|\Z)", re.M | re.S)
+_SEGMENT_BLOCK = SEGMENT_BLOCK_RE
 
 
 _REPO_VOICE_EXAMPLE = paths.CONFIG / "voice.example.json"
@@ -101,13 +109,8 @@ def _voice_cfg_path() -> Path:
 
 
 def _load_voice_cfg() -> dict:
-    """读取 voice 配置（含测试将 `paths.CONFIG` 指到空目录时，兜底回仓内受控词表模板）。"""
-    p = _voice_cfg_path()
-    if p.is_file():
-        return json.loads(p.read_text(encoding="utf-8"))
-    if _REPO_VOICE_EXAMPLE.is_file():
-        return json.loads(_REPO_VOICE_EXAMPLE.read_text(encoding="utf-8"))
-    return {}
+    """读取 voice 配置（自动合并可选 `voice.cloud.json` 的 `voices`；配置文件损坏显式报错不静默吞错）。"""
+    return load_effective_voice_cfg(paths.CONFIG, fallback_example=_REPO_VOICE_EXAMPLE, strict=True)
 
 
 VISUAL = re.compile(r"(中景|近景|远景|全景|特写|逆光|镜头|构图|俯拍|仰拍|机位)")
@@ -691,15 +694,16 @@ def validate_emotion_speed(
 
 
 def parse_voice_fields(text: str) -> list[tuple[str, str | None]]:
-    """每个段落块的 `音色:` 字段 → [(段落号, 音色名或 None)]（未写为 None）。纯函数。
+    """每个段落块的 `音色:` 字段 → [(段落号, 音色名或 None)]（未写为 None，写了空值为 ""）。纯函数。
 
     与 parse_emotion_fields / tts.parse_script 同口径：不写时走 voice.json 顶层默认 `ref_audio`。
     """
     out: list[tuple[str, str | None]] = []
-    for m in _SEGMENT_BLOCK.finditer(text):
+    norm = text.replace("\r\n", "\n")
+    for m in _SEGMENT_BLOCK.finditer(norm):
         label, block = m.group(1), m.group(2)
-        voi = re.search(r"^音色[：:]\s*(.+)$", block, re.M)
-        out.append((label, voi.group(1).strip() if voi else None))
+        vals = find_single_line_fields(block, "音色")
+        out.append((label, vals[0] if vals else None))
     return out
 
 
@@ -709,26 +713,38 @@ def validate_voices(
 ) -> list[tuple[str, str]]:
     """返回不在 voice.json `voices` 表内的 [(段落号, 音色名)]（空列表 = 全部合法）。纯函数。
 
-    保留字 `'default'` 显式表示使用顶层默认 `ref_audio`，始终放行。
+    保留字 `'default'` 显式表示使用顶层默认 `ref_audio`，始终放行；空值 `""` 显式判非法。
     """
     bad: list[tuple[str, str]] = []
     for label, voice in fields:
-        if voice is not None and voice != "default" and voice not in allowed_voices:
+        if voice is not None and voice != DEFAULT_VOICE and (not voice or voice not in allowed_voices):
             bad.append((label, voice))
     return bad
 
 
 def parse_pause_fields(text: str) -> list[tuple[str, str | None]]:
-    """每个段落块的 `停顿:` 字段 → [(段落号, 原文或 None)]（未写为 None）。纯函数。
+    """每个段落块的 `停顿:` 字段 → [(段落号, 原文或 None)]（未写为 None，写了空值为 ""）。纯函数。
 
     与 parse_voice_fields / tts.parse_script 同口径。
     """
     out: list[tuple[str, str | None]] = []
-    for m in _SEGMENT_BLOCK.finditer(text):
+    norm = text.replace("\r\n", "\n")
+    for m in _SEGMENT_BLOCK.finditer(norm):
         label, block = m.group(1), m.group(2)
-        pau = re.search(r"^停顿[：:]\s*(.+)$", block, re.M)
-        out.append((label, pau.group(1).strip() if pau else None))
+        vals = find_single_line_fields(block, "停顿")
+        out.append((label, vals[0] if vals else None))
     return out
+
+
+def find_duplicate_fields(text: str, field_name: str) -> list[tuple[str, int]]:
+    """检查是否存在同一段落块重复声明多条同类字段，返回 [(段落号, 出现次数)]。纯函数。"""
+    dups: list[tuple[str, int]] = []
+    norm = text.replace("\r\n", "\n")
+    for m in _SEGMENT_BLOCK.finditer(norm):
+        vals = find_single_line_fields(m.group(2), field_name)
+        if len(vals) > 1:
+            dups.append((m.group(1), len(vals)))
+    return dups
 
 
 def validate_pauses(
@@ -815,14 +831,33 @@ def run(path: Path) -> list[Check]:
     voice_fields = parse_voice_fields(text)
     declared_voices = sum(1 for _, v in voice_fields if v is not None)
     if declared_voices:
+        raw_voices = voice_cfg.get("voices") if isinstance(voice_cfg.get("voices"), dict) else {}
         allowed_voices = {
-            str(k) for k, v in (voice_cfg.get("voices") or {}).items()
-            if not str(k).startswith("_") and isinstance(v, dict)
+            str(k) for k, v in raw_voices.items()
+            if not str(k).startswith("_") and str(k) != DEFAULT_VOICE and isinstance(v, dict)
         }
         bad_voices = validate_voices(voice_fields, allowed_voices)
-        add("音色在 voices 表内", not bad_voices,
+        dup_voices = find_duplicate_fields(text, "音色")
+        cfg_issues: list[str] = []
+        if DEFAULT_VOICE in raw_voices:
+            cfg_issues.append(f"voices 表不能包含保留键 '{DEFAULT_VOICE}'")
+        seen_checked: set[str] = set()
+        for _, v in voice_fields:
+            if v and v != DEFAULT_VOICE and v in allowed_voices and v not in seen_checked:
+                seen_checked.add(v)
+                err = validate_voice_entry(v, raw_voices[v])
+                if err:
+                    cfg_issues.append(err)
+        voice_probs: list[str] = []
+        if bad_voices:
+            voice_probs.append("未登记：" + "、".join(f"段{l}={v!r}" for l, v in bad_voices[:3]))
+        if dup_voices:
+            voice_probs.append("重复声明：" + "、".join(f"段{l}({n}条)" for l, n in dup_voices[:3]))
+        if cfg_issues:
+            voice_probs.append("配置无效：" + "；".join(cfg_issues[:2]))
+        add("音色在 voices 表内", not voice_probs,
             f"{declared_voices}/{len(voice_fields)} 段声明了音色"
-            + ("；未登记：" + "、".join(f"段{l}={v!r}" for l, v in bad_voices[:3]) if bad_voices else ""))
+            + ("；" + "；".join(voice_probs) if voice_probs else ""))
         missing_voices = [label for label, v in voice_fields if v is None]
         add("多音色全段显式标注", not missing_voices,
             f"{len(voice_fields)}/{len(voice_fields)} 段均已标明音色"
@@ -835,9 +870,15 @@ def run(path: Path) -> list[Check]:
     declared_pauses = sum(1 for _, p in pause_fields if p is not None)
     if declared_pauses:
         bad_pauses = validate_pauses(pause_fields)
-        add("停顿字段合法", not bad_pauses,
+        dup_pauses = find_duplicate_fields(text, "停顿")
+        pause_probs: list[str] = []
+        if bad_pauses:
+            pause_probs.append("非法：" + "、".join(f"段{l}({r!r}：{why})" for l, r, why in bad_pauses[:3]))
+        if dup_pauses:
+            pause_probs.append("重复声明：" + "、".join(f"段{l}({n}条)" for l, n in dup_pauses[:3]))
+        add("停顿字段合法", not pause_probs,
             f"{declared_pauses}/{len(pause_fields)} 段声明了显式停顿"
-            + ("；非法：" + "、".join(f"段{l}({r}：{why})" for l, r, why in bad_pauses[:3]) if bad_pauses else ""))
+            + ("；" + "；".join(pause_probs) if pause_probs else ""))
 
     # 集号（ADR-0004，2026-08-09 加）：格式校验不依赖外部文件、永远可跑；
     # 存在性校验要番名 + 素材库，读不到就显式 FAIL「跳过不可判定」——
@@ -1082,7 +1123,7 @@ def run(path: Path) -> list[Check]:
     _check_bgm_source(path, add)
     _check_music_gaps(path, add)
     from . import chapters
-    if (chap_res := chapters.check_script_chapters(path, CPM)) is not None:
+    if (chap_res := chapters.check_script_chapters(path, CPM, voice_cpms=parse_voice_cpm_map(voice_cfg))) is not None:
         add("章节顶栏", chap_res[0], chap_res[1])
 
     return checks

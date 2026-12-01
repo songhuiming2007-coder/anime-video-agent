@@ -1248,7 +1248,11 @@ def voice_reference_sync_items(config_dir: Path | None = None) -> list[str]:
 
     只返回位于仓库 `data/` 下的相对路径（去重保序），避免换新实例或更新 `seg6_zh_anchor.wav`
     后忘记手工上传导致云端 `tts` 启动即报文件不存在。配置缺失或不可读时返回空表。
+    `_extends` 合并对 `voices` 做字段级合并（与 `tts.load_config` 同口径），避免云端覆盖
+    单音色 `cpm` 时抹掉基配置里的 `ref_audio`/锚点。
     """
+    from .script_fields import DEFAULT_VOICE, load_voice_cfg_with_extends
+
     cdir = config_dir or paths.CONFIG
     ordered_cfg_paths = [cdir / "voice.cloud.json", cdir / "voice.json"]
     cfg: dict[str, Any] = {}
@@ -1256,29 +1260,12 @@ def voice_reference_sync_items(config_dir: Path | None = None) -> list[str]:
         if not p.is_file():
             continue
         try:
-            raw = json.loads(p.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            loaded = load_voice_cfg_with_extends(p)
+        except (OSError, json.JSONDecodeError, ValueError):
             continue
-        if not isinstance(raw, dict):
-            continue
-        base_name = raw.get("_extends")
-        if base_name:
-            base_path = Path(str(base_name))
-            if not base_path.is_absolute():
-                base_path = cdir / base_path
-            if base_path.is_file():
-                try:
-                    base_raw = json.loads(base_path.read_text(encoding="utf-8"))
-                    if isinstance(base_raw, dict):
-                        merged = {**base_raw, **{k: v for k, v in raw.items() if k != "_extends"}}
-                        if isinstance(base_raw.get("voices"), dict) and isinstance(raw.get("voices"), dict):
-                            merged["voices"] = {**base_raw["voices"], **raw["voices"]}
-                        cfg = merged
-                        break
-                except (OSError, json.JSONDecodeError):
-                    pass
-        cfg = raw
-        break
+        if isinstance(loaded, dict):
+            cfg = loaded
+            break
 
     items: list[str] = []
 
@@ -1296,7 +1283,8 @@ def voice_reference_sync_items(config_dir: Path | None = None) -> list[str]:
     voices = cfg.get("voices")
     if isinstance(voices, dict):
         for name, entry in voices.items():
-            if str(name).startswith("_") or not isinstance(entry, dict):
+            k = str(name)
+            if k.startswith("_") or k == DEFAULT_VOICE or not isinstance(entry, dict):
                 continue
             for key in ("ref_audio", "icl_anchor_audio"):
                 _collect(entry.get(key))

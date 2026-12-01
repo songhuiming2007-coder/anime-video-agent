@@ -2979,5 +2979,42 @@ def test_cloud_push_auto_syncs_voice_ref_and_icl_anchor(tmp_path: Path, monkeypa
         "data/voice/reference/liubei_anchor.wav",
     ]
 
+    # 6. P1-2 & P2-3：子配置只覆写 caocao.cpm 时字段级合并保留其 ref_audio，并忽略保留键 default
+    (cfg / "voice.cloud.json").write_text(json.dumps({
+        "_extends": "voice.json",
+        "voices": {
+            "caocao": {"cpm": 180},
+            "default": {"ref_audio": "data/voice/reference/should_ignore.wav"},
+            "liubei": {
+                "ref_audio": "data/voice/reference/liubei.wav",
+                "icl_anchor_audio": "data/voice/reference/liubei_anchor.wav",
+            },
+        },
+    }, ensure_ascii=False), encoding="utf-8")
+    items_merged = cloud.voice_reference_sync_items(cfg)
+    assert items_merged == [
+        "data/voice/reference/seg6.wav",
+        "data/voice/reference/caocao.wav",
+        "data/voice/reference/liubei.wav",
+        "data/voice/reference/liubei_anchor.wav",
+    ]
+
+    # 7. P0-4：colab-drive 完整闭环 stage_episode_inputs → sync_drive_code_to_work → copy_staging_to_work
+    from tools import colab_worker
+
+    (ref_dir / "caocao.wav").write_bytes(b"RIFF_CC")
+    (ref_dir / "liubei.wav").write_bytes(b"RIFF_LB")
+    (ref_dir / "liubei_anchor.wav").write_bytes(b"RIFF_LB_ANC")
+    cloud_drive.stage_episode_inputs(
+        drive_root, ep, "data/episodes/ep-demo", ["config/", "02-script.md", *items_merged], repo
+    )
+    work_dir = tmp_path / "colab_work"
+    colab_worker.sync_drive_code_to_work(drive_root, work_dir)
+    colab_worker.copy_staging_to_work(drive_root, {"ep_rel_path": "data/episodes/ep-demo"}, work_dir)
+    assert (work_dir / "data/voice/reference/seg6.wav").read_bytes() == b"RIFF_SEG6"
+    assert (work_dir / "data/voice/reference/caocao.wav").read_bytes() == b"RIFF_CC"
+    assert (work_dir / "data/voice/reference/liubei.wav").read_bytes() == b"RIFF_LB"
+    assert (work_dir / "data/voice/reference/liubei_anchor.wav").read_bytes() == b"RIFF_LB_ANC"
+
 
 

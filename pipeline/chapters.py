@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import paths, project
+from .script_fields import find_single_line_fields, load_effective_voice_cfg, parse_voice_cpm_map
 
 DEFAULT_MAX_CHAPTERS = 8
 BAR_HEIGHT = 64.0
@@ -153,13 +154,23 @@ class _PendingMark:
 
 
 def _parse_heading_events(
-    text: str, cpm: float | None = None
+    text: str,
+    cpm: float | None = None,
+    voice_cpms: dict[str, float] | None = None,
 ) -> tuple[list[tuple[str, object]], list[tuple[AnchorRef, float]]]:
     """扫描稿件内全部结构标题与实体时间轴节点（跳过 `状态: 背景铺底` 音乐块）。"""
-    lines = text.replace("\r\n", "\n").split("\n")
+    norm = text.replace("\r\n", "\n")
+    lines = norm.split("\n")
     events: list[tuple[str, object]] = []
     entities: list[tuple[AnchorRef, float]] = []
     eff_cpm = float(cpm if cpm is not None else (paths.conf("script.cpm", 257) or 257))
+    if voice_cpms is None:
+        # 惰性加载音色专属 cpm：单音色稿件无 `音色:` 行时不额外读盘。
+        voice_cpms = (
+            parse_voice_cpm_map(load_effective_voice_cfg(paths.CONFIG))
+            if re.search(r"^音色[：:]", norm, re.M)
+            else {}
+        )
 
     i = 0
     while i < len(lines):
@@ -206,7 +217,9 @@ def _parse_heading_events(
                 seg_idx = m_seg.group(1)
             vo = _VO_LINE.search(body)
             chars = len(re.sub(r"\s+", "", vo.group(1))) if vo else 0
-            est_sec = max(2.0, chars / (eff_cpm / 60.0))
+            voi_vals = find_single_line_fields(body, "音色") if voice_cpms else []
+            seg_cpm = voice_cpms.get(voi_vals[0], eff_cpm) if voi_vals else eff_cpm
+            est_sec = max(2.0, chars / (seg_cpm / 60.0))
             ref = AnchorRef("seg", seg_idx)
             entities.append((ref, est_sec))
             events.append(("entity", (ref, est_sec)))
@@ -231,13 +244,17 @@ def _parse_heading_events(
     return events, entities
 
 
-def parse_script_chapters(script_path: Path, cpm: float | None = None) -> ChapterSpec | None:
+def parse_script_chapters(
+    script_path: Path,
+    cpm: float | None = None,
+    voice_cpms: dict[str, float] | None = None,
+) -> ChapterSpec | None:
     """解析 `02-script.md` 的章节标记；未写任何章节标记返回 None。"""
     text = script_path.read_text(encoding="utf-8")
     if not _ANY_CHAPTER_HINT.search(text):
         return None
 
-    events, entities = _parse_heading_events(text, cpm=cpm)
+    events, entities = _parse_heading_events(text, cpm=cpm, voice_cpms=voice_cpms)
     if not entities:
         raise SystemExit("FAIL 稿件写了章节标记，但没有任何 `## 段落` 或前景 `## 音乐段`")
 
@@ -461,10 +478,14 @@ def validate_slot_widths(
     return violations
 
 
-def check_script_chapters(script_path: Path, cpm: float | None = None) -> tuple[bool, str] | None:
+def check_script_chapters(
+    script_path: Path,
+    cpm: float | None = None,
+    voice_cpms: dict[str, float] | None = None,
+) -> tuple[bool, str] | None:
     """供 `check_script` 调用的章节顶栏检查；未声明章节返回 None。"""
     try:
-        spec = parse_script_chapters(script_path, cpm=cpm)
+        spec = parse_script_chapters(script_path, cpm=cpm, voice_cpms=voice_cpms)
     except SystemExit as exc:
         return (False, str(exc).removeprefix("FAIL ").strip())
     if spec is None:

@@ -8,6 +8,8 @@ ffmpeg 调用本身不测（要真实片源，按项目约定不进测试）。
 成片黑帧必须能对照回源片段，源片同样黑 = 内容，通过。
 """
 
+import json
+
 import pytest
 
 from pipeline import qc
@@ -303,6 +305,64 @@ class TestSilenceExempt:
 
     def test_无声明窗口的静音_不豁免(self):
         assert not qc._silence_exempt(100.0, 103.0, song_ends=[], card_wins=[(889.5, 892.5)])
+
+    def test_P0_6_显式段尾停顿按manifest声明有界豁免(self, tmp_path, monkeypatch):
+        """无 BGM 期稿件写 `停顿: 2.5`（manifest.pause_after=2.5），仅完整落在段尾窗口内且
+        时长 ≤ pause+2*tol 的静音豁免；1.2s 普通停顿、NaN/Inf/负值不生成窗口，总装期同样汇总。"""
+        import subprocess as sp
+
+        audio = [
+            {"index": 1, "duration": 6.5, "pause_after": 2.5},    # 段尾 [4.0, 6.5]，窗口 [3.85, 6.65], max=2.80
+            {"index": 2, "duration": 5.72, "pause_after": 1.2},   # 1.2 + 0.30 = 1.50 < 2.0 → 不豁免
+            {"index": 3, "duration": 5.0, "pause_after": float("nan")},
+            {"index": 4, "duration": 5.0, "pause_after": float("inf")},
+            {"index": 5, "duration": 5.0, "pause_after": -2.0},
+        ]
+        starts = qc._voice_starts(audio)
+        pwins = qc._pause_exempt_wins(audio, starts)
+        assert len(pwins) == 1
+        assert pwins[0] == (pytest.approx(3.85), pytest.approx(6.65), pytest.approx(2.80))
+        assert qc._silence_exempt(3.97, 6.53, [], [], pwins)
+        assert not qc._silence_exempt(1.5, 6.5, [], [], pwins), "超出声明停顿范围的异常长静音必须拦截"
+        assert not qc._silence_exempt(8.0, 10.5, [], [], pwins), "1.2s 短停顿段绝不生成豁免窗口"
+        assert not qc._silence_exempt(12.5, 16.5, [], [], pwins), "NaN/Inf pause_after 绝不豁免整段静音"
+
+        # 端到端 qc.check：声明 pause_after=2.5 时无 BGM 2.56s 段尾静音通过并注明豁免；无声明时 FAIL
+        video = tmp_path / "05-final.mp4"
+        video.write_text("stub", encoding="utf-8")
+
+        def fake_run(cmd, **kw):
+            if cmd[0] == "ffprobe":
+                return sp.CompletedProcess(cmd, 0, stdout="27.22\n", stderr="")
+            if any("loudnorm" in a for a in cmd):
+                err = (
+                    '[silencedetect @ 0x1] silence_start: 3.97\n'
+                    '[silencedetect @ 0x1] silence_end: 6.53 | silence_duration: 2.56\n'
+                    '{"input_i": "-16.0", "input_tp": "-1.5"}'
+                )
+                return sp.CompletedProcess(cmd, 0, stdout="", stderr=err)
+            return sp.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        monkeypatch.setattr(qc.subprocess, "run", fake_run)
+        res_ok = {c.name: c for c in qc.check(video, plan=None, audio=audio)}
+        chk_ok = res_ok[f"无 >{qc.SILENCE_MAX}s 静音"]
+        assert chk_ok.ok and "显式段尾停顿豁免 1 处" in chk_ok.detail
+
+        audio_no_decl = [{"index": 1, "duration": 6.5}, {"index": 2, "duration": 5.72}]
+        res_bad = {c.name: c for c in qc.check(video, plan=None, audio=audio_no_decl)}
+        assert not res_bad[f"无 >{qc.SILENCE_MAX}s 静音"].ok
+
+        # 总装期按部件 offset 汇总分期显式长停顿窗口
+        part_ep = tmp_path / "part1"
+        (part_ep / "03-audio").mkdir(parents=True)
+        (part_ep / "03-audio" / "manifest.json").write_text(json.dumps({
+            "segments": [{"index": 1, "duration": 6.5, "pause_after": 2.5}],
+        }), encoding="utf-8")
+        asm_wins = qc._assembly_pause_exempt_wins({
+            "parts": [{"kind": "part", "src": str(part_ep), "offset": 10.0, "duration": 6.5}],
+        })
+        assert len(asm_wins) == 1
+        assert asm_wins[0] == (pytest.approx(13.85), pytest.approx(16.65), pytest.approx(2.80))
 
 
 class TestAssemblyLedger:

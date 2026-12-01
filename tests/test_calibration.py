@@ -234,3 +234,38 @@ def test_人审卡批准的作业环境带标记(tmp_path: Path, monkeypatch: py
 def test_example模板排版符合calibration标准(name: str):
     cfg_data, raw = C._load(REPO_CONFIG / name)
     assert isinstance(cfg_data, dict) and raw.endswith(b"\n")
+
+
+def test_P2_4_turn_gap与命名音色cpm标定写入与边界拦截(cfg: Path):
+    # 1. script.turn_gap 正常写入 project.json 并追加 _turn_gap_note
+    before_proj = _load(cfg, "project.json")
+    C.write("script.turn_gap", "1.15", EVID, via_card=True)
+    after_proj = _load(cfg, "project.json")
+    assert after_proj["script"]["turn_gap"] == 1.15
+    assert "**script.turn_gap = 1.15**" in after_proj["script"]["_turn_gap_note"]
+    assert EVID in after_proj["script"]["_turn_gap_note"]
+    after_proj["script"]["turn_gap"] = before_proj["script"]["turn_gap"]
+    after_proj["script"].pop("_turn_gap_note")
+    assert after_proj == before_proj
+
+    for bad_gap in ("-0.1", "3.5", "nan"):
+        with pytest.raises(C.CalibrationError):
+            C.plan("script.turn_gap", bad_gap, EVID, via_card=True)
+
+    # 2. voices.<名>.cpm 要求音色已在 voices 登记且拒绝保留字 default 与越界/非整数
+    vdata = _load(cfg, "voice.json")
+    vdata["voices"]["caocao"] = {"ref_audio": "data/voice/reference/caocao.wav"}
+    (cfg / "voice.json").write_text(json.dumps(vdata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    C.write("voices.caocao.cpm", "165", EVID, via_card=True)
+    after_v = _load(cfg, "voice.json")
+    assert after_v["voices"]["caocao"]["cpm"] == 165
+    assert "**caocao = 165**" in after_v["voices"]["_note"] and EVID in after_v["voices"]["_note"]
+
+    with pytest.raises(C.CalibrationError, match="保留字"):
+        C.plan("voices.default.cpm", "165", EVID, via_card=True)
+    with pytest.raises(C.CalibrationError, match="还没有音色"):
+        C.plan("voices.ghost.cpm", "165", EVID, via_card=True)
+    for bad_cpm in ("50", "500", "165.5"):
+        with pytest.raises(C.CalibrationError):
+            C.plan("voices.caocao.cpm", bad_cpm, EVID, via_card=True)

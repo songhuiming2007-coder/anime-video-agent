@@ -28,6 +28,7 @@ import copy
 import hashlib
 import importlib.util
 import inspect
+import io
 import json
 import math
 import os
@@ -48,6 +49,18 @@ from . import asr
 from . import g2p
 from .align import compute_script_vo_hash
 from .align import verify_alignment   # 叶子模块，无环
+from .script_fields import (
+    DEFAULT_TURN_GAP,
+    DEFAULT_VOICE,
+    PAUSE_MAX_S,
+    PAUSE_MIN_S,
+    find_single_line_fields,
+    iter_segment_blocks_with_music_gap,
+    merge_voices_dict,
+    parse_pause_value,
+    parse_positive_cpm,
+    validate_voice_entry,
+)
 
 _DEFAULT_CONFIG_DIR = paths.CONFIG
 CONFIG = _DEFAULT_CONFIG_DIR / "voice.json"
@@ -125,35 +138,6 @@ _DROP = re.compile(r"[\s，。、；：？！…—－·\-—\"'“”‘’《�
 _FOLD = str.maketrans({"她": "他", "它": "他", "牠": "他", "妳": "你"})
 
 
-# 显式段尾停顿（`停顿: <秒>`）的合法范围。
-# 下限 0.0 允许打断/抢话紧接（句首尾仍保留 TRIM_PAD_S×2 = 60ms 气口与余弦淡边，不会爆音）；
-# 上限 3.0 防止误把段号或毫秒填进停顿字段（如 `停顿: 15`）造成长时间冷场。
-PAUSE_MIN_S = 0.0
-PAUSE_MAX_S = 3.0
-# 相邻两段切换说话人（`音色` 不同）时的默认段尾停顿秒数（`config/project.json` 的 `script.turn_gap`）。
-# 单音色快腔独白（~257 CPM）的 `para_gap = 0.72s` 放到慢腔双人/多人对手戏（155–185 CPM）里
-# 几乎等于上一人尾音刚落、下一人立刻抢答；多出 0.36s（总段间呼吸约 1.14s）留出「听完再接」的对手戏节奏。
-DEFAULT_TURN_GAP = 1.08
-
-
-def parse_pause_value(raw: str) -> float:
-    """解析稿件 `停顿:` 字段值（支持 `1.5` / `1.5s` / `1.5秒`），越界或非数字抛 ValueError。纯函数。"""
-    cleaned = raw.strip()
-    if cleaned.endswith(("秒", "s", "S")):
-        cleaned = cleaned[:-1].strip()
-    try:
-        val = float(cleaned)
-    except ValueError as ex:
-        raise ValueError(f"无法解析为秒数：{raw!r}") from ex
-    if not math.isfinite(val):
-        raise ValueError(f"停顿秒数不能为非有限值：{raw!r}")
-    if val < PAUSE_MIN_S or val > PAUSE_MAX_S:
-        raise ValueError(
-            f"停顿 {val:g}s 超出允许范围 [{PAUSE_MIN_S:g}, {PAUSE_MAX_S:g}]s"
-        )
-    return round(val, 3)
-
-
 @dataclass
 class Segment:
     """稿件里的一段口播。label 是稿件标注的段落号，可能不连续。
@@ -171,6 +155,7 @@ class Segment:
     speed: str | None = None     # 慢/中/快（check_script 已拦表外值）
     voice: str | None = None     # 可选：voice.json `voices` 表内的音色名（不写走默认 ref_audio）
     pause: float | None = None   # 可选：本段说完后的显式留白秒数（覆盖 para_gap / turn_gap）
+    followed_by_music: bool = False  # 本段与下一段落间夹有前景音乐段（非背景铺底）时不按紧接换人加 turn_gap
 
 
 @dataclass
@@ -235,32 +220,51 @@ def parse_script(path: Path) -> list[Segment]:
     审计 2-19 改）：旧正则要求「配音：」紧跟段落标题，标题与配音之间夹一个
     `画面：` 块的段会被静默跳过、后续段序号全部前移，只能靠 clips 的段数
     对账兜住且报错指错方向。与 clips.parse_shots / check_script.parse 同口径。
+    块边界统一截断于 `## 音乐段`/`## 章节`/`### 子节`，避免跨块误吞字段。
     """
     text = path.read_text(encoding="utf-8")
-    parts = re.split(r"^##\s*段落\s*(\S+)\s*$", text, flags=re.M)
     segs: list[Segment] = []
-    for label, block in zip(parts[1::2], parts[2::2]):
-        vo = re.search(r"^配音[：:]\s*(.+)$", block, re.M)
+    for label, block, has_music_gap in iter_segment_blocks_with_music_gap(text):
+        vo = re.search(r"^配音[：:][ \t]*([^\r\n]*\S[^\r\n]*)$", block, re.M)
         if not vo:
+            if has_music_gap and segs:
+                segs[-1] = replace(segs[-1], followed_by_music=True)
             continue
         # 可选字段：不写 = None，与 check_script 同口径。
-        # 全角/半角冒号都认——稿件里中英冒号混用是常态。
-        emo = re.search(r"^情绪[：:]\s*(.+)$", block, re.M)
-        spd = re.search(r"^语速[：:]\s*(.+)$", block, re.M)
-        voi = re.search(r"^音色[：:]\s*(.+)$", block, re.M)
-        pau = re.search(r"^停顿[：:]\s*(.+)$", block, re.M)
+        # 全角/半角冒号都认——稿件里中英冒号混用是常态；要求含非空字符避免纯空白行误建空值。
+        emo = re.search(r"^情绪[：:][ \t]*([^\r\n]*\S[^\r\n]*)$", block, re.M)
+        spd = re.search(r"^语速[：:][ \t]*([^\r\n]*\S[^\r\n]*)$", block, re.M)
+
+        voi_vals = find_single_line_fields(block, "音色")
+        if len(voi_vals) > 1:
+            raise SystemExit(
+                f"FAIL 段落 {label} 重复声明了 {len(voi_vals)} 条 `音色:` 字段（每段只能声明一个）"
+            )
+        voice_val: str | None = None
+        if voi_vals:
+            if not voi_vals[0]:
+                raise SystemExit(f"FAIL 段落 {label} 的 `音色:` 字段为空")
+            voice_val = voi_vals[0]
+
+        pau_vals = find_single_line_fields(block, "停顿")
+        if len(pau_vals) > 1:
+            raise SystemExit(
+                f"FAIL 段落 {label} 重复声明了 {len(pau_vals)} 条 `停顿:` 字段（每段只能声明一个）"
+            )
         pause_val: float | None = None
-        if pau:
+        if pau_vals:
             try:
-                pause_val = parse_pause_value(pau.group(1))
+                pause_val = parse_pause_value(pau_vals[0])
             except ValueError as ex:
                 raise SystemExit(f"FAIL 段落 {label} 的 `停顿:` 字段无效：{ex}") from ex
+
         segs.append(Segment(
             len(segs) + 1, label, vo.group(1).strip(),
             emo.group(1).strip() if emo else None,
             spd.group(1).strip() if spd else None,
-            voi.group(1).strip() if voi else None,
+            voice_val,
             pause_val,
+            followed_by_music=has_music_gap,
         ))
     if not segs:
         raise SystemExit(f"FAIL 没从 {path} 解析出任何「## 段落 N + 配音：」，检查稿件格式")
@@ -530,9 +534,7 @@ def expected_duration(text: str, cpm: float | None = None) -> float:
     已实测歌名优先取 `config/voice.json` `titles` 的数值；其余未实测拉丁词按元音音节块与词边界
     折算成等效字数再走 CPM。多音色期若音色在 `voices` 中标定了专属 `cpm`，以它覆盖全局 `CPM`。
     """
-    eff_cpm = CPM if cpm is None else float(cpm)
-    if eff_cpm <= 0:
-        raise ValueError(f"cpm 必须大于 0，收到 {cpm!r}")
+    eff_cpm = CPM if cpm is None else parse_positive_cpm(cpm, owner="cpm")
     measured_secs = 0.0
     rem = _unify_numbers(text).translate(_FOLD)
     drop_opt = _DROP.pattern[:-1] + "*" if _DROP.pattern.endswith("+") else ""
@@ -1440,8 +1442,15 @@ def load_config(path: Path | None = None) -> dict:
         child_voices = cfg.get("voices")
         base.update({k: v for k, v in cfg.items() if k != "_extends"})
         if isinstance(base_voices, dict) and isinstance(child_voices, dict):
-            base["voices"] = {**base_voices, **child_voices}
+            base["voices"] = merge_voices_dict(base_voices, child_voices)
         cfg = base
+
+    raw_voices = cfg.get("voices")
+    if isinstance(raw_voices, dict) and DEFAULT_VOICE in raw_voices:
+        raise SystemExit(
+            f"FAIL {path} 的 voices 表不能包含保留键 '{DEFAULT_VOICE}'"
+            f"（默认音色由顶层 ref_audio 定义）"
+        )
 
     missing = [k for k in ("engine", "model", "ref_audio") if not cfg.get(k)]
     if missing:
@@ -1600,7 +1609,6 @@ def speakable(
 # 默认情绪/语速/音色：不写字段的段落落到这些默认值，行为与单音色期一致。
 DEFAULT_EMOTION = "平静叙述"
 DEFAULT_SPEED = "中"
-DEFAULT_VOICE = "default"
 
 
 def resolve_emotion(cfg: dict, emotion: str | None) -> tuple[str, dict]:
@@ -1639,6 +1647,12 @@ def resolve_voice(cfg: dict, voice: str | None) -> dict:
     （避免默认音色的黄金锚点串进别的说话人，与 `probe --ref` 清掉顶层锚点同源）。
     表外音色直接报错，绝不静默回退到默认音色。
     """
+    raw_table = cfg.get("voices")
+    if isinstance(raw_table, dict) and DEFAULT_VOICE in raw_table:
+        raise SystemExit(
+            f"FAIL voice.json 的 voices 表不能包含保留键 '{DEFAULT_VOICE}'"
+            f"（默认音色由顶层 ref_audio 定义）"
+        )
     if voice is None or voice == DEFAULT_VOICE:
         return {
             "name": None,
@@ -1649,7 +1663,6 @@ def resolve_voice(cfg: dict, voice: str | None) -> dict:
             "lang_code": cfg.get("lang_code", "auto"),
             "cpm": None,
         }
-    raw_table = cfg.get("voices")
     table = {
         str(k): v
         for k, v in (raw_table or {}).items()
@@ -1661,43 +1674,68 @@ def resolve_voice(cfg: dict, voice: str | None) -> dict:
             f"请先在 config/voice.json 的 voices 中登记该音色，不静默回退到默认音色。"
         )
     entry = table[voice]
-    ref_audio = entry.get("ref_audio")
-    if not isinstance(ref_audio, str) or not ref_audio.strip():
-        raise SystemExit(f"FAIL 音色 '{voice}' 缺少有效的 ref_audio。")
-    anc_audio = entry.get("icl_anchor_audio")
-    anc_text = entry.get("icl_anchor_text")
-    if bool(anc_audio) != bool(anc_text):
-        raise SystemExit(
-            f"FAIL 音色 '{voice}' 的 icl_anchor_audio 与 icl_anchor_text 必须成对配置"
-        )
+    err = validate_voice_entry(voice, entry)
+    if err:
+        raise SystemExit(f"FAIL {err}")
+    ref_audio = entry["ref_audio"].strip()
+    raw_anc_audio = entry.get("icl_anchor_audio")
+    raw_anc_text = entry.get("icl_anchor_text")
+    anc_audio = raw_anc_audio.strip() if isinstance(raw_anc_audio, str) and raw_anc_audio.strip() else None
+    anc_text = raw_anc_text.strip() if isinstance(raw_anc_text, str) and raw_anc_text.strip() else None
     raw_cpm = entry.get("cpm")
-    voice_cpm: float | None = None
-    if raw_cpm is not None:
-        try:
-            voice_cpm = float(raw_cpm)
-        except (TypeError, ValueError) as exc:
-            raise SystemExit(f"FAIL 音色 '{voice}' 的 cpm 不是有效数字：{raw_cpm!r}") from exc
-        if voice_cpm <= 0:
-            raise SystemExit(f"FAIL 音色 '{voice}' 的 cpm 必须大于 0：{raw_cpm!r}")
+    voice_cpm = parse_positive_cpm(raw_cpm, owner=f"音色 '{voice}' 的 cpm") if raw_cpm is not None else None
     return {
         "name": voice,
-        "ref_audio": ref_audio.strip(),
+        "ref_audio": ref_audio,
         "ref_text": entry.get("ref_text"),
-        "icl_anchor_audio": str(anc_audio).strip() if anc_audio else None,
-        "icl_anchor_text": str(anc_text) if anc_text else None,
+        "icl_anchor_audio": anc_audio,
+        "icl_anchor_text": anc_text,
         "lang_code": str(entry.get("lang_code") or cfg.get("lang_code", "auto")),
         "cpm": voice_cpm,
     }
 
 
-def _voice_ref_key(cfg: dict, voice: str | None) -> str | None:
-    """命名音色进 manifest 与增量复用比对的参考干声键；默认音色（None / 'default'）返回 None。"""
+def _voice_ref_legacy_key(cfg: dict, voice: str | None) -> str | None:
+    """兼容 ef461a8..26ab78c 旧 manifest 的 v1 参考干声键（仅 `ref_audio[@icl_anchor_audio]`）。"""
     if voice is None or voice == DEFAULT_VOICE:
         return None
     spec = resolve_voice(cfg, voice)
     if spec["icl_anchor_audio"]:
         return f"{spec['ref_audio']}@{spec['icl_anchor_audio']}"
     return spec["ref_audio"]
+
+
+def _voice_ref_key(cfg: dict, voice: str | None) -> str | None:
+    """命名音色进 manifest 与增量复用比对的参考干声键；默认音色（None / 'default'）返回 None。
+
+    包含 ref_audio、icl_anchor_audio + icl_anchor_text 短哈希、ref_text 短哈希与 lang_code，
+    确保修改锚点文本、参考文本或语种时自动触发受影响段重配，绝不静默复用旧音频。
+    """
+    if voice is None or voice == DEFAULT_VOICE:
+        return None
+    spec = resolve_voice(cfg, voice)
+    parts = [spec["ref_audio"]]
+    if spec["icl_anchor_audio"]:
+        anc_h = hashlib.sha256((spec["icl_anchor_text"] or "").encode("utf-8")).hexdigest()[:8]
+        parts.append(f"@{spec['icl_anchor_audio']}#{anc_h}")
+    if spec["ref_text"]:
+        rt_h = hashlib.sha256(str(spec["ref_text"]).encode("utf-8")).hexdigest()[:8]
+        parts.append(f"|rt:{rt_h}")
+    parts.append(f"|lang:{spec['lang_code']}")
+    return "".join(parts)
+
+
+def _voice_ref_matches(take_vref: str | None, cfg: dict, cur_voice: str | None) -> bool:
+    """比对旧 Take 的 voice_ref 与当前配置是否一致，兼容不含 `|lang:` 的 v1 旧多音色 manifest。"""
+    if cur_voice is None:
+        return take_vref is None
+    if take_vref is None:
+        return False
+    if take_vref == _voice_ref_key(cfg, cur_voice):
+        return True
+    if "|lang:" not in take_vref:
+        return take_vref == _voice_ref_legacy_key(cfg, cur_voice)
+    return False
 
 
 def _norm_voice(voice: str | None) -> str | None:
@@ -2104,13 +2142,19 @@ def resolve_tail_pause(seg: Segment, next_seg: Segment | None = None) -> float:
 
     优先级：
     1. 稿件显式 `停顿: <秒>` → 按声明值（用于抢话紧接或悬念留白）；
-    2. 相邻下一段切换了说话人（`_norm_voice(seg.voice) != _norm_voice(next_seg.voice)`）
+    2. 相邻下一段切换了说话人且中间未隔前景音乐段
+       （`not seg.followed_by_music and _norm_voice(seg.voice) != _norm_voice(next_seg.voice)`）
        → `_turn_gap()`（默认 1.08s）；
-    3. 同人续说、单音色独白或全片末段 → `_para_gap()`（默认 0.72s）。
+    3. 同人续说、单音色独白、紧接前景音乐段或全片末段 → `_para_gap()`（默认 0.72s）。
     """
     if seg.pause is not None:
-        return round(float(seg.pause), 3)
-    if next_seg is not None and _norm_voice(seg.voice) != _norm_voice(next_seg.voice):
+        rounded = round(float(seg.pause), 3)
+        return 0.0 if rounded == 0.0 else rounded
+    if (
+        next_seg is not None
+        and not seg.followed_by_music
+        and _norm_voice(seg.voice) != _norm_voice(next_seg.voice)
+    ):
         return round(_turn_gap(), 3)
     return round(_para_gap(), 3)
 
@@ -2136,11 +2180,16 @@ def _repad_tail(path: Path, old_pause: float, new_pause: float) -> None:
     """无损重垫段尾纯静音：只剥离尾部至多 `old_pause` 秒的精确零值采样，再追加 `new_pause` 秒纯静音。
 
     用于调 `停顿:` 或 `script.turn_gap` 时原地生效，无需重跑 TTS 模型，语音本体逐采样不变。
+    临时文件采用点前缀隐藏命名并在异常时清理，避免残留文件被 `seg-*.wav` 误匹配。
     """
     import struct
     import wave
 
     with wave.open(str(path)) as w:
+        if w.getnchannels() != 1 or w.getsampwidth() != 2:
+            raise ValueError(
+                f"_repad_tail 仅支持单声道 16-bit PCM WAV（收到 {w.getnchannels()}ch / {w.getsampwidth()*8}bit）：{path}"
+            )
         sr = w.getframerate()
         n = w.getnframes()
         samples = list(struct.unpack(f"<{n}h", w.readframes(n)))
@@ -2151,11 +2200,15 @@ def _repad_tail(path: Path, old_pause: float, new_pause: float) -> None:
     body = samples[: len(samples) - trimmed] if trimmed else samples
     new_extra = int(round(sr * max(0.0, float(new_pause))))
     out = body + ([0] * new_extra)
-    tmp = path.with_suffix(".repad.tmp.wav")
-    with wave.open(str(tmp), "wb") as w:
-        w.setnchannels(1); w.setsampwidth(2); w.setframerate(sr)
-        w.writeframes(struct.pack(f"<{len(out)}h", *out))
-    os.replace(tmp, path)
+    tmp = path.parent / f".{path.stem}.repad.tmp.wav"
+    try:
+        with wave.open(str(tmp), "wb") as w:
+            w.setnchannels(1); w.setsampwidth(2); w.setframerate(sr)
+            w.writeframes(struct.pack(f"<{len(out)}h", *out))
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _take_path(dest: Path, attempt: int) -> Path:
@@ -2508,6 +2561,11 @@ def _reusable(
     fp = _voice_fingerprint(cfg)
     texts = {s.index: s.text for s in segs}
     by_index = {s.index: s for s in segs}
+    next_by_index = {
+        segs[i].index: (segs[i + 1] if i + 1 < len(segs) else None)
+        for i in range(len(segs))
+    }
+    para_gap = round(_para_gap(), 3)
     engine_changed = [k for k in ("engine", "model") if old.get(k) != fp[k]]
     default_voice_changed = [k for k in ("ref_audio",) if old.get(k) != fp[k]]
     # v7 起若旧 manifest 已记录过 icl_anchor_audio 且换成了另一条锚点，视同默认音色配置变化；
@@ -2542,8 +2600,7 @@ def _reusable(
         cur_voice = _norm_voice(seg.voice)
         if default_voice_changed and cur_voice is None:
             continue
-        cur_vref = _voice_ref_key(cfg, cur_voice) if cur_voice is not None else None
-        if _norm_voice(take.voice) != cur_voice or take.voice_ref != cur_vref:
+        if _norm_voice(take.voice) != cur_voice or not _voice_ref_matches(take.voice_ref, cfg, cur_voice):
             seg_voice_changed.append(take.index)
             continue
         if not (out_dir / take.file).exists():
@@ -2568,9 +2625,14 @@ def _reusable(
         if cur != old_pins:
             seed_changed.append(take.index)
             continue
-        # 显式 `停顿:` 变更：新 manifest（带 pause_after）留在 done，由 run() 原地无损重垫尾静音；
-        # 旧 manifest（无 pause_after）不知道原来补了多长尾静音，显式加了 `停顿:` 时不能静默复用。
-        if take.pause_after is None and seg.pause is not None:
+        # 停顿变更判定：新 manifest（带 pause_after）留在 done，由 run() 原地无损重垫尾静音；
+        # 旧 manifest（无 pause_after）不知道原来补了多长尾静音：当本段需要非默认 para_gap 停顿
+        # （包括稿件显式写了 `停顿:` 或多音色换人触发 `turn_gap != para_gap`）时不能静默复用，
+        # 避免换人段永远停留在旧 0.72s；常规单音色旧期（target_pause == para_gap）照常 100% 复用。
+        target_pause = resolve_tail_pause(seg, next_by_index.get(take.index))
+        if take.pause_after is None and (
+            seg.pause is not None or abs(target_pause - para_gap) > 1e-3
+        ):
             pause_changed.append(take.index)
             continue
         done[take.index] = take
@@ -2584,7 +2646,7 @@ def _reusable(
     if seg_voice_changed:
         print(f"     段级音色变了，重做这些段：{'、'.join(map(str, sorted(seg_voice_changed)))}")
     if pause_changed:
-        print(f"     旧产物未记 pause_after 且新增停顿声明，重做这些段：{'、'.join(map(str, sorted(pause_changed)))}")
+        print(f"     旧产物未记 pause_after 且需非默认停顿，重做这些段：{'、'.join(map(str, sorted(pause_changed)))}")
     return done
 
 
@@ -2616,8 +2678,6 @@ def rerun_labels(episode: Path, cfg_path: Path | None = None) -> list[str] | Non
     返回 None = 判不了（无 manifest / 清单不可读 / 本期引擎与当前配置不是同一个，
     例如云端配的期拿本地配置比）——拿不到可证伪信息就不定罪（判据 4）。
     """
-    import io
-
     from . import corrections
 
     if cfg_path is None:
@@ -2636,7 +2696,19 @@ def rerun_labels(episode: Path, cfg_path: Path | None = None) -> list[str] | Non
         with contextlib.redirect_stdout(io.StringIO()):   # _reusable 的进度行是给终端看的
             done = _reusable(old, segs, episode / "03-audio", cfg)
         had_take = {int(t["index"]) for t in old.get("segments", []) if "index" in t}
-        return [str(s.label) for s in segs if s.index in had_take and s.index not in done]
+        out: list[str] = []
+        for idx, s in enumerate(segs):
+            if s.index not in had_take:
+                continue
+            if s.index not in done:
+                out.append(str(s.label))
+                continue
+            t = done[s.index]
+            next_s = segs[idx + 1] if idx + 1 < len(segs) else None
+            target_pause = resolve_tail_pause(s, next_s)
+            if t.pause_after is not None and abs(t.pause_after - target_pause) > 1e-3:
+                out.append(str(s.label))
+        return out
 
 
 def _stale_downstream(episode: Path, audio: list[dict]) -> list[str]:
@@ -3085,6 +3157,8 @@ def _run_loaded(
         # 缺的不是答案而是这条路本身，所以把它修成显式开关：点名段用新引擎、其余段按
         # **产出它们的那份引擎**判复用，并把混引擎事实按段序号写在 manifest 里（不静默）。
         mixing = False
+        repad_only = False
+        repad_done: dict[int, Take] | None = None
         if old_mf is not None and not force_all:
             old_pair = (old_mf.get("engine"), old_mf.get("model"))
             new_pair = (cfg["engine"], cfg["model"])
@@ -3098,7 +3172,51 @@ def _run_loaded(
                         f"       python -m pipeline.cloud push\n"
                         f"       python -m pipeline.cloud run <期号> tts -- --apply-patch\n"
                         f"       python -m pipeline.cloud pull")
-                if not (allow_engine_mix and redo):
+                # P0-3 / R2-P0-3：云端配音期在本地仅调整 `停顿:` / `turn_gap` 时，若按原引擎配置
+                # （优先读取同目录 `voice.cloud.json` 以拿到云端独有音色）判定全段可复用且确实存在
+                # 停顿变更，放行原地无损重垫，写盘时完整保留原 manifest 顶层指纹字段，不引入本地漂移。
+                if not allow_engine_mix and not redo and not force and old_pair[0] and old_pair[1]:
+                    probe_cfg = {**cfg, "engine": old_pair[0], "model": old_pair[1]}
+                    cloud_cand = cfg_path.with_name("voice.cloud.json")
+                    if not cloud_cand.is_file():
+                        alt_cloud = paths.CONFIG / "voice.cloud.json"
+                        if alt_cloud.is_file():
+                            cloud_cand = alt_cloud
+                    if cloud_cand.is_file() and cloud_cand.resolve() != cfg_path.resolve():
+                        try:
+                            cloud_raw = load_config(cloud_cand)
+                        except (SystemExit, OSError, ValueError):
+                            cloud_raw = None
+                        if isinstance(cloud_raw, dict):
+                            if (cloud_raw.get("engine"), cloud_raw.get("model")) == old_pair:
+                                probe_cfg = _cfg_with_overlay(cloud_raw, overlay)
+                            elif isinstance(cloud_raw.get("voices"), dict):
+                                probe_cfg = {
+                                    **probe_cfg,
+                                    "voices": merge_voices_dict(cfg.get("voices"), cloud_raw["voices"]),
+                                }
+                    try:
+                        with _use_voice_cfg(probe_cfg), contextlib.redirect_stdout(io.StringIO()):
+                            probe_done = _reusable(old_mf, segs, out_dir, probe_cfg, overlay=overlay)
+                    except SystemExit:
+                        probe_done = {}
+                    has_repad = len(probe_done) == len(segs) and any(
+                        probe_done[s.index].pause_after is not None
+                        and abs(
+                            probe_done[s.index].pause_after
+                            - resolve_tail_pause(s, segs[i + 1] if i + 1 < len(segs) else None)
+                        )
+                        > 1e-3
+                        for i, s in enumerate(segs)
+                    )
+                    if has_repad:
+                        repad_only = True
+                        repad_done = probe_done
+                        print(
+                            f"原地停顿重垫模式（全段复用、零合成，不启动 {new_pair[0]} 模型；"
+                            f"保留原 manifest 顶层指纹 {old_pair[0]}）"
+                        )
+                if not repad_only and not (allow_engine_mix and redo):
                     raise SystemExit(
                         f"FAIL 引擎/模型变了：{old_pair[0]} → {new_pair[0]}\n"
                         f"     engine/model 在复用指纹里 → 本期旧产物会**全部**重配\n"
@@ -3108,12 +3226,15 @@ def _run_loaded(
                         f"       ② 确认全量重配、接受全部重听 → `--force-all`\n"
                         f"       ③ 只把点名的段换引擎，接受混引擎成片（其余段原样复用、不废审听）\n"
                         f"          → `--redo 3,7 --allow-engine-mix`")
-                mixing = True
-                print(f"WARN 混引擎点名重做：{old_pair[0]} → {new_pair[0]}，"
-                      f"只重做点名的段，其余段按 {old_pair[0]} 的指纹复用", file=sys.stderr)
+                if not repad_only:
+                    mixing = True
+                    print(f"WARN 混引擎点名重做：{old_pair[0]} → {new_pair[0]}，"
+                          f"只重做点名的段，其余段按 {old_pair[0]} 的指纹复用", file=sys.stderr)
 
         done: dict[int, Take] = {}
-        if manifest_path.exists() and not force:
+        if repad_done is not None:
+            done = repad_done
+        elif manifest_path.exists() and not force:
             old = json.loads(manifest_path.read_text(encoding="utf-8"))
             # 混引擎时复用判据要退回**旧引擎**的指纹，否则新引擎把整期判成陈旧，
             # 点名重做就变成全量重做（那正是这道开关要避的）。只回退配置指纹这一层，
@@ -3136,20 +3257,62 @@ def _run_loaded(
         engine: Engine | None = None
         takes: list[Take] = []
         t0 = time.perf_counter()
-        vo_hash = compute_script_vo_hash(script)
+        # R2-P2-1：--redo / --apply-patch 跳过非点名段的停顿重垫时，不提前刷新 script_vo_hash，
+        # 避免下游 verify_script_vo_hash 误以为全部停顿已同步到位。
+        deferred_repad = bool(redo or _overlay is not None) and any(
+            s.index in done
+            and done[s.index].pause_after is not None
+            and abs(
+                done[s.index].pause_after
+                - resolve_tail_pause(s, segs[i + 1] if i + 1 < len(segs) else None)
+            )
+            > 1e-3
+            for i, s in enumerate(segs)
+        )
+        vo_hash = (
+            old_mf["script_vo_hash"]
+            if deferred_repad and old_mf is not None and old_mf.get("script_vo_hash")
+            else compute_script_vo_hash(script)
+        )
 
-        def _mixed_note() -> dict:
+        # 这一轮要真合成的段（D87 进度落盘）。一段都不合成就不写——别把上一轮的「已重配」冲掉
+        global _ACTIVE_PROGRESS
+        queue = [str(s.label) for s in segs if s.index not in done]
+
+        _FP_KEYS = ("engine", "model", "ref_audio", "icl_anchor_audio", "readings", "injections", "synth_logic")
+
+        def _mixed_note(rows: list[Take]) -> dict:
             """混引擎成片的按段报账（不静默）。
 
             两边都要写：没有它，顶层 engine 就变成一个会把读者骗到的数字——它只代表
             「最后一次写入这份 manifest 的引擎」，而那一期里其实混着两个引擎。
+            R2-P0-2：`--force-all` 全量洗成单一引擎时必须清空；同引擎局部重配时把新合成
+            段号迁入当前引擎，归并为单一引擎时自动移除 `_mixed_engine`。
             """
-            if not mixing:
+            if force_all:
                 return {}
-            return {"_mixed_engine": {
-                old_mf.get("engine"): sorted(set(done)),
-                cfg["engine"]: mixed_from,
-            }}
+            if mixing:
+                return {"_mixed_engine": {
+                    old_mf.get("engine"): sorted(set(done)),
+                    cfg["engine"]: mixed_from,
+                }}
+            old_mixed = old_mf.get("_mixed_engine") if old_mf is not None else None
+            if not isinstance(old_mixed, dict) or not old_mixed:
+                return {}
+            if repad_only or not queue:
+                return {"_mixed_engine": old_mixed}
+            valid_idx = {r.index for r in rows}
+            synthesized_now = {t.index for t in takes if t.index not in done}
+            updated: dict[str, list[int]] = {}
+            for eng_name, idxs in old_mixed.items():
+                kept = sorted({int(i) for i in (idxs or ()) if int(i) in valid_idx and int(i) not in synthesized_now})
+                if kept:
+                    updated[str(eng_name)] = kept
+            cur_eng = str(cfg["engine"])
+            merged_cur = sorted(set(updated.get(cur_eng, ())) | (synthesized_now & valid_idx))
+            if merged_cur:
+                updated[cur_eng] = merged_cur
+            return {"_mixed_engine": updated} if len(updated) > 1 else {}
 
         def _save_manifest():
             # **中途写盘也要带上还没走到的可复用段**（2026-10-13《束胸力学》实测）。此前只写已处理的
@@ -3160,6 +3323,11 @@ def _run_loaded(
             seen = {t.index for t in takes}
             rows = sorted([*takes, *(t for i, t in done.items() if i not in seen)], key=lambda t: t.index)
             total = sum(t.duration for t in rows)
+            fp_block = (
+                {k: old_mf[k] for k in _FP_KEYS if k in old_mf}
+                if repad_only and old_mf is not None
+                else _voice_fingerprint(cfg)
+            )
             # 原子写（2026-08-16 审计 2-27）：写一半崩溃的 manifest 会让下次重跑在
             # json.loads 上裸抛，比「没有 manifest」更难办
             paths.atomic_write(
@@ -3167,12 +3335,12 @@ def _run_loaded(
                 json.dumps(
                     {
                         "script_vo_hash": vo_hash,
-                        **_voice_fingerprint(cfg),
+                        **fp_block,
                         "total_duration": round(total, 3),
                         # 03.5/05 人工打点槽位（架构设计 2.3）：eval 从这里取主观分。
                         # 无打点时为 null——**不是 0 分**，缺失与低分必须可区分（E10）。
                         "human_review": existing_review,
-                        **_mixed_note(),
+                        **_mixed_note(rows),
                         # 每段自带 synth_logic（段级）。顶层这个值只是「最后一次写入者的版本」，
                         # **混血一期里新老交替时它一定是新的**，别拿它判混血（见 run() 结尾报账）。
                         "segments": [asdict(t) for t in rows],
@@ -3181,18 +3349,17 @@ def _run_loaded(
                 ),
             )
 
-        # 这一轮要真合成的段（D87 进度落盘）。一段都不合成就不写——别把上一轮的「已重配」冲掉
-        global _ACTIVE_PROGRESS
-        queue = [str(s.label) for s in segs if s.index not in done]
         prog = _Progress(out_dir / PROGRESS_FILE, queue) if queue else None
         _ACTIVE_PROGRESS = prog
+        skipped_repad: list[str] = []
         try:
             for idx, seg in enumerate(segs):
                 next_seg = segs[idx + 1] if idx + 1 < len(segs) else None
                 target_pause = resolve_tail_pause(seg, next_seg)
                 if seg.index in done:
                     t = done[seg.index]
-                    if t.pause_after is not None and abs(t.pause_after - target_pause) > 1e-3:
+                    needs_repad = t.pause_after is not None and abs(t.pause_after - target_pause) > 1e-3
+                    if needs_repad and not redo and _overlay is None:
                         old_p = t.pause_after
                         wav_path = out_dir / t.file
                         _repad_tail(wav_path, old_p, target_pause)
@@ -3205,6 +3372,10 @@ def _run_loaded(
                             f"免重配，{t.duration:.1f}s）"
                         )
                         continue
+                    if needs_repad:
+                        # P0-2：--redo / --apply-patch 严格遵守「只动点名段」契约，
+                        # 不顺手覆写未点名段的 wav（它们不在 attic 备份范围内）。
+                        skipped_repad.append(str(seg.label))
                     # 陈旧段也照旧复用，但跳过这一行必须把「这是旧逻辑产物」写在脸上——
                     # 2026-09-11 那次事故的现场日志就是一堆毫无区别的「skip 段落 N（已有 x 秒）」。
                     tag = ("，**旧合成逻辑产物 v%s**" % t.synth_logic
@@ -3236,6 +3407,12 @@ def _run_loaded(
             _ACTIVE_PROGRESS = None
         if prog is not None:
             prog.end()
+        if skipped_repad:
+            print(
+                f"WARN --redo/--apply-patch 仅改动点名段，以下非点名段的停顿变更未原地重垫："
+                f"{'、'.join(skipped_repad)}；稍后普通重跑 `python -m pipeline.tts {episode}` 即可无损同步停顿。",
+                file=sys.stderr,
+            )
 
         total = sum(t.duration for t in takes)
         _save_manifest()

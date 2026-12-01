@@ -698,3 +698,19 @@ class TestComputeScriptVoHash:
         assert compute_script_vo_hash(p1) != compute_script_vo_hash(p2)
         assert len(compute_script_vo_hash(p1)) == 16
 
+    def test_P2_2_改音色或停顿哈希必变_含偶数段_且旧单音色期零漂移(self, tmp_path):
+        from pipeline.align import compute_script_vo_hash
+        base = tmp_path / "base.md"
+        v1 = tmp_path / "v1.md"
+        v2 = tmp_path / "v2.md"
+        p_even = tmp_path / "p_even.md"
+        base.write_text("## 段落 1\n配音：甲。\n\n## 段落 2\n配音：乙。\n", encoding="utf-8")
+        v1.write_text("## 段落 1\n音色: a\n配音：甲。\n\n## 段落 2\n音色: b\n配音：乙。\n", encoding="utf-8")
+        v2.write_text("## 段落 1\n音色: a\n配音：甲。\n\n## 段落 2\n音色: c\n配音：乙。\n", encoding="utf-8")
+        p_even.write_text("## 段落 1\n音色: a\n配音：甲。\n\n## 段落 2\n音色: b\n停顿: 1.5\n配音：乙。\n", encoding="utf-8")
+        h_base = compute_script_vo_hash(base)
+        h_v1 = compute_script_vo_hash(v1)
+        h_v2 = compute_script_vo_hash(v2)
+        h_pe = compute_script_vo_hash(p_even)
+        assert len({h_base, h_v1, h_v2, h_pe}) == 4
+

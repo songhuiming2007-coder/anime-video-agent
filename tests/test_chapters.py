@@ -188,6 +188,28 @@ class TestParseAndGuards:
         with pytest.raises(SystemExit, match="不是整数"):
             ch.resolve_chapters(tmp_path, bad_spec, {1: (0.0, 5.0), 2: (5.0, 10.0)}, None, 10.0)
 
+    def test_P2_3_多音色章节顶栏预估按音色专属cpm算权重(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        """两章字数相同但分别由慢腔（150 CPM）与快腔（300 CPM）主导时，预估权重应为 2:1 而非 1:1。"""
+        cfg_dir = tmp_path / "cfg"
+        cfg_dir.mkdir()
+        (cfg_dir / "voice.json").write_text(json.dumps({
+            "voices": {
+                "slow": {"ref_audio": "s.wav", "cpm": 150},
+                "fast": {"ref_audio": "f.wav", "cpm": 300},
+            },
+        }), encoding="utf-8")
+        monkeypatch.setattr(paths, "CONFIG", cfg_dir)
+        text_60 = "一" * 60
+        p = _write_script(
+            tmp_path,
+            f"## 章节 · 慢腔章\n## 段落 1\n音色: slow\n配音：{text_60}\n\n"
+            f"## 章节 · 快腔章\n## 段落 2\n音色: fast\n配音：{text_60}\n",
+        )
+        spec = ch.parse_script_chapters(p, cpm=257)
+        assert spec is not None
+        assert spec.weights_hint[0] == pytest.approx(2.0 / 3.0, abs=1e-3)
+        assert spec.weights_hint[1] == pytest.approx(1.0 / 3.0, abs=1e-3)
+
 
 class TestBadgeResolution:
     def test_显式铭牌与关闭(self, tmp_path: Path):

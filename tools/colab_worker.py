@@ -500,6 +500,14 @@ def copy_staging_to_work(drive_root: Path, req: dict[str, Any], work_dir: Path) 
         if src_ep.is_dir():
             _copy_dir_contents(src_ep, work_dir / ep_rel)
 
+    # 将 cloud push 暂存到 staging/data/... 的参考干声与多音色 ICL 锚点拷入工作目录，
+    # 与 SSH 后端 build_sync_up_files 对齐，避免 Colab 拉起 tts 时缺干声失败。
+    cfg_dir = (work_dir / "config") if (work_dir / "config").is_dir() else (drive_root / "code" / "config")
+    for rel in cloud.voice_reference_sync_items(cfg_dir):
+        src_ref = staging / rel
+        if src_ref.exists():
+            _copy_dir_contents(src_ref, work_dir / rel)
+
     lib_pool = req.get("lib_pool")
     lib_keys = list(req.get("lib_keys") or [])
     if lib_pool and lib_keys:

@@ -1671,3 +1671,123 @@ class TestPauseCheck:
         )
         chk_bad = get(cs.run(bad), "停顿字段合法")
         assert not chk_bad.ok and "段1" in chk_bad.detail and "9.0" in chk_bad.detail
+
+    def test_P0_5与P1_3与P2_3_空值不跨行_重复字段与voice_cloud合并_条目校验与纯stdlib隔离(
+        self, tmp_path, monkeypatch
+    ):
+        import subprocess
+        import sys
+
+        # 1. 空值不跨行吞噬，显式判非法
+        empty_md = "## 段落 1\n\n音色:\n停顿:\n配音：测试。\n\n画面：\n  查询: 校门\n"
+        assert cs.parse_voice_fields(empty_md) == [("1", "")]
+        assert cs.parse_pause_fields(empty_md) == [("1", "")]
+        assert cs.validate_voices(cs.parse_voice_fields(empty_md), {"a"}) == [("1", "")]
+        assert [lbl for lbl, _, _ in cs.validate_pauses(cs.parse_pause_fields(empty_md))] == ["1"]
+
+        # 2. voice.cloud.json 合并（含仅云端音色 + 字段级覆盖 cpm）与条目完整性/保留键/重复字段校验
+        cfg_dir = tmp_path / "cfg"
+        cfg_dir.mkdir()
+        (cfg_dir / "voice.json").write_text(json.dumps({
+            "emotions": {"平静叙述": {}},
+            "speed": {"中": 1.0},
+            "voices": {
+                "caocao": {"ref_audio": "data/voice/reference/caocao.wav", "cpm": 155},
+                "broken": {"ref_audio": "data/voice/reference/b.wav", "icl_anchor_audio": "   ", "icl_anchor_text": "孤立"},
+            },
+        }, ensure_ascii=False), encoding="utf-8")
+        (cfg_dir / "voice.cloud.json").write_text(json.dumps({
+            "_extends": "voice.json",
+            "voices": {
+                "caocao": {"cpm": 175},
+                "cloud_only": {"ref_audio": "data/voice/reference/c.wav"},
+            },
+        }, ensure_ascii=False), encoding="utf-8")
+        monkeypatch.setattr(cs.paths, "CONFIG", cfg_dir)
+
+        cloud_ok = tmp_path / "cloud_ok.md"
+        cloud_ok.write_text(
+            "## 段落 1\n\n音色: caocao\n配音：甲。\n\n画面：\n  查询: 校门\n\n"
+            "## 段落 2\n\n音色: cloud_only\n配音：乙。\n\n画面：\n  查询: 教室\n",
+            encoding="utf-8",
+        )
+        assert get(cs.run(cloud_ok), "音色在 voices 表内").ok
+
+        broken_md = tmp_path / "broken.md"
+        broken_md.write_text(
+            "## 段落 1\n\n音色: broken\n停顿: 1.0\n停顿: 2.0\n配音：甲。\n\n画面：\n  查询: 校门\n",
+            encoding="utf-8",
+        )
+        checks_broken = cs.run(broken_md)
+        chk_v = get(checks_broken, "音色在 voices 表内")
+        chk_p = get(checks_broken, "停顿字段合法")
+        assert not chk_v.ok and "成对配置" in chk_v.detail
+        assert not chk_p.ok and "重复声明" in chk_p.detail
+
+        dup_v = tmp_path / "dup_v.md"
+        dup_v.write_text(
+            "## 段落 1\n\n音色: caocao\n音色: cloud_only\n配音：甲。\n\n画面：\n  查询: 校门\n",
+            encoding="utf-8",
+        )
+        chk_dv = get(cs.run(dup_v), "音色在 voices 表内")
+        assert not chk_dv.ok and "重复声明" in chk_dv.detail
+
+        # voices 表含保留键 default → 拒绝
+        (cfg_dir / "voice.json").write_text(json.dumps({
+            "emotions": {"平静叙述": {}},
+            "speed": {"中": 1.0},
+            "voices": {"default": {"ref_audio": "x.wav"}, "caocao": {"ref_audio": "c.wav"}},
+        }), encoding="utf-8")
+        chk_def = get(cs.run(cloud_ok), "音色在 voices 表内")
+        assert not chk_def.ok and "保留键" in chk_def.detail
+
+        # 3. 纯 stdlib 隔离：导入 pipeline.check_script 不得拉入 tts / pypinyin / g2p / asr
+        proc = subprocess.run(
+            [
+                sys.executable, "-c",
+                "import sys, pipeline.check_script; "
+                "bad = [m for m in ('pipeline.tts','pypinyin','pipeline.g2p','pipeline.asr') if m in sys.modules]; "
+                "assert not bad, f'check_script 破坏了纯 stdlib 边界: {bad}'",
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+
+    def test_R2_CRLF全检兼容_末尾二级标题不越界_损坏voice配置不静默吞错(self, tmp_path, monkeypatch):
+        # R2-P0-1: CRLF 稿件不打残既有 parse_anchors / parse_episodes / parse_emotion_fields / run
+        crlf_md = (
+            "## 段落 1\r\n\r\n"
+            "情绪: 平静叙述\r\n"
+            "音色: caocao\r\n"
+            "停顿: 1.2\r\n"
+            "配音：甲。\r\n"
+            "画面：\r\n"
+            "  集: S01E01\r\n"
+            "  锚点: S01E01 01:00\r\n\r\n"
+            "## 角色对照表\r\n"
+            "音色: ghost\r\n"
+            "停顿: 9.9\r\n"
+        )
+        assert cs.parse_anchors(crlf_md) == [("1", "S01E01 01:00")]
+        assert cs.parse_episodes(crlf_md) == [("1", "S01E01")]
+        assert cs.parse_emotion_fields(crlf_md) == [("1", "平静叙述", None)]
+        # R2-P1-4: 末尾 `## 角色对照表` 不得被段 1 越界吞入
+        assert cs.parse_voice_fields(crlf_md) == [("1", "caocao")]
+        assert cs.parse_pause_fields(crlf_md) == [("1", "1.2")]
+        assert cs.find_duplicate_fields(crlf_md, "音色") == []
+        assert cs.find_duplicate_fields(crlf_md, "停顿") == []
+
+        # R2-P1-2: 损坏的 voice.json / voice.cloud.json 显式抛 JSONDecodeError，不静默回退为空表
+        bad_cfg = tmp_path / "bad_cfg"
+        bad_cfg.mkdir()
+        (bad_cfg / "voice.json").write_text("{broken json", encoding="utf-8")
+        monkeypatch.setattr(cs.paths, "CONFIG", bad_cfg)
+        md_file = tmp_path / "s.md"
+        md_file.write_text("## 段落 1\n\n配音：甲。\n\n画面：\n  查询: 校门\n", encoding="utf-8")
+        with pytest.raises(json.JSONDecodeError):
+            cs.run(md_file)
+
+        (bad_cfg / "voice.json").write_text(json.dumps({"emotions": {"平静叙述": {}}, "speed": {"中": 1.0}}), encoding="utf-8")
+        (bad_cfg / "voice.cloud.json").write_text("{broken cloud", encoding="utf-8")
+        with pytest.raises(json.JSONDecodeError):
+            cs.run(md_file)
