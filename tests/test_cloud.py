@@ -2954,5 +2954,30 @@ def test_cloud_push_auto_syncs_voice_ref_and_icl_anchor(tmp_path: Path, monkeypa
     }), encoding="utf-8")
     assert cloud.voice_reference_sync_items(cfg) == []
 
+    # 5. 分段多音色 voices 表（跨 _extends 合并）：收集全部合法 data/ 路径并忽略 _note 与越界路径
+    (cfg / "voice.json").write_text(json.dumps({
+        "ref_audio": "data/voice/reference/seg6.wav",
+        "voices": {
+            "_note": "双人",
+            "caocao": {"ref_audio": "data/voice/reference/caocao.wav"},
+            "bad": {"ref_audio": "/etc/shadow"},
+        },
+    }, ensure_ascii=False), encoding="utf-8")
+    (cfg / "voice.cloud.json").write_text(json.dumps({
+        "_extends": "voice.json",
+        "voices": {
+            "liubei": {
+                "ref_audio": "data/voice/reference/liubei.wav",
+                "icl_anchor_audio": "data/voice/reference/liubei_anchor.wav",
+            },
+        },
+    }, ensure_ascii=False), encoding="utf-8")
+    assert cloud.voice_reference_sync_items(cfg) == [
+        "data/voice/reference/seg6.wav",
+        "data/voice/reference/caocao.wav",
+        "data/voice/reference/liubei.wav",
+        "data/voice/reference/liubei_anchor.wav",
+    ]
+
 
 

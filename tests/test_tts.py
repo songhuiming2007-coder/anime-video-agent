@@ -2910,3 +2910,232 @@ class TestInnerGapGate:
         assert notes[-1] == f"基准种子 7 不达标，整段改用种子 {alt}", notes
         assert alt != 7 and take.seeds_used == [alt, alt], take.seeds_used
         assert [seed for _, seed in eng.calls[-2:]] == [alt, alt], "最后一遍整段都用替代种子"
+
+
+class TestMultiVoiceSupport:
+    """分段多音色机制：稿件 `音色:` 解析、配置继承与隔离、引擎档案缓存、拆句透传与段级增量复用。"""
+
+    def _cfg(self, tmp_path) -> dict:
+        ref_default = tmp_path / "default.wav"
+        ref_a = tmp_path / "caocao.wav"
+        ref_b = tmp_path / "liubei.wav"
+        anc_default = tmp_path / "default_anchor.wav"
+        for p in (ref_default, ref_a, ref_b, anc_default):
+            p.write_bytes(b"RIFF fake")
+        return {
+            "engine": "qwen3_tts",
+            "model": "fake-model",
+            "ref_audio": str(ref_default),
+            "icl_anchor_audio": str(anc_default),
+            "icl_anchor_text": "默认中文锚点。",
+            "lang_code": "zh",
+            "seed_offset": 7,
+            "emotions": {"平静叙述": {}},
+            "speed": {"中": 1.0},
+            "voices": {
+                "_note": "双人测试",
+                "caocao": {"ref_audio": str(ref_a)},
+                "liubei": {"ref_audio": str(ref_b), "lang_code": "zh"},
+            },
+        }
+
+    def test_解析音色字段支持全角半角与缺省(self, tmp_path):
+        script = tmp_path / "02-script.md"
+        script.write_text(
+            "## 段落 1\n\n配音：第一句。\n音色: caocao\n\n"
+            "## 段落 2\n\n配音：第二句。\n音色：liubei\n\n"
+            "## 段落 3\n\n配音：第三句。\n",
+            encoding="utf-8",
+        )
+        segs = t.parse_script(script)
+        assert [s.voice for s in segs] == ["caocao", "liubei", None]
+
+    def test_resolve_voice不继承顶层ICL锚点且表外报错(self, tmp_path):
+        cfg = self._cfg(tmp_path)
+        default_spec = t.resolve_voice(cfg, None)
+        assert default_spec["icl_anchor_audio"] == cfg["icl_anchor_audio"]
+
+        named_spec = t.resolve_voice(cfg, "caocao")
+        assert named_spec["ref_audio"] == cfg["voices"]["caocao"]["ref_audio"]
+        assert named_spec["icl_anchor_audio"] is None, "命名音色绝不能串入默认音色的 ICL 锚点"
+        assert named_spec["icl_anchor_text"] is None
+        assert named_spec["lang_code"] == "zh"
+
+        with pytest.raises(SystemExit, match="不在 voice.json 的 voices 表内"):
+            t.resolve_voice(cfg, "sunquan")
+
+        bad_cfg = {**cfg, "voices": {"bad": {"ref_audio": "a.wav", "icl_anchor_audio": "b.wav"}}}
+        with pytest.raises(SystemExit, match="成对配置"):
+            t.resolve_voice(bad_cfg, "bad")
+
+    def test_load_config跨_extends合并voices表(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(t.paths, "CONFIG", tmp_path)
+        (tmp_path / "voice.json").write_text(json.dumps({
+            "engine": "qwen3_tts",
+            "model": "m1",
+            "ref_audio": "data/default.wav",
+            "voices": {"caocao": {"ref_audio": "data/caocao.wav"}},
+        }), encoding="utf-8")
+        (tmp_path / "voice.cloud.json").write_text(json.dumps({
+            "_extends": "voice.json",
+            "engine": "qwen3_tts_cuda",
+            "voices": {"liubei": {"ref_audio": "data/liubei.wav"}},
+        }), encoding="utf-8")
+        merged = t.load_config(tmp_path / "voice.cloud.json")
+        assert merged["engine"] == "qwen3_tts_cuda"
+        assert set(merged["voices"]) == {"caocao", "liubei"}
+
+    def test_cuda多音色按名缓存且不串默认ICL(self, tmp_path, monkeypatch):
+        from pathlib import Path
+        cfg = self._cfg(tmp_path)
+        cfg["engine"] = "qwen3_tts_cuda"
+        monkeypatch.setattr(t.paths, "ROOT", tmp_path)
+
+        prompt_calls: list[tuple[str, bool]] = []
+        gen_calls: list[dict] = []
+
+        class FakeCudaModel:
+            def create_voice_clone_prompt(self, *, ref_audio, ref_text=None, x_vector_only_mode=True):
+                prompt_calls.append((Path(ref_audio).name, x_vector_only_mode))
+                return {"ref_spk_embedding": f"emb:{Path(ref_audio).name}", "mode": x_vector_only_mode}
+
+            def generate_voice_clone(self, **kw):
+                gen_calls.append(kw)
+                return ([np.full(2400, 0.1, dtype=np.float32)], 24000)
+
+        monkeypatch.setattr(t, "_load_qwen3_cuda", lambda *_a, **_k: FakeCudaModel())
+        monkeypatch.setattr(t, "_resolve_cloud_model", lambda m: m)
+        eng = t.Engine(cfg)
+        assert len(prompt_calls) == 2  # 默认音色：xvec + icl
+
+        eng.synthesize("甲一。", tmp_path / "1.wav", attempt=1, seed=7, voice="caocao")
+        eng.synthesize("甲二。", tmp_path / "2.wav", attempt=1, seed=7, voice="caocao")
+        eng.synthesize("乙一。", tmp_path / "3.wav", attempt=1, seed=7, voice="liubei")
+        eng.synthesize("默认。", tmp_path / "4.wav", attempt=1, seed=7)
+
+        # caocao 连续用两次只提一次 prompt；liubei 提一次
+        assert prompt_calls[2:] == [("caocao.wav", True), ("liubei.wav", True)]
+        assert gen_calls[0]["voice_clone_prompt"]["ref_spk_embedding"] == "emb:caocao.wav"
+        assert gen_calls[0]["x_vector_only_mode"] is True
+        assert gen_calls[1]["voice_clone_prompt"] is gen_calls[0]["voice_clone_prompt"]
+        assert gen_calls[2]["voice_clone_prompt"]["ref_spk_embedding"] == "emb:liubei.wav"
+        assert gen_calls[3]["x_vector_only_mode"] is False
+
+    def test_mlx多音色切换参考干声且不串默认ICL(self, tmp_path, monkeypatch):
+        from pathlib import Path
+        cfg = self._cfg(tmp_path)
+        monkeypatch.setattr(t.paths, "ROOT", tmp_path)
+        seen: list[dict] = []
+
+        class _R:
+            audio = np.full(2400, 0.1, dtype=np.float32)
+            sample_rate = 24000
+
+        class FakeMlxModel:
+            sample_rate = 24000
+
+            def generate(self, **kw):
+                seen.append(kw)
+                yield _R()
+
+        eng = t.Engine.__new__(t.Engine)
+        eng.cfg = cfg
+        eng.kind = "qwen3_tts"
+        eng.model = FakeMlxModel()
+        eng.lang_code = "zh"
+        eng.ref_audio = cfg["ref_audio"]
+        eng.use_icl = True
+        eng._mlx_anchor_codes = object()
+        eng._voice_profiles = {}
+
+        eng._synthesize_mlx("吾观凡矢理高校。", attempt=1, seed=7, voice="caocao")
+        eng._synthesize_mlx("吾乃凡夫。", attempt=1, seed=7, voice="liubei")
+        assert [Path(c["ref_audio"]).name for c in seen] == ["caocao.wav", "liubei.wav"]
+        assert all(c["lang_code"] == "chinese" for c in seen)
+
+    def test_拆句段落透传voice到每一句并写入Take(self, tmp_path, monkeypatch):
+        cfg = self._cfg(tmp_path)
+        seen_voices: list[str | None] = []
+        last_texts: list[str] = []
+
+        class FakeEngine:
+            kind = "qwen3_tts"
+            seed_offset = 7
+            segment_seeds: dict = {}
+
+            def __init__(self, c):
+                self.cfg = c
+
+            def synthesize(self, text, dest, attempt, seed, emo_params=None, voice=None):
+                seen_voices.append(voice)
+                last_texts.append(text)
+                _write_wav(dest, [(t.expected_duration(text), 4000)])
+                return 24000
+
+        monkeypatch.setattr(t, "transcribe", lambda _p: last_texts[-1])
+        monkeypatch.setattr(t, "probe_duration", lambda _p: t.expected_duration(last_texts[-1]))
+        monkeypatch.setattr(t, "_pad_tail", lambda *a, **k: None)
+
+        seg = t.Segment(1, "1", "第一句话。第二句话。", voice="caocao")
+        take = t.render_segment(FakeEngine(cfg), seg, tmp_path / "seg-01.wav")
+        assert seen_voices == ["caocao", "caocao"]
+        assert take.voice == "caocao"
+        assert take.voice_ref == cfg["voices"]["caocao"]["ref_audio"]
+
+    def test_段级复用仅重做音色或参考变动的段(self, tmp_path):
+        cfg = self._cfg(tmp_path)
+        out = tmp_path / "03-audio"
+        out.mkdir()
+        for i in (1, 2, 3):
+            (out / f"seg-0{i}.wav").write_bytes(b"RIFF fake")
+
+        segs = [
+            t.Segment(1, "1", "甲句。", voice="caocao"),
+            t.Segment(2, "2", "乙句。", voice="liubei"),
+            t.Segment(3, "3", "默句。", voice=None),
+        ]
+        old_mf = {
+            **t._voice_fingerprint(cfg),
+            "segments": [
+                {
+                    "index": 1, "label": "1", "text": "甲句。", "file": "seg-01.wav",
+                    "duration": 1.0, "cer": 0.0, "attempts": 1,
+                    "speakable": t.speakable("甲句。"), "synth_logic": t.SYNTH_LOGIC_VERSION,
+                    "voice": "caocao", "voice_ref": cfg["voices"]["caocao"]["ref_audio"],
+                },
+                {
+                    "index": 2, "label": "2", "text": "乙句。", "file": "seg-02.wav",
+                    "duration": 1.0, "cer": 0.0, "attempts": 1,
+                    "speakable": t.speakable("乙句。"), "synth_logic": t.SYNTH_LOGIC_VERSION,
+                    "voice": "liubei", "voice_ref": cfg["voices"]["liubei"]["ref_audio"],
+                },
+                {
+                    "index": 3, "label": "3", "text": "默句。", "file": "seg-03.wav",
+                    "duration": 1.0, "cer": 0.0, "attempts": 1,
+                    "speakable": t.speakable("默句。"), "synth_logic": t.SYNTH_LOGIC_VERSION,
+                    "voice": None, "voice_ref": None,
+                },
+            ],
+        }
+        # 1. 全部未变 → 全部复用
+        assert set(t._reusable(old_mf, segs, out, cfg)) == {1, 2, 3}
+
+        # 2. 只换段 1 音色 caocao → liubei → 仅段 1 失效
+        segs_swap = [t.Segment(1, "1", "甲句。", voice="liubei"), segs[1], segs[2]]
+        assert set(t._reusable(old_mf, segs_swap, out, cfg)) == {2, 3}
+
+        # 3. 只换配置里 caocao 的 ref_audio → 仅用 caocao 的段 1 失效
+        cfg_caocao_v2 = {
+            **cfg,
+            "voices": {**cfg["voices"], "caocao": {"ref_audio": str(tmp_path / "caocao_v2.wav")}},
+        }
+        assert set(t._reusable(old_mf, segs, out, cfg_caocao_v2)) == {2, 3}
+
+        # 4. 只换顶层默认 ref_audio → 仅默认音色段 3 失效，命名音色段 1/2 照常复用
+        cfg_def_v2 = {**cfg, "ref_audio": str(tmp_path / "default_v2.wav")}
+        assert set(t._reusable(old_mf, segs, out, cfg_def_v2)) == {1, 2}
+
+    def test_probe_voice与ref互斥(self, tmp_path):
+        from pathlib import Path
+        with pytest.raises(SystemExit, match="互斥"):
+            t.probe("你好。", None, tmp_path / "out.wav", ref=Path("a.wav"), voice="caocao")

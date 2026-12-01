@@ -533,7 +533,7 @@ def _keep_history(ep_dir: Path, target: Path, sub: tuple[str, ...], keep: int | 
 # 自动补位模块的带值旗标（非布尔 flag）。漏登记 → 旗标的值被当成位置参数 → 期目录不补位、
 # 位置参数计数误拒。`tests/test_agent_tools.py` 用 ast 扫各模块的 add_argument 守这张表（D53）。
 PIPELINE_VALUED_FLAGS: frozenset[str] = frozenset({
-    "--redo", "--config", "--review", "--anime", "--out", "--ref", "--seed",
+    "--redo", "--config", "--review", "--anime", "--out", "--ref", "--seed", "--voice",
     "--pattern", "--episode", "--note", "--target", "--session", "--floor",
     "--index-dir", "--expect-size", "--expect-mtime-ns", "--pick", "--character",
     "--text", "--word", "--pinyin", "--homophone", "--expect", "--latin", "--script",

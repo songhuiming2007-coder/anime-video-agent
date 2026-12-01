@@ -1556,3 +1556,50 @@ class TestSubtitleSingleLineCheck:
     def test_合规短句脚本_PASS(self, tmp_path):
         chk = get(cs.run(script(tmp_path, [BODY] * 8)), self.NAME)
         assert chk.ok and not chk.detail.startswith("⚠")
+
+
+class TestVoiceField:
+    """分段多音色字段机检：未声明时不添噪音；声明了就必须存在于 voice.json 的 voices 表内。"""
+
+    def test_解析全角半角与未声明(self):
+        text = (
+            "## 段落 1\n\n配音：甲。\n音色: caocao\n\n"
+            "## 段落 2\n\n配音：乙。\n音色：liubei\n\n"
+            "## 段落 3\n\n配音：丙。\n"
+        )
+        assert cs.parse_voice_fields(text) == [("1", "caocao"), ("2", "liubei"), ("3", None)]
+
+    def test_未声明音色的常规稿不触发该项检查(self, tmp_path):
+        checks = cs.run(script(tmp_path, [BODY] * 8))
+        assert not any(c.name == "音色在 voices 表内" for c in checks)
+
+    def test_端到端_已登记音色PASS_未登记FAIL(self, tmp_path, monkeypatch):
+        cfg_dir = tmp_path / "cfg"
+        cfg_dir.mkdir()
+        (cfg_dir / "voice.json").write_text(json.dumps({
+            "emotions": {"平静叙述": {}},
+            "speed": {"中": 1.0},
+            "voices": {
+                "_note": "双人",
+                "caocao": {"ref_audio": "data/voice/reference/caocao.wav"},
+                "liubei": {"ref_audio": "data/voice/reference/liubei.wav"},
+            },
+        }), encoding="utf-8")
+        monkeypatch.setattr(paths, "CONFIG", cfg_dir)
+
+        ok_md = tmp_path / "ok.md"
+        ok_md.write_text(
+            "## 段落 1\n\n配音：吾观凡矢理高校。\n音色: caocao\n\n画面：\n  查询: 校门\n\n"
+            "## 段落 2\n\n配音：吾乃凡夫。\n音色：liubei\n\n画面：\n  查询: 教室\n",
+            encoding="utf-8",
+        )
+        chk_ok = get(cs.run(ok_md), "音色在 voices 表内")
+        assert chk_ok.ok and "2/2 段声明" in chk_ok.detail
+
+        bad_md = tmp_path / "bad.md"
+        bad_md.write_text(
+            "## 段落 1\n\n配音：吾观凡矢理高校。\n音色: sunquan\n\n画面：\n  查询: 校门\n",
+            encoding="utf-8",
+        )
+        chk_bad = get(cs.run(bad_md), "音色在 voices 表内")
+        assert not chk_bad.ok and "sunquan" in chk_bad.detail

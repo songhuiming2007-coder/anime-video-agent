@@ -689,6 +689,31 @@ def validate_emotion_speed(
     return bad
 
 
+def parse_voice_fields(text: str) -> list[tuple[str, str | None]]:
+    """每个段落块的 `音色:` 字段 → [(段落号, 音色名或 None)]（未写为 None）。纯函数。
+
+    与 parse_emotion_fields / tts.parse_script 同口径：不写时走 voice.json 顶层默认 `ref_audio`。
+    """
+    out: list[tuple[str, str | None]] = []
+    for m in _SEGMENT_BLOCK.finditer(text):
+        label, block = m.group(1), m.group(2)
+        voi = re.search(r"^音色[：:]\s*(.+)$", block, re.M)
+        out.append((label, voi.group(1).strip() if voi else None))
+    return out
+
+
+def validate_voices(
+    fields: list[tuple[str, str | None]],
+    allowed_voices: set[str],
+) -> list[tuple[str, str]]:
+    """返回不在 voice.json `voices` 表内的 [(段落号, 音色名)]（空列表 = 全部合法）。纯函数。"""
+    bad: list[tuple[str, str]] = []
+    for label, voice in fields:
+        if voice is not None and voice not in allowed_voices:
+            bad.append((label, voice))
+    return bad
+
+
 def parse_anchors(text: str) -> list[tuple[str, str | None]]:
     """每个段落块的 `锚点:` 字段 → [(段落号, 原文或 None)]。None = 没写这个字段。
 
@@ -751,6 +776,19 @@ def run(path: Path) -> list[Check]:
     add("情绪/语速在受控词表内", not bad_es,
         f"{declared}/{len(emo_fields)} 段声明了情绪/语速"
         + ("；表外：" + "、".join(f"段{l}的{f}={v!r}" for l, f, v in bad_es[:3]) if bad_es else ""))
+
+    # 分段多音色机检：仅当稿件中实际声明了 `音色:` 时校验，未声明的常规单音色期零干扰。
+    voice_fields = parse_voice_fields(text)
+    declared_voices = sum(1 for _, v in voice_fields if v is not None)
+    if declared_voices:
+        allowed_voices = {
+            str(k) for k, v in (voice_cfg.get("voices") or {}).items()
+            if not str(k).startswith("_") and isinstance(v, dict)
+        }
+        bad_voices = validate_voices(voice_fields, allowed_voices)
+        add("音色在 voices 表内", not bad_voices,
+            f"{declared_voices}/{len(voice_fields)} 段声明了音色"
+            + ("；未登记：" + "、".join(f"段{l}={v!r}" for l, v in bad_voices[:3]) if bad_voices else ""))
 
     # 集号（ADR-0004，2026-08-09 加）：格式校验不依赖外部文件、永远可跑；
     # 存在性校验要番名 + 素材库，读不到就显式 FAIL「跳过不可判定」——

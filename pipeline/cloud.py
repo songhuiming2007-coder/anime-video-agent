@@ -1270,7 +1270,10 @@ def voice_reference_sync_items(config_dir: Path | None = None) -> list[str]:
                 try:
                     base_raw = json.loads(base_path.read_text(encoding="utf-8"))
                     if isinstance(base_raw, dict):
-                        cfg = {**base_raw, **{k: v for k, v in raw.items() if k != "_extends"}}
+                        merged = {**base_raw, **{k: v for k, v in raw.items() if k != "_extends"}}
+                        if isinstance(base_raw.get("voices"), dict) and isinstance(raw.get("voices"), dict):
+                            merged["voices"] = {**base_raw["voices"], **raw["voices"]}
+                        cfg = merged
                         break
                 except (OSError, json.JSONDecodeError):
                     pass
@@ -1278,15 +1281,25 @@ def voice_reference_sync_items(config_dir: Path | None = None) -> list[str]:
         break
 
     items: list[str] = []
-    for key in ("ref_audio", "icl_anchor_audio"):
-        val = cfg.get(key)
+
+    def _collect(val: Any) -> None:
         if not isinstance(val, str):
-            continue
+            return
         rel = val.strip().lstrip("./")
         if not rel or Path(rel).is_absolute() or ".." in Path(rel).parts:
-            continue
+            return
         if rel.startswith("data/") and rel not in items:
             items.append(rel)
+
+    for key in ("ref_audio", "icl_anchor_audio"):
+        _collect(cfg.get(key))
+    voices = cfg.get("voices")
+    if isinstance(voices, dict):
+        for name, entry in voices.items():
+            if str(name).startswith("_") or not isinstance(entry, dict):
+                continue
+            for key in ("ref_audio", "icl_anchor_audio"):
+                _collect(entry.get(key))
     return items
 
 
