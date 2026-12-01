@@ -371,6 +371,37 @@ def final_video_encoder_args(encoder: str | None = None) -> list[str]:
     return ["-c:v", "libx264", "-preset", PRESET, "-crf", CRF, "-pix_fmt", "yuv420p"]
 
 
+@functools.lru_cache(maxsize=1)
+def _aac_at_available() -> bool:
+    """探测本机 ffmpeg 是否可跑通 macOS AudioToolbox 的 aac_at 编码器（进程内缓存）。
+
+    2026-12-01 实测：FFmpeg 内置软件 aac 在 192k 单声道人声瞬态上会出现约 +1.7 dB 的
+    量化过冲（把 loudnorm 压在 -1.50 dBTP 的平滑波形打到 +0.16 dBTP，与 supercell 卷一
+    1.89 dBTP 同源）；macOS 原生 aac_at 在同源输入上仅 +0.12 dB（-1.38 dBTP），且产出的
+    mp4a / AAC-LC / 48000 / mono 流签名与内置 aac 完全一致，不影响 assemble 拼接与 qc 包校验。
+    """
+    if sys.platform != "darwin":
+        return False
+    try:
+        r = subprocess.run(
+            ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+             "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono",
+             "-t", "0.1", "-c:a", "aac_at", "-b:a", "192k", "-ar", "48000",
+             "-f", "null", "-"],
+            capture_output=True, text=True, timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return r.returncode == 0
+
+
+def final_audio_encoder_args() -> list[str]:
+    """最终合成的音频编码参数：macOS 优先 aac_at 192k，其余回退内置 aac 256k。"""
+    if _aac_at_available():
+        return ["-c:a", "aac_at", "-b:a", "192k", "-ar", "48000"]
+    return ["-c:a", "aac", "-b:a", "256k", "-ar", "48000"]
+
+
 def _frame_edge(t: float) -> int:
     """成片时间 t 最近的输出帧边界序号。"""
     return math.floor(t / _fps_to_frame_time(FPS) + 0.5)
@@ -2170,6 +2201,7 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
                     shutil.copytree(fonts_dir.resolve(), fonts_link)
             vf_ass = f"ass={ass.name}:fontsdir=_fonts"
         enc_args = final_video_encoder_args()
+        audio_enc_args = final_audio_encoder_args()
         enc_label = "h264_videotoolbox" if "h264_videotoolbox" in enc_args else f"libx264/{PRESET}"
         print(f"  最终合成（{enc_label}）…", file=sys.stderr)
         loudnorm_af = (
@@ -2201,7 +2233,7 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
                 "-map", "[vout]", "-map", "1:a:0",
                 "-af", loudnorm_af,
                 *enc_args,
-                "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+                *audio_enc_args,
                 "-shortest", "-movflags", "+faststart",
             ]
             # 净顶条是小画幅（如 1920x128）辅助资产，用 CPU libx264 veryfast crf 16 并发编码，
@@ -2222,7 +2254,7 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
                 "-vf", vf_ass,
                 "-af", loudnorm_af,
                 *enc_args,
-                "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+                *audio_enc_args,
                 "-map", "0:v:0", "-map", "1:a:0", "-shortest",
                 "-movflags", "+faststart"])
         if resolved_chaps is not None:

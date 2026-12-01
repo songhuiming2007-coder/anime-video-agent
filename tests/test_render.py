@@ -972,6 +972,103 @@ class TestEncoderAndProbes:
         finally:
             render._videotoolbox_available.cache_clear()
 
+    def test_音频编码参数随aac_at探测切换(self, monkeypatch):
+        monkeypatch.setattr(render, "_aac_at_available", lambda: True)
+        assert render.final_audio_encoder_args() == ["-c:a", "aac_at", "-b:a", "192k", "-ar", "48000"]
+
+        monkeypatch.setattr(render, "_aac_at_available", lambda: False)
+        assert render.final_audio_encoder_args() == ["-c:a", "aac", "-b:a", "256k", "-ar", "48000"]
+
+    def test_aac_at探测区分平台与ffmpeg返回码(self, monkeypatch):
+        render._aac_at_available.cache_clear()
+        monkeypatch.setattr(render.sys, "platform", "linux")
+        monkeypatch.setattr(render.subprocess, "run",
+                            lambda *a, **kw: pytest.fail("非 macOS 不应拉起 ffmpeg 探测 aac_at"))
+        try:
+            assert render._aac_at_available() is False
+        finally:
+            render._aac_at_available.cache_clear()
+
+        seen_cmds: list[list[str]] = []
+
+        def fake_ok(cmd, **kw):
+            seen_cmds.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        monkeypatch.setattr(render.sys, "platform", "darwin")
+        monkeypatch.setattr(render.subprocess, "run", fake_ok)
+        try:
+            assert render._aac_at_available() is True
+            assert seen_cmds and "aac_at" in seen_cmds[0] and "-f" in seen_cmds[0]
+        finally:
+            render._aac_at_available.cache_clear()
+
+        monkeypatch.setattr(render.subprocess, "run",
+                            lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, "", "err"))
+        try:
+            assert render._aac_at_available() is False
+        finally:
+            render._aac_at_available.cache_clear()
+
+        def boom(*a, **kw):
+            raise OSError("no ffmpeg")
+
+        monkeypatch.setattr(render.subprocess, "run", boom)
+        try:
+            assert render._aac_at_available() is False
+        finally:
+            render._aac_at_available.cache_clear()
+
+    @pytest.mark.parametrize("with_hud", [False, True])
+    def test_run两条合成路径都接线final_audio_encoder_args(self, tmp_path: Path, monkeypatch, with_hud: bool):
+        from pipeline import chapters as chapters_mod
+
+        ep = tmp_path / "ep"
+        (ep / "03-audio").mkdir(parents=True)
+        (ep / "01-topic.md").write_text("类型: 杂谈\n", encoding="utf-8")
+        (ep / "03-audio" / "01.wav").write_bytes(b"")
+        (ep / "03-audio" / "manifest.json").write_text(
+            json.dumps({"segments": [{"index": 1, "file": "01.wav", "duration": 2.0, "text": "甲。", "sentences": None}]}),
+            encoding="utf-8",
+        )
+        (ep / "04-clips.approved.json").write_text(
+            json.dumps({"segments": [{"index": 1, "status": "ok", "duration": 2.0, "text": "甲。",
+                                      "clips": [{"source": str(tmp_path / "src.mp4"), "start": 0.0, "dur": 2.0}]}]}),
+            encoding="utf-8",
+        )
+
+        sentinel_audio = ["-c:a", "aac_at", "-b:a", "192k", "-ar", "48000"]
+        monkeypatch.setattr(render, "final_video_encoder_args", lambda: ["-c:v", "libx264"])
+        monkeypatch.setattr(render, "final_audio_encoder_args", lambda: list(sentinel_audio))
+        monkeypatch.setattr(render, "verify_subtitles", lambda *a, **kw: None)
+        monkeypatch.setattr(render, "cut", lambda *a, **kw: None)
+        monkeypatch.setattr(render, "check_video_track", lambda *a, **kw: None)
+        monkeypatch.setattr(render, "_prepare_audio", lambda *a, **kw: (
+            tmp_path / "voice.wav",
+            {"input_i": "-16", "input_tp": "-2", "input_lra": "3", "input_thresh": "-26", "target_offset": "0"},
+        ))
+        monkeypatch.setattr(render, "_maybe_music_plan", lambda *a, **kw: None)
+        monkeypatch.setattr(render, "_bgm_plan", lambda *a, **kw: None)
+        monkeypatch.setattr(chapters_mod, "collect_music_hud_spans", lambda *a, **kw: (
+            (chapters_mod.MusicHudSpan(title="T", start=0.0, end=2.0),) if with_hud else ()
+        ))
+        monkeypatch.setattr(render.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", ""))
+
+        captured: list[list[str]] = []
+
+        def fake_write_final(episode, work, cmd, *, extra_args=None):
+            captured.append(cmd)
+            out = episode / render.FINAL
+            out.write_bytes(b"ok")
+            return out
+
+        monkeypatch.setattr(render, "_write_final", fake_write_final)
+        render.run(ep)
+        assert len(captured) == 1
+        cmd = captured[0]
+        i = cmd.index("-c:a")
+        assert cmd[i:i + len(sentinel_audio)] == sentinel_audio
+
     def test_write_final带extra_args失败清partial保留旧成片(self, tmp_path, monkeypatch):
         (tmp_path / render.FINAL).write_bytes(b"old")
         seen = []
