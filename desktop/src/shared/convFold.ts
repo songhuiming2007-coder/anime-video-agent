@@ -49,7 +49,7 @@ export type ThinkingRow = {
 };
 
 export type ConvRow =
-  | { k: "user"; at: number; text: string; hist?: true }
+  | { k: "user"; at: number; text: string; hist?: true; steer?: true }
   | ThinkingRow
   | { k: "assistant"; at: number; kind: "answer" | "wrapup" | "local_note"; text: string; label: string | null; hist?: true; streaming?: true }
   | ToolRow
@@ -253,8 +253,10 @@ function turnReplyText(rows: readonly ConvRow[]): string {
   return parts.join("\n");
 }
 
-/** 0 次工具调用却声称核查过 → 那些措辞；否则空。0 次模型调用的回合没有回复，不判 */
+/** 0 次工具调用却声称核查过 → 那些措辞；否则空。0 次模型调用或 /compact 回合不判 */
 function unbackedClaims(f: OutFrame, rows: readonly ConvRow[]): string[] {
+  const stopped = String(f.stopped ?? "done");
+  if (stopped === "compacted" || stopped === "not_compacted") return [];
   if (f.tool_calls !== 0 || !(Number(f.llm_calls) > 0)) return [];
   return claimWords(turnReplyText(rows));
 }
@@ -270,6 +272,8 @@ function durationBrief(durationS: number | null): string | null {
  * 用时与上下文读数；彻底消除 0 工具回合与有工具回合视觉难以区分的问题。
  */
 export function footerBrief(f: OutFrame): string {
+  const stopped = String(f.stopped ?? "done");
+  const isCompactTurn = stopped === "compacted" || stopped === "not_compacted";
   const llmCalls = countOf(f.llm_calls) ?? 0;
   const toolCalls = countOf(f.tool_calls) ?? 0;
   const thoughts = countOf(f.thoughts_tokens);
@@ -278,7 +282,7 @@ export function footerBrief(f: OutFrame): string {
   const reading = turnReading(f);
   const ctx = reading === null ? null : contextText(reading);
   const parts: string[] = [];
-  if (llmCalls > 0) {
+  if (llmCalls > 0 && !isCompactTurn) {
     parts.push(toolCalls === 0 ? "未调工具" : `${String(toolCalls)} 个工具`);
   }
   parts.push(`${String(llmCalls)} 次模型调用`);
@@ -399,12 +403,132 @@ export function bashSummary(command: string | null): string {
 /**
  * 把一条已校验的帧折进行序列；`lastTool` 是当前回合里最近一个尚未结束的工具行下标（-1 = 无）；
  */
-const STREAM_DROP_NOTICE_CODES: ReadonlySet<string> = new Set([
+export const STREAM_DROP_NOTICE_CODES: ReadonlySet<string> = new Set([
   "llm_retry",
   "context_guard",
   "turn_failed",
   "egress_blocked",
 ]);
+
+/** 倒扫替换流式 delta 时允许跨过的非打断型旁路帧（遇 STREAM_DROP_NOTICE_CODES 必停，防止重试因果倒置） */
+const DELTA_SCAN_PASSTHROUGH: ReadonlySet<string> = new Set([
+  "log",
+  "queued",
+  "model_config",
+  "session_title",
+  "stop_points",
+  "command_result",
+]);
+
+function isDeltaScanPassthrough(frame: OutFrame): boolean {
+  if (DELTA_SCAN_PASSTHROUGH.has(frame.t)) return true;
+  if (frame.t === "notice") return !STREAM_DROP_NOTICE_CODES.has(String(frame.code ?? ""));
+  return false;
+}
+
+export interface EntryBytesHook {
+  add(item: ConvEntry): void;
+  remove(item: ConvEntry): void;
+  replace(prev: ConvEntry, next: ConvEntry): void;
+}
+
+/**
+ * D173（P1-3）：host（sessions.ts）与 renderer（convStore.ts）共用的单一流式条目合并原语。
+ * - 相邻同类型同 turn_id 的 delta 合并文本，保留首段到达时刻 `prev.at`（防活动秒表归零）；
+ * - 定型 thinking / assistant 原地替换本步骤流式 delta；遇 STREAM_DROP_NOTICE_CODES 立即截断，绝不跨过重试覆写失败流；
+ * - 允许跨过 queued / model_config / session_title / stop_points / 非丢弃类 notice，防思考中插话或旁路帧打断替换导致双端分叉。
+ */
+export function applyConvEntry(entries: ConvEntry[], e: ConvEntry, hook?: EntryBytesHook): void {
+  if (e.k === "frame" && (e.frame.t === "assistant_delta" || e.frame.t === "thinking_delta")) {
+    const kind = e.frame.t;
+    const turnId = String(e.frame.turn_id ?? "");
+    const chunk = String(e.frame.text ?? "");
+    const prev = entries[entries.length - 1];
+    if (prev && prev.k === "frame" && prev.frame.t === kind && String(prev.frame.turn_id ?? "") === turnId) {
+      const merged: ConvEntry = {
+        ...prev,
+        frame: { ...prev.frame, seq: e.frame.seq, text: `${String(prev.frame.text ?? "")}${chunk}` },
+      };
+      entries[entries.length - 1] = merged;
+      hook?.replace(prev, merged);
+      return;
+    }
+    entries.push(e);
+    hook?.add(e);
+    return;
+  }
+  if (e.k === "frame" && e.frame.t === "thinking") {
+    const turnId = String(e.frame.turn_id ?? "");
+    let replaceAt = -1;
+    let firstAssistantDelta = -1;
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      const item = entries[i];
+      if (item.k !== "frame") break;
+      if (item.frame.t === "thinking_delta" && String(item.frame.turn_id ?? "") === turnId) {
+        if (replaceAt !== -1) {
+          const dup = entries.splice(replaceAt, 1)[0];
+          hook?.remove(dup);
+        }
+        replaceAt = i;
+        continue;
+      }
+      if (item.frame.t === "assistant_delta" && String(item.frame.turn_id ?? "") === turnId) {
+        firstAssistantDelta = i;
+        continue;
+      }
+      if (isDeltaScanPassthrough(item.frame)) continue;
+      break;
+    }
+    if (replaceAt !== -1) {
+      const old = entries[replaceAt];
+      entries[replaceAt] = e;
+      hook?.replace(old, e);
+      return;
+    }
+    if (firstAssistantDelta !== -1) {
+      entries.splice(firstAssistantDelta, 0, e);
+      hook?.add(e);
+      return;
+    }
+    entries.push(e);
+    hook?.add(e);
+    return;
+  }
+  if (e.k === "frame" && e.frame.t === "assistant" && String(e.frame.kind ?? "") !== "local_note") {
+    const turnId = String(e.frame.turn_id ?? "");
+    let replaceAt = -1;
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      const item = entries[i];
+      if (item.k !== "frame") break;
+      if (item.frame.t === "assistant_delta" && String(item.frame.turn_id ?? "") === turnId) {
+        if (replaceAt !== -1) {
+          const dup = entries.splice(replaceAt, 1)[0];
+          hook?.remove(dup);
+        }
+        replaceAt = i;
+        continue;
+      }
+      if (item.frame.t === "thinking" && String(item.frame.turn_id ?? "") === turnId) continue;
+      if (isDeltaScanPassthrough(item.frame)) continue;
+      break;
+    }
+    if (replaceAt !== -1) {
+      const old = entries[replaceAt];
+      entries[replaceAt] = e;
+      hook?.replace(old, e);
+      return;
+    }
+  }
+  entries.push(e);
+  hook?.add(e);
+}
+
+export function mergeConvEntries(cur: readonly ConvEntry[], incoming: readonly ConvEntry[]): ConvEntry[] {
+  if (incoming.length === 0) return [...cur];
+  const next = [...cur];
+  for (const e of incoming) applyConvEntry(next, e);
+  return next;
+}
 
 function settleStreamingAssistant(rows: ConvRow[]): void {
   for (let i = rows.length - 1; i >= 0; i -= 1) {
@@ -439,6 +563,7 @@ function findPendingThinkingIdx(rows: ConvRow[]): number {
     const r = rows[i];
     if (!r) continue;
     if (r.k === "thinking" && (r.streaming || r.unfinalized)) return i;
+    if (r.k === "notice" && STREAM_DROP_NOTICE_CODES.has(r.code)) break;
     if ((r.k === "assistant" && r.streaming) || r.k === "notice" || r.k === "log") continue;
     break;
   }
@@ -459,6 +584,7 @@ function findStreamingAssistantIdx(rows: ConvRow[]): number {
     const r = rows[i];
     if (!r) continue;
     if (r.k === "assistant" && r.streaming) return i;
+    if (r.k === "notice" && STREAM_DROP_NOTICE_CODES.has(r.code)) break;
     if (r.k === "notice" || r.k === "log" || r.k === "thinking") continue;
     break;
   }
@@ -824,7 +950,7 @@ export function foldConv(entries: readonly ConvEntry[]): FoldedConv {
                 rows.push(makeFooterRow(f, e.at, rows, true));
               }
             } else if (role === "user") {
-              rows.push({ k: "user", at: e.at, text: String(f.text), hist: true });
+              rows.push({ k: "user", at: e.at, text: String(f.text), hist: true, ...(f.steer === true ? { steer: true } : {}) });
             } else if (role === "assistant") {
               rows.push({ k: "assistant", at: e.at, kind: "answer", text: String(f.text), label: null, hist: true });
             } else {
@@ -840,7 +966,7 @@ export function foldConv(entries: readonly ConvEntry[]): FoldedConv {
             settleStreamingAssistant(rows);
             // 送达模型的那一刻才进时间线（位置 = 这批工具结果之后），气泡随之消失
             const ids = new Set(Array.isArray(f.ids) ? (f.ids as unknown[]).map(String) : []);
-            for (const q of queued) if (ids.has(q.id)) rows.push({ k: "user", at: e.at, text: q.text });
+            for (const q of queued) if (ids.has(q.id)) rows.push({ k: "user", at: e.at, text: q.text, steer: true });
             queued = queued.filter((q) => !ids.has(q.id));
             break;
           }

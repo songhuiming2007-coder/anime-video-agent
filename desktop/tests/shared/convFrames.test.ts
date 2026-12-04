@@ -127,6 +127,8 @@ describe("TV-1 parseOutFrame", () => {
     expect(parseOutFrame(JSON.stringify({ ...histTool, result_meta: false })).ok).toBe(false);
 
     expect(parseOutFrame(JSON.stringify({ ...base, t: "history", index: 1, role: "thinking", text: "先查字幕", name: null })).ok).toBe(true);
+    expect(parseOutFrame(JSON.stringify({ ...base, t: "history", index: 1, role: "user", text: "插话", name: null, steer: true })).ok).toBe(true);
+    expect(parseOutFrame(JSON.stringify({ ...base, t: "history", index: 1, role: "user", text: "插话", name: null, steer: "yes" })).ok).toBe(false);
 
     const fin = { ...base, t: "turn_finished", ...valid.turn_finished };
     expect(parseOutFrame(JSON.stringify({ ...fin, thoughts_tokens: 2400 })).ok).toBe(true);

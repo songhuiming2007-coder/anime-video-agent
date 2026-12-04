@@ -1,7 +1,7 @@
 // VE-1 的判据本体（Spec 14 §7.1；判据原型是附件 tools/audit.js，逐字移植）。
 // 测的是真实渲染出来的 DOM：逐元素对比度（合成祖先 opacity）、非文本边界、字号下限、背景图旁路。
 // 作为 page.evaluate 的实参传入，所以必须自包含（无 import、无闭包引用）。
-export function domAudit() {
+export function domAudit(rootSelector?: string | void) {
   const P = (s: string) => {
     const m = s.match(/rgba?\(([^)]+)\)/);
     if (!m) return null;
@@ -69,7 +69,8 @@ export function domAudit() {
   const bgImage: unknown[] = [];
   let n = 0;
   let skippedMedia = 0;
-  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  const root = (rootSelector ? document.querySelector(rootSelector) : null) ?? document.body;
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   const seen = new Set<Element>();
   for (let t = walker.nextNode(); t; t = walker.nextNode()) {
     const el = t.parentElement;
@@ -95,7 +96,7 @@ export function domAudit() {
     const badge = !!el.closest(".ui-badge, .ui-count, .ui-kbd");
     if (fs < 10 || (fs < 12 && !badge)) small.push({ text: t.textContent!.trim().slice(0, 20), cls: el.className, fs });
   }
-  for (const el of Array.from(document.querySelectorAll(".ui-dot"))) {
+  for (const el of Array.from(root.querySelectorAll(".ui-dot"))) {
     const r = el.getBoundingClientRect();
     if (!r.width || !r.height || el.closest(":disabled")) continue;
     const cs = getComputedStyle(el);

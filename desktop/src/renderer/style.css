@@ -494,16 +494,16 @@ html[data-theme-transition="1"] .session-head { transition: background-color var
 .conv-tool-row:hover { border-color: var(--border-strong); }
 .conv-tool-row[data-status="run"] { border-color: var(--border-strong); }
 .conv-tool-row[data-status="fail"], .conv-card[data-status="rejected"] { background: var(--danger-surface); border-color: var(--border); box-shadow: inset 3px 0 0 var(--danger); }
-.conv-tool { min-height: 30px; min-width: 0; padding: var(--space-1) var(--space-2); }
+.conv-tool { flex-wrap: wrap; row-gap: var(--space-1); min-height: 30px; min-width: 0; padding: var(--space-1) var(--space-2); }
 .conv-tool-row > .conv-tool:hover { background: var(--bg-hover); border-radius: var(--radius-lg); }
-.conv-tool-head { display: flex; flex: 1 1 auto; min-width: 0; align-items: center; gap: var(--space-2); padding: 0; border: 0; background: none; text-align: left; cursor: pointer; }
+.conv-tool-head { display: flex; flex: 1 1 160px; min-width: 0; align-items: center; gap: var(--space-2); padding: 0; border: 0; background: none; text-align: left; cursor: pointer; }
 .conv-tool-head .ui-icon { color: var(--fg-muted); }
 .conv-tool-cat { flex: none; color: var(--fg); font-weight: var(--weight-medium); }
 .conv-tool-main { flex: 0 1 auto; min-width: 0; color: var(--fg-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.conv-tool-sub { flex: 1 1 0; min-width: 0; color: var(--fg-subtle); font-family: var(--font-mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.conv-tool-meta { flex: 0 1 auto; min-width: 0; max-width: 38%; color: var(--fg-muted); font-size: var(--text-sm); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
-.conv-tool-dur { flex: none; color: var(--fg-subtle); font-variant-numeric: tabular-nums; }
-.conv-tool-status { flex: none; color: var(--fg-subtle); }
+.conv-tool-sub { flex: 1 1 0; min-width: 0; color: var(--fg-muted); font-family: var(--font-mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.conv-tool-meta { flex: 0 1 auto; min-width: 0; max-width: min(220px, 45%); color: var(--fg-muted); font-size: var(--text-sm); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+.conv-tool-dur { flex: none; color: var(--fg-muted); font-variant-numeric: tabular-nums; }
+.conv-tool-status { flex: none; color: var(--fg-muted); }
 .conv-tool-status[data-st="fail"] { color: var(--danger); text-decoration: underline dashed; text-underline-offset: 3px; cursor: help; }
 .conv-tool-status[data-st="run"] { color: var(--fg); }
 /* R2 ④：复制只在悬停 / 键盘聚焦到这一行时出现；保留可悬停命中面，鼠标移到行尾按钮上立即显形 */
@@ -521,7 +521,7 @@ html[data-theme-transition="1"] .session-head { transition: background-color var
 .conv-tool-out { margin: 0; padding: var(--space-2) var(--space-3); background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius-md); font-family: var(--font-mono); font-size: var(--text-sm); white-space: pre-wrap; overflow-wrap: anywhere; color: var(--fg-muted); }
 
 /* R6.3：时间线里的卡片行（与工具行同结构，无展开）；状态短语过长时省略，悬停看全文 */
-.conv-tool-lead { display: flex; flex: 1 1 auto; min-width: 0; align-items: center; gap: var(--space-2); }
+.conv-tool-lead { display: flex; flex: 1 1 120px; min-width: 0; align-items: center; gap: var(--space-2); }
 .conv-tool-lead .ui-icon { color: var(--fg-muted); }
 .conv-card-phrase { flex: 0 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .conv-tool-status[data-st="wait"] { color: var(--wait); }
@@ -531,8 +531,8 @@ html[data-theme-transition="1"] .session-head { transition: background-color var
 .conv-foot-line { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-1); }
 .conv-foot-brief { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 2px; }
 .conv-foot-notool { vertical-align: middle; }
-.conv-foot-sep { color: var(--fg-subtle); }
-.conv-foot-more { display: inline-flex; color: var(--fg-subtle); }
+.conv-foot-sep { color: var(--fg-muted); }
+.conv-foot-more { display: inline-flex; color: var(--fg-muted); }
 
 /* R2 ③ / R4 ④：对话流内折叠块直接复用 ui.css 的 .ui-collapse / .ui-collapse-inner（minmax(0, 1fr) 已统一写入 ui.css），不再覆写 transition */
 

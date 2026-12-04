@@ -163,22 +163,24 @@ def test_extract_thinking_text_handles_all_formats():
     )
 
 
-def test_tool_result_preview_covers_core_tools_and_enforces_hard_bounds():
-    # read_artifact（全量 + 切片）
+def test_tool_result_preview_covers_core_tools_and_enforces_hard_bounds(tmp_path):
+    from pipeline import facts
+
+    # read_artifact（全量 + 切片）：严格不超过 RESULT_PREVIEW_MAX_LINES（含省略提示行）
     big_text = "\n".join(f"第 {i} 行：" + ("字" * 200) for i in range(1, 200))
     meta, preview = session.tool_result_preview(
         "read_artifact",
-        {"filename": "02-script.md"},
+        {"path": "02-script.md"},
         {"ok": True, "result": {"text": big_text, "truncated": True}},
     )
     assert meta is not None and "已截断" in meta and len(meta) <= session.RESULT_META_MAX_CHARS
     assert preview is not None
     assert len(preview) <= session.RESULT_PREVIEW_MAX_CHARS
-    assert preview.count("\n") + 1 <= session.RESULT_PREVIEW_MAX_LINES + 1  # 含末尾省略提示行
+    assert preview.count("\n") + 1 <= session.RESULT_PREVIEW_MAX_LINES
 
     slice_meta, _ = session.tool_result_preview(
         "read_artifact",
-        {"filename": "02-script.md", "start_line": 10, "end_line": 40},
+        {"path": "02-script.md", "start_line": 10, "end_line": 40},
         {"ok": True, "result": {"text": "abc\ndef", "sliced": True, "start_line": 10, "end_line": 40, "total_lines": 120}},
     )
     assert slice_meta is not None and "L10-40/120" in slice_meta
@@ -192,17 +194,55 @@ def test_tool_result_preview_covers_core_tools_and_enforces_hard_bounds():
     assert w_meta is not None and "局部 1 处" in w_meta
     assert w_preview is not None and "- 旧句" in w_preview and "+ 新句" in w_preview
 
-    # bash 保留尾部输出（对齐 Pi bash keep="end"）
-    bash_lines = "\n".join(f"out-{i}" for i in range(1, 40))
+    # bash 保留尾部输出（对齐 Pi bash keep="end"）且完整剥除 ANSI CSI 序列（不留 [31m 碎片），行数严格 <= 12
+    bash_lines = "\n".join(
+        f"\x1b[31mout-{i}\x1b[0m" if i == 39 else f"out-{i}" for i in range(1, 40)
+    )
     b_meta, b_preview = session.tool_result_preview(
         "bash",
         {"command": "ls"},
         {"ok": True, "result": {"returncode": 0, "stdout_tail": bash_lines, "stderr_tail": ""}},
     )
     assert b_meta == "退出码 0 · 39 行输出"
-    assert b_preview is not None and "out-39" in b_preview and "out-1\n" not in b_preview
+    assert b_preview is not None
+    assert b_preview.count("\n") + 1 <= session.RESULT_PREVIEW_MAX_LINES
+    assert "out-39" in b_preview and "[31m" not in b_preview and "out-1\n" not in b_preview
 
-    # web_search / fact_add / read_status / list_episodes
+    # search_notes 三种真实返回结构：notes(path/snippet)、subs 检索(ep/time/text)、subs 整集(episode/transcript)
+    sn_meta, sn_prev = session.tool_result_preview(
+        "search_notes",
+        {"query": "访谈"},
+        {"ok": True, "result": {"query": "访谈", "hits": [{"path": "notes/aimer.md", "snippet": "2011 年出道访谈"}]}},
+    )
+    assert sn_meta == "命中 1 条"
+    assert sn_prev is not None and "[notes/aimer.md] 2011 年出道访谈" in sn_prev
+
+    sub_meta, sub_prev = session.tool_result_preview(
+        "search_notes",
+        {"source": "subs", "query": "破晓"},
+        {"ok": True, "result": {"source": "subs", "hits": [{"ep": "S01E05", "time": "12:32", "text": "破晓之前"}]}},
+    )
+    assert sub_meta == "命中 1 条"
+    assert sub_prev is not None and "[S01E05 12:32] 破晓之前" in sub_prev
+
+    tr_meta, tr_prev = session.tool_result_preview(
+        "search_notes",
+        {"source": "subs", "episode": "S01E05"},
+        {"ok": True, "result": {"source": "subs", "episode": "S01E05", "transcript": "00:01 第一句台词\n00:05 第二句"}},
+    )
+    assert tr_meta is not None and tr_meta.startswith("整集字幕 S01E05 · ")
+    assert tr_prev is not None and "第一句台词" in tr_prev
+
+    # browser / chrome 截图真实返回键 file + size
+    br_meta, br_prev = session.tool_result_preview(
+        "browser",
+        {"action": "screenshot"},
+        {"ok": True, "result": {"action": "screenshot", "file": "/tmp/shot-1.png", "size": [1200, 800], "title": "某网页"}},
+    )
+    assert br_meta == "已保存 shot-1.png · 1200×800"
+    assert br_prev is None
+
+    # web_search
     ws_meta, ws_prev = session.tool_result_preview(
         "web_search",
         {"query": "Aimer"},
@@ -211,13 +251,46 @@ def test_tool_result_preview_covers_core_tools_and_enforces_hard_bounds():
     assert ws_meta == "1 条结果 · tavily"
     assert ws_prev == "访谈 — https://a.test"
 
+    # fact_add：直接调用真实 fetch_log.record + facts.add 生成返回体（杜绝假夹具），含成功（exact）与校验失败项
+    from pipeline.agent import fetch_log
+
+    (tmp_path / "data").mkdir()
+    fetch_log.record(
+        url="https://example.test/bio",
+        final_url="https://example.test/bio",
+        kind="fetch",
+        text="资料记载 Aimer 于 2011 年 9 月出道并发行首张单曲。",
+        sid="s1",
+        root=tmp_path,
+    )
+    raw_entries = [
+        {
+            "claim": "Aimer 于 2011 年 9 月出道",
+            "url": "https://example.test/bio",
+            "excerpts": ["2011 年 9 月出道"],
+            "proposed_level": "一手",
+        },
+        {
+            "claim": "",  # 非法条目：触发 facts._validate 失败
+            "url": "https://example.test/bad",
+            "excerpts": [],
+        },
+    ]
+    real_fact_res = facts.add(
+        raw_entries,
+        target=tmp_path,
+        sid="s1",
+        root=tmp_path,
+    )
     fa_meta, fa_prev = session.tool_result_preview(
         "fact_add",
-        {},
-        {"ok": True, "result": {"results": [{"id": "F1", "status": "已核实", "claim": "2011 年出道"}]}},
+        {"entries": raw_entries},
+        {"ok": True, "result": real_fact_res},
     )
-    assert fa_meta == "写入 1 条（已核实 1）"
-    assert fa_prev is not None and "F1 · 已核实 · 2011 年出道" in fa_prev
+    assert fa_meta == "写入 1 条（逐字命中 1） · 失败 1 条"
+    assert fa_prev is not None
+    assert "F001 · 待核 · 逐字命中 · Aimer 于 2011 年 9 月出道" in fa_prev
+    assert "✗ " in fa_prev
 
     st_meta, st_prev = session.tool_result_preview(
         "read_status",
@@ -294,19 +367,23 @@ def test_send_history_filters_rollback_removes_ghost_assistant_and_replays_think
             "lookups": {"subs": 0, "presence": 0, "notes": 0, "web": 0},
             "compacted": False,
         },
-        # 回合 2：被 turn_rollback 回滚的回合（如实查 seq=69 残留），整回合不应出现在 history 帧里
+        # 回合 2：被 turn_rollback 回滚的回合（如实查 seq=69 残留），整回合不应出现在 history 帧里；
+        # 另混入一条 turn_id=None 的异常 turn_rollback，不得误杀无 turn_id 的末张状态卡（P2-2）
         {"k": "msg", "seq": 6, "turn_id": "t2", "origin": "user", "message": {"role": "user", "content": "这条要被回滚"}},
         {"k": "turn_rollback", "seq": 7, "turn_id": "t2", "reason": "llm_error"},
+        {"k": "turn_rollback", "seq": 75, "turn_id": None, "reason": "corrupt"},
         {"k": "turn_end", "seq": 8, "turn_id": "t2", "stopped": "error", "llm_calls": 0, "tool_calls": 0},
-        # 回合 3：0 工具回合 + command 回合（command 的 turn_end 不应发）
+        # 回合 3：0 工具回合 + user_steer 回放带 steer=True + command 回合（command 的 turn_end 不应发）
         {"k": "msg", "seq": 9, "turn_id": "t3", "origin": "user", "message": {"role": "user", "content": "直接回答我"}},
         {"k": "msg", "seq": 10, "turn_id": "t3", "origin": "assistant", "message": {"role": "assistant", "content": "好的。"}},
+        {"k": "msg", "seq": 105, "turn_id": "t3", "origin": "user_steer", "message": {"role": "user", "content": "顺便补一句"}},
+        {"k": "msg", "seq": 106, "turn_id": "t3", "origin": "assistant", "message": {"role": "assistant", "content": "补上了。"}},
         {
             "k": "turn_end",
             "seq": 11,
             "turn_id": "t3",
             "stopped": "done",
-            "llm_calls": 1,
+            "llm_calls": 2,
             "tool_calls": 0,
             "tool_executions": 0,
             "duplicates_rejected": 0,
@@ -323,7 +400,7 @@ def test_send_history_filters_rollback_removes_ghost_assistant_and_replays_think
 
     frames = _capture_frames(records)
     roles = [f["role"] for f in frames]
-    assert roles == ["user", "thinking", "tool", "assistant", "turn_end", "user", "assistant", "turn_end"]
+    assert roles == ["user", "thinking", "tool", "assistant", "turn_end", "user", "assistant", "user", "assistant", "turn_end"]
 
     # 回滚回合的 user 绝不泄漏
     assert all("这条要被回滚" not in f.get("text", "") for f in frames)
@@ -333,11 +410,13 @@ def test_send_history_filters_rollback_removes_ghost_assistant_and_replays_think
     assert frames[2]["summary"] == "02-script.md"
     assert frames[2]["result_meta"] is not None
     assert "## 段落 1" in frames[2]["result_preview"]
-    # turn_end 遥测含 thoughts_tokens，0 工具回合精确还原 tool_calls=0
+    # turn_end 遥测含 thoughts_tokens，0 工具回合精确还原 tool_calls=0；user_steer 带 steer=True 条件键
     assert frames[4]["thoughts_tokens"] == 1100
     assert frames[4]["tool_calls"] == 1
-    assert frames[7]["tool_calls"] == 0
-    assert "thoughts_tokens" not in frames[7]
+    assert "steer" not in frames[5]
+    assert frames[7]["steer"] is True
+    assert frames[9]["tool_calls"] == 0
+    assert "thoughts_tokens" not in frames[9]
     # index 连续递增
     assert [f["index"] for f in frames] == list(range(len(frames)))
 
@@ -379,3 +458,148 @@ def test_session_thinking_delta_batching_flush_and_discard():
     sess._discard_thinking_delta()
     sess._flush_thinking_delta()
     assert shown == []
+
+
+def test_session_real_lifecycle_commit_on_trace_protocol_channel_and_thoughts_accumulation(tmp_path, monkeypatch):
+    """P1-4 / P1-7 / P2-4：真实 AgentSession + ProtocolChannel + _run_turn + run_tool_loop 生命周期回归。"""
+    import os
+    import shutil
+    import threading
+
+    from pipeline import paths
+    from pipeline.agent.assembly import SessionContextTracker
+    from pipeline.agent.protocol import FrameWriter, ProtocolChannel, _run_turn
+    from pipeline.agent.session import SessionHost
+
+    ep_dir = tmp_path / "data" / "episodes" / "EP-1"
+    ep_dir.mkdir(parents=True)
+    (tmp_path / "data" / "library").mkdir(parents=True)
+    shutil.copytree(paths.ROOT / "config" / "agent", tmp_path / "config" / "agent")
+    (tmp_path / "config" / "agent.json").write_text(
+        json.dumps({"base_url": "http://127.0.0.1:1/v1", "model": "test-model", "api_key_env": "AVA_TEST_KEY"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AVA_TEST_KEY", "test-key")
+    (ep_dir / "01-topic.md").write_text("番: 测试\n类型: 杂谈\n", encoding="utf-8")
+
+    r_fd, w_fd = os.pipe()
+    writer = FrameWriter(w_fd)
+    writer.sid = "sid-test"
+    slots: dict[str, Any] = {
+        "in_flight": True,
+        "turn_id": None,
+        "steer": [],
+        "steer_lock": threading.Lock(),
+        "shutdown": False,
+        "eof": False,
+    }
+    channel = ProtocolChannel(writer, slots)
+    host = SessionHost(ep_dir, root=tmp_path, channel=channel, ephemeral=True)
+    try:
+        sess = host.session(persist=False, scope_mode="creative")
+
+        # 1) _on_trace start → end 附带 result_meta/result_preview，并 pop _tool_args 不常驻整篇稿件
+        sess._turn_id = "turn-trace"
+        sess._on_trace({
+            "phase": "start",
+            "index": 0,
+            "name": "write_episode_file",
+            "args": {"filename": "02-script.md", "content": "整篇大稿件" * 500},
+        })
+        assert 0 in sess._tool_args
+        sess._on_trace({
+            "phase": "end",
+            "index": 0,
+            "name": "write_episode_file",
+            "content": json.dumps({"ok": True, "result": {"written": "02-script.md", "bytes": 4096}}),
+            "duplicate": False,
+        })
+        assert 0 not in sess._tool_args
+
+        # 2) _commit(..., "assistant") 真实发出定型 thinking 帧且位于 assistant 之前（ProtocolChannel.show 真实序列化）
+        sess.messages = []
+        sess._commit(
+            {"role": "assistant", "content": "已写完。", "reasoning_content": "先检查结构再落笔"},
+            "assistant",
+        )
+
+        # 3) 多步工具循环累加 thoughts_tokens（第 1 步思考 3000 调工具，第 2 步思考 0 直出）并经 _run_turn 透传 turn_finished
+        step = {"n": 0}
+
+        def fake_chat_complete(_messages, **_kwargs):
+            step["n"] += 1
+            if step["n"] == 1:
+                llm._emit_thinking_delta("先查一下目录")
+                llm._LAST_USAGE.set({"prompt_tokens": 1000, "thoughts_tokens": 3000})
+                return {
+                    "role": "assistant",
+                    "content": None,
+                    "reasoning_content": "先查一下目录",
+                    "tool_calls": [
+                        {"id": "c1", "type": "function", "function": {"name": "read_status", "arguments": "{}"}}
+                    ],
+                }
+            llm._LAST_USAGE.set({"prompt_tokens": 1400, "thoughts_tokens": 0})
+            return {"role": "assistant", "content": "查完了。"}
+
+        monkeypatch.setattr(llm, "chat_complete", fake_chat_complete)
+        # 模拟上一轮异常遗留未冲出的 _think_buf，验证 run_turn 开头必须清理，不泄漏到本轮
+        sess._on_thinking_delta("脏残留思考")
+        msgs: list[dict[str, Any]] = []
+        tracker = SessionContextTracker()
+        _run_turn(
+            host,
+            writer,
+            slots,
+            msgs,
+            tracker,
+            ep_dir,
+            {"text": "查下状态"},
+            rid="r1",
+        )
+
+        # 4) LLMError 逃逸路径必须清空 _think_buf，不泄漏到下一回合（P1-4）
+        def fail_chat(_messages, **_kwargs):
+            llm._emit_thinking_delta("失败前半截思考")
+            raise llm.LLMError("boom")
+
+        monkeypatch.setattr(llm, "chat_complete", fail_chat)
+        sess.run_turn(
+            "触发报错",
+            messages=msgs,
+            scope="creative",
+            status=None,
+            tracker=tracker,
+            root=tmp_path,
+            turn_id="turn-err",
+        )
+        assert sess._think_buf == [] and sess._think_buf_chars == 0
+    finally:
+        writer.close()
+        os.close(w_fd)
+
+    chunks: list[bytes] = []
+    with os.fdopen(r_fd, "rb") as rf:
+        chunks.append(rf.read())
+    frames = [json.loads(line) for line in b"".join(chunks).decode("utf-8").splitlines() if line.strip()]
+
+    # 验证 _on_trace end 帧带 result_meta 与 result_preview
+    trace_end = next(f for f in frames if f["t"] == "tool" and f.get("turn_id") == "turn-trace" and f["phase"] == "end")
+    assert "4.0 KB" in trace_end["result_meta"]
+    assert "整篇大稿件" in trace_end["result_preview"]
+
+    # 验证 _commit 真实通过 ProtocolChannel 发出定型 thinking 帧
+    commit_thinks = [f for f in frames if f.get("turn_id") == "turn-trace" and f["t"] == "thinking"]
+    assert len(commit_thinks) == 1 and commit_thinks[0]["text"] == "先检查结构再落笔"
+
+    # 验证脏残留思考未进入 _run_turn，thinking 落在 tool/assistant 之前，且 turn_finished 累加 thoughts_tokens == 3000
+    started = next(f for f in frames if f["t"] == "turn_started" and f.get("rid") == "r1")
+    acc_tid = started["turn_id"]
+    acc_frames = [f for f in frames if f.get("turn_id") == acc_tid]
+    assert all("脏残留思考" not in str(f.get("text", "")) for f in acc_frames)
+    acc_order = [f["t"] for f in acc_frames if f["t"] in ("thinking", "tool", "assistant", "turn_finished")]
+    assert acc_order == ["thinking", "tool", "tool", "assistant", "turn_finished"]
+    acc_finished = next(f for f in acc_frames if f["t"] == "turn_finished")
+    assert acc_finished["thoughts_tokens"] == 3000
+    assert acc_finished["llm_calls"] == 2
+    assert acc_finished["tool_calls"] == 1

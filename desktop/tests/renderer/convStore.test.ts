@@ -75,4 +75,53 @@ describe("D173 thinking_delta 归并与 thinking 原地替换", () => {
     expect(store.convs["ep:A"].entries.map((e) => (e.k === "frame" ? e.frame.t : e.k))).toEqual(["thinking", "assistant_delta"]);
     expect(store.convs["ep:A"].entries[0]).toMatchObject({ k: "frame", frame: { t: "thinking", text: "第一句第二句（完整）" } });
   });
+
+  it("P1-3：流式重试不跨过 llm_retry 覆写坏思考，思考中插话 queued 不打断原地替换", () => {
+    let store = reduceConvs(emptyConvStore, { type: "snapshot", snap: snap([]) }).store;
+    // 1) 第 1 次思考断流触发 llm_retry → 第 2 次思考定型必须落在 notice(llm_retry) 之后
+    store = reduceConvs(store, {
+      type: "delta",
+      delta: {
+        convKey: "ep:A",
+        generation: "boot:1",
+        seq: 4,
+        entries: [
+          { k: "frame", at: 1, frame: { v: 1, t: "thinking_delta", seq: 1, sid: "s1", turn_id: "t1", text: "坏思考" } },
+          { k: "frame", at: 2, frame: { v: 1, t: "notice", seq: 2, sid: "s1", level: "warn", code: "llm_retry", text: "重试" } },
+          { k: "frame", at: 3, frame: { v: 1, t: "thinking_delta", seq: 3, sid: "s1", turn_id: "t1", text: "好思考" } },
+          { k: "frame", at: 4, frame: { v: 1, t: "thinking", seq: 4, sid: "s1", turn_id: "t1", text: "好思考（完整）" } },
+        ],
+        phase: "running",
+        turnId: "t1",
+        open: [],
+        keyProblem: null,
+      },
+    }).store;
+    const types = store.convs["ep:A"].entries.map((e) => (e.k === "frame" ? e.frame.t : e.k));
+    expect(types).toEqual(["thinking_delta", "notice", "thinking"]);
+    expect(store.convs["ep:A"].entries[2]).toMatchObject({ k: "frame", frame: { t: "thinking", text: "好思考（完整）" } });
+
+    // 2) 思考期间用户排队插话（queued），前后两段 thinking_delta 均被定型 thinking 清理替换
+    let store2 = reduceConvs(emptyConvStore, { type: "snapshot", snap: snap([]) }).store;
+    store2 = reduceConvs(store2, {
+      type: "delta",
+      delta: {
+        convKey: "ep:A",
+        generation: "boot:1",
+        seq: 4,
+        entries: [
+          { k: "frame", at: 1, frame: { v: 1, t: "thinking_delta", seq: 1, sid: "s1", turn_id: "t2", text: "前半" } },
+          { k: "frame", at: 2, frame: { v: 1, t: "queued", seq: 2, sid: "s1", id: "q1", text: "插话" } },
+          { k: "frame", at: 3, frame: { v: 1, t: "thinking_delta", seq: 3, sid: "s1", turn_id: "t2", text: "后半" } },
+          { k: "frame", at: 4, frame: { v: 1, t: "thinking", seq: 4, sid: "s1", turn_id: "t2", text: "完整思考" } },
+        ],
+        phase: "running",
+        turnId: "t2",
+        open: [],
+        keyProblem: null,
+      },
+    }).store;
+    expect(store2.convs["ep:A"].entries.map((e) => (e.k === "frame" ? e.frame.t : e.k))).toEqual(["thinking", "queued"]);
+    expect(store2.convs["ep:A"].entries[0]).toMatchObject({ k: "frame", frame: { t: "thinking", text: "完整思考" } });
+  });
 });

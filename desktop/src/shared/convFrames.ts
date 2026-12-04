@@ -142,6 +142,9 @@ export const CONDITIONAL: Partial<Record<OutType, (f: Record<string, unknown>) =
         ...("verdict" in f ? { verdict: ["string"] as const } : {}),
       };
     }
+    if (f.role === "user" && "steer" in f) {
+      return { steer: ["boolean"] };
+    }
     if (f.role === "turn_end") {
       return {
         stopped: ["string"],

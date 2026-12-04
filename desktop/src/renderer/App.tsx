@@ -828,6 +828,7 @@ function Main() {
               awaiting={(conv?.open.length ?? 0) > 0}
               toolsExpanded={toolsExpanded}
               thinkingExpanded={thinkingExpanded}
+              sessionGen={conv?.generation ?? ""}
               lead={<SessionNotes info={readyInfo(conv?.entries ?? [])} keyProblem={conv?.keyProblem ?? null} onOpenLogin={openLogin} />}
               cards={
                 <RequestCards

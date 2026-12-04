@@ -1,7 +1,7 @@
 // Spec 10 §3.6：渲染层会话状态（纯 reducer，零 DOM）。与 Spec 8 的 store.ts 同构：
 // snapshot 整体替换；delta 只在 generation 相同且 seq == last + 1 时追加；否则丢弃或请求 snapshot。
 // `reset-convs`（onConnect）：清空全部会话桶——新 host 的 generation 带新 bootId，旧会话桶不许被拼上（🟡-9）。
-import { foldConv, type FoldedConv } from "../shared/convFold";
+import { foldConv, mergeConvEntries, type FoldedConv } from "../shared/convFold";
 import type { OutFrame } from "../shared/convFrames";
 import type { ConvDelta, ConvEntry, ConvKey, ConvPhase, ConvSnapshot } from "../shared/protocol";
 
@@ -53,73 +53,6 @@ export function fromConvSnapshot(snap: ConvSnapshot): ConvState {
   };
 }
 
-function mergeEntries(cur: readonly ConvEntry[], incoming: readonly ConvEntry[]): ConvEntry[] {
-  if (incoming.length === 0) return [...cur];
-  const next = [...cur];
-  for (const e of incoming) {
-    if (e.k === "frame" && (e.frame.t === "assistant_delta" || e.frame.t === "thinking_delta")) {
-      const kind = e.frame.t;
-      const turnId = String(e.frame.turn_id ?? "");
-      const prev = next[next.length - 1];
-      if (prev && prev.k === "frame" && prev.frame.t === kind && String(prev.frame.turn_id ?? "") === turnId) {
-        // 保留首段到达时刻 prev.at，避免流式输出时活动指示器的秒表每块都被归零
-        next[next.length - 1] = {
-          ...prev,
-          frame: { ...prev.frame, seq: e.frame.seq, text: `${String(prev.frame.text ?? "")}${String(e.frame.text ?? "")}` },
-        };
-        continue;
-      }
-    } else if (e.k === "frame" && e.frame.t === "thinking") {
-      const turnId = String(e.frame.turn_id ?? "");
-      let replaceAt = -1;
-      let firstAssistantDelta = -1;
-      for (let i = next.length - 1; i >= 0; i -= 1) {
-        const item = next[i];
-        if (item.k !== "frame") break;
-        if (item.frame.t === "thinking_delta" && String(item.frame.turn_id ?? "") === turnId) {
-          if (replaceAt !== -1) next.splice(replaceAt, 1);
-          replaceAt = i;
-          continue;
-        }
-        if (item.frame.t === "assistant_delta" && String(item.frame.turn_id ?? "") === turnId) {
-          firstAssistantDelta = i;
-          continue;
-        }
-        if (item.frame.t === "notice" || item.frame.t === "log") continue;
-        break;
-      }
-      if (replaceAt !== -1) {
-        next[replaceAt] = e;
-        continue;
-      }
-      if (firstAssistantDelta !== -1) {
-        next.splice(firstAssistantDelta, 0, e);
-        continue;
-      }
-    } else if (e.k === "frame" && e.frame.t === "assistant" && String(e.frame.kind ?? "") !== "local_note") {
-      const turnId = String(e.frame.turn_id ?? "");
-      let replaceAt = -1;
-      for (let i = next.length - 1; i >= 0; i -= 1) {
-        const item = next[i];
-        if (item.k !== "frame") break;
-        if (item.frame.t === "assistant_delta" && String(item.frame.turn_id ?? "") === turnId) {
-          if (replaceAt !== -1) next.splice(replaceAt, 1);
-          replaceAt = i;
-          continue;
-        }
-        if (item.frame.t === "notice" || item.frame.t === "log" || item.frame.t === "thinking") continue;
-        break;
-      }
-      if (replaceAt !== -1) {
-        next[replaceAt] = e;
-        continue;
-      }
-    }
-    next.push(e);
-  }
-  return next;
-}
-
 export function reduceConvs(store: ConvStore, action: ConvAction): ConvReduceResult {
   switch (action.type) {
     case "snapshot":
@@ -137,7 +70,7 @@ export function reduceConvs(store: ConvStore, action: ConvAction): ConvReduceRes
         seq: d.seq,
         phase: d.phase,
         turnId: d.turnId,
-        entries: mergeEntries(cur.entries, d.entries),
+        entries: mergeConvEntries(cur.entries, d.entries),
         open: d.open,
         keyProblem: d.keyProblem,
         pending: d.pending,

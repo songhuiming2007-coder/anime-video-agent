@@ -158,10 +158,13 @@ export interface CompactPreview {
 const TAIL_PREVIEW_TOOLS = new Set(["bash", "run_pipeline"]);
 const HEAD_PREVIEW_TOOLS = new Set(["write_episode_file", "write_note", "fact_add"]);
 const SEARCH_PREVIEW_TOOLS = new Set(["web_search", "search_notes"]);
+const OMIT_HEAD_LINE_RE = /^…（省略前 \d+ 行）$/;
+const TRUNC_START_RE = /^…（省略前 \d+ 行）|^…/;
+const TRUNC_END_RE = /…（余 \d+ 行）$|…$/;
 
 /**
  * D173（3A）：按工具类别决定紧凑态是否直接露出精简预览（对齐 Pi renderers/*.js）：
- * - 真失败：直接露出 1–2 行错误摘要（不再藏进 hover title）；
+ * - 真失败：直接露出 1–2 行错误摘要（bash / run_pipeline 的 resultPreview 取末尾报错行，不露出前导省略提示）；
  * - bash / run_pipeline：露出末 4 行输出（对齐 Pi bash.js `keep: "end"`）；
  * - write_episode_file / write_note / fact_add：露出前 4 行变更/写入摘要；
  * - web_search / search_notes：露出前 3 条命中；
@@ -170,25 +173,39 @@ const SEARCH_PREVIEW_TOOLS = new Set(["web_search", "search_notes"]);
 export function compactPreview(row: ToolRow, turnRunning: boolean): CompactPreview | null {
   const status = toolStatus(row, turnRunning);
   if (status === "fail") {
-    const raw = row.resultPreview ?? row.observation;
+    const fromPreview = row.resultPreview !== null && row.resultPreview.trim() !== "";
+    const raw = fromPreview ? row.resultPreview : row.observation;
     if (raw === null) return null;
     const nonEmpty = raw
       .split("\n")
       .map((l) => l.trimEnd())
       .filter((l) => l.trim() !== "");
     if (nonEmpty.length === 0) return null;
-    const kept = nonEmpty.slice(0, 2);
+    let kept: string[];
+    if (fromPreview && TAIL_PREVIEW_TOOLS.has(row.name)) {
+      const contentLines = nonEmpty.filter((l) => !OMIT_HEAD_LINE_RE.test(l));
+      kept = (contentLines.length > 0 ? contentLines : nonEmpty).slice(-2);
+    } else {
+      kept = nonEmpty.slice(0, 2);
+    }
     const text = kept.join("\n");
-    return { text, truncated: nonEmpty.length > 2 || (row.observation !== null && row.observation.trim() !== text.trim()), tone: "fail" };
+    const truncated =
+      nonEmpty.length > kept.length ||
+      TRUNC_START_RE.test(raw) ||
+      TRUNC_END_RE.test(raw) ||
+      (row.observation !== null && row.observation.trim() !== text.trim());
+    return { text, truncated, tone: "fail" };
   }
   const preview = row.resultPreview;
   if (preview === null || preview.trim() === "") return null;
   const lines = preview.split("\n");
   if (TAIL_PREVIEW_TOOLS.has(row.name)) {
-    const kept = lines.slice(-COMPACT_PREVIEW_LINES);
+    const contentLines = lines.filter((l) => !OMIT_HEAD_LINE_RE.test(l));
+    const source = contentLines.length > 0 ? contentLines : lines;
+    const kept = source.slice(-COMPACT_PREVIEW_LINES);
     return {
       text: kept.join("\n"),
-      truncated: lines.length > COMPACT_PREVIEW_LINES || preview.startsWith("…（省略"),
+      truncated: source.length > COMPACT_PREVIEW_LINES || TRUNC_START_RE.test(preview),
       tone: "normal",
     };
   }
@@ -196,7 +213,7 @@ export function compactPreview(row: ToolRow, turnRunning: boolean): CompactPrevi
     const kept = lines.slice(0, COMPACT_PREVIEW_LINES);
     return {
       text: kept.join("\n"),
-      truncated: lines.length > COMPACT_PREVIEW_LINES || preview.endsWith("）"),
+      truncated: lines.length > COMPACT_PREVIEW_LINES || TRUNC_END_RE.test(preview),
       tone: "normal",
     };
   }
@@ -204,7 +221,7 @@ export function compactPreview(row: ToolRow, turnRunning: boolean): CompactPrevi
     const kept = lines.slice(0, SEARCH_COMPACT_LINES);
     return {
       text: kept.join("\n"),
-      truncated: lines.length > SEARCH_COMPACT_LINES || preview.endsWith("）"),
+      truncated: lines.length > SEARCH_COMPACT_LINES || TRUNC_END_RE.test(preview),
       tone: "normal",
     };
   }
@@ -260,9 +277,10 @@ function countByCategory(rows: readonly ConvRow[], indices: readonly number[]): 
   return [...map.entries()].map(([category, count]) => ({ category, count }));
 }
 
-function isCollapsibleEarlyRow(row: ConvRow, running: boolean): boolean {
+function isCollapsibleEarlyRow(row: ConvRow): boolean {
   if (row.k === "tool") {
-    return !isToolFail(row) && !(row.ok === null && running) && row.handoff === null;
+    // 仅收拢已完成（ok !== null）且非真失败、非工单的工具；运行中或异常中止/截头未完成的工具始终保持可见
+    return row.ok !== null && !isToolFail(row) && row.handoff === null;
   }
   if (row.k === "thinking") {
     return !row.streaming && !row.unfinalized;
@@ -273,10 +291,10 @@ function isCollapsibleEarlyRow(row: ConvRow, running: boolean): boolean {
 /**
  * D173（2A）：构建单回合扁平时间线。
  * - 工具数 ≤ INLINE_TOOL_THRESHOLD（6）：全量扁平直出，零收拢；
- * - 工具数 > 6：保护末尾 TAIL_VISIBLE_TOOLS（4）条工具及全部失败 / 运行中 / 审批卡 / 工单 / 答复 / 插话 / 页脚，
+ * - 工具数 > 6：保护末尾 TAIL_VISIBLE_TOOLS（4）条工具及全部失败 / 运行中 / 未完成 / 审批卡 / 工单 / 答复 / 插话 / 页脚，
  *   把更早期的连续成功步骤（含夹在中间的定型思考与日志，且至少含 2 个工具）收拢为一条带按类计数的折条。
  */
-export function buildTimeline(rows: readonly ConvRow[], body: readonly number[], running: boolean): TimelineItem[] {
+export function buildTimeline(rows: readonly ConvRow[], body: readonly number[], _running: boolean): TimelineItem[] {
   const toolIndices = body.filter((i) => rows[i].k === "tool");
   if (toolIndices.length <= INLINE_TOOL_THRESHOLD) {
     return body.map((index) => ({ k: "row", index }));
@@ -321,7 +339,7 @@ export function buildTimeline(rows: readonly ConvRow[], body: readonly number[],
   };
 
   for (const idx of body) {
-    if (idx < tailStartIdx && isCollapsibleEarlyRow(rows[idx], running)) {
+    if (idx < tailStartIdx && isCollapsibleEarlyRow(rows[idx])) {
       run.push(idx);
     } else {
       flushRun();
@@ -382,9 +400,10 @@ export function turnSegments(rows: readonly ConvRow[], convRunning: boolean): Se
       const steer =
         cur !== null &&
         !cur.closed &&
-        lastNonInj !== null &&
-        lastNonInj.k !== "assistant" &&
-        cur.body.some((j) => ACTIVE_PROCESS_KINDS.has(rows[j].k));
+        (r.steer === true ||
+          (lastNonInj !== null &&
+            lastNonInj.k !== "assistant" &&
+            cur.body.some((j) => ACTIVE_PROCESS_KINDS.has(rows[j].k))));
       if (steer && cur) {
         cur.body.push(i);
         return;
@@ -403,6 +422,8 @@ export function turnSegments(rows: readonly ConvRow[], convRunning: boolean): Se
     if (r.k === "footer") {
       cur.closed = true;
       cur.footer = i;
+      // 封口后立即置空 cur：下一轮装配前的系统注入、孤立崩溃页脚或空闲通知转为 loose，绝不污染已结束回合
+      cur = null;
     }
   });
   flushTrailingInjections(cur);

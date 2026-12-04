@@ -98,8 +98,20 @@ function assertFrameContract(frames: Frame[]): Map<string, Set<string>> {
 const CARD_RM = { name: "bash", args: { command: "rm stale.tmp", description: "清理临时文件" } };
 test("TX-0 契约：真实 core 的每一帧都过 parseOutFrame、framesLost==0，且逐类键集合与 REQUIRED 完全一致", async () => {
   await withRealCore(async ({ L, llm }) => {
-    // 一轮：只读工具 + 失败的 bash rm（经工具卡）→ 收尾答复
-    llm.push(toolCalls({ name: "read_status", args: {} }, CARD_RM), assistant("两步都做完了。"));
+    // 一轮：流式思考 + 只读工具 + 失败的 bash rm（经工具卡）→ 带流式思考与 thoughts_tokens 的收尾答复
+    const step1 = toolCalls({ name: "read_status", args: {} }, CARD_RM);
+    llm.push(
+      {
+        message: { ...step1.message, reasoning_content: "先看状态再尝试清理临时文件，确保路径无误。".repeat(3) },
+        usage: { prompt_tokens: 1200, thoughts_tokens: 360 },
+        stream: true,
+      },
+      {
+        message: { role: "assistant", content: "两步都做完了。", reasoning_content: "整理两条工具结果并向用户汇报最终结论。".repeat(3) },
+        usage: { prompt_tokens: 1600, thoughts_tokens: 140 },
+        stream: true,
+      },
+    );
     await openEp(L.page, "SESS-A");
     await send(L.page, "看下状态再检查稿件");
     await L.page.getByTestId("request-answer-approve").click();
@@ -110,16 +122,34 @@ test("TX-0 契约：真实 core 的每一帧都过 parseOutFrame、framesLost==0
     expect(llm.badPairings).toBe(0);
 
     const seen = assertFrameContract(frames);
-    // 这一轮必须真的覆盖到这些帧类，否则上面的逐类比对是空转
-    for (const t of ["ready", "turn_started", "tool", "request", "request_closed", "assistant", "turn_finished", "stop_points"]) {
+    // 这一轮必须真的覆盖到这些帧类（含 D173 新增 thinking_delta / thinking / turn_finished.thoughts_tokens），否则对拍是空转
+    for (const t of ["ready", "turn_started", "thinking", "tool", "request", "request_closed", "assistant", "turn_finished", "stop_points"]) {
       expect(seen.has(t), `本轮没有出现 ${t} 帧`).toBe(true);
     }
+    const fin = frames.find((f) => f.t === "turn_finished");
+    expect(fin?.thoughts_tokens).toBe(500);
     // 失败的 bash 确实判为非成功（S9-R1：顶层 ok:true、result.ok:false）
     const ends = frames.filter((f) => f.t === "tool" && f.phase === "end");
     expect(ends.map((f) => [f.name, f.ok])).toEqual([
       ["read_status", true],
       ["bash", false],
     ]);
+
+    // 结束会话再续开，验证 history(thinking / tool / turn_end) 全量帧同样通过 TX-0 双向精确键对拍
+    await L.page.getByTestId("session-end").click();
+    await expect(L.page.getByTestId("session-head")).toHaveAttribute("data-phase", "exited", { timeout: 20_000 });
+    await L.page.locator("[data-testid=session-row] button.ep-session").first().click();
+    await expect(L.page.getByTestId("conv-stream")).toContainText("以下为恢复的历史", { timeout: 15_000 });
+    const replaySnap = await convSnapshot(L, "ep:SESS-A");
+    expect(replaySnap.framesLost).toBe(0);
+    const replayFrames = framesOf(replaySnap);
+    assertFrameContract(replayFrames);
+    const histRoles = new Set(replayFrames.filter((f) => f.t === "history").map((f) => String(f.role)));
+    expect(histRoles.has("thinking")).toBe(true);
+    expect(histRoles.has("tool")).toBe(true);
+    expect(histRoles.has("turn_end")).toBe(true);
+    const histEnd = replayFrames.find((f) => f.t === "history" && f.role === "turn_end");
+    expect(histEnd?.thoughts_tokens).toBe(500);
   });
 });
 

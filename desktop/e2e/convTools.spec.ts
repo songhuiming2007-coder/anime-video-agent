@@ -2,6 +2,7 @@
 // 0 工具页脚透明度、超长回合（> 6 工具）早期步骤收拢、两档窗口不重叠不溢出、减弱动效真停、历史回放一致。
 // 机检只做底线（plans/README UI 规则 5）：数据显示对、不重叠不溢出、减弱动效真停、恢复的行不播入场。「好不好用」归人验收。
 import { expect, test, type Page } from "@playwright/test";
+import { domAudit } from "./audit";
 import { assistant, startFakeLlm, toolCalls } from "./fakeLlm";
 import { convSnapshot, launchSession, realCoreFixture, stubQuit } from "./sessionFixtures";
 
@@ -67,6 +68,9 @@ test("D173 真实 core：扁平工具块 + 结果预览、思考块与 Ctrl+T/Ct
     const t1 = p.getByTestId("conv-turn").nth(0);
     await expect(t1).toHaveAttribute("data-outcome", "done");
     await expect(t1).toHaveAttribute("data-tools", "3");
+    // 实时到达的用户消息与答复在首轮落盘瞬间挂入场标记（在后续快捷键触发重渲染并清理已播动画标记之前断言）
+    await expect(p.locator("[data-testid=conv-row][data-kind=user][data-enter='1']")).toHaveCount(1);
+    await expect(p.locator("[data-testid=conv-row][data-kind=answer][data-enter='1']")).toHaveCount(1);
     await expect(p.getByTestId("turn-fold")).toHaveCount(0);
     await expect(p.getByTestId("conv-group")).toHaveCount(0);
     // 全部 3 个工具行直接可见，且带结果元信息
@@ -88,10 +92,6 @@ test("D173 真实 core：扁平工具块 + 结果预览、思考块与 Ctrl+T/Ct
     await expect(t1.locator("[data-testid=conv-row][data-kind=tool]").nth(1)).toHaveAttribute("data-open", "1");
     await p.keyboard.press("Control+o");
     await expect(t1.locator("[data-testid=conv-row][data-kind=tool]").nth(1)).toHaveAttribute("data-open", "0");
-
-    // 实时到达的用户消息与答复挂入场标记
-    await expect(p.locator("[data-testid=conv-row][data-kind=user][data-enter='1']")).toHaveCount(1);
-    await expect(p.locator("[data-testid=conv-row][data-kind=answer][data-enter='1']")).toHaveCount(1);
 
     // 页脚短摘要显式带工具数，ⓘ 展开完整遥测
     const foot1 = t1.locator("[data-testid=conv-row][data-kind=footer]");
@@ -166,7 +166,8 @@ test("D173 真实 core：扁平工具块 + 结果预览、思考块与 Ctrl+T/Ct
     await expect(col).toHaveAttribute("data-open", "1");
     await expect(t4.locator("[data-testid=conv-row][data-kind=tool]")).toHaveCount(7);
 
-    // 底线：两档窗口下工具头、思考头、收拢条、消息两两不相交，对话流不横向溢出
+    // 底线：两档窗口下工具头、思考头、收拢条、消息两两不相交，对话流不横向溢出；
+    // 并在含成功/失败工具、思考块、收拢条与页脚的真实对话流上同时跑 VE-1 浅/深主题对比度审计（P1-1）
     const LINES = ".conv-tool-row > .conv-tool, .conv-think-head, .conv-collapsed-btn, [data-testid=conv-row][data-kind=user], [data-testid=conv-row][data-kind=answer]";
     for (const [w, h] of [[1440, 900], [1280, 800]] as const) {
       await p.setViewportSize({ width: w, height: h });
@@ -175,6 +176,33 @@ test("D173 真实 core：扁平工具块 + 结果预览、思考块与 Ctrl+T/Ct
       const sw = await p.getByTestId("conv-stream").evaluate((el) => [el.scrollWidth, el.clientWidth]);
       expect(sw[0], `${w}×${h} 横向溢出`).toBeLessThanOrEqual(sw[1]);
     }
+    for (const mode of ["light", "dark"] as const) {
+      await p.evaluate((m) => {
+        document.documentElement.dataset.theme = m;
+      }, mode);
+      await p.waitForTimeout(100);
+      const audit = await p.evaluate(domAudit, "[data-testid=conv-stream]");
+      expect(audit.n, `D173 对话流 ${mode} 主题审计不应为空`).toBeGreaterThan(10);
+      expect(audit.fails, `D173 对话流 ${mode} 主题对比度未达 4.5:1`).toEqual([]);
+      expect(audit.small, `D173 对话流 ${mode} 主题存在过小字号`).toEqual([]);
+    }
+    await p.evaluate(() => {
+      document.documentElement.dataset.theme = "light";
+    });
+
+    // P1-6：1280×800 预览展开的窄中栏下，工具行（含长描述、元信息、耗时、状态）不得横向溢出且主文本保持可读宽度
+    await p.setViewportSize({ width: 1280, height: 800 });
+    await p.getByTestId("toggle-preview").click();
+    await p.waitForTimeout(250);
+    const narrowCheck = await p.getByTestId("conv-stream").evaluate((stream) => {
+      const overflow = stream.scrollWidth > stream.clientWidth;
+      const toolMains = Array.from(stream.querySelectorAll<HTMLElement>(".conv-tool-main")).map((el) => Math.round(el.getBoundingClientRect().width));
+      return { overflow, minMainWidth: toolMains.length ? Math.min(...toolMains) : 0 };
+    });
+    expect(narrowCheck.overflow, "1280×800 预览展开时对话流横向溢出").toBe(false);
+    expect(narrowCheck.minMainWidth, "窄中栏下工具主文本被压扁").toBeGreaterThanOrEqual(20);
+    await p.getByTestId("toggle-preview").click();
+    await p.waitForTimeout(200);
 
     // 回合 5：运行中——类别词扫光、末尾「正在执行」；减弱动效下 animation-name 为 none；完成后保留可见
     llm.push(toolCalls(bash("sleep 3", "等待机检作业")), assistant("跑完了。"));

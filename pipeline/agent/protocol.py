@@ -970,12 +970,16 @@ def _send_history(writer: FrameWriter, records: list[dict[str, Any]]) -> None:
 
     index = 0
     calls: dict[str, tuple[str, Any]] = {}
-    rolled_back = {str(r.get("turn_id")) for r in records if r.get("k") == "turn_rollback"}
+    rolled_back = {
+        str(r["turn_id"])
+        for r in records
+        if r.get("k") == "turn_rollback" and r.get("turn_id") is not None
+    }
 
     def is_card_record(record: dict[str, Any], *, live: bool) -> bool:
         if record.get("k") != "msg":
             return False
-        if live and str(record.get("turn_id")) in rolled_back:
+        if live and record.get("turn_id") is not None and str(record.get("turn_id")) in rolled_back:
             return False
         message = record.get("message") or {}
         if is_status_card(message):
@@ -1062,6 +1066,9 @@ def _send_history(writer: FrameWriter, records: list[dict[str, Any]]) -> None:
             "t": "history", "index": index, "role": role,
             "text": str(message.get("content") or ""), "name": None,
         }
+        if role == "user" and str(record.get("origin", "")) == "user_steer":
+            # D173：与实时 steer_delivered 对齐，历史插话保留条件键 steer=True 防止中途答复后被误拆段
+            frame["steer"] = True
         if role == "tool":
             # 延迟 import：协议进程 fd 隔离（main ②）必须先于任何 pipeline.* import，
             # 本函数是模块级的，拿不到 main() 里的局部 import（N48 实测 NameError）

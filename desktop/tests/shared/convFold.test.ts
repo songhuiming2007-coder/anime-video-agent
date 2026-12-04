@@ -603,7 +603,6 @@ describe("D173 思考块流式与定型、结果摘要、0 工具页脚透明度
           compacted: false,
           tokens_before: null,
           tokens_after: null,
-          context_window: 128_000,
           thoughts_tokens: 1200,
         }, 5),
       },
@@ -614,8 +613,34 @@ describe("D173 思考块流式与定型、结果摘要、0 工具页脚透明度
     expect(hist.rows[5]).toMatchObject({
       k: "footer",
       hist: true,
-      brief: "未调工具 · 1 次模型调用 · 思考 1.2k token · 用时 7 秒 · 上下文 5.0k / 128k token",
+      brief: "未调工具 · 1 次模型调用 · 思考 1.2k token · 用时 7 秒 · 上下文 5.0k token",
       claims: ["核实"],
     });
+  });
+
+  it("P1-5 / P2-5：/compact 回合不误标「未调工具」；实时与历史 steer 均标记 steer=true", () => {
+    const compacted = foldConv([
+      { k: "user", at: 1, text: "/compact" },
+      { k: "frame", at: 2, frame: F("assistant", { turn_id: "t1", kind: "answer", text: "已核实并整理上下文。" }, 1) },
+      {
+        k: "frame",
+        at: 3,
+        frame: TURN_FINISHED({ stopped: "compacted", llm_calls: 1, tool_calls: 0, tool_executions: 0, compacted: true, tokens_before: 10_000, tokens_after: 2_000 }),
+      },
+    ]);
+    const foot = compacted.rows[2];
+    expect(foot.k).toBe("footer");
+    if (foot.k === "footer") {
+      expect(foot.brief).not.toContain("未调工具");
+      expect(foot.claims).toEqual([]);
+    }
+
+    const steered = foldConv([
+      { k: "frame", at: 1, frame: F("queued", { id: "q1", text: "中途插话" }, 1) },
+      { k: "frame", at: 2, frame: F("steer_delivered", { turn_id: "t1", ids: ["q1"] }, 2) },
+      { k: "frame", at: 3, frame: F("history", { index: 0, role: "user", text: "历史插话", name: null, steer: true }, 3) },
+    ]);
+    expect(steered.rows[0]).toMatchObject({ k: "user", text: "中途插话", steer: true });
+    expect(steered.rows[2]).toMatchObject({ k: "user", text: "历史插话", hist: true, steer: true });
   });
 });

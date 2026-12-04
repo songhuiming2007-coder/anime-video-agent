@@ -154,6 +154,7 @@ export function ConversationPane({
   awaiting = false,
   toolsExpanded = false,
   thinkingExpanded = false,
+  sessionGen = "",
 }: {
   rows: ConvRow[];
   lead?: ReactNode;
@@ -162,6 +163,7 @@ export function ConversationPane({
   awaiting?: boolean;
   toolsExpanded?: boolean;
   thinkingExpanded?: boolean;
+  sessionGen?: string;
 }) {
   const ref = useRef<HTMLDivElement | null>(null);
   const stick = useRef(true);
@@ -176,6 +178,18 @@ export function ConversationPane({
   const playedInnerRef = useRef<Set<string>>(new Set());
   const [opened, setOpened] = useState<Readonly<Record<string, boolean>>>({});
   const jump = usePresence(showJump, 140);
+
+  // D173（P2-3）：同期内切换不同历史会话（sid A → sid B，generation 变更）时清空单项展开覆盖，防止串用
+  const prevGenRef = useRef(sessionGen);
+  useEffect(() => {
+    if (prevGenRef.current === sessionGen) return;
+    const hadSession = prevGenRef.current !== "";
+    prevGenRef.current = sessionGen;
+    if (hadSession) {
+      setOpened({});
+      playedInnerRef.current.clear();
+    }
+  }, [sessionGen]);
 
   // D173（对齐 Pi setToolsExpanded / setHideThinkingBlock）：全局快捷键切换时清掉对应单项覆盖，确保一键全展开/全收起
   const prevToolsExpanded = useRef(toolsExpanded);
@@ -840,6 +854,7 @@ const CARD_TONE: Readonly<Record<string, string>> = { open: "wait", approved: "o
 const Footer = memo(function Footer({
   text,
   brief,
+  stopped,
   claims,
   llmCalls,
   toolCalls,
@@ -847,13 +862,15 @@ const Footer = memo(function Footer({
 }: {
   text: string;
   brief: string;
+  stopped: string;
   claims: readonly string[];
   llmCalls: number;
   toolCalls: number;
   enter: string;
 }) {
   const [open, setOpen] = useState(false);
-  const noTool = llmCalls > 0 && toolCalls === 0;
+  const isCompactTurn = stopped === "compacted" || stopped === "not_compacted";
+  const noTool = llmCalls > 0 && toolCalls === 0 && !isCompactTurn;
   const noToolPrefix = noTool && brief.startsWith("未调工具 · ");
   return (
     <>
@@ -1015,7 +1032,7 @@ const Row = memo(function Row({
         </div>
       );
     case "footer":
-      return <Footer text={row.text} brief={row.brief} claims={row.claims} llmCalls={row.llmCalls} toolCalls={row.toolCalls} enter={enter} />;
+      return <Footer text={row.text} brief={row.brief} stopped={row.stopped} claims={row.claims} llmCalls={row.llmCalls} toolCalls={row.toolCalls} enter={enter} />;
     case "historySeparator":
       // 去掉底层记录文件名，同时遵守红线 3 / TG-14
       return (

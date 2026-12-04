@@ -9,9 +9,9 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 
 export type WireMessage = { role: string; content?: unknown; reasoning_content?: string; tool_calls?: { id: string; function: { name: string; arguments: string } }[]; tool_call_id?: string };
-export type ChatRequest = { model: string; messages: WireMessage[]; tools?: unknown[]; tool_choice?: string; reasoning_effort?: string };
-/** 一次回复：助手消息本体；`delayMs` 让这一次响应延迟（TX-4/TX-8 需要「回合在跑」的窗口）。 */
-export type Reply = { message: WireMessage; delayMs?: number; usage?: Record<string, unknown> };
+export type ChatRequest = { model: string; messages: WireMessage[]; tools?: unknown[]; tool_choice?: string; reasoning_effort?: string; stream?: boolean };
+/** 一次回复：助手消息本体；`delayMs` 让这一次响应延迟（TX-4/TX-8 需要「回合在跑」的窗口）；`stream: true` 时在请求带 stream 时以 SSE 流式分片发送。 */
+export type Reply = { message: WireMessage; delayMs?: number; usage?: Record<string, unknown>; stream?: boolean };
 
 export interface FakeLlm {
   url: string;
@@ -125,7 +125,54 @@ export async function startFakeLlm(): Promise<FakeLlm> {
         return;
       }
       const reply = replies.length ? replies[Math.min(index, replies.length - 1)] : assistant("好");
-      const send = (): void => answer(200, { choices: [{ message: reply.message }], ...(reply.usage ? { usage: reply.usage } : {}) });
+      const sendSse = (): void => {
+        res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache" });
+        const emit = (chunk: unknown): void => {
+          res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+        };
+        const msg = reply.message;
+        emit({ choices: [{ index: 0, delta: { role: msg.role || "assistant" }, finish_reason: null }] });
+        if (typeof msg.reasoning_content === "string" && msg.reasoning_content.length > 0) {
+          const mid = Math.max(1, Math.floor(msg.reasoning_content.length / 2));
+          emit({ choices: [{ index: 0, delta: { reasoning_content: msg.reasoning_content.slice(0, mid) }, finish_reason: null }] });
+          if (mid < msg.reasoning_content.length) {
+            emit({ choices: [{ index: 0, delta: { reasoning_content: msg.reasoning_content.slice(mid) }, finish_reason: null }] });
+          }
+        }
+        if (typeof msg.content === "string" && msg.content.length > 0) {
+          const mid = Math.max(1, Math.floor(msg.content.length / 2));
+          emit({ choices: [{ index: 0, delta: { content: msg.content.slice(0, mid) }, finish_reason: null }] });
+          if (mid < msg.content.length) {
+            emit({ choices: [{ index: 0, delta: { content: msg.content.slice(mid) }, finish_reason: null }] });
+          }
+        }
+        if (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
+          emit({
+            choices: [{
+              index: 0,
+              delta: {
+                tool_calls: msg.tool_calls.map((c, idx) => ({
+                  index: idx,
+                  id: c.id,
+                  type: "function",
+                  function: { name: c.function.name, arguments: c.function.arguments },
+                })),
+              },
+              finish_reason: null,
+            }],
+          });
+        }
+        emit({
+          choices: [{ index: 0, delta: {}, finish_reason: Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0 ? "tool_calls" : "stop" }],
+          ...(reply.usage ? { usage: reply.usage } : {}),
+        });
+        res.write("data: [DONE]\n\n");
+        res.end();
+      };
+      const send = (): void =>
+        reply.stream && body.stream
+          ? sendSse()
+          : answer(200, { choices: [{ message: reply.message }], ...(reply.usage ? { usage: reply.usage } : {}) });
       if (reply.delayMs) setTimeout(send, reply.delayMs);
       else send();
     });

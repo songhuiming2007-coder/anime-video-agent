@@ -3192,7 +3192,7 @@ def run_tool_loop(
     sent_message_chars = 0
     prompt_tokens: int | None = None  # D56：本回合最后一次请求的输入 token（服务商给的）；拿不到为 None
     cached_tokens: int | None = None  # 最近一次请求的缓存命中输入 token（Google cachedContentTokenCount 等）
-    thoughts_tokens: int | None = None  # 最近一次请求的思考 token（Google thoughtsTokenCount 等）
+    thoughts_tokens: int | None = None  # 本回合累计思考 token（Google thoughtsTokenCount 等；各步非空累加）
     # D62：触发读数提示的基准——最近一次请求时的实测 token、当时历史长度、完整消息字符数与附图数
     usage_anchor: tuple[int, int, int, int] | None = None
     model_window = _known_model_window(cfg, purpose, effective_root)
@@ -3422,7 +3422,9 @@ def run_tool_loop(
         prompt_tokens = _prompt_tokens_of(_LAST_USAGE.get())
         last_usage = _LAST_USAGE.get()
         cached_tokens = _usage_int(last_usage, "cached_tokens")
-        thoughts_tokens = _usage_int(last_usage, "thoughts_tokens")
+        step_thoughts = _usage_int(last_usage, "thoughts_tokens")
+        if step_thoughts is not None:
+            thoughts_tokens = (thoughts_tokens or 0) + step_thoughts
         usage_anchor = (
             None
             if prompt_tokens is None

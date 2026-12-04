@@ -115,7 +115,8 @@ def new_request_id() -> str:
 
 
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
-# D173：多行结果预览剥离除换行/制表外的控制字符，防终端转义与 NUL 污染 UI
+# D173：多行结果预览先剥除 ANSI CSI/OSC 转义序列，再剥除除换行/制表外的控制字符，防终端色码碎片与 NUL 污染 UI
+_ANSI_ESC = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
 _PREVIEW_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 
 # D173（3A）：工具结果受控提炼上限（严守 S9-R1：大文件不整份入帧，桌面端不解析工具 JSON）
@@ -132,7 +133,8 @@ def _clean(text: Any) -> str:
 
 
 def _clean_preview(text: Any) -> str:
-    return _PREVIEW_CONTROL_CHARS.sub("", str(text if text is not None else "").replace("\r\n", "\n").replace("\r", "\n"))
+    raw = _ANSI_ESC.sub("", str(text if text is not None else ""))
+    return _PREVIEW_CONTROL_CHARS.sub("", raw.replace("\r\n", "\n").replace("\r", "\n"))
 
 
 def extract_thinking_text(message: dict[str, Any] | None) -> str | None:
@@ -838,12 +840,14 @@ def _clip_preview(text: str, *, keep: Literal["start", "end"] = "start") -> str 
         return None
     lines = cleaned.splitlines()
     if len(lines) > RESULT_PREVIEW_MAX_LINES:
-        hidden = len(lines) - RESULT_PREVIEW_MAX_LINES
+        # 保留 1 行给省略提示，使最终输出严格不超过 RESULT_PREVIEW_MAX_LINES 行
+        keep_lines = max(1, RESULT_PREVIEW_MAX_LINES - 1)
+        hidden = len(lines) - keep_lines
         if keep == "end":
-            kept = lines[-RESULT_PREVIEW_MAX_LINES:]
+            kept = lines[-keep_lines:]
             out = f"…（省略前 {hidden} 行）\n" + "\n".join(kept)
         else:
-            kept = lines[:RESULT_PREVIEW_MAX_LINES]
+            kept = lines[:keep_lines]
             out = "\n".join(kept) + f"\n…（余 {hidden} 行）"
     else:
         out = "\n".join(lines)
@@ -973,9 +977,10 @@ def tool_result_preview(
             lines: list[str] = []
             for h in hits[:RESULT_PREVIEW_MAX_LINES]:
                 if isinstance(h, dict):
+                    # 真实返回键：notes 用 path/snippet，subs 用 ep/time/text，兼顾旧键 episode/file/start/source
                     head = " ".join(
                         str(h.get(k) or "").strip()
-                        for k in ("episode", "file", "time", "start", "source")
+                        for k in ("ep", "episode", "path", "file", "time", "start", "source")
                         if h.get(k)
                     )
                     snip = _clean(h.get("text") or h.get("snippet") or h.get("line") or "").strip()
@@ -983,9 +988,11 @@ def tool_result_preview(
                 elif isinstance(h, str):
                     lines.append(_clean(h))
             preview = _clip_preview("\n".join(x for x in lines if x), keep="start")
-        elif isinstance(res.get("text"), str):
-            txt = res["text"]
-            meta = f"整集字幕 · {_fmt_bytes(len(txt.encode('utf-8')))}"
+        elif isinstance(res.get("transcript"), str) or isinstance(res.get("text"), str):
+            txt = str(res["transcript"] if isinstance(res.get("transcript"), str) else res["text"])
+            ep_code = str(res.get("episode") or "").strip()
+            prefix = f"整集字幕 {ep_code}" if ep_code else "整集字幕"
+            meta = f"{prefix} · {_fmt_bytes(len(txt.encode('utf-8')))}"
             preview = _clip_preview(txt, keep="start")
     elif name == "web_search":
         items = res.get("results") if isinstance(res.get("results"), list) else []
@@ -1013,10 +1020,19 @@ def tool_result_preview(
             preview = _clip_preview("\n".join(x for x in lines if x), keep="start")
         else:
             txt = str(res.get("text") or res.get("markdown") or res.get("content") or res.get("snapshot") or "")
-            saved = res.get("saved") or res.get("screenshot_path") or res.get("path")
+            # browser/chrome 截图真实返回键为 file（带可选 size=[w,h]），兼顾历史键 saved/screenshot_path/path
+            saved = res.get("file") or res.get("saved") or res.get("screenshot_path") or res.get("path")
             title = _clean(res.get("title") or "").strip()
             if saved and not txt.strip():
-                meta = f"已保存 {Path(str(saved)).name}"
+                size = res.get("size")
+                size_s = (
+                    f" · {size[0]}×{size[1]}"
+                    if isinstance(size, list)
+                    and len(size) == 2
+                    and all(isinstance(v, int) and not isinstance(v, bool) for v in size)
+                    else ""
+                )
+                meta = f"已保存 {Path(str(saved)).name}{size_s}"
             elif txt.strip():
                 n_bytes = len(txt.encode("utf-8"))
                 meta = f"{_fmt_bytes(n_bytes)}" + (f" · {title[:40]}" if title else "")
@@ -1029,18 +1045,35 @@ def tool_result_preview(
         meta = summary or (f"{after_len} 字" if isinstance(after_len, int) else "已更新")
         preview = _clip_preview(str(res.get("text") or ""), keep="start")
     elif name == "fact_add":
+        # 真实返回结构见 pipeline/facts.py::add：results 每项为 {ok:True, id, level, match, hint} 或 {ok:False, error}
         items = res.get("results") if isinstance(res.get("results"), list) else []
+        raw_entries = safe_args.get("entries") if isinstance(safe_args.get("entries"), list) else []
         if items:
-            verified = sum(1 for x in items if isinstance(x, dict) and x.get("status") == "已核实")
-            meta = f"写入 {len(items)} 条" + (f"（已核实 {verified}）" if verified else "")
+            ok_items = [x for x in items if isinstance(x, dict) and x.get("ok") is True]
+            fail_items = [x for x in items if isinstance(x, dict) and x.get("ok") is False]
+            exact_cnt = sum(1 for x in ok_items if x.get("match") == "exact")
+            meta_parts: list[str] = []
+            if ok_items:
+                meta_parts.append(f"写入 {len(ok_items)} 条" + (f"（逐字命中 {exact_cnt}）" if exact_cnt else ""))
+            if fail_items:
+                meta_parts.append(f"失败 {len(fail_items)} 条")
+            meta = " · ".join(meta_parts) if meta_parts else None
+            match_labels = {"exact": "逐字命中", "approx": "标点偏差", "none": "未命中"}
             lines = []
-            for x in items[:RESULT_PREVIEW_MAX_LINES]:
-                if isinstance(x, dict):
-                    fid = _clean(x.get("id") or "").strip()
-                    st = _clean(x.get("status") or "").strip()
-                    cl = _clean(x.get("claim") or "").strip()
-                    lines.append(" · ".join(p for p in (fid, st, cl[:80]) if p))
-            preview = _clip_preview("\n".join(lines), keep="start")
+            for idx, x in enumerate(items[:RESULT_PREVIEW_MAX_LINES]):
+                if not isinstance(x, dict):
+                    continue
+                if x.get("ok") is False:
+                    err = _clean(x.get("error") or "校验失败").strip()
+                    lines.append(f"✗ {err[:80]}")
+                    continue
+                fid = _clean(x.get("id") or "").strip()
+                lvl = _clean(x.get("level") or "").strip()
+                m_tag = match_labels.get(str(x.get("match") or "").strip(), "")
+                entry_arg = raw_entries[idx] if idx < len(raw_entries) and isinstance(raw_entries[idx], dict) else {}
+                cl = _clean(entry_arg.get("claim") or x.get("claim") or "").strip()
+                lines.append(" · ".join(p for p in (fid, lvl, m_tag, cl[:80]) if p))
+            preview = _clip_preview("\n".join(x for x in lines if x), keep="start")
     elif name == "acquire_propose":
         added = res.get("added")
         skipped = res.get("skipped")
@@ -1557,6 +1590,11 @@ class AgentSession:
         self._rollback_mark = None
         self._turn_compaction = None
         self._discard_text_delta()
+        self._discard_thinking_delta()
+        self._tool_summaries.clear()
+        self._tool_commands.clear()
+        self._tool_descriptions.clear()
+        self._tool_args.clear()
         self._ep_dir = self.host.ep_dir if ep_dir is _HOST_EP else (
             Path(ep_dir).resolve() if ep_dir is not None else None  # type: ignore[arg-type]
         )
@@ -1615,11 +1653,13 @@ class AgentSession:
                 }
             except LLMError as exc:
                 self._discard_text_delta()
+                self._discard_thinking_delta()
                 self.channel.show("stdout", {"text": f"[FAIL] {exc}"})
                 self._rollback(messages, snapshot, tracker)
                 return {"stopped": "error", "messages": messages, "final": {}}
             except PermissionError as exc:
                 self._discard_text_delta()
+                self._discard_thinking_delta()
                 self.channel.show("stdout", {"text": f"[BLOCKED] 出网被拦截：{exc}"})
                 self.channel.show("stdout", {
                     "text": "          本次请求未发出。请改问不含受限内容（密钥/音频清单/补片素材）的问题。"
@@ -2723,8 +2763,8 @@ class AgentSession:
             frame["command"] = self._tool_commands.get(index, "")
             frame["description"] = self._tool_descriptions.get(index, "")
         if payload.get("phase") != "start":
-            # D173（3A）：core 侧受控提炼结果元信息与截断预览（条件键，TS 侧 CONDITIONAL 登记）
-            r_meta, r_preview = tool_result_preview(name, self._tool_args.get(index), payload.get("content"))
+            # D173（3A）：core 侧受控提炼结果元信息与截断预览（条件键，TS 侧 CONDITIONAL 登记）；读完即 pop 避免大文件内容常驻内存
+            r_meta, r_preview = tool_result_preview(name, self._tool_args.pop(index, None), payload.get("content"))
             if r_meta is not None:
                 frame["result_meta"] = r_meta
             if r_preview is not None:

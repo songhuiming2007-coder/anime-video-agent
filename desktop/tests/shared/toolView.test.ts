@@ -165,12 +165,21 @@ describe("D173（4A）思考块摘要与字数", () => {
 });
 
 describe("D173（3A）紧凑预览规则", () => {
-  it("真失败直接露 1–2 行错误摘要；无原文返回 null", () => {
+  it("真失败直接露 1–2 行错误摘要；bash/run_pipeline 从尾部取真正报错行，不露省略头；无原文返回 null", () => {
     const failed = tool("bash", false, { observation: "\nline1\nline2\nline3" });
     expect(compactPreview(failed, false)).toEqual({ text: "line1\nline2", truncated: true, tone: "fail" });
+    const failBash = tool("bash", false, {
+      resultPreview: "…（省略前 18 行）\n中间无关日志\nFileNotFoundError: 缺文件\nRuntimeError: boom",
+      observation: "完整错误原文",
+    });
+    expect(compactPreview(failBash, false)).toEqual({
+      text: "FileNotFoundError: 缺文件\nRuntimeError: boom",
+      truncated: true,
+      tone: "fail",
+    });
     expect(compactPreview(tool("bash", false), false)).toBeNull();
   });
-  it("bash / run_pipeline 露末 4 行；write_* 露前 4 行；搜索露前 3 行；read_artifact 紧凑态不露正文", () => {
+  it("bash / run_pipeline 露末 4 行；write_* 露前 4 行；搜索露前 3 行；read_artifact 紧凑态不露正文；正常右括号不误标截断", () => {
     const sixLines = "L1\nL2\nL3\nL4\nL5\nL6";
     expect(compactPreview(tool("bash", true, { resultPreview: sixLines }), false)).toEqual({
       text: ["L3", "L4", "L5", "L6"].slice(-COMPACT_PREVIEW_LINES).join("\n"),
@@ -179,6 +188,16 @@ describe("D173（3A）紧凑预览规则", () => {
     });
     expect(compactPreview(tool("write_episode_file", true, { resultPreview: sixLines }), false)).toEqual({
       text: ["L1", "L2", "L3", "L4"].slice(0, COMPACT_PREVIEW_LINES).join("\n"),
+      truncated: true,
+      tone: "normal",
+    });
+    expect(compactPreview(tool("write_episode_file", true, { resultPreview: "+ 已更新（第 2 段）" }), false)).toEqual({
+      text: "+ 已更新（第 2 段）",
+      truncated: false,
+      tone: "normal",
+    });
+    expect(compactPreview(tool("write_episode_file", true, { resultPreview: "+ 超长单行…" }), false)).toEqual({
+      text: "+ 超长单行…",
       truncated: true,
       tone: "normal",
     });
@@ -254,6 +273,12 @@ describe("D173（2A）扁平时间线与超长回合早期步骤收拢", () => {
     if (col.k === "collapsed") {
       expect(collapsedLabel(col)).toBe("已收起早期 3 个步骤（读取 2 · 搜索 1）");
     }
+  });
+
+  it("P1-5：超长回合内早期未完成（ok=null）的工具在回合结束后仍保持可见，绝不折入成功步骤", () => {
+    const rows: ConvRow[] = Array.from({ length: 7 }, (_, i) => tool("bash", i === 1 ? null : true));
+    const items = buildTimeline(rows, rows.map((_, i) => i), false);
+    expect(items.some((it) => it.k === "row" && it.index === 1)).toBe(true);
   });
 });
 
@@ -365,6 +390,56 @@ describe("R4 ① 回合切段（扁平时间线）", () => {
       expect(st).toHaveLength(1);
       expect(st[0].items.map((it) => (it.k === "row" ? it.index : -1))).toEqual([1, 2, 3, 4]);
     }
+  });
+
+  it("D173 P0-1：已结回合页脚后的系统注入与孤立崩溃页脚剥离为 loose，绝不污染上一轮 outcome", () => {
+    const rows1: ConvRow[] = [
+      user("u1"),
+      tool("read_artifact", true),
+      answer("a1"),
+      footer("done"),
+      { k: "injection", at: 0, text: "[下一轮规程注入]" },
+      user("u2"),
+      answer("a2"),
+      footer("done"),
+    ];
+    const segs1 = turnSegments(rows1, false);
+    expect(segs1[1]).toEqual({ k: "loose", index: 4 });
+    const ts1 = turns(segs1);
+    expect(ts1).toHaveLength(2);
+    expect(ts1[0].items.map((it) => (it.k === "row" ? it.index : -1))).toEqual([1, 2, 3]);
+    expect(ts1[0].outcome).toBe("done");
+
+    const rows2: ConvRow[] = [
+      user("u1"),
+      answer("a1"),
+      footer("done"),
+      { k: "injection", at: 0, text: "[下一轮规程注入]" },
+      footer("crashed"),
+      user("u2"),
+      answer("a2"),
+    ];
+    const segs2 = turnSegments(rows2, false);
+    expect(segs2.slice(1, 3)).toEqual([
+      { k: "loose", index: 3 },
+      { k: "loose", index: 4 },
+    ]);
+    const ts2 = turns(segs2);
+    expect(ts2[0].outcome).toBe("done");
+    expect(ts2[0].items.map((it) => (it.k === "row" ? it.index : -1))).toEqual([1, 2]);
+  });
+
+  it("D173 P2-5：带 steer=true 的插话即使紧跟中途答复也保持在当前回合内", () => {
+    const rows: ConvRow[] = [
+      user("先分析第 1 段"),
+      answer("先说初步看法"),
+      { k: "user", at: 0, text: "顺便看第 2 段", steer: true },
+      answer("两段都看完了"),
+      footer("done"),
+    ];
+    const ts = turns(turnSegments(rows, false));
+    expect(ts).toHaveLength(1);
+    expect(ts[0].items.map((it) => (it.k === "row" ? it.index : -1))).toEqual([1, 2, 3, 4]);
   });
 });
 
