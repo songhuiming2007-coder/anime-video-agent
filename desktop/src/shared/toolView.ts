@@ -60,24 +60,29 @@ export const STATUS_WORD: Readonly<Record<Exclude<ToolStatus, "note">, string>> 
   stopped: "已停止",
 };
 
+/** D174：防重拦截（duplicate === true）的中性状态词（与 D118 verdict 同走 note 态，不算执行失败） */
+export const DUPLICATE_STATUS_WORD = "已跳过（重复）";
+
 /**
- * D118（人选 A）：`note` = 失败调用里退出码 1 属正常结果（diff 有差异、grep 无匹配、机检有 FAIL 项），状态词用 core 给的
- * verdict，不算失败、不计入回合失败数。模型看到的结果原样不动，改的只是人看的口径。
+ * D118（人选 A）+ D174：`note` = 中性非失败结果——包括退出码 1 属正常结果（diff 有差异、grep 无匹配、
+ * 机检有 FAIL 项，状态词用 core 给的 verdict）以及防重拦截（duplicate === true，状态词「已跳过（重复）」）。
+ * 不染红、不计回合失败、允许长回合早期连续步骤一并收拢；模型看到的原文与展开区逐字原文原样不动。
  */
 export function toolStatus(row: ToolRow, turnRunning: boolean): ToolStatus {
   if (row.ok === null) return turnRunning ? "run" : "stopped";
   if (row.ok) return "ok";
-  return row.verdict !== null ? "note" : "fail";
+  return row.duplicate || row.verdict !== null ? "note" : "fail";
 }
 
-/** 状态词：note 用 verdict 原文，其余查表 */
+/** 状态词：note 时防重用「已跳过（重复）」、D118 用 verdict 原文，其余查表 */
 export function statusWord(row: ToolRow, status: ToolStatus): string {
-  return status === "note" ? (row.verdict ?? "") : STATUS_WORD[status];
+  if (status === "note") return row.duplicate ? DUPLICATE_STATUS_WORD : (row.verdict ?? "");
+  return STATUS_WORD[status];
 }
 
-/** 真失败：没结束的、成功的、带 verdict 的都不算（回合 outcome、防刷屏保护与状态色用同一口径） */
+/** 真失败：没结束的、成功的、防重拦截的、带 verdict 的都不算（回合 outcome、防刷屏保护与状态色用同一口径） */
 export function isToolFail(r: ToolRow): boolean {
-  return r.ok === false && r.verdict === null;
+  return r.ok === false && !r.duplicate && r.verdict === null;
 }
 
 /** D82：交接文本里的工单号（路径的文件名部分；core 模板生成，形状同 pipeline.tickets._TICKET_ID）。取不到为 null */
@@ -171,6 +176,7 @@ const TRUNC_END_RE = /…（余 \d+ 行）$|…$/;
  * - read_artifact 等大段只读/抓取工具：紧凑态仅显标题 + resultMeta（对齐 Pi read.js），展开或 Ctrl+O 再看预览。
  */
 export function compactPreview(row: ToolRow, turnRunning: boolean): CompactPreview | null {
+  if (row.duplicate) return null;
   const status = toolStatus(row, turnRunning);
   if (status === "fail") {
     const fromPreview = row.resultPreview !== null && row.resultPreview.trim() !== "";

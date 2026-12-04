@@ -245,20 +245,64 @@ test("D173 真实 core：扁平工具块 + 结果预览、思考块与 Ctrl+T/Ct
     await expect(p.getByTestId("session-open")).toHaveCount(0);
     await expect(p.getByTestId("conv-turn").nth(5).locator("[data-kind=card] .conv-card-phrase")).toHaveText("已批准");
 
+    // 回合 7（D174）：超 6 步长回合（8 工具）中早期穿插重复调用拦截——
+    // 实时流：不劈断早期收拢条、回合 outcome=done、该行中性 note 态「已跳过（重复）」、不摊开 JSON、展开仍保 TX-1 原文
+    llm.push(
+      toolCalls(
+        { name: "read_status", args: {} },
+        bash("echo d1", "步骤 d1"),
+        { name: "read_status", args: {} }, // 与步骤 1 完全同参 → 触发防重拦截
+        bash("echo d2", "步骤 d2"),
+        bash("echo d3", "步骤 d3"),
+        bash("echo d4", "步骤 d4"),
+        bash("echo d5", "步骤 d5"),
+        bash("echo d6", "步骤 d6"),
+      ),
+      assistant("8 步核查完成。"),
+    );
+    await send(p, "连跑八步含重复");
+    await turnsDone(7);
+    const t7 = p.getByTestId("conv-turn").nth(6);
+    await expect(t7).toHaveAttribute("data-outcome", "done");
+    await expect(t7).toHaveAttribute("data-tools", "8");
+    const t7Col = t7.getByTestId("conv-collapsed");
+    await expect(t7Col).toHaveCount(1);
+    await expect(t7Col.getByTestId("collapsed-toggle")).toContainText("已收起早期 4 个步骤（读取 2 · 终端 2）");
+    await t7Col.getByTestId("collapsed-toggle").click();
+    const dupLive = t7.locator("[data-testid=conv-row][data-kind=tool][data-duplicate='1']");
+    await expect(dupLive).toHaveCount(1);
+    await expect(dupLive).toHaveAttribute("data-status", "note");
+    await expect(dupLive.getByTestId("tool-status")).toHaveText("已跳过（重复）");
+    await expect(dupLive.locator(".ui-badge")).toHaveCount(0);
+    await expect(dupLive.getByTestId("tool-preview")).toHaveCount(0);
+    await dupLive.getByTestId("tool-toggle").click();
+    await expect(dupLive.getByTestId("conv-observation").locator("pre")).toContainText("重复调用：");
+
     // 切走再切回：已在的行一律不带入场标记
     await openEp(p, OTHER);
     await openEp(p, EP);
-    await expect(p.getByTestId("conv-turn")).toHaveCount(6);
+    await expect(p.getByTestId("conv-turn")).toHaveCount(7);
     await expect(p.locator("[data-testid=conv-stream] [data-enter]")).toHaveCount(0);
     await expect(p.locator("[data-testid=conv-stream] .conv-enter")).toHaveCount(0);
 
-    // 结束会话 → 继续会话历史回放：思考块、0 工具「未调工具」页脚、工具结果摘要全部还原，且零空白助手幽灵行
+    // 结束会话 → 继续会话历史回放：思考块、0 工具「未调工具」页脚、工具结果摘要与 D174 重复调用中性态全部还原，且零空白助手幽灵行
     await p.getByTestId("session-end").click();
     await expect(p.getByTestId("session-head")).toHaveAttribute("data-phase", "exited", { timeout: 20_000 });
     await p.locator("[data-testid=session-row] button.ep-session").first().click();
     await expect(p.getByTestId("conv-stream")).toContainText("以下为恢复的历史", { timeout: 15_000 });
     await expect(p.locator("[data-testid=conv-row][data-kind=thinking]")).toHaveCount(1);
     await expect(p.getByTestId("footer-notool")).toHaveCount(1);
+    const t7Hist = p.getByTestId("conv-turn").nth(6);
+    await expect(t7Hist).toHaveAttribute("data-outcome", "done");
+    await expect(t7Hist.getByTestId("conv-collapsed")).toHaveCount(1);
+    await t7Hist.getByTestId("collapsed-toggle").click();
+    const dupHist = t7Hist.locator("[data-testid=conv-row][data-kind=tool][data-duplicate='1']");
+    await expect(dupHist).toHaveCount(1);
+    await expect(dupHist).toHaveAttribute("data-status", "note");
+    await expect(dupHist.getByTestId("tool-status")).toHaveText("已跳过（重复）");
+    await expect(dupHist.getByTestId("tool-preview")).toHaveCount(0);
+    await dupHist.getByTestId("tool-toggle").click();
+    await expect(dupHist.getByTestId("conv-observation").locator("pre")).toContainText("重复调用：");
     const blankAnswers = await p.locator("[data-testid=conv-row][data-kind=answer]").evaluateAll((els) =>
       els.filter((el) => (el.textContent ?? "").trim() === "").length,
     );

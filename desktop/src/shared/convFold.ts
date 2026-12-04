@@ -718,7 +718,7 @@ function foldFrame(rows: ConvRow[], f: OutFrame, at: number, lastTool: { idx: nu
           name: String(f.name),
           summary: String(f.summary),
           ok: null,
-          duplicate: false,
+          duplicate: f.duplicate === true,
           durationMs: null,
           observation: null,
           logs: [],
@@ -922,7 +922,7 @@ export function foldConv(entries: readonly ConvEntry[]): FoldedConv {
                 // 历史帧带了 summary 优先用，否则为 bash 按完整命令补摘要
                 summary: typeof f.summary === "string" && f.summary !== "" ? f.summary : bashSummary(commandOf(f)),
                 ok: f.ok === true,
-                duplicate: false,
+                duplicate: f.duplicate === true,
                 durationMs: null,
                 observation: f.ok === true ? null : String(f.text ?? ""),
                 logs: [],

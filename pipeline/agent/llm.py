@@ -2976,11 +2976,33 @@ def _reject_outcome(decision: Decision) -> dict[str, Any]:
     return {"ok": False, "error": decision.reason or "人类拒绝执行该工具调用"}
 
 
-def _duplicate_outcome(name: str) -> dict[str, Any]:
+# D174 / D175：防重拦截报文统一前缀（供 session.is_duplicate_tool_result 在历史回放中识别，严守 S9-R1）
+DUPLICATE_ERROR_PREFIX = "重复调用："
+
+# D175：同一去重周期内单个 dedup_key 因本回合上下文老化最多释放的次数（初读 + 最多 2 次重读 = 3 次执行）。
+# D166 已取消交互会话 50 轮检查点：若单条超大结果触发 keep_recent_batches=0 自环，或两条大结果在 k=1 下交替老化乒乓，
+# 无上限会演变为无限原地死循环；上限 2 次兼顾长调研回合的合法重读与自动止损（人批 / write_episode_file 成功后清零）。
+MAX_AGED_DEDUP_RELEASES = 2
+
+
+def _duplicate_outcome(name: str, *, aged_exhausted: bool = False) -> dict[str, Any]:
+    if aged_exhausted:
+        hint = (
+            "请改用切片/检索参数（如 segments / start_line-end_line / query）缩小单次读取体积，或换一条路基于已有信息作答。"
+            if name == "read_artifact"
+            else "请缩小单次查询/读取范围、换一条路，或基于已有信息作答。"
+        )
+        return {
+            "ok": False,
+            "error": (
+                f"{DUPLICATE_ERROR_PREFIX}本轮内相同参数的 {name} 结果多次因上下文超限被老化移出，"
+                f"不再重复拉取同一份超大结果。{hint}"
+            ),
+        }
     return {
         "ok": False,
         "error": (
-            f"重复调用：本轮已用完全相同的参数调用过 {name}（上次结果见上文）。"
+            f"{DUPLICATE_ERROR_PREFIX}本轮已用完全相同的参数调用过 {name}（上次结果见上文）。"
             "换一条路，或基于已有信息作答。"
         ),
     }
@@ -3183,7 +3205,11 @@ def run_tool_loop(
             critical_tools=frozenset(),
         )
 
-    dedup: dict[tuple[str, str], None] = {}
+    # D175：dedup 键 → 当前活跃已提交工具消息在 convo 中的下标（预登记 / 被拒为 None，确保拒绝不因老化放行）
+    dedup: dict[tuple[str, str], int | None] = {}
+    dedup_index_to_entry: dict[int, tuple[tuple[str, str], dict[str, Any]]] = {}
+    aged_releases: dict[tuple[str, str], int] = {}
+    aged_exhausted: set[tuple[str, str]] = set()
     turn_tally: dict[str, int] = {}   # 本轮调用名 → 次数（本地说明用，§2.3 第 4 条）
     llm_calls = tool_calls_made = tool_executions = duplicates_rejected = checkpoints = 0
     llm_retries = 0  # D93：本回合自动重试次数（跨请求累计）
@@ -3235,8 +3261,62 @@ def run_tool_loop(
             aged = age_tool_results_at_indices(aged, intra_turn_aged_indices)
         return aged
 
+    def _clear_dedup() -> None:
+        dedup.clear()
+        dedup_index_to_entry.clear()
+        aged_releases.clear()
+        aged_exhausted.clear()
+
+    def _reconcile_dedup_after_compaction() -> None:
+        """D175：回合内自动压缩原地改写 convo 后，重映射保留在 tail 的工具下标并释放已压进摘要的键。"""
+        # 压缩已重置上下文水位：此前因超限老化耗尽配额的键一并释放，允许在更宽裕的窗口下重读
+        for key in list(aged_exhausted):
+            dedup.pop(key, None)
+            aged_releases.pop(key, None)
+        aged_exhausted.clear()
+        if not dedup_index_to_entry:
+            return
+        msg_id_to_idx: dict[int, int] = {}
+        call_id_to_idx: dict[str, int] = {}
+        for new_idx, m in enumerate(convo):
+            if isinstance(m, dict) and m.get("role") == "tool":
+                msg_id_to_idx[id(m)] = new_idx
+                cid = str(m.get("tool_call_id") or "")
+                if cid:
+                    call_id_to_idx[cid] = new_idx
+        remapped: dict[int, tuple[tuple[str, str], dict[str, Any]]] = {}
+        for old_idx, (key, msg_obj) in dedup_index_to_entry.items():
+            new_idx = msg_id_to_idx.get(id(msg_obj))
+            if new_idx is None:
+                cid = str(msg_obj.get("tool_call_id") or "")
+                if cid:
+                    new_idx = call_id_to_idx.get(cid)
+            if new_idx is not None:
+                remapped[new_idx] = (key, convo[new_idx])
+                if dedup.get(key) == old_idx:
+                    dedup[key] = new_idx
+            elif dedup.get(key) == old_idx:
+                dedup.pop(key, None)
+                aged_releases.pop(key, None)
+                aged_exhausted.discard(key)
+        dedup_index_to_entry.clear()
+        dedup_index_to_entry.update(remapped)
+
     def _commit_tool(call: dict[str, Any], name: str, args: dict[str, Any], outcome: dict[str, Any]) -> None:
-        control.commit(_tool_message(call, outcome), "tool")  # type: ignore[union-attr]
+        msg = _tool_message(call, outcome)
+        control.commit(msg, "tool")  # type: ignore[union-attr]
+        if (
+            not bare
+            and convo
+            and isinstance(convo[-1], dict)
+            and convo[-1].get("role") == "tool"
+            and convo[-1].get("tool_call_id") == msg.get("tool_call_id")
+        ):
+            key = dedup_key(name, args)
+            if key in dedup:
+                idx = len(convo) - 1
+                dedup_index_to_entry[idx] = (key, convo[idx])
+                dedup[key] = idx
         if control.on_tool_committed is not None:  # type: ignore[union-attr]
             control.on_tool_committed(name, args, outcome)  # type: ignore[union-attr]
 
@@ -3244,6 +3324,17 @@ def run_tool_loop(
         for idx, (old_m, new_m) in enumerate(zip(base, cand)):
             if old_m is not new_m and isinstance(new_m, dict) and new_m.get("role") == "tool":
                 intra_turn_aged_indices.add(idx)
+                entry = dedup_index_to_entry.pop(idx, None)
+                if entry is not None:
+                    key = entry[0]
+                    if dedup.get(key) == idx:
+                        count = aged_releases.get(key, 0)
+                        if count < MAX_AGED_DEDUP_RELEASES:
+                            aged_releases[key] = count + 1
+                            dedup.pop(key, None)
+                        else:
+                            # 同一参数经老化已重读满上限仍超限：留在 dedup 防死循环，并切换为诚实超限文案
+                            aged_exhausted.add(key)
 
     def _estimate_projected_tokens(aged: list[dict[str, Any]]) -> int:
         cur_images = vision.count_turn_images(aged)
@@ -3274,11 +3365,13 @@ def run_tool_loop(
         if force_keep_batches is not None:
             # 紧急降重或超限收尾：优先释放跨回合保鲜主稿件，再老化本回合工具批
             pin_released = True
-            aged = _base_aged(convo, allow_pin=False)
-            aged, _ = age_current_turn_tool_results(
-                aged, keep_recent_batches=force_keep_batches, target_chars=None
+            base = _base_aged(convo, allow_pin=False)
+            cand, n_forced = age_current_turn_tool_results(
+                base, keep_recent_batches=force_keep_batches, target_chars=None
             )
-            return aged
+            if n_forced > 0:
+                _record_aged_indices(base, cand)
+            return cand
         aged = _base_aged(convo, allow_pin=True)
         if model_window is not None:
             safe_tokens = int(model_window * INTRA_TURN_AGE_RATIO)
@@ -3523,7 +3616,10 @@ def run_tool_loop(
             c = entry["call"]
             if entry["kind"] == "duplicate":
                 control.commit(  # type: ignore[union-attr]
-                    _tool_message(c, _duplicate_outcome(entry["name"])), "synthetic_tool"
+                    _tool_message(
+                        c, _duplicate_outcome(entry["name"], aged_exhausted=bool(entry.get("aged_exhausted")))
+                    ),
+                    "synthetic_tool",
                 )
             elif entry["kind"] == "rejected":
                 control.commit(  # type: ignore[union-attr]
@@ -3591,6 +3687,7 @@ def run_tool_loop(
                 duplicates_rejected += 1
                 batch_entries.append({
                     "kind": "duplicate", "index": j, "call": call, "name": name, "args": args,
+                    "aged_exhausted": key in aged_exhausted,
                 })
                 live["call"] = None
                 par_state["next_index"] = j + 1
@@ -3642,15 +3739,16 @@ def run_tool_loop(
                 live["index"] = j
                 live["name"] = name
                 if entry["kind"] == "duplicate":
+                    dup_out = _duplicate_outcome(name, aged_exhausted=bool(entry.get("aged_exhausted")))
                     _trace(control, j, name, args, duplicate=True)
                     with _deferring(control):
                         try:
                             control.commit(  # type: ignore[union-attr]
-                                _tool_message(call, _duplicate_outcome(name)), "synthetic_tool"
+                                _tool_message(call, dup_out), "synthetic_tool"
                             )
                         finally:
                             committed_set.add(j)
-                    _trace(control, j, name, args, content=_duplicate_outcome(name), duplicate=True)
+                    _trace(control, j, name, args, content=dup_out, duplicate=True)
                 elif entry["kind"] == "rejected":
                     rejected = _reject_outcome(entry["decision"])
                     _trace(control, j, name, args)
@@ -3723,15 +3821,16 @@ def run_tool_loop(
                 name = entry["name"]
                 args = entry["args"]
                 if entry["kind"] == "duplicate":
+                    dup_out = _duplicate_outcome(name, aged_exhausted=bool(entry.get("aged_exhausted")))
                     _trace(control, j, name, args, duplicate=True)
                     with _deferring(control):
                         try:
                             control.commit(  # type: ignore[union-attr]
-                                _tool_message(call, _duplicate_outcome(name)), "synthetic_tool"
+                                _tool_message(call, dup_out), "synthetic_tool"
                             )
                         finally:
                             committed_set.add(j)
-                    _trace(control, j, name, args, content=_duplicate_outcome(name), duplicate=True)
+                    _trace(control, j, name, args, content=dup_out, duplicate=True)
                 elif entry["kind"] == "rejected":
                     rejected = _reject_outcome(entry["decision"])
                     _trace(control, j, name, args)
@@ -3783,7 +3882,7 @@ def run_tool_loop(
             if kind is not None:
                 lookups[kind] += 1
             _trace(control, j, name, args, content=vision.split_outcome(outcome)[0])
-            dedup.clear()
+            _clear_dedup()
             with _deferring(control):
                 try:
                     _commit_tool(call, name, args, outcome)
@@ -3858,6 +3957,7 @@ def run_tool_loop(
                 if compacted is not None and compacted.get("ok"):
                     usage_anchor = None  # 历史已缩：旧实测不再对得上
                     intra_turn_aged_indices.clear()
+                    _reconcile_dedup_after_compaction()
                     pin_released = False
                     if not comp["compacted"]:
                         comp["tokens_before"] = compacted.get("tokens_before")
@@ -3946,12 +4046,12 @@ def run_tool_loop(
                     key = dedup_key(name, args)
                     if key in dedup:
                         duplicates_rejected += 1
+                        dup_out = _duplicate_outcome(name, aged_exhausted=key in aged_exhausted)
                         _trace(control, index, name, args, duplicate=True)
                         control.commit(  # type: ignore[union-attr]
-                            _tool_message(call, _duplicate_outcome(name)), "synthetic_tool"
+                            _tool_message(call, dup_out), "synthetic_tool"
                         )
-                        _trace(control, index, name, args, content=_duplicate_outcome(name),
-                               duplicate=True)
+                        _trace(control, index, name, args, content=dup_out, duplicate=True)
                         index += 1
                         continue
                     dedup[key] = None  # 预登记：中断落在这里也算「已调过」
@@ -4012,7 +4112,7 @@ def run_tool_loop(
                     # 经人批准的执行完成后清空（§2.3 第 5 条）。D48：成功写期文件后也清——D44 让草稿写入免卡后，
                     # 「改完再跑同一条 check_script」被判重复，模型换着写路径绕过去。只清写入后：只读检查免卡执行不清，
                     # 原地反复跑同一条检查仍判重
-                    dedup.clear()
+                    _clear_dedup()
                 _commit_tool(call, name, args, outcome)
                 index += 1
 

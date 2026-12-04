@@ -140,6 +140,7 @@ export const CONDITIONAL: Partial<Record<OutType, (f: Record<string, unknown>) =
         ...("result_preview" in f ? { result_preview: ["string"] as const } : {}),
         ...("handoff" in f ? { handoff: ["string"] as const } : {}),
         ...("verdict" in f ? { verdict: ["string"] as const } : {}),
+        ...("duplicate" in f ? { duplicate: ["boolean"] as const } : {}),
       };
     }
     if (f.role === "user" && "steer" in f) {

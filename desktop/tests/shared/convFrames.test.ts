@@ -53,6 +53,14 @@ describe("TV-1 parseOutFrame", () => {
     expect(parseOutFrame(JSON.stringify({ ...hist, verdict: "机检未通过" })).ok).toBe(true);
     expect(parseOutFrame(JSON.stringify({ ...hist, verdict: null })).ok).toBe(false);
   });
+  it("D174：history(tool) 条件键 duplicate 有键才查，必须是布尔值", () => {
+    const hist = { ...base, t: "history", index: 0, role: "tool", text: '{"ok":false,"error":"重复调用：…"}', name: "read_artifact", ok: false };
+    expect(parseOutFrame(JSON.stringify(hist)).ok).toBe(true);
+    expect(parseOutFrame(JSON.stringify({ ...hist, duplicate: true })).ok).toBe(true);
+    expect(parseOutFrame(JSON.stringify({ ...hist, duplicate: false })).ok).toBe(true);
+    expect(parseOutFrame(JSON.stringify({ ...hist, duplicate: "yes" })).ok).toBe(false);
+    expect(parseOutFrame(JSON.stringify({ ...hist, duplicate: null })).ok).toBe(false);
+  });
   it("D81：ready 缺 session_kind → malformed；project 为 null 合法、为数字 malformed", () => {
     const { session_kind: _drop, ...noKind } = valid.ready;
     expect(parseOutFrame(JSON.stringify({ ...base, t: "ready", ...noKind })).ok).toBe(false);

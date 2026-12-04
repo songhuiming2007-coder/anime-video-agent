@@ -2087,3 +2087,74 @@ def test_assemble_skips_empty_status_card(root: Path, episode: Path) -> None:
     session._assemble(messages, tracker, None, "creative", "下一句", root=root)
     assert all(str(m.get("content") or "").strip() for m in messages)
     assert not any(str(m.get("content", "")).startswith("[状态卡]") for m in messages)
+
+
+def test_d174_is_duplicate_tool_result_distinguishes_origin_and_payload() -> None:
+    from pipeline.agent.llm import _duplicate_outcome
+    from pipeline.agent.session import is_duplicate_tool_result
+
+    dup_normal = json.dumps(_duplicate_outcome("read_artifact"), ensure_ascii=False)
+    dup_aged = json.dumps(_duplicate_outcome("read_artifact", aged_exhausted=True), ensure_ascii=False)
+    human_rej = json.dumps({"ok": False, "error": "人类拒绝执行该工具调用：重复调用：用户写了这句话"}, ensure_ascii=False)
+
+    assert is_duplicate_tool_result("synthetic_tool", dup_normal) is True
+    assert is_duplicate_tool_result("synthetic_tool", dup_aged) is True
+    # 真实工具（origin="tool"）哪怕自己返回同文案，也属于真失败而非防重拦截
+    assert is_duplicate_tool_result("tool", dup_normal) is False
+    assert is_duplicate_tool_result("synthetic_tool", human_rej) is False
+    assert is_duplicate_tool_result("synthetic_tool", json.dumps({"ok": True, "error": "重复调用：x"})) is False
+    assert is_duplicate_tool_result("synthetic_tool", "not json") is False
+
+
+def test_d174_send_history_emits_duplicate_key_only_for_synthetic_duplicates() -> None:
+    from pipeline.agent.llm import _duplicate_outcome
+    from pipeline.agent.protocol import _send_history
+
+    def call(cid: str, name: str, args: dict) -> dict:
+        return {"id": cid, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+
+    dup_read = json.dumps(_duplicate_outcome("read_artifact"), ensure_ascii=False)
+    dup_bash = json.dumps(_duplicate_outcome("bash"), ensure_ascii=False)
+    human_rej = json.dumps({"ok": False, "error": "人类拒绝执行该工具调用：不用重跑"}, ensure_ascii=False)
+
+    records = [
+        {
+            "k": "msg",
+            "origin": "assistant",
+            "message": {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    call("c1", "read_artifact", {"path": "facts.jsonl", "query": "Galileo"}),
+                    call("c2", "read_artifact", {"path": "facts.jsonl", "query": "Galileo"}),
+                    call("c3", "read_artifact", {"path": "missing.md"}),
+                    call("c4", "bash", {"command": "ls -la", "description": "列目录"}),
+                    call("c5", "bash", {"command": "rm x.tmp", "description": "删除"}),
+                ],
+            },
+        },
+        {"k": "msg", "origin": "tool", "message": {"role": "tool", "tool_call_id": "c1", "content": json.dumps({"ok": True, "result": {"text": "ok"}})}},
+        {"k": "msg", "origin": "synthetic_tool", "message": {"role": "tool", "tool_call_id": "c2", "content": dup_read}},
+        # origin="tool" 的真实报错即使报文碰巧以「重复调用：」开头也不标 duplicate
+        {"k": "msg", "origin": "tool", "message": {"role": "tool", "tool_call_id": "c3", "content": dup_read}},
+        {"k": "msg", "origin": "synthetic_tool", "message": {"role": "tool", "tool_call_id": "c4", "content": dup_bash}},
+        {"k": "msg", "origin": "synthetic_tool", "message": {"role": "tool", "tool_call_id": "c5", "content": human_rej}},
+    ]
+
+    class W:
+        def __init__(self) -> None:
+            self.frames: list[dict] = []
+
+        def send(self, f: dict) -> None:
+            self.frames.append(f)
+
+    w = W()
+    _send_history(w, records)  # type: ignore[arg-type]
+    tool_frames = [f for f in w.frames if f["role"] == "tool"]
+    assert len(tool_frames) == 5
+    # 仅 c2 / c4 带条件键 duplicate=True；其余省略该键以保 TX-0 双向精确键对拍
+    assert "duplicate" not in tool_frames[0] and tool_frames[0]["ok"] is True
+    assert tool_frames[1]["duplicate"] is True and tool_frames[1]["ok"] is False and tool_frames[1]["text"] == dup_read
+    assert "duplicate" not in tool_frames[2] and tool_frames[2]["ok"] is False
+    assert tool_frames[3]["duplicate"] is True and tool_frames[3]["command"] == "ls -la" and tool_frames[3]["description"] == "列目录"
+    assert "duplicate" not in tool_frames[4] and tool_frames[4]["ok"] is False

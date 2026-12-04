@@ -98,8 +98,8 @@ function assertFrameContract(frames: Frame[]): Map<string, Set<string>> {
 const CARD_RM = { name: "bash", args: { command: "rm stale.tmp", description: "清理临时文件" } };
 test("TX-0 契约：真实 core 的每一帧都过 parseOutFrame、framesLost==0，且逐类键集合与 REQUIRED 完全一致", async () => {
   await withRealCore(async ({ L, llm }) => {
-    // 一轮：流式思考 + 只读工具 + 失败的 bash rm（经工具卡）→ 带流式思考与 thoughts_tokens 的收尾答复
-    const step1 = toolCalls({ name: "read_status", args: {} }, CARD_RM);
+    // 一轮：流式思考 + 只读工具 + 重复调用防重拦截（D174）+ 失败的 bash rm（经工具卡）→ 带流式思考与 thoughts_tokens 的收尾答复
+    const step1 = toolCalls({ name: "read_status", args: {} }, { name: "read_status", args: {} }, CARD_RM);
     llm.push(
       {
         message: { ...step1.message, reasoning_content: "先看状态再尝试清理临时文件，确保路径无误。".repeat(3) },
@@ -128,14 +128,15 @@ test("TX-0 契约：真实 core 的每一帧都过 parseOutFrame、framesLost==0
     }
     const fin = frames.find((f) => f.t === "turn_finished");
     expect(fin?.thoughts_tokens).toBe(500);
-    // 失败的 bash 确实判为非成功（S9-R1：顶层 ok:true、result.ok:false）
+    // 失败的 bash 确实判为非成功（S9-R1：顶层 ok:true、result.ok:false）；重复调用带 duplicate=true
     const ends = frames.filter((f) => f.t === "tool" && f.phase === "end");
-    expect(ends.map((f) => [f.name, f.ok])).toEqual([
-      ["read_status", true],
-      ["bash", false],
+    expect(ends.map((f) => [f.name, f.ok, f.duplicate])).toEqual([
+      ["read_status", true, false],
+      ["read_status", false, true],
+      ["bash", false, false],
     ]);
 
-    // 结束会话再续开，验证 history(thinking / tool / turn_end) 全量帧同样通过 TX-0 双向精确键对拍
+    // 结束会话再续开，验证 history(thinking / tool[含 D174 duplicate 条件键] / turn_end) 全量帧同样通过 TX-0 双向精确键对拍
     await L.page.getByTestId("session-end").click();
     await expect(L.page.getByTestId("session-head")).toHaveAttribute("data-phase", "exited", { timeout: 20_000 });
     await L.page.locator("[data-testid=session-row] button.ep-session").first().click();
@@ -144,6 +145,12 @@ test("TX-0 契约：真实 core 的每一帧都过 parseOutFrame、framesLost==0
     expect(replaySnap.framesLost).toBe(0);
     const replayFrames = framesOf(replaySnap);
     assertFrameContract(replayFrames);
+    const histTools = replayFrames.filter((f) => f.t === "history" && f.role === "tool");
+    expect(histTools.map((f) => [f.name, f.ok, "duplicate" in f ? f.duplicate : false])).toEqual([
+      ["read_status", true, false],
+      ["read_status", false, true],
+      ["bash", false, false],
+    ]);
     const histRoles = new Set(replayFrames.filter((f) => f.t === "history").map((f) => String(f.role)));
     expect(histRoles.has("thinking")).toBe(true);
     expect(histRoles.has("tool")).toBe(true);

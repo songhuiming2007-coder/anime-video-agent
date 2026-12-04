@@ -695,3 +695,23 @@ describe("D173 思考块流式与定型、结果摘要、0 工具页脚透明度
     }
   });
 });
+
+describe("D174 重复调用防重拦截：实时帧与历史回放一致还原 duplicate 标记", () => {
+  const dupObs = '{"ok":false,"error":"重复调用：本轮已用完全相同的参数调用过 read_artifact（上次结果见上文）。"}';
+  it("实时 tool{start/end, duplicate:true} 与历史 history{role:tool, duplicate:true} 均设 duplicate=true 并保留逐字原文", () => {
+    const live = foldConv([
+      { k: "frame", at: 1, frame: F("tool", { turn_id: "t1", phase: "start", index: 0, name: "read_artifact", summary: "facts.jsonl", ok: null, observation: null, duplicate: true }, 1) },
+      { k: "frame", at: 2, frame: toolEnd("read_artifact", 0, false, 2, dupObs, true) },
+    ]);
+    expect(live.rows[0]).toMatchObject({ k: "tool", ok: false, duplicate: true, observation: dupObs, verdict: null });
+
+    const hist = foldConv([
+      { k: "frame", at: 1, frame: F("history", { index: 0, role: "tool", text: dupObs, name: "read_artifact", ok: false, summary: "facts.jsonl", duplicate: true }, 1) },
+      { k: "frame", at: 2, frame: F("history", { index: 1, role: "tool", text: "real err", name: "bash", command: "cat missing", description: "读文件", ok: false }, 2) },
+    ]);
+    const histTools = hist.rows.filter((r) => r.k === "tool");
+    expect(histTools).toHaveLength(2);
+    expect(histTools[0]).toMatchObject({ k: "tool", ok: false, duplicate: true, observation: dupObs, verdict: null, hist: true });
+    expect(histTools[1]).toMatchObject({ k: "tool", ok: false, duplicate: false, observation: "real err", verdict: null, hist: true });
+  });
+});

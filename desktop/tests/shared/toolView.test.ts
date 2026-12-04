@@ -8,10 +8,12 @@ import {
   collapsedLabel,
   COMPACT_PREVIEW_LINES,
   compactPreview,
+  DUPLICATE_STATUS_WORD,
   durText,
   firstLine,
   handoffTickets,
   INLINE_TOOL_THRESHOLD,
+  isToolFail,
   mainText,
   SEARCH_COMPACT_LINES,
   spanText,
@@ -111,6 +113,63 @@ describe("D118 退出码 1 属正常结果：中性状态词、不计回合失�
     const real: ConvRow[] = [user("x"), tool("bash", false, { verdict: "有差异" }), tool("bash", false), answer("y"), footer()];
     expect(turns(turnSegments(real, false))[0].fails).toBe(1);
     expect(turns(turnSegments(real, false))[0].outcome).toBe("fail");
+  });
+});
+
+describe("D174 重复调用防重拦截：中性 note 态、不摊报错、不计失败、不劈断超长回合收拢", () => {
+  const dupObs = '{"ok":false,"error":"重复调用：本轮已用完全相同的参数调用过 read_artifact（上次结果见上文）。"}';
+  it("duplicate=true 归为中性 note 态与「已跳过（重复）」，isToolFail=false，compactPreview=null", () => {
+    const dup = tool("read_artifact", false, { duplicate: true, observation: dupObs });
+    expect(toolStatus(dup, false)).toBe("note");
+    expect(statusWord(dup, toolStatus(dup, false))).toBe(DUPLICATE_STATUS_WORD);
+    expect(DUPLICATE_STATUS_WORD).toBe("已跳过（重复）");
+    expect(isToolFail(dup)).toBe(false);
+    expect(compactPreview(dup, false)).toBeNull();
+    // 即使携带 resultPreview，重复跳过也不在紧凑态摊开预览
+    expect(compactPreview(tool("bash", false, { duplicate: true, observation: dupObs, resultPreview: "line1\nline2" }), false)).toBeNull();
+  });
+
+  it("含重复拦截但无真失败的回合：fails=0 且 outcome=done；同轮另含真失败时只计真失败", () => {
+    const okWithDup: ConvRow[] = [
+      user("查事实"),
+      tool("read_artifact", true, { summary: "facts.jsonl · 查 Galileo" }),
+      tool("read_artifact", false, { summary: "facts.jsonl · 查 Galileo", duplicate: true, observation: dupObs }),
+      answer("查完了"),
+      footer(),
+    ];
+    const [seg] = turns(turnSegments(okWithDup, false));
+    expect([seg.outcome, seg.fails, seg.tools]).toEqual(["done", 0, 2]);
+
+    const mixed: ConvRow[] = [
+      user("查"),
+      tool("read_artifact", false, { duplicate: true, observation: dupObs }),
+      tool("bash", false, { observation: "No such file" }),
+      answer("缺文件"),
+      footer(),
+    ];
+    const [segMixed] = turns(turnSegments(mixed, false));
+    expect([segMixed.outcome, segMixed.fails]).toEqual(["fail", 1]);
+  });
+
+  it("超 6 步长回合内早期出现 duplicate=true 不劈断连续收拢条（复现 D174 24 步病例）", () => {
+    const rows: ConvRow[] = [
+      user("深度核查"),
+      ...Array.from({ length: 19 }, () => tool("read_artifact", true)),
+      tool("read_artifact", false, { duplicate: true, observation: dupObs }),
+      ...Array.from({ length: 4 }, () => tool("read_artifact", true)),
+      ...Array.from({ length: 4 }, () => tool("read_artifact", true)), // 末尾 4 步可见
+      answer("整理完成"),
+      footer(),
+    ];
+    const [seg] = turns(turnSegments(rows, false));
+    expect(seg.outcome).toBe("done");
+    expect(seg.fails).toBe(0);
+    const collapsed = seg.items.filter((it) => it.k === "collapsed");
+    expect(collapsed).toHaveLength(1);
+    if (collapsed[0].k === "collapsed") {
+      expect(collapsed[0].toolCount).toBe(24);
+      expect(collapsedLabel(collapsed[0])).toBe("已收起早期 24 个步骤（读取 24）");
+    }
   });
 });
 

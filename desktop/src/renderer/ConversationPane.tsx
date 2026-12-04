@@ -712,7 +712,6 @@ const ToolLine = memo(function ToolLine({
         {/* D82（人选 C）：已开工单的工具行行尾「复制给 coding agent」，复制的是帧里的交接文本原文（core 模板生成） */}
         {row.handoff !== null && <CopyButton text={row.handoff} label="复制给 coding agent" testId="tool-handoff" className="conv-tool-handoff" />}
         {dur !== "" && <span className="conv-tool-dur">{dur}</span>}
-        {row.duplicate && <span className="ui-badge">重复调用</span>}
         <span className="conv-tool-status" data-st={status} title={fail !== "" ? fail : undefined} data-testid="tool-status">
           {statusWord(row, status)}
         </span>

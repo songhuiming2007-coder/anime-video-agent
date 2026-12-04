@@ -783,6 +783,25 @@ def tool_flags(content: Any) -> tuple[bool | None, str | None]:
     return ok, (None if ok else text)
 
 
+def is_duplicate_tool_result(origin: str, content: Any) -> bool:
+    """D174：识别历史记录里由防重拦截生成的 synthetic_tool 占位结果（只在 core 侧判定，严守 S9-R1）。
+
+    只认 `origin == "synthetic_tool"` 且 JSON 顶层 `ok is False`、`error` 以 `DUPLICATE_ERROR_PREFIX`
+    开头的记录；真实工具（`origin == "tool"`）返回同名文本或其余合成错误（人拒 / 中断）均返回 False。
+    """
+    if origin != "synthetic_tool":
+        return False
+    text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+    try:
+        parsed = json.loads(text)
+    except (TypeError, json.JSONDecodeError):
+        return False
+    if not isinstance(parsed, dict) or parsed.get("ok") is not False:
+        return False
+    err = parsed.get("error")
+    return isinstance(err, str) and err.startswith(llm_module.DUPLICATE_ERROR_PREFIX)
+
+
 # D118（人选 A）：退出码 1 在这几个命令里是正常结果，不是执行出错——diff / cmp 有差异、grep 没匹配、机检有 FAIL 项。
 # 只改人看的状态口径（工具帧的 `verdict` 键，桌面端显示成中性词、不计回合失败）；模型看到的结果原样不动。
 # 只认「单条简单命令」：带 ; && || | 换行、反引号、$( 的复合命令，退出码不知道是谁给的，照旧算失败。

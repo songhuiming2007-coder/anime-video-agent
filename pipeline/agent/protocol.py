@@ -1040,7 +1040,8 @@ def _send_history(writer: FrameWriter, records: list[dict[str, Any]]) -> None:
         if is_card_record(record, live=False) and record.get("seq") != last_card_seq:
             continue
         _history_calls(message, calls)
-        role = _role_of(str(record.get("origin", "")))
+        origin_str = str(record.get("origin", ""))
+        role = _role_of(origin_str)
         if role == "assistant":
             # 延迟 import：协议进程 fd 隔离（main ②）必须先于任何 pipeline.* import（N48）
             from pipeline.agent.session import extract_thinking_text
@@ -1066,17 +1067,26 @@ def _send_history(writer: FrameWriter, records: list[dict[str, Any]]) -> None:
             "t": "history", "index": index, "role": role,
             "text": str(message.get("content") or ""), "name": None,
         }
-        if role == "user" and str(record.get("origin", "")) == "user_steer":
+        if role == "user" and origin_str == "user_steer":
             # D173：与实时 steer_delivered 对齐，历史插话保留条件键 steer=True 防止中途答复后被误拆段
             frame["steer"] = True
         if role == "tool":
             # 延迟 import：协议进程 fd 隔离（main ②）必须先于任何 pipeline.* import，
             # 本函数是模块级的，拿不到 main() 里的局部 import（N48 实测 NameError）
-            from pipeline.agent.session import _clean, tool_flags, tool_result_preview, tool_summary
+            from pipeline.agent.session import (
+                _clean,
+                is_duplicate_tool_result,
+                tool_flags,
+                tool_result_preview,
+                tool_summary,
+            )
 
             ok, text = tool_flags(message.get("content"))
             frame["ok"] = ok
             frame["text"] = "" if ok else (text or "")
+            if ok is False and is_duplicate_tool_result(origin_str, message.get("content")):
+                # D174：与实时 tool 帧的 duplicate 同口径透传（条件键，仅 True 时带出，过 TX-0 双向对拍）
+                frame["duplicate"] = True
             # D76：按 tool_call_id 回查当时的调用——工具名照实给（查不到为 None，如修复插入的合成结果）；
             # bash 再带完整命令（与 tool 帧同一条件键），继续会话后的旧工具行也能复制
             name, args = calls.get(str(message.get("tool_call_id") or ""), (None, {}))
