@@ -108,7 +108,7 @@ test("TX-D46b 工具执行中：工具行类别词扫光（D80 取代转圈）�
       { op: "sleep", seconds: 1.5 },
       { op: "reply", frames: [{ t: "tool", turn_id: "$turn", phase: "end", index: 0, name: "run_pipeline", summary: "", ok: true, observation: null, duplicate: false }] },
       { op: "sleep", seconds: 2.5 },
-      { op: "reply", frames: [{ t: "assistant", turn_id: "$turn", kind: "answer", text: "过了" }, TURN_ENDED, STOP_POINTS] },
+      { op: "reply", frames: [{ t: "assistant", turn_id: "$turn", kind: "answer", text: "过了" }, { ...TURN_ENDED, tool_calls: 1, tool_executions: 1 }, STOP_POINTS] },
       { op: "loop" },
     ]);
     await openEp(L.page, "SESS-A");
@@ -122,9 +122,11 @@ test("TX-D46b 工具执行中：工具行类别词扫光（D80 取代转圈）�
     await expect(L.page.locator("[data-testid=conv-row][data-kind=answer]")).toHaveText("过了");
     await expect(L.page.getByTestId("conv-tool-shimmer")).toHaveCount(0);
     await expect(L.page.getByTestId("conv-activity")).toHaveCount(0);
-    // D80 R4 ②：正常结束的回合自动收起成一行
-    await expect(L.page.getByTestId("conv-turn")).toHaveAttribute("data-open", "0");
-    await expect(L.page.getByTestId("turn-fold")).toContainText("1 个工具");
+    // D173（2A）：常规回合（≤ 6 工具）结束后扁平直出，不再自动整块折叠
+    await expect(L.page.getByTestId("conv-turn")).toHaveAttribute("data-outcome", "done");
+    await expect(L.page.getByTestId("conv-turn")).toHaveAttribute("data-tools", "1");
+    await expect(L.page.getByTestId("tool-status")).toHaveText("已执行");
+    await expect(L.page.getByTestId("footer-brief")).toContainText("1 个工具");
   });
 });
 

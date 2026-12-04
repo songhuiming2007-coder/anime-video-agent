@@ -59,6 +59,8 @@ html[data-theme-transition="1"] .preview-rail,
 html[data-theme-transition="1"] .ui-card,
 html[data-theme-transition="1"] .proj-card,
 html[data-theme-transition="1"] .conv-user,
+html[data-theme-transition="1"] .conv-tool-row,
+html[data-theme-transition="1"] .conv-collapsed-btn,
 html[data-theme-transition="1"] .head-substrip,
 html[data-theme-transition="1"] .ui-btn,
 html[data-theme-transition="1"] .ui-row,
@@ -466,25 +468,40 @@ html[data-theme-transition="1"] .session-head { transition: background-color var
 .composer-queued-text { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--fg-muted); }
 .composer-err-bar { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-1) var(--space-2); border-radius: var(--radius-md); background: var(--danger-surface); color: var(--danger); font-size: var(--text-sm); overflow-wrap: anywhere; }
 
-/* ---- D80：对话流工具行 / 终端组 / 回合折叠 / 运行动感（人选方案 A，2026-10-12；ui.css 冻结，新样式只写这里）----
- * 语义色只给状态词（Spec 14「语义色只给真实状态」）：正文一律中性色，失败只染「执行失败」并加虚线下划线（悬停看错误首行）。 */
-.conv-turn { display: flex; flex-direction: column; }
-.conv-fold { display: inline-flex; align-self: flex-start; align-items: center; gap: var(--space-2); min-height: 24px; padding: 0; border: 0; background: none; color: var(--fg-muted); font-size: var(--text-sm); font-variant-numeric: tabular-nums; cursor: pointer; transition: color var(--dur-fast) var(--ease); }
-.conv-fold:hover { color: var(--fg); }
-.conv-fold-meta { color: var(--fg-subtle); }
-.conv-fold-fail { color: var(--danger); }
+/* ---- D80 → D173：对话流扁平时间线 / 工具块 / 思考块 / 长任务收拢条 / 运行动感（ui.css 冻结，新样式只写这里）----
+ * 语义色只给真实状态：工具行默认中性微卡片，失败染柔红底 + 左侧危险色条与状态词虚线下划线；思考块左侧细竖线区分正文与工具。 */
+.conv-turn { display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
 .conv-chev { display: inline-flex; flex: none; color: var(--fg-subtle); transition: transform var(--dur-base) var(--ease-spring-snappy); }
 .conv-chev-btn { padding: 0; border: 0; background: none; cursor: pointer; }
-.conv-turn[data-open="1"] > .conv-fold .conv-chev, .conv-chev-btn[data-open="1"] { transform: rotate(90deg); }
-.conv-turn-body { display: flex; flex-direction: column; margin: var(--space-1) 0 0 var(--space-2); padding-left: var(--space-3); border-left: 1px solid var(--border); }
-.conv-tool-row, .conv-group { display: flex; flex-direction: column; min-width: 0; }
-.conv-tool { min-height: 26px; min-width: 0; }
-.conv-tool-row > .conv-tool:hover, .conv-group > .conv-tool:hover { background: var(--bg-hover); border-radius: var(--radius-sm); }
+.conv-chev[data-open="1"], .conv-chev-btn[data-open="1"] { transform: rotate(90deg); }
+.conv-collapsed { display: flex; flex-direction: column; min-width: 0; }
+.conv-collapsed-btn { display: flex; align-items: center; gap: var(--space-2); width: 100%; min-height: 28px; padding: var(--space-1) var(--space-2); border: 1px solid var(--border); border-radius: var(--radius-lg); background: transparent; color: var(--fg-muted); font-size: var(--text-sm); text-align: left; cursor: pointer; transition: background-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease); }
+.conv-collapsed-btn:hover { background: var(--bg-hover); color: var(--fg); border-color: var(--border-strong); }
+.conv-collapsed-btn .ui-icon { flex: none; color: var(--fg-muted); }
+.conv-collapsed-label { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.conv-collapsed-action { flex: none; color: var(--fg-muted); }
+.conv-collapsed-body { display: flex; flex-direction: column; gap: var(--space-1); margin-top: var(--space-1); padding-left: var(--space-2); border-left: 1px solid var(--border); }
+.conv-think { display: flex; flex-direction: column; min-width: 0; padding-left: var(--space-3); border-left: 2px solid var(--border-strong); }
+.conv-think-head { display: flex; align-items: center; gap: var(--space-2); width: 100%; min-height: 26px; padding: 2px var(--space-2); margin-left: calc(-1 * var(--space-2)); border: 0; border-radius: var(--radius-md); background: transparent; color: var(--fg-muted); font-size: var(--text-sm); text-align: left; cursor: pointer; transition: background-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease); }
+.conv-think-head:hover { background: var(--bg-hover); color: var(--fg); }
+.conv-think-head .ui-icon { flex: none; color: var(--fg-muted); }
+.conv-think-label { flex: none; font-weight: var(--weight-medium); color: var(--fg-muted); }
+.conv-think-headline { flex: 1 1 auto; min-width: 0; color: var(--fg-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.conv-think-meta { flex: none; margin-left: auto; color: var(--fg-muted); font-variant-numeric: tabular-nums; }
+.conv-think-body { margin-top: var(--space-1); padding-right: var(--space-1); max-height: 360px; overflow-y: auto; color: var(--fg-muted); font-size: var(--text-sm); line-height: var(--leading-normal); }
+.conv-think-body .markdown p { margin: 0 0 var(--space-2); }
+.conv-tool-row { display: flex; flex-direction: column; min-width: 0; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--bg-subtle); transition: border-color var(--dur-fast) var(--ease), background-color var(--dur-fast) var(--ease); }
+.conv-tool-row:hover { border-color: var(--border-strong); }
+.conv-tool-row[data-status="run"] { border-color: var(--border-strong); }
+.conv-tool-row[data-status="fail"], .conv-card[data-status="rejected"] { background: var(--danger-surface); border-color: var(--border); box-shadow: inset 3px 0 0 var(--danger); }
+.conv-tool { min-height: 30px; min-width: 0; padding: var(--space-1) var(--space-2); }
+.conv-tool-row > .conv-tool:hover { background: var(--bg-hover); border-radius: var(--radius-lg); }
 .conv-tool-head { display: flex; flex: 1 1 auto; min-width: 0; align-items: center; gap: var(--space-2); padding: 0; border: 0; background: none; text-align: left; cursor: pointer; }
 .conv-tool-head .ui-icon { color: var(--fg-muted); }
 .conv-tool-cat { flex: none; color: var(--fg); font-weight: var(--weight-medium); }
 .conv-tool-main { flex: 0 1 auto; min-width: 0; color: var(--fg-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .conv-tool-sub { flex: 1 1 0; min-width: 0; color: var(--fg-subtle); font-family: var(--font-mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.conv-tool-meta { flex: 0 1 auto; min-width: 0; max-width: 38%; color: var(--fg-muted); font-size: var(--text-sm); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
 .conv-tool-dur { flex: none; color: var(--fg-subtle); font-variant-numeric: tabular-nums; }
 .conv-tool-status { flex: none; color: var(--fg-subtle); }
 .conv-tool-status[data-st="fail"] { color: var(--danger); text-decoration: underline dashed; text-underline-offset: 3px; cursor: help; }
@@ -492,12 +509,16 @@ html[data-theme-transition="1"] .session-head { transition: background-color var
 /* R2 ④：复制只在悬停 / 键盘聚焦到这一行时出现；保留可悬停命中面，鼠标移到行尾按钮上立即显形 */
 .conv-tool-copy { flex: none; opacity: 0; transition: opacity var(--dur-fast) var(--ease); }
 .conv-tool:hover .conv-tool-copy, .conv-tool:focus-within .conv-tool-copy, .conv-tool-copy[data-state="done"], .conv-tool-copy[data-state="failed"] { opacity: 1; }
-.conv-group-body { display: flex; flex-direction: column; margin-left: var(--space-2); padding-left: var(--space-3); border-left: 1px solid var(--border); }
-.conv-tool-detail { display: flex; flex-direction: column; gap: var(--space-1); margin: var(--space-1) 0 var(--space-2) var(--space-6); }
-.conv-tool-cmd { display: flex; align-items: flex-start; gap: var(--space-2); padding: var(--space-2) var(--space-3); background: var(--bg-subtle); border: 1px solid var(--border); border-radius: var(--radius-md); }
+.conv-tool-preview { display: flex; flex-direction: column; gap: var(--space-1); padding: var(--space-1) var(--space-3) var(--space-2); border-top: 1px solid var(--border); }
+.conv-tool-preview-pre { margin: 0; font-family: var(--font-mono); font-size: var(--text-sm); line-height: var(--leading-normal); color: var(--fg-muted); white-space: pre-wrap; overflow-wrap: anywhere; }
+.conv-tool-preview--fail .conv-tool-preview-pre { color: var(--danger); }
+.conv-tool-more { align-self: flex-start; padding: 0; border: 0; background: none; color: var(--fg-muted); font-size: var(--text-sm); cursor: pointer; transition: color var(--dur-fast) var(--ease); }
+.conv-tool-more:hover { color: var(--fg); }
+.conv-tool-detail { display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-2) var(--space-3); border-top: 1px solid var(--border); }
+.conv-tool-cmd { display: flex; align-items: flex-start; gap: var(--space-2); padding: var(--space-2) var(--space-3); background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius-md); }
 .conv-tool-cmd code { flex: 1; min-width: 0; font-family: var(--font-mono); font-size: var(--text-sm); white-space: pre-wrap; overflow-wrap: anywhere; color: var(--fg); }
-.conv-tool-lbl { color: var(--fg-subtle); font-size: var(--text-sm); }
-.conv-tool-out { margin: 0; padding: var(--space-2) var(--space-3); background: var(--bg-subtle); border-radius: var(--radius-md); font-family: var(--font-mono); font-size: var(--text-sm); white-space: pre-wrap; overflow-wrap: anywhere; color: var(--fg-muted); }
+.conv-tool-lbl { color: var(--fg-muted); font-size: var(--text-sm); }
+.conv-tool-out { margin: 0; padding: var(--space-2) var(--space-3); background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius-md); font-family: var(--font-mono); font-size: var(--text-sm); white-space: pre-wrap; overflow-wrap: anywhere; color: var(--fg-muted); }
 
 /* R6.3：时间线里的卡片行（与工具行同结构，无展开）；状态短语过长时省略，悬停看全文 */
 .conv-tool-lead { display: flex; flex: 1 1 auto; min-width: 0; align-items: center; gap: var(--space-2); }
@@ -506,8 +527,11 @@ html[data-theme-transition="1"] .session-head { transition: background-color var
 .conv-tool-status[data-st="wait"] { color: var(--wait); }
 /* R6（人选方案 C）：请求卡挂在对话流末尾——流是 flex 列，卡片不许被压扁 */
 .conv-stream > .request-card { flex: none; }
-/* R5：回合末遥测的短摘要行 */
-.conv-foot-line { display: flex; align-items: center; gap: var(--space-1); }
+/* R5 → D173：回合末遥测的短摘要行与无工具徽标 */
+.conv-foot-line { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-1); }
+.conv-foot-brief { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 2px; }
+.conv-foot-notool { vertical-align: middle; }
+.conv-foot-sep { color: var(--fg-subtle); }
 .conv-foot-more { display: inline-flex; color: var(--fg-subtle); }
 
 /* R2 ③ / R4 ④：对话流内折叠块直接复用 ui.css 的 .ui-collapse / .ui-collapse-inner（minmax(0, 1fr) 已统一写入 ui.css），不再覆写 transition */

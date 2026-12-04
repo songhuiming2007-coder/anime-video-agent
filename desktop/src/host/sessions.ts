@@ -1172,12 +1172,13 @@ export class SessionManager {
   // ---------------- 推送 ----------------
 
   private append(s: SessionState, e: ConvEntry): void {
-    const isDelta = e.k === "frame" && e.frame.t === "assistant_delta";
+    const isDelta = e.k === "frame" && (e.frame.t === "assistant_delta" || e.frame.t === "thinking_delta");
     if (isDelta) {
+      const kind = e.frame.t;
       const turnId = String(e.frame.turn_id ?? "");
       const chunk = String(e.frame.text ?? "");
       const prev = s.entries[s.entries.length - 1];
-      if (prev && prev.k === "frame" && prev.frame.t === "assistant_delta" && String(prev.frame.turn_id ?? "") === turnId) {
+      if (prev && prev.k === "frame" && prev.frame.t === kind && String(prev.frame.turn_id ?? "") === turnId) {
         const merged: ConvEntry = {
           ...prev,
           at: e.at,
@@ -1192,7 +1193,7 @@ export class SessionManager {
         s.bytes += Buffer.byteLength(stringifyLossless(e), "utf-8");
       }
       const prevBuf = s.buffered[s.buffered.length - 1];
-      if (prevBuf && prevBuf.k === "frame" && prevBuf.frame.t === "assistant_delta" && String(prevBuf.frame.turn_id ?? "") === turnId) {
+      if (prevBuf && prevBuf.k === "frame" && prevBuf.frame.t === kind && String(prevBuf.frame.turn_id ?? "") === turnId) {
         s.buffered[s.buffered.length - 1] = {
           ...prevBuf,
           at: e.at,
@@ -1202,7 +1203,32 @@ export class SessionManager {
         s.buffered.push(e);
       }
     } else {
-      if (e.k === "frame" && e.frame.t === "assistant" && String(e.frame.kind ?? "") !== "local_note") {
+      let replacedInPlace = false;
+      if (e.k === "frame" && e.frame.t === "thinking") {
+        // D173：定型 thinking 帧落地时，原地替换同步骤的 thinking_delta（保持位于随后的 assistant_delta 之前）
+        const turnId = String(e.frame.turn_id ?? "");
+        let replaceAt = -1;
+        for (let i = s.entries.length - 1; i >= 0; i -= 1) {
+          const item = s.entries[i];
+          if (item.k !== "frame") break;
+          if (item.frame.t === "thinking_delta" && String(item.frame.turn_id ?? "") === turnId) {
+            if (replaceAt !== -1) {
+              const dup = s.entries.splice(replaceAt, 1)[0];
+              s.bytes = Math.max(0, s.bytes - Buffer.byteLength(stringifyLossless(dup), "utf-8"));
+            }
+            replaceAt = i;
+            continue;
+          }
+          if (item.frame.t === "assistant_delta" || item.frame.t === "notice" || item.frame.t === "log") continue;
+          break;
+        }
+        if (replaceAt !== -1) {
+          const oldBytes = Buffer.byteLength(stringifyLossless(s.entries[replaceAt]), "utf-8");
+          s.entries[replaceAt] = e;
+          s.bytes = Math.max(0, s.bytes - oldBytes) + Buffer.byteLength(stringifyLossless(e), "utf-8");
+          replacedInPlace = true;
+        }
+      } else if (e.k === "frame" && e.frame.t === "assistant" && String(e.frame.kind ?? "") !== "local_note") {
         // 最终 assistant 帧落盘后，裁剪环形缓冲尾部同回合已被取代的 assistant_delta，防止长回复撑爆缓冲
         const turnId = String(e.frame.turn_id ?? "");
         for (let i = s.entries.length - 1; i >= 0; i -= 1) {
@@ -1213,12 +1239,14 @@ export class SessionManager {
             s.bytes = Math.max(0, s.bytes - Buffer.byteLength(stringifyLossless(item), "utf-8"));
             continue;
           }
-          if (item.frame.t === "notice" || item.frame.t === "log") continue;
+          if (item.frame.t === "notice" || item.frame.t === "log" || item.frame.t === "thinking") continue;
           break;
         }
       }
-      s.entries.push(e);
-      s.bytes += Buffer.byteLength(stringifyLossless(e), "utf-8");
+      if (!replacedInPlace) {
+        s.entries.push(e);
+        s.bytes += Buffer.byteLength(stringifyLossless(e), "utf-8");
+      }
       s.buffered.push(e);
     }
     while (s.bytes > CONV_BUFFER_MAX_BYTES && s.entries.length > 1) {
@@ -1274,8 +1302,8 @@ export class SessionManager {
         },
       });
     }
-    // 纯流式文本增量不影响侧栏 phase / open / pending 摘要，跳过 20 Hz 无意义全量广播
-    if (entries.some((e) => !(e.k === "frame" && e.frame.t === "assistant_delta"))) {
+    // 纯流式增量（正文 / 思考）不影响侧栏 phase / open / pending 摘要，跳过 20 Hz 无意义全量广播
+    if (entries.some((e) => !(e.k === "frame" && (e.frame.t === "assistant_delta" || e.frame.t === "thinking_delta")))) {
       this.deps.changed();
     }
   }

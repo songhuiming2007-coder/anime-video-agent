@@ -27,20 +27,49 @@ export type ToolRow = {
   handoff: string | null;
   /** D118：失败调用里退出码 1 属正常结果的中性状态词（帧的条件键，core 判定）；其余为 null */
   verdict: string | null;
+  /** D173（3A）：core 侧受控提炼的结果元信息（≤80 字，常驻工具行尾）；其余为 null */
+  resultMeta: string | null;
+  /** D173（3A）：core 侧受控提炼的结果预览（≤12 行 / 1500 字，桌面端不解析工具 JSON）；其余为 null */
+  resultPreview: string | null;
   /** D80：继续会话时从历史重建的行——不播入场动画 */
   hist?: true;
 };
 
+/** D173（4A）：模型思考块（实时流式 thinking_delta / 定型 thinking / 历史 role="thinking" 共用同一行类型） */
+export type ThinkingRow = {
+  k: "thinking";
+  at: number;
+  id: string;
+  text: string;
+  hist?: true;
+  /** true = 仍在流式输出思考内容（4A 实时展开）；正文开始或定型后清掉 */
+  streaming?: true;
+  /** true = 尚未收到定型 thinking 帧（重连/重试时可原地替换或丢弃） */
+  unfinalized?: true;
+};
+
 export type ConvRow =
   | { k: "user"; at: number; text: string; hist?: true }
+  | ThinkingRow
   | { k: "assistant"; at: number; kind: "answer" | "wrapup" | "local_note"; text: string; label: string | null; hist?: true; streaming?: true }
   | ToolRow
   | { k: "log"; at: number; lines: string[] }
   | { k: "card"; at: number; requestId: string; label: string; text: string; status: "open" | "approved" | "rejected" | "voided"; detail?: string }
   | { k: "notice"; at: number; level: string; code: string; text: string }
-  /** stopped：`turn_finished.stopped` 原值（D80 回合折叠据此判「已停止」，不解析 text）；
-   *  brief：D80 R5 默认显示的短摘要（「N 次模型调用 · 上下文 …」），完整遥测仍在 text、展开可见 */
-  | { k: "footer"; at: number; text: string; stopped: string; brief: string; claims: string[] }
+  /** stopped：`turn_finished.stopped` 原值；brief：D173 升级后显式标出「未调工具」或工具数、思考 token 与用时；完整遥测在 text */
+  | {
+      k: "footer";
+      at: number;
+      text: string;
+      stopped: string;
+      brief: string;
+      claims: string[];
+      llmCalls: number;
+      toolCalls: number;
+      thoughtsTokens: number | null;
+      durationS: number | null;
+      hist?: true;
+    }
   | { k: "historySeparator"; at: number }
   /** 恢复历史里的系统注入（常驻提示、规程、记忆）：Spec 10 §2.3「折叠为『系统注入』」——D57 补落实，默认收起 */
   | { k: "injection"; at: number; text: string }
@@ -230,20 +259,51 @@ function unbackedClaims(f: OutFrame, rows: readonly ConvRow[]): string[] {
   return claimWords(turnReplyText(rows));
 }
 
-/** D80 R5：回合末默认只显示调用次数与上下文读数——工具数与用时已在回合折叠行上，其余遥测展开看 */
-function footerBrief(f: OutFrame): string {
+function durationBrief(durationS: number | null): string | null {
+  if (durationS === null || !Number.isFinite(durationS) || durationS < 1) return null;
+  const s = Math.floor(durationS);
+  return s < 60 ? `${String(s)} 秒` : `${String(Math.floor(s / 60))}分${String(s % 60)}秒`;
+}
+
+/**
+ * D173（1A + 无工具透明度）：回合底栏短摘要显式标出「未调工具」或「N 个工具」、思考 token（如 Google thoughtsTokenCount）、
+ * 用时与上下文读数；彻底消除 0 工具回合与有工具回合视觉难以区分的问题。
+ */
+export function footerBrief(f: OutFrame): string {
+  const llmCalls = countOf(f.llm_calls) ?? 0;
+  const toolCalls = countOf(f.tool_calls) ?? 0;
+  const thoughts = countOf(f.thoughts_tokens);
+  const durS = typeof f.duration_s === "number" && Number.isFinite(f.duration_s) ? f.duration_s : null;
+  const dur = durationBrief(durS);
   const reading = turnReading(f);
   const ctx = reading === null ? null : contextText(reading);
-  return `${String(f.llm_calls)} 次模型调用${ctx === null ? "" : ` · ${ctx}`}`;
+  const parts: string[] = [];
+  if (llmCalls > 0) {
+    parts.push(toolCalls === 0 ? "未调工具" : `${String(toolCalls)} 个工具`);
+  }
+  parts.push(`${String(llmCalls)} 次模型调用`);
+  if (thoughts !== null && thoughts > 0) {
+    parts.push(`思考 ${tokensText(thoughts)}`);
+  }
+  if (dur !== null) {
+    parts.push(`用时 ${dur}`);
+  }
+  if (ctx !== null) {
+    parts.push(ctx);
+  }
+  return parts.join(" · ");
 }
 
 const STOPPED_LABEL: Record<string, string> = {
   done: "已完成",
   interrupted: "已中断",
+  crashed: "异常中断",
   error: "出错",
   blocked: "已拦截",
   degraded: "已降级",
   rollback: "已回滚",
+  compacted: "已压缩",
+  not_compacted: "未压缩",
   max_turns: "达到回合上限",
   budget: "达到上限",
 };
@@ -258,6 +318,7 @@ function footerText(f: OutFrame): string {
   const reading = turnReading(f);
   const ctx = reading === null ? null : contextText(reading);
   const lookups = lookupsText(f.lookups);
+  const thoughts = countOf(f.thoughts_tokens);
   const stoppedRaw = String(f.stopped ?? "");
   const stoppedText = STOPPED_LABEL[stoppedRaw] ?? stoppedRaw;
   const wrapupRaw = String(f.wrapup ?? "");
@@ -266,10 +327,32 @@ function footerText(f: OutFrame): string {
     `模型调用 ${String(f.llm_calls)} · 工具 ${String(f.tool_calls)}（执行 ${String(f.tool_executions)}、重复拒绝 ${String(f.duplicates_rejected)}）` +
     // D166：检查点已取消，恒为 0 不占脚注宽度；历史会话的非 0 值仍照实显示
     (typeof f.checkpoints === "number" && f.checkpoints > 0 ? ` · 检查点 ${String(f.checkpoints)}` : "") +
+    (thoughts !== null && thoughts > 0 ? ` · 思考 ${tokensText(thoughts)}` : "") +
     ` · 用时 ${String(f.duration_s)} s · ${stoppedText}${wrapupText}` +
     (lookups === null ? "" : ` · ${lookups}`) +
     (ctx === null ? "" : ` · ${ctx}`)
   );
+}
+
+function makeFooterRow(f: OutFrame, at: number, rows: readonly ConvRow[], hist?: true): Extract<ConvRow, { k: "footer" }> {
+  const stopped = String(f.stopped ?? "done");
+  const llmCalls = countOf(f.llm_calls) ?? 0;
+  const toolCalls = countOf(f.tool_calls) ?? 0;
+  const thoughtsTokens = countOf(f.thoughts_tokens);
+  const durationS = typeof f.duration_s === "number" && Number.isFinite(f.duration_s) ? f.duration_s : null;
+  return {
+    k: "footer",
+    at,
+    text: footerText(f),
+    stopped,
+    brief: footerBrief(f),
+    claims: unbackedClaims(f, rows),
+    llmCalls,
+    toolCalls,
+    thoughtsTokens,
+    durationS,
+    ...(hist ? { hist: true as const } : {}),
+  };
 }
 
 function logText(text: string): string[] {
@@ -293,6 +376,16 @@ function handoffOf(f: OutFrame): string | null {
 /** D80：帧里的用途（只有 bash 带）；空串视同没给 */
 function descriptionOf(f: OutFrame): string | null {
   return typeof f.description === "string" && f.description.trim() !== "" ? f.description.trim() : null;
+}
+
+/** D173（3A）：帧里的结果元信息（≤80 字）；空串视同没给 */
+function resultMetaOf(f: OutFrame): string | null {
+  return typeof f.result_meta === "string" && f.result_meta.trim() !== "" ? f.result_meta.trim() : null;
+}
+
+/** D173（3A）：帧里的结果预览（≤12 行 / 1500 字）；纯空白视同没给 */
+function resultPreviewOf(f: OutFrame): string | null {
+  return typeof f.result_preview === "string" && f.result_preview.trim() !== "" ? f.result_preview : null;
 }
 
 /** 与 core `session.tool_summary` 的 bash 分支同一规则：首行，超 80 字或多行加「…」（历史帧不带 summary，在这里补） */
@@ -322,12 +415,51 @@ function settleStreamingAssistant(rows: ConvRow[]): void {
   }
 }
 
+function settleStreamingThinking(rows: ConvRow[]): void {
+  for (let i = rows.length - 1; i >= 0; i -= 1) {
+    const r = rows[i];
+    if (r && r.k === "thinking" && r.streaming) {
+      delete r.streaming;
+    }
+  }
+}
+
+function finalizeAllThinking(rows: ConvRow[]): void {
+  for (let i = rows.length - 1; i >= 0; i -= 1) {
+    const r = rows[i];
+    if (r && r.k === "thinking" && (r.streaming || r.unfinalized)) {
+      delete r.streaming;
+      delete r.unfinalized;
+    }
+  }
+}
+
+function findPendingThinkingIdx(rows: ConvRow[]): number {
+  for (let i = rows.length - 1; i >= 0; i -= 1) {
+    const r = rows[i];
+    if (!r) continue;
+    if (r.k === "thinking" && (r.streaming || r.unfinalized)) return i;
+    if ((r.k === "assistant" && r.streaming) || r.k === "notice" || r.k === "log") continue;
+    break;
+  }
+  return -1;
+}
+
+function dropStreamingThinking(rows: ConvRow[]): void {
+  for (let i = rows.length - 1; i >= 0; i -= 1) {
+    const r = rows[i];
+    if (r && r.k === "thinking" && (r.streaming || r.unfinalized)) {
+      rows.splice(i, 1);
+    }
+  }
+}
+
 function findStreamingAssistantIdx(rows: ConvRow[]): number {
   for (let i = rows.length - 1; i >= 0; i -= 1) {
     const r = rows[i];
     if (!r) continue;
     if (r.k === "assistant" && r.streaming) return i;
-    if (r.k === "notice" || r.k === "log") continue;
+    if (r.k === "notice" || r.k === "log" || r.k === "thinking") continue;
     break;
   }
   return -1;
@@ -369,9 +501,53 @@ function latestOpenToolIdx(rows: ConvRow[]): number {
 
 function foldFrame(rows: ConvRow[], f: OutFrame, at: number, lastTool: { idx: number }): void {
   switch (f.t) {
+    case "thinking_delta": {
+      const chunk = String(f.text ?? "");
+      if (!chunk) break;
+      const tail = rows[rows.length - 1];
+      if (tail && tail.k === "thinking" && tail.streaming) {
+        tail.text += chunk;
+      } else {
+        rows.push({
+          k: "thinking",
+          at,
+          id: `think:${String(f.turn_id)}:${String(rows.length)}`,
+          text: chunk,
+          streaming: true,
+          unfinalized: true,
+        });
+      }
+      break;
+    }
+    case "thinking": {
+      const text = String(f.text ?? "");
+      if (!text) break;
+      const pendingIdx = findPendingThinkingIdx(rows);
+      if (pendingIdx >= 0) {
+        const prev = rows[pendingIdx] as ThinkingRow;
+        rows[pendingIdx] = { k: "thinking", at: prev.at, id: prev.id, text };
+      } else {
+        const nextRow: ThinkingRow = {
+          k: "thinking",
+          at,
+          id: `think:${String(f.turn_id)}:${String(rows.length)}`,
+          text,
+        };
+        // 非流式或补发场景：若尾部已有同轮流式助手正文，仍插在其上方以守因果顺序
+        const streamIdx = findStreamingAssistantIdx(rows);
+        if (streamIdx >= 0) {
+          rows.splice(streamIdx, 0, nextRow);
+        } else {
+          rows.push(nextRow);
+        }
+      }
+      break;
+    }
     case "assistant_delta": {
       const chunk = String(f.text ?? "");
       if (!chunk) break;
+      // 4A：正文增量一到，正在流式的思考块立即转为定型收起态（保留 unfinalized 待最终 thinking 帧对账）
+      settleStreamingThinking(rows);
       const tail = rows[rows.length - 1];
       if (tail && tail.k === "assistant" && tail.streaming) {
         tail.text += chunk;
@@ -389,9 +565,11 @@ function foldFrame(rows: ConvRow[], f: OutFrame, at: number, lastTool: { idx: nu
         label: null,
       };
       if (nextRow.kind === "local_note") {
+        dropStreamingThinking(rows);
         dropStreamingAssistant(rows);
         rows.push(nextRow);
       } else {
+        finalizeAllThinking(rows);
         const streamIdx = findStreamingAssistantIdx(rows);
         if (streamIdx >= 0) {
           rows[streamIdx] = nextRow;
@@ -405,15 +583,50 @@ function foldFrame(rows: ConvRow[], f: OutFrame, at: number, lastTool: { idx: nu
     case "tool": {
       const id = `${String(f.turn_id)}:${String(f.index)}`;
       if (f.phase === "start") {
+        finalizeAllThinking(rows);
         settleStreamingAssistant(rows);
-        rows.push({ k: "tool", at, id, name: String(f.name), summary: String(f.summary), ok: null, duplicate: false, durationMs: null, observation: null, logs: [], command: commandOf(f), description: descriptionOf(f), handoff: null, verdict: null });
+        rows.push({
+          k: "tool",
+          at,
+          id,
+          name: String(f.name),
+          summary: String(f.summary),
+          ok: null,
+          duplicate: false,
+          durationMs: null,
+          observation: null,
+          logs: [],
+          command: commandOf(f),
+          description: descriptionOf(f),
+          handoff: null,
+          verdict: null,
+          resultMeta: null,
+          resultPreview: null,
+        });
         lastTool.idx = rows.length - 1;
       } else {
         const idx = findOpenToolIdx(rows, id);
         const row = idx >= 0 ? rows[idx] : undefined;
         if (!row || row.k !== "tool" || row.ok !== null) {
           // 孤立 tool{end}（缓冲截头后会遇到）：显式成行，不崩、不吞，也不误改其他并发工具行
-          rows.push({ k: "tool", at, id: `${id}:end@${String(rows.length)}`, name: String(f.name), summary: String(f.summary), ok: f.ok as boolean | null, duplicate: f.duplicate === true, durationMs: null, observation: (f.observation as string | null) ?? null, logs: [], command: commandOf(f), description: descriptionOf(f), handoff: handoffOf(f), verdict: verdictOf(f) });
+          rows.push({
+            k: "tool",
+            at,
+            id: `${id}:end@${String(rows.length)}`,
+            name: String(f.name),
+            summary: String(f.summary),
+            ok: f.ok as boolean | null,
+            duplicate: f.duplicate === true,
+            durationMs: null,
+            observation: (f.observation as string | null) ?? null,
+            logs: [],
+            command: commandOf(f),
+            description: descriptionOf(f),
+            handoff: handoffOf(f),
+            verdict: verdictOf(f),
+            resultMeta: resultMetaOf(f),
+            resultPreview: resultPreviewOf(f),
+          });
         } else {
           row.ok = f.ok as boolean | null;
           row.duplicate = f.duplicate === true;
@@ -421,6 +634,8 @@ function foldFrame(rows: ConvRow[], f: OutFrame, at: number, lastTool: { idx: nu
           row.observation = (f.observation as string | null) ?? null;
           row.handoff = handoffOf(f);
           row.verdict = verdictOf(f);
+          row.resultMeta = resultMetaOf(f);
+          row.resultPreview = resultPreviewOf(f);
           lastTool.idx = latestOpenToolIdx(rows);
         }
       }
@@ -435,6 +650,7 @@ function foldFrame(rows: ConvRow[], f: OutFrame, at: number, lastTool: { idx: nu
       break;
     }
     case "request": {
+      finalizeAllThinking(rows);
       settleStreamingAssistant(rows);
       const label = cardLabel(f);
       const detail = typeof f.card_text === "string" && f.card_text.trim() !== "" ? f.card_text : undefined;
@@ -463,12 +679,14 @@ function foldFrame(rows: ConvRow[], f: OutFrame, at: number, lastTool: { idx: nu
     case "notice": {
       const code = String(f.code);
       if (STREAM_DROP_NOTICE_CODES.has(code)) {
+        dropStreamingThinking(rows);
         dropStreamingAssistant(rows);
       }
       rows.push({ k: "notice", at, level: String(f.level), code, text: String(f.text) });
       break;
     }
     case "error":
+      dropStreamingThinking(rows);
       dropStreamingAssistant(rows);
       rows.push({ k: "notice", at, level: "error", code: String(f.code), text: String(f.message) });
       break;
@@ -479,13 +697,15 @@ function foldFrame(rows: ConvRow[], f: OutFrame, at: number, lastTool: { idx: nu
         || stopped === "blocked"
         || (stopped === "interrupted" && Number(f.llm_calls ?? 0) === 0)
       ) {
+        dropStreamingThinking(rows);
         dropStreamingAssistant(rows);
       } else {
+        finalizeAllThinking(rows);
         settleStreamingAssistant(rows);
       }
       // D91：/model、/thinking 的命令回合不进模型，「0 次模型调用」脚注是噪声
       if (stopped === "command") break;
-      rows.push({ k: "footer", at, text: footerText(f), stopped, brief: footerBrief(f), claims: unbackedClaims(f, rows) });
+      rows.push(makeFooterRow(f, at, rows));
       break;
     }
     default:
@@ -520,6 +740,7 @@ export function foldConv(entries: readonly ConvEntry[]): FoldedConv {
   for (const e of entries) {
     switch (e.k) {
       case "user":
+        finalizeAllThinking(rows);
         settleStreamingAssistant(rows);
         rows.push({ k: "user", at: e.at, text: e.text });
         break;
@@ -545,6 +766,7 @@ export function foldConv(entries: readonly ConvEntry[]): FoldedConv {
         rows.push({ k: "framesLost", at: e.at, count: e.count, reason: e.reason });
         break;
       case "exited":
+        finalizeAllThinking(rows);
         settleStreamingAssistant(rows);
         rows.push({ k: "exited", at: e.at, code: e.code, signal: e.signal, stderrTail: e.stderrTail });
         // 进程异常或手动退出时，把尚未送达的排队消息退回输入框，避免人打的字无声丢失
@@ -582,8 +804,25 @@ export function foldConv(entries: readonly ConvEntry[]): FoldedConv {
                 description: descriptionOf(f),
                 handoff: handoffOf(f),
                 verdict: verdictOf(f),
+                resultMeta: resultMetaOf(f),
+                resultPreview: resultPreviewOf(f),
                 hist: true,
               });
+            } else if (role === "thinking") {
+              const text = String(f.text ?? "");
+              if (text.trim() !== "") {
+                rows.push({
+                  k: "thinking",
+                  at: e.at,
+                  id: `h:think:${String(f.index)}@${String(rows.length)}`,
+                  text,
+                  hist: true,
+                });
+              }
+            } else if (role === "turn_end") {
+              if (String(f.stopped ?? "") !== "command") {
+                rows.push(makeFooterRow(f, e.at, rows, true));
+              }
             } else if (role === "user") {
               rows.push({ k: "user", at: e.at, text: String(f.text), hist: true });
             } else if (role === "assistant") {
@@ -597,6 +836,7 @@ export function foldConv(entries: readonly ConvEntry[]): FoldedConv {
             queued = [...queued, { id: String(f.id), text: String(f.text) }];
             break;
           case "steer_delivered": {
+            finalizeAllThinking(rows);
             settleStreamingAssistant(rows);
             // 送达模型的那一刻才进时间线（位置 = 这批工具结果之后），气泡随之消失
             const ids = new Set(Array.isArray(f.ids) ? (f.ids as unknown[]).map(String) : []);

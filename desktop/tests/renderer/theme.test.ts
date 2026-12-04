@@ -7,10 +7,12 @@ import {
   readEpisodeView,
   readLayout,
   readTheme,
+  readThinkingExpanded,
   saveAccent,
   saveEpisodeView,
   saveLayout,
   saveTheme,
+  saveThinkingExpanded,
 } from "../../src/renderer/theme";
 import { DEFAULT_LAYOUT } from "../../src/renderer/layout";
 
@@ -118,5 +120,24 @@ describe("D39 S3 布局记忆（与主题同一纪律）", () => {
     expect(readLayout()).toEqual(l);
     s.setItem("ava.layout", '{"v":1,"leftOpen":fa');
     expect(readLayout()).toEqual(DEFAULT_LAYOUT);
+  });
+});
+
+describe("D173 思考块常驻展开记忆（Ctrl+T，VS-9 同纪律）", () => {
+  it("localStorage 抛错：读回 false、写返回 false，不抛", () => {
+    g.localStorage = throwingStorage();
+    expect(readThinkingExpanded()).toBe(false);
+    expect(saveThinkingExpanded(true)).toBe(false);
+  });
+  it("读写往返与非法值回落 false", () => {
+    const s = memStorage();
+    g.localStorage = s;
+    expect(readThinkingExpanded()).toBe(false);
+    expect(saveThinkingExpanded(true)).toBe(true);
+    expect(readThinkingExpanded()).toBe(true);
+    expect(saveThinkingExpanded(false)).toBe(true);
+    expect(readThinkingExpanded()).toBe(false);
+    s.setItem("ava.thinkingExpanded", "yes");
+    expect(readThinkingExpanded()).toBe(false);
   });
 });

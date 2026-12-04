@@ -120,6 +120,10 @@ _LAST_USAGE: contextvars.ContextVar[dict[str, Any] | None] = contextvars.Context
 _ON_TEXT_DELTA: contextvars.ContextVar[Callable[[str], None] | None] = contextvars.ContextVar(
     "ava_llm_on_text_delta", default=None
 )
+# D173：流式思考增量回调（与 _ON_TEXT_DELTA 对称，供非 Google 协议与任何主动返回 thought 块的后端实时推思考）
+_ON_THINKING_DELTA: contextvars.ContextVar[Callable[[str], None] | None] = contextvars.ContextVar(
+    "ava_llm_on_thinking_delta", default=None
+)
 # 流式实质进展回调：各协议流解析器在收到首个实质生成增量（正文/思考/工具调用）时触发，
 # 用于把 socket 超时从首包等待（300 s）收紧至块间空闲（60 s），避免 message_start / response.created /
 # SSE 心跳注释等控制帧过早触发收紧而误杀长思考请求。
@@ -137,6 +141,14 @@ def _emit_text_delta(text: str) -> None:
     if not text:
         return
     cb = _ON_TEXT_DELTA.get()
+    if cb is not None:
+        cb(text)
+
+
+def _emit_thinking_delta(text: str) -> None:
+    if not text:
+        return
+    cb = _ON_THINKING_DELTA.get()
     if cb is not None:
         cb(text)
 
@@ -684,6 +696,8 @@ def _assemble_stream(lines: Iterator[str]) -> tuple[dict[str, Any], dict[str, An
                         _mark_stream_progress()
                         if key == "content":
                             _emit_text_delta(val)
+                        else:
+                            _emit_thinking_delta(val)
             elif key == "tool_calls":
                 saw_calls = True
                 if val:
@@ -985,6 +999,7 @@ def _assemble_anthropic_stream(lines: Iterator[str]) -> tuple[dict[str, Any], di
                 _emit_text_delta(str(blk["text"]))
             elif btype == "thinking" and blk.get("thinking"):
                 _mark_stream_progress()
+                _emit_thinking_delta(str(blk["thinking"]))
             elif btype == "tool_use":
                 _mark_stream_progress()
             blocks[idx] = slot
@@ -1004,6 +1019,7 @@ def _assemble_anthropic_stream(lines: Iterator[str]) -> tuple[dict[str, Any], di
                 slot["thinking"].append(t_chunk)
                 if t_chunk:
                     _mark_stream_progress()
+                    _emit_thinking_delta(t_chunk)
             elif dtype == "signature_delta":
                 slot.setdefault("signature", []).append(str(delta.get("signature") or ""))
             elif dtype == "input_json_delta":
@@ -1264,6 +1280,7 @@ def _assemble_codex_stream(lines: Iterator[str]) -> tuple[dict[str, Any], dict[s
             thinkings.append(r_chunk)
             if r_chunk:
                 _mark_stream_progress()
+                _emit_thinking_delta(r_chunk)
         elif etype == "response.output_item.added":
             item = ev.get("item") or {}
             if item.get("type") == "function_call":
@@ -1882,6 +1899,8 @@ def _collect_google_candidate(
                 _mark_stream_progress()
             if part.get("thought"):
                 thinkings.append(t_str)
+                if emit_delta and t_str:
+                    _emit_thinking_delta(t_str)
                 tb: dict[str, Any] = {"type": "thinking", "thinking": t_str}
                 if part.get("thoughtSignature"):
                     tb["signature"] = str(part["thoughtSignature"])
@@ -2886,6 +2905,8 @@ class LoopControl:
     """回合内上下文防爆仓保护生效时的通知：(说明文本)。"""
     on_text_delta: Callable[[str], None] | None = None
     """流式增量正文回调：模型输出可见正文 chunk 时实时推送，不阻塞等到整条回复结束。"""
+    on_thinking_delta: Callable[[str], None] | None = None
+    """D173：流式增量思考回调：模型输出思考内容 chunk 时实时推送。"""
     stale_paths: Callable[[], frozenset[str]] | None = None
     """D172：动态查询因外部大幅编辑或累计漂移超限而需标脏的规范文件路径集合。"""
     on_tool_committed: Callable[[str, dict[str, Any], dict[str, Any]], None] | None = None
@@ -3381,6 +3402,7 @@ def run_tool_loop(
         requested_len = len(convo)
         _LAST_USAGE.set(None)
         delta_token = _ON_TEXT_DELTA.set(control.on_text_delta)  # type: ignore[union-attr]
+        think_token = _ON_THINKING_DELTA.set(control.on_thinking_delta)  # type: ignore[union-attr]
         root_token = _REQUEST_ROOT.set(effective_root)
         try:
             reply = chat_complete(
@@ -3395,6 +3417,7 @@ def run_tool_loop(
             )
         finally:
             _REQUEST_ROOT.reset(root_token)
+            _ON_THINKING_DELTA.reset(think_token)
             _ON_TEXT_DELTA.reset(delta_token)
         prompt_tokens = _prompt_tokens_of(_LAST_USAGE.get())
         last_usage = _LAST_USAGE.get()

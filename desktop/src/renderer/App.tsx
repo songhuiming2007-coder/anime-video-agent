@@ -40,10 +40,12 @@ import {
   readEpisodeView,
   readLayout,
   readTheme,
+  readThinkingExpanded,
   saveAccent,
   saveEpisodeView,
   saveLayout,
   saveTheme,
+  saveThinkingExpanded,
   type Accent,
   type EpisodeViewPref,
   type Theme,
@@ -158,6 +160,17 @@ function Main() {
   const [layout, setLayout] = useState<Layout>(() => readLayout());
   const layoutRef = useRef(layout);
   layoutRef.current = layout;
+  // D173（对齐 Pi Ctrl+O / Ctrl+T）：全局切换工具详情展开（会话内）与思考过程常驻展开（持久化）
+  const [toolsExpanded, setToolsExpanded] = useState(false);
+  const [thinkingExpanded, setThinkingExpanded] = useState<boolean>(() => readThinkingExpanded());
+  const toggleToolsExpanded = useCallback(() => setToolsExpanded((v) => !v), []);
+  const toggleThinkingExpanded = useCallback(() => {
+    setThinkingExpanded((v) => {
+      const next = !v;
+      saveThinkingExpanded(next);
+      return next;
+    });
+  }, []);
   const [previewUnseen, setPreviewUnseen] = useState(false);
   const [paneDragging, setPaneDragging] = useState(false);
   // 拖拽分隔条时不频繁写 localStorage，松手或切换面板后才落盘
@@ -531,12 +544,25 @@ function Main() {
     });
   }, [pulsePaneAnim]);
 
-  // 全局高频快捷键：⌘B 侧栏、⌘J 预览、⌘K 搜期名、⌘R 刷新
+  // 全局高频快捷键：⌘B 侧栏、⌘J 预览、⌘K 搜期名、⌘R 刷新；⌃O 工具详情、⌃T 思考常驻（D173，对齐 Pi）
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.isComposing || e.altKey || (!e.metaKey && !e.ctrlKey)) return;
       if (document.querySelector(".ui-modal-backdrop")) return;
       const k = e.key.toLowerCase();
+      if (e.ctrlKey && !e.metaKey && !e.shiftKey) {
+        const inEditor = e.target instanceof Element && e.target.closest(".editor-shell") !== null;
+        if (!inEditor && k === "o") {
+          e.preventDefault();
+          toggleToolsExpanded();
+          return;
+        }
+        if (!inEditor && k === "t") {
+          e.preventDefault();
+          toggleThinkingExpanded();
+          return;
+        }
+      }
       if (k === "b" && !e.shiftKey) {
         e.preventDefault();
         toggleLeft();
@@ -566,7 +592,7 @@ function Main() {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("message", onMenu);
     };
-  }, [activeProject, focusSearch, refresh, setPreviewOpen, toggleLeft]);
+  }, [activeProject, focusSearch, refresh, setPreviewOpen, toggleLeft, toggleThinkingExpanded, toggleToolsExpanded]);
 
   const hasReachBanner = Boolean(health && health.reach !== "ok");
   const hasActiveJobs = Boolean(ep && activeJobs(ep.jobs).length > 0);
@@ -749,6 +775,10 @@ function Main() {
                   showHealthEntry={!healthSurfaced}
                   showHealth={showHealth}
                   onToggleHealth={() => setShowHealth((v) => !v)}
+                  toolsExpanded={toolsExpanded}
+                  onToggleToolsExpanded={toggleToolsExpanded}
+                  thinkingExpanded={thinkingExpanded}
+                  onToggleThinkingExpanded={toggleThinkingExpanded}
                 />
                 <FloatingTooltip
                   label={<><span>{layout.previewOpen ? "收起预览" : "展开预览"}</span><kbd className="ui-kbd">⌘J</kbd></>}
@@ -796,6 +826,8 @@ function Main() {
               rows={rows}
               running={conv?.phase === "running"}
               awaiting={(conv?.open.length ?? 0) > 0}
+              toolsExpanded={toolsExpanded}
+              thinkingExpanded={thinkingExpanded}
               lead={<SessionNotes info={readyInfo(conv?.entries ?? [])} keyProblem={conv?.keyProblem ?? null} onOpenLogin={openLogin} />}
               cards={
                 <RequestCards
@@ -1045,11 +1077,19 @@ function ThemeMenu({
   showHealthEntry,
   showHealth,
   onToggleHealth,
+  toolsExpanded,
+  onToggleToolsExpanded,
+  thinkingExpanded,
+  onToggleThinkingExpanded,
 }: {
   onChangeRepo: () => void;
   showHealthEntry: boolean;
   showHealth: boolean;
   onToggleHealth: () => void;
+  toolsExpanded: boolean;
+  onToggleToolsExpanded: () => void;
+  thinkingExpanded: boolean;
+  onToggleThinkingExpanded: () => void;
 }) {
   const [theme, setTheme] = useState<Theme>(() => readTheme());
   const [accent, setAccent] = useState<Accent>(() => readAccent());
@@ -1130,6 +1170,33 @@ function ThemeMenu({
                 )}
               />
             ))}
+          </div>
+          <div className="theme-pop-foot">
+            <div className="ui-popover-title">对话显示</div>
+            <button
+              type="button"
+              className="ui-row"
+              data-testid="toggle-tools-expanded"
+              aria-pressed={toolsExpanded}
+              onClick={onToggleToolsExpanded}
+            >
+              <Icon name="terminal" size="sm" />
+              <span className="ui-row-title">展开全部工具详情</span>
+              <kbd className="ui-kbd">⌃O</kbd>
+              <span className="model-pop-check">{toolsExpanded && <Icon name="check" size="sm" />}</span>
+            </button>
+            <button
+              type="button"
+              className="ui-row"
+              data-testid="toggle-thinking-expanded"
+              aria-pressed={thinkingExpanded}
+              onClick={onToggleThinkingExpanded}
+            >
+              <Icon name="sparkles" size="sm" />
+              <span className="ui-row-title">常驻展开思考过程</span>
+              <kbd className="ui-kbd">⌃T</kbd>
+              <span className="model-pop-check">{thinkingExpanded && <Icon name="check" size="sm" />}</span>
+            </button>
           </div>
           <div className="theme-pop-foot">
             <button

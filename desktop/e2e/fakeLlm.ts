@@ -8,7 +8,7 @@
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 
-export type WireMessage = { role: string; content?: unknown; tool_calls?: { id: string; function: { name: string; arguments: string } }[]; tool_call_id?: string };
+export type WireMessage = { role: string; content?: unknown; reasoning_content?: string; tool_calls?: { id: string; function: { name: string; arguments: string } }[]; tool_call_id?: string };
 export type ChatRequest = { model: string; messages: WireMessage[]; tools?: unknown[]; tool_choice?: string; reasoning_effort?: string };
 /** 一次回复：助手消息本体；`delayMs` 让这一次响应延迟（TX-4/TX-8 需要「回合在跑」的窗口）。 */
 export type Reply = { message: WireMessage; delayMs?: number; usage?: Record<string, unknown> };

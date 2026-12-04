@@ -436,9 +436,10 @@ def test_tp1_fd_isolation_and_forged_frames(world, endpoint, tmp_path) -> None:
     assert any("PRINT-TO-STDOUT" in f["text"] for f in logs)
     assert all(f["stream"] in ("stdout", "stderr") for f in logs)
     # 每一行都能解析且 t 属于出站闭集
-    outbound = {"ready", "history", "turn_started", "assistant", "tool", "request", "request_closed",
+    outbound = {"ready", "history", "turn_started", "thinking_delta", "thinking", "assistant_delta",
+                "assistant", "tool", "request", "request_closed",
                 "command_result", "stop_points", "turn_finished", "log", "notice", "error", "bye",
-                "model_config"}   # D91：ready 之后报本会话模型
+                "model_config"}   # D91：ready 之后报本会话模型；D173：thinking 流式/定型帧
     assert set(proto_proc.kinds()) <= outbound
 
 
@@ -1091,7 +1092,7 @@ def test_tp8_sigkill_then_continue_resumes_with_history(world, endpoint, tmp_pat
         assert ready["continue_status"] == "resumed"
         assert ready["history_count"] >= 1
         history = [f for f in second.frames if f.get("t") == "history"]
-        assert history and {f["role"] for f in history} <= {"user", "assistant", "tool", "system_note"}
+        assert history and {f["role"] for f in history} <= {"user", "assistant", "tool", "system_note", "thinking", "turn_end"}
         second.send({"t": "user_message", "text": "继续"})
         second.wait_for("turn_finished", timeout=60)
         second.shutdown()

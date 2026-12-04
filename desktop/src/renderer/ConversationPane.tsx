@@ -1,26 +1,27 @@
 // Spec 10 §2.3 / §4.3：对话流（foldConv 的行）。纯展示，不含任何答复/发送类方法名（TG-4′/TG-10/TG-16）。
-// D46 修订（人 2026-10-08）：助手回复（answer/wrapup）渲染 Markdown，渲染器关掉链接与图片（ChatMarkdown，H-3 前提仍成立）；
-// 卡片、本地说明、工具原文仍是纯文本。失败调用的 observation 逐字、不截断，但默认收起。
-// D80（人选方案 A，2026-10-12）：工具行「图标 类别词 主文本 次文本 … 状态词 ›」、只有状态词带语义色；连续 bash 折成终端组；
-// 一轮过程折成「已工作 … · N 个工具」，答复留在外面；运行中类别词扫光；新到的行淡入。只改怎么显示，行数据一条不删。
+// D46 修订（人 2026-10-08）：助手回复（answer/wrapup）与思考块渲染 Markdown，渲染器关掉链接与图片（ChatMarkdown，H-3 前提仍成立）；
+// 卡片、本地说明、工具原文仍是纯文本。失败调用的 observation 逐字、不截断，默认收起（紧凑态先露出 1–2 行错误摘要）。
+// D173（2A / 3A / 4A，对齐 Pi Agent 1.7.0）：取消成功回合自动整块折叠与连续 bash 的二次折叠壳；
+// 常规回合（工具 ≤ 6）全量扁平直出，超长回合（> 6）仅收拢早期连续成功步骤为按类计数折条；
+// 工具块附带受控结果元信息与紧凑预览，思考块流式展开、定型自动收拢，支持点击与 Ctrl+O / Ctrl+T 全局切换。
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { cardParts, cardPhrase, type ConvRow, type ToolRow } from "../shared/convFold";
+import { cardParts, cardPhrase, type ConvRow, type ThinkingRow, type ToolRow } from "../shared/convFold";
 import {
+  collapsedLabel,
+  compactPreview,
   durText,
   firstLine,
-  foldLabel,
-  groupDefaultOpen,
   handoffTickets,
-  isToolFail,
   mainText,
   statusWord,
   subText,
+  thinkingCharsText,
+  thinkingHeadline,
   toolCategory,
   toolStatus,
-  turnDefaultOpen,
   turnSegments,
-  type ProcItem,
   type Segment,
+  type TimelineItem,
 } from "../shared/toolView";
 import { CopyButton } from "./copy";
 import { Icon, type IconName } from "./icons";
@@ -46,6 +47,7 @@ type Opens = { get: (key: string, dflt: boolean) => boolean; toggle: (key: strin
 
 function rowAnimKey(r: ConvRow, index: number): string {
   if (r.k === "tool") return `tool:${r.id}`;
+  if (r.k === "thinking") return `think:${r.id}`;
   if (r.k === "card") return `card:${r.requestId}`;
   return `${r.k}:${index}:${r.at}`;
 }
@@ -57,6 +59,8 @@ function tailSignature(rows: readonly ConvRow[]): string {
   switch (last.k) {
     case "assistant":
       return `${n}:a:${last.text.length}:${last.streaming ? 1 : 0}`;
+    case "thinking":
+      return `${n}:th:${last.id}:${last.text.length}:${last.streaming ? 1 : 0}`;
     case "tool":
       return `${n}:t:${last.id}:${String(last.ok)}:${last.logs.length}`;
     case "card":
@@ -71,8 +75,8 @@ function tailSignature(rows: readonly ConvRow[]): string {
 }
 
 /**
- * D82（人选 C）：输入框上方的工单提示条。回合跑完默认折叠（D80），工单那条工具行随之收起；
- * 提示条在折叠之外，本会话开过的每张工单一条，一步复制交接文本。只取本会话的工具行（帧里的 handoff），不读工单文件。
+ * D82（人选 C）：输入框上方的工单提示条。本会话开过的每张工单一条，一步复制交接文本。
+ * 只取本会话的工具行（帧里的 handoff），不读工单文件。
  */
 export function HandoffStrip({ rows }: { rows: ConvRow[] }) {
   const [dismissed, setDismissed] = useState<ReadonlySet<string>>(() => new Set());
@@ -138,10 +142,27 @@ export function HandoffStrip({ rows }: { rows: ConvRow[] }) {
 
 /**
  * running：回合在跑；awaiting：有待人答复的卡（这时该看的是待答区，末尾不放指示行）。
- * 执行中的工具行只在所属回合运行时扫光：回合已结束却没收到结束帧的行（中断、进程退出）是「已停止」。
+ * toolsExpanded（Ctrl+O）：全局切换工具详情与早期收拢条的默认展开态；
+ * thinkingExpanded（Ctrl+T）：全局切换定型思考块的常驻展开态。
  * `cards`：D80 R6（人选方案 C）待答的请求卡，挂在对话流末尾（由 App 传入——本组件不含任何答复方法，TG-4′）。
  */
-export function ConversationPane({ rows, lead, cards, running = false, awaiting = false }: { rows: ConvRow[]; lead?: ReactNode; cards?: ReactNode; running?: boolean; awaiting?: boolean }) {
+export function ConversationPane({
+  rows,
+  lead,
+  cards,
+  running = false,
+  awaiting = false,
+  toolsExpanded = false,
+  thinkingExpanded = false,
+}: {
+  rows: ConvRow[];
+  lead?: ReactNode;
+  cards?: ReactNode;
+  running?: boolean;
+  awaiting?: boolean;
+  toolsExpanded?: boolean;
+  thinkingExpanded?: boolean;
+}) {
   const ref = useRef<HTMLDivElement | null>(null);
   const stick = useRef(true);
   const jumpingRef = useRef(false);
@@ -155,6 +176,33 @@ export function ConversationPane({ rows, lead, cards, running = false, awaiting 
   const playedInnerRef = useRef<Set<string>>(new Set());
   const [opened, setOpened] = useState<Readonly<Record<string, boolean>>>({});
   const jump = usePresence(showJump, 140);
+
+  // D173（对齐 Pi setToolsExpanded / setHideThinkingBlock）：全局快捷键切换时清掉对应单项覆盖，确保一键全展开/全收起
+  const prevToolsExpanded = useRef(toolsExpanded);
+  useEffect(() => {
+    if (prevToolsExpanded.current === toolsExpanded) return;
+    prevToolsExpanded.current = toolsExpanded;
+    setOpened((prev) => {
+      const next: Record<string, boolean> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (!k.startsWith("tool:") && !k.startsWith("col:")) next[k] = v;
+      }
+      return next;
+    });
+  }, [toolsExpanded]);
+
+  const prevThinkingExpanded = useRef(thinkingExpanded);
+  useEffect(() => {
+    if (prevThinkingExpanded.current === thinkingExpanded) return;
+    prevThinkingExpanded.current = thinkingExpanded;
+    setOpened((prev) => {
+      const next: Record<string, boolean> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (!k.startsWith("think:")) next[k] = v;
+      }
+      return next;
+    });
+  }, [thinkingExpanded]);
 
   const cancelJump = (restorePill = false) => {
     if (!jumpingRef.current) return;
@@ -236,21 +284,43 @@ export function ConversationPane({ rows, lead, cards, running = false, awaiting 
       <>
         {segments.map((seg) =>
           seg.k === "loose" ? (
-            <RowView key={seg.index} rows={rows} index={seg.index} running={running} fresh={fresh} markPlayed={markPlayed} opens={opens} />
+            <RowView
+              key={seg.index}
+              rows={rows}
+              index={seg.index}
+              running={running}
+              fresh={fresh}
+              markPlayed={markPlayed}
+              opens={opens}
+              toolsExpanded={toolsExpanded}
+              thinkingExpanded={thinkingExpanded}
+            />
           ) : (
-            <Turn key={seg.key} seg={seg} rows={rows} fresh={fresh} markPlayed={markPlayed} opens={opens} activity={showActivity && seg.running ? <Activity rows={rows} /> : null} />
+            <Turn
+              key={seg.key}
+              seg={seg}
+              rows={rows}
+              fresh={fresh}
+              markPlayed={markPlayed}
+              opens={opens}
+              toolsExpanded={toolsExpanded}
+              thinkingExpanded={thinkingExpanded}
+              activity={showActivity && seg.running ? <Activity rows={rows} /> : null}
+            />
           ),
         )}
         {showActivity && !activityPlaced && <Activity rows={rows} />}
       </>
     );
-  }, [rows, running, awaiting, opened, markPlayed]);
+  }, [rows, running, awaiting, opened, markPlayed, toolsExpanded, thinkingExpanded]);
 
   return (
     <div className="conv-stream-wrap">
       <div
         className="conv-stream"
         data-testid="conv-stream"
+        data-tools-expanded={toolsExpanded ? "1" : "0"}
+        data-thinking-expanded={thinkingExpanded ? "1" : "0"}
         ref={ref}
         onWheel={() => cancelJump(true)}
         onPointerDown={() => cancelJump(true)}
@@ -321,11 +391,6 @@ function useNow(active: boolean): number {
   return active ? now : Date.now();
 }
 
-function TurnLabel({ seg }: { seg: Extract<Segment, { k: "turn" }> }) {
-  const now = useNow(seg.running);
-  return <span className={seg.running ? "conv-shimmer" : undefined}>{foldLabel(seg, now)}</span>;
-}
-
 function ElapsedSecs({ since }: { since: number }) {
   const now = useNow(true);
   const secs = Math.max(0, Math.floor((now - since) / 1000));
@@ -338,6 +403,8 @@ function Turn({
   fresh,
   markPlayed,
   opens,
+  toolsExpanded,
+  thinkingExpanded,
   activity,
 }: {
   seg: Extract<Segment, { k: "turn" }>;
@@ -345,47 +412,62 @@ function Turn({
   fresh: (r: ConvRow, key?: string) => boolean;
   markPlayed: (key: string) => void;
   opens: Opens;
+  toolsExpanded: boolean;
+  thinkingExpanded: boolean;
   activity: ReactNode;
 }) {
-  const open = opens.get(seg.key, turnDefaultOpen(seg));
-  const hasBlock = seg.process.length > 0;
   return (
-    <>
-      <RowView rows={rows} index={seg.user} running={seg.running} fresh={fresh} markPlayed={markPlayed} opens={opens} />
-      {hasBlock && (
-        <div className={`conv-turn${fresh(rows[seg.user]) ? " conv-enter" : ""}`} data-testid="conv-turn" data-outcome={seg.outcome} data-open={open ? "1" : "0"}>
-          <button type="button" className="conv-fold" data-testid="turn-fold" aria-expanded={open} onClick={() => opens.toggle(seg.key, open)}>
-            <TurnLabel seg={seg} />
-            {seg.tools > 0 && (
-              <span className="conv-fold-meta">
-                · {seg.tools} 个工具
-                {seg.fails > 0 && <span className="conv-fold-fail"> · {seg.fails} 个失败</span>}
-              </span>
-            )}
-            <span className="conv-chev">
-              <Icon name="chevron-right" size="sm" />
-            </span>
-          </button>
-          <Disclosure open={open}>
-            {() => (
-              <div className="conv-turn-body">
-                {seg.process.map((it) => (
-                  <ProcView key={it.k === "row" ? it.index : it.key} item={it} rows={rows} turnRunning={seg.running} fresh={fresh} markPlayed={markPlayed} opens={opens} scope={seg.key} />
-                ))}
-              </div>
-            )}
-          </Disclosure>
-        </div>
+    <div
+      className="conv-turn"
+      data-testid="conv-turn"
+      data-outcome={seg.outcome}
+      data-tools={String(seg.tools)}
+    >
+      <RowView
+        rows={rows}
+        index={seg.user}
+        running={seg.running}
+        fresh={fresh}
+        markPlayed={markPlayed}
+        opens={opens}
+        toolsExpanded={toolsExpanded}
+        thinkingExpanded={thinkingExpanded}
+      />
+      {seg.items.map((it) =>
+        it.k === "row" ? (
+          <RowView
+            key={it.index}
+            rows={rows}
+            index={it.index}
+            running={seg.running}
+            fresh={fresh}
+            markPlayed={markPlayed}
+            opens={opens}
+            toolsExpanded={toolsExpanded}
+            thinkingExpanded={thinkingExpanded}
+          />
+        ) : (
+          <CollapsedSteps
+            key={it.key}
+            item={it}
+            rows={rows}
+            turnRunning={seg.running}
+            fresh={fresh}
+            markPlayed={markPlayed}
+            opens={opens}
+            scope={seg.key}
+            toolsExpanded={toolsExpanded}
+            thinkingExpanded={thinkingExpanded}
+          />
+        ),
       )}
-      {seg.tail.map((i) => (
-        <RowView key={i} rows={rows} index={i} running={seg.running} fresh={fresh} markPlayed={markPlayed} opens={opens} />
-      ))}
       {activity}
-    </>
+    </div>
   );
 }
 
-function ProcView({
+/** D173（2A）：超长回合（> 6 工具）早期连续成功步骤的按类计数收拢条；点击或 Ctrl+O 原地展开 */
+function CollapsedSteps({
   item,
   rows,
   turnRunning,
@@ -393,45 +475,57 @@ function ProcView({
   markPlayed,
   opens,
   scope,
+  toolsExpanded,
+  thinkingExpanded,
 }: {
-  item: ProcItem;
+  item: Extract<TimelineItem, { k: "collapsed" }>;
   rows: ConvRow[];
   turnRunning: boolean;
   fresh: (r: ConvRow, key?: string) => boolean;
   markPlayed: (key: string) => void;
   opens: Opens;
   scope: string;
+  toolsExpanded: boolean;
+  thinkingExpanded: boolean;
 }) {
-  if (item.k === "row") return <RowView rows={rows} index={item.index} running={turnRunning} fresh={fresh} markPlayed={markPlayed} opens={opens} />;
-  const tools = item.indices.map((i) => rows[i]).filter((r): r is ToolRow => r.k === "tool");
-  const key = `${scope}/${item.key}`;
-  const open = opens.get(key, groupDefaultOpen(rows, item.indices, turnRunning));
-  const fails = tools.filter(isToolFail).length;
-  const runningNow = turnRunning && tools.some((t) => t.ok === null);
-  const st = runningNow ? "run" : fails > 0 ? "fail" : "ok";
-  const grpAnimKey = `grp:${key}`;
-  const isFresh = tools.length > 0 && fresh(tools[0], grpAnimKey);
-  useEffect(() => {
-    if (isFresh) markPlayed(grpAnimKey);
-  }, [isFresh, grpAnimKey, markPlayed]);
+  const key = `col:${scope}/${item.key}`;
+  const open = opens.get(key, toolsExpanded);
   return (
-    <div className={`conv-group${isFresh ? " conv-enter" : ""}`} data-testid="conv-group" data-open={open ? "1" : "0"} data-status={st}>
-      <div className="conv-tool">
-        <button type="button" className="conv-tool-head" data-testid="group-toggle" aria-expanded={open} onClick={() => opens.toggle(key, open)}>
-          <Icon name="terminal" size="sm" />
-          <span className="conv-tool-cat">终端</span>
-          <span className="conv-tool-main">{tools.length} 个命令</span>
-        </button>
-        <span className="conv-tool-status" data-st={st}>
-          {runningNow ? "执行中" : fails > 0 ? `${fails} 个失败` : "全部成功"}
+    <div
+      className="conv-collapsed"
+      data-testid="conv-collapsed"
+      data-open={open ? "1" : "0"}
+      data-count={String(item.toolCount)}
+    >
+      <button
+        type="button"
+        className="conv-collapsed-btn"
+        data-testid="collapsed-toggle"
+        aria-expanded={open}
+        onClick={() => opens.toggle(key, open)}
+      >
+        <Icon name="stack" size="sm" />
+        <span className="conv-collapsed-label">{collapsedLabel(item)}</span>
+        <span className="conv-collapsed-action">{open ? "收起" : "展开"}</span>
+        <span className="conv-chev" data-open={open ? "1" : "0"}>
+          <Icon name="chevron-right" size="sm" />
         </span>
-        <Chevron open={open} onToggle={() => opens.toggle(key, open)} />
-      </div>
+      </button>
       <Disclosure open={open}>
         {() => (
-          <div className="conv-group-body">
+          <div className="conv-collapsed-body">
             {item.indices.map((i) => (
-              <RowView key={i} rows={rows} index={i} running={turnRunning} fresh={fresh} markPlayed={markPlayed} opens={opens} inGroup />
+              <RowView
+                key={i}
+                rows={rows}
+                index={i}
+                running={turnRunning}
+                fresh={fresh}
+                markPlayed={markPlayed}
+                opens={opens}
+                toolsExpanded={toolsExpanded}
+                thinkingExpanded={thinkingExpanded}
+              />
             ))}
           </div>
         )}
@@ -449,6 +543,75 @@ function Chevron({ open, onToggle }: { open: boolean; onToggle: () => void }) {
   );
 }
 
+/** D173（4A）：模型思考块——流式生成期间默认展开，正文或工具开始后自动收拢为单行摘要；支持点击与 Ctrl+T 切换 */
+const ThinkingBlock = memo(function ThinkingBlock({
+  row,
+  fresh,
+  animKey,
+  markPlayed,
+  open,
+  onToggle,
+}: {
+  row: ThinkingRow;
+  fresh: boolean;
+  animKey: string;
+  markPlayed: (key: string) => void;
+  open: boolean;
+  onToggle: () => void;
+}) {
+  useEffect(() => {
+    if (!fresh) return;
+    const t = window.setTimeout(() => markPlayed(animKey), 280);
+    return () => {
+      window.clearTimeout(t);
+    };
+  }, [fresh, animKey, markPlayed]);
+
+  const streaming = row.streaming === true;
+  const headline = thinkingHeadline(row.text);
+  const chars = thinkingCharsText(row.text);
+
+  return (
+    <div
+      className={`conv-think${fresh ? " conv-enter" : ""}`}
+      data-testid="conv-row"
+      data-kind="thinking"
+      data-streaming={streaming ? "1" : "0"}
+      data-open={open ? "1" : "0"}
+      data-enter={fresh ? "1" : undefined}
+    >
+      <button
+        type="button"
+        className="conv-think-head"
+        data-testid="thinking-toggle"
+        aria-expanded={open}
+        onClick={onToggle}
+      >
+        <Icon name="sparkles" size="sm" />
+        <span className={`conv-think-label${streaming ? " conv-shimmer" : ""}`}>
+          {streaming ? "正在思考" : "思考过程"}
+        </span>
+        {!open && headline !== "" && (
+          <span className="conv-think-headline" data-testid="thinking-headline">
+            {headline}
+          </span>
+        )}
+        <span className="conv-think-meta">{chars}</span>
+        <span className="conv-chev" data-open={open ? "1" : "0"}>
+          <Icon name="chevron-right" size="sm" />
+        </span>
+      </button>
+      <Disclosure open={open}>
+        {() => (
+          <div className="conv-think-body conv-md" data-testid="thinking-body">
+            <ChatMarkdown text={row.text} />
+          </div>
+        )}
+      </Disclosure>
+    </div>
+  );
+});
+
 const ToolLine = memo(function ToolLine({
   row,
   turnRunning,
@@ -457,7 +620,6 @@ const ToolLine = memo(function ToolLine({
   markPlayed,
   open,
   onToggle,
-  inGroup,
 }: {
   row: ToolRow;
   turnRunning: boolean;
@@ -466,7 +628,6 @@ const ToolLine = memo(function ToolLine({
   markPlayed: (key: string) => void;
   open: boolean;
   onToggle: () => void;
-  inGroup: boolean;
 }) {
   // 等 240ms 入场动效播完后再记入 playedInnerRef，避免流式输出 ~50ms 后的下一帧重渲染把 .conv-enter 半途撤掉
   useEffect(() => {
@@ -485,6 +646,7 @@ const ToolLine = memo(function ToolLine({
   const sub = ticker ? lastLog : subText(row);
   const dur = durText(row.durationMs);
   const fail = status === "fail" ? firstLine(row.observation) : "";
+  const preview = !open ? compactPreview(row, turnRunning) : null;
   return (
     <div
       className={`conv-tool-row${fresh ? " conv-enter" : ""}`}
@@ -492,20 +654,17 @@ const ToolLine = memo(function ToolLine({
       data-kind="tool"
       data-ok={row.ok === null ? "pending" : row.ok ? "ok" : "fail"}
       data-status={status}
+      data-open={open ? "1" : "0"}
       data-duplicate={row.duplicate ? "1" : "0"}
       data-enter={fresh ? "1" : undefined}
     >
       <div className="conv-tool" title={row.command !== null ? `${row.name}\n${row.command}` : row.name}>
         <button type="button" className="conv-tool-head" data-testid="tool-toggle" aria-expanded={open} onClick={onToggle}>
           <Icon name={CATEGORY_ICON[cat] ?? "pulse"} size="sm" />
-          {!inGroup && (
-            <span className={`conv-tool-cat${running ? " conv-shimmer" : ""}`} data-testid={running ? "conv-tool-shimmer" : undefined}>
-              {cat}
-            </span>
-          )}
-          <span className={`conv-tool-main${inGroup && running ? " conv-shimmer" : ""}`} data-testid={inGroup && running ? "conv-tool-shimmer" : undefined}>
-            {mainText(row)}
+          <span className={`conv-tool-cat${running ? " conv-shimmer" : ""}`} data-testid={running ? "conv-tool-shimmer" : undefined}>
+            {cat}
           </span>
+          <span className="conv-tool-main">{mainText(row)}</span>
           {sub !== "" && (
             <span key={ticker ? lastLog : "sub"} className={`conv-tool-sub${ticker ? " conv-ticker" : ""}`}>
               {sub}
@@ -517,6 +676,11 @@ const ToolLine = memo(function ToolLine({
             </span>
           )}
         </button>
+        {row.resultMeta !== null && (
+          <span className="conv-tool-meta" data-testid="tool-meta" title={row.resultMeta}>
+            {row.resultMeta}
+          </span>
+        )}
         {row.command !== null && !open && (
           <CopyButton text={row.command} label={<Icon name="copy" size="sm" />} ariaLabel="复制命令" testId="tool-copy" className="conv-tool-copy" />
         )}
@@ -529,6 +693,25 @@ const ToolLine = memo(function ToolLine({
         </span>
         <Chevron open={open} onToggle={onToggle} />
       </div>
+      {preview !== null && (
+        <div
+          className={`conv-tool-preview${preview.tone === "fail" ? " conv-tool-preview--fail" : ""}`}
+          data-testid="tool-preview"
+          data-tone={preview.tone}
+        >
+          <pre className="conv-tool-preview-pre">{preview.text}</pre>
+          {preview.truncated && (
+            <button
+              type="button"
+              className="conv-tool-more"
+              title="点击展开，或按 Ctrl+O 切换全部工具详情"
+              onClick={onToggle}
+            >
+              展开更多
+            </button>
+          )}
+        </div>
+      )}
       <Disclosure open={open}>
         {() => (
           <div className="conv-tool-detail">
@@ -541,6 +724,13 @@ const ToolLine = memo(function ToolLine({
               <div className="conv-tool-lbl">
                 {row.name}
                 {row.summary !== "" ? ` · ${row.summary}` : ""}
+                {row.resultMeta !== null ? ` · ${row.resultMeta}` : ""}
+              </div>
+            )}
+            {row.resultPreview !== null && row.observation === null && (
+              <div data-testid="tool-result-preview">
+                <div className="conv-tool-lbl">结果摘要</div>
+                <pre className="conv-tool-out">{row.resultPreview}</pre>
               </div>
             )}
             {row.logs.length > 0 && (
@@ -587,7 +777,8 @@ function RowView({
   fresh,
   markPlayed,
   opens,
-  inGroup = false,
+  toolsExpanded,
+  thinkingExpanded,
 }: {
   rows: ConvRow[];
   index: number;
@@ -595,12 +786,13 @@ function RowView({
   fresh: (r: ConvRow, key?: string) => boolean;
   markPlayed: (key: string) => void;
   opens: Opens;
-  inGroup?: boolean;
+  toolsExpanded: boolean;
+  thinkingExpanded: boolean;
 }) {
   const row = rows[index];
   if (row.k === "tool") {
     const key = `tool:${row.id}`;
-    const open = opens.get(key, false);
+    const open = opens.get(key, toolsExpanded);
     const animKey = rowAnimKey(row, index);
     return (
       <ToolLine
@@ -611,7 +803,21 @@ function RowView({
         markPlayed={markPlayed}
         open={open}
         onToggle={() => opens.toggle(key, open)}
-        inGroup={inGroup}
+      />
+    );
+  }
+  if (row.k === "thinking") {
+    const key = `think:${row.id}`;
+    const open = opens.get(key, row.streaming === true ? true : thinkingExpanded);
+    const animKey = rowAnimKey(row, index);
+    return (
+      <ThinkingBlock
+        row={row}
+        fresh={fresh(row, animKey)}
+        animKey={animKey}
+        markPlayed={markPlayed}
+        open={open}
+        onToggle={() => opens.toggle(key, open)}
       />
     );
   }
@@ -630,9 +836,25 @@ function RowView({
 /** D80 R6.3：卡片结局的状态色——待批准用等待色、被拒用危险色，其余中性（语义色只给真实状态） */
 const CARD_TONE: Readonly<Record<string, string>> = { open: "wait", approved: "ok-muted", rejected: "fail", voided: "ok-muted" };
 
-/** D80 R5：回合末遥测默认只显示短摘要；ⓘ 展开完整原文（字段一个不删，仍可选中复制） */
-const Footer = memo(function Footer({ text, brief, claims, enter }: { text: string; brief: string; claims: readonly string[]; enter: string }) {
+/** D80 R5 → D173：回合末遥测默认显示短摘要（0 工具回合显式标「未调工具」徽标）；ⓘ 展开完整原文（字段一个不删，仍可选中复制） */
+const Footer = memo(function Footer({
+  text,
+  brief,
+  claims,
+  llmCalls,
+  toolCalls,
+  enter,
+}: {
+  text: string;
+  brief: string;
+  claims: readonly string[];
+  llmCalls: number;
+  toolCalls: number;
+  enter: string;
+}) {
   const [open, setOpen] = useState(false);
+  const noTool = llmCalls > 0 && toolCalls === 0;
+  const noToolPrefix = noTool && brief.startsWith("未调工具 · ");
   return (
     <>
       {claims.length > 0 && (
@@ -642,9 +864,21 @@ const Footer = memo(function Footer({ text, brief, claims, enter }: { text: stri
           <span>本回合没有调用任何工具。回复里说的「{claims.join("」「")}」没有本回合的工具记录：指的是前几轮的查证就往上对照，否则按未核实看待。</span>
         </div>
       )}
-      <div className={`conv-foot${enter}`} data-testid="conv-row" data-kind="footer">
+      <div className={`conv-foot${enter}`} data-testid="conv-row" data-kind="footer" data-tools={String(toolCalls)}>
         <div className="conv-foot-line">
-          <span data-testid="footer-brief">{brief}</span>
+          <span className="conv-foot-brief" data-testid="footer-brief">
+            {noToolPrefix ? (
+              <>
+                <span className="ui-badge conv-foot-notool" data-testid="footer-notool">未调工具</span>
+                <span className="conv-foot-sep" aria-hidden="true"> · </span>
+                <span>{brief.slice("未调工具 · ".length)}</span>
+              </>
+            ) : noTool && brief === "未调工具" ? (
+              <span className="ui-badge conv-foot-notool" data-testid="footer-notool">未调工具</span>
+            ) : (
+              brief
+            )}
+          </span>
           <button type="button" className="conv-chev-btn conv-foot-more" data-testid="footer-more" aria-expanded={open} aria-label="完整遥测" title={text} onClick={() => setOpen((o) => !o)}>
             <Icon name="info" size="sm" />
           </button>
@@ -655,7 +889,7 @@ const Footer = memo(function Footer({ text, brief, claims, enter }: { text: stri
   );
 });
 
-/** 非工具行。D80：只有实时到达的行挂入场标记（R3 ④）；播完后记入 playedInnerRef，避免折叠重展时重播 */
+/** 非工具/思考行。D80：只有实时到达的行挂入场标记（R3 ④）；播完后记入 playedInnerRef，避免折叠重展时重播 */
 const Row = memo(function Row({
   row,
   fresh,
@@ -664,7 +898,7 @@ const Row = memo(function Row({
   cardOpen,
   onToggleCard,
 }: {
-  row: Exclude<ConvRow, ToolRow>;
+  row: Exclude<ConvRow, ToolRow | ThinkingRow>;
   fresh: boolean;
   animKey: string;
   markPlayed: (key: string) => void;
@@ -781,12 +1015,12 @@ const Row = memo(function Row({
         </div>
       );
     case "footer":
-      return <Footer text={row.text} brief={row.brief} claims={row.claims} enter={enter} />;
+      return <Footer text={row.text} brief={row.brief} claims={row.claims} llmCalls={row.llmCalls} toolCalls={row.toolCalls} enter={enter} />;
     case "historySeparator":
       // 去掉底层记录文件名，同时遵守红线 3 / TG-14
       return (
         <div className="conv-foot" data-testid="conv-row" data-kind="history-separator">
-          以下为恢复的历史记录（不含当时的工具耗时与过程输出）
+          以下为恢复的历史记录（不含单条工具耗时与进程实时日志）
         </div>
       );
     case "exited": {

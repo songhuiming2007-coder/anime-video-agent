@@ -7,6 +7,8 @@ export const OUT_TYPES = [
   "ready",
   "history",
   "turn_started",
+  "thinking_delta",
+  "thinking",
   "assistant_delta",
   "assistant",
   "tool",
@@ -65,6 +67,8 @@ export const REQUIRED: Record<OutType, Record<string, readonly Kind[]>> = {
   },
   history: { index: ["number"], role: ["string"], text: ["string"], name: ["string", "null"] },
   turn_started: { turn_id: ["string"] },
+  thinking_delta: { turn_id: ["string"], text: ["string"] },
+  thinking: { turn_id: ["string"], text: ["string"] },
   assistant_delta: { turn_id: ["string"], text: ["string"] },
   assistant: { turn_id: ["string"], kind: ["string"], text: ["string"] },
   tool: {
@@ -127,26 +131,54 @@ export const REQUIRED: Record<OutType, Record<string, readonly Kind[]>> = {
 /** history 的 tool 条目多一个必需键 ok（S9-R1）；bash 的 tool 帧与 history 的 bash 条目多一个必需键 command
  *  （D76：完整命令，工具行复制用；继续会话后的旧工具行同样能复制）。 */
 export const CONDITIONAL: Partial<Record<OutType, (f: Record<string, unknown>) => Record<string, readonly Kind[]> | null>> = {
-  history: (f): Record<string, readonly Kind[]> | null =>
-    f.role !== "tool"
-      ? null
-      : {
-          ...(f.name === "bash" ? { ok: ["boolean"], command: ["string"], description: ["string"] } : { ok: ["boolean"] }),
-          ...("summary" in f ? { summary: ["string"] as const } : {}),
-          ...("handoff" in f ? { handoff: ["string"] as const } : {}),
-          ...("verdict" in f ? { verdict: ["string"] as const } : {}),
-        },
+  history: (f): Record<string, readonly Kind[]> | null => {
+    if (f.role === "tool") {
+      return {
+        ...(f.name === "bash" ? { ok: ["boolean"], command: ["string"], description: ["string"] } : { ok: ["boolean"] }),
+        ...("summary" in f ? { summary: ["string"] as const } : {}),
+        ...("result_meta" in f ? { result_meta: ["string"] as const } : {}),
+        ...("result_preview" in f ? { result_preview: ["string"] as const } : {}),
+        ...("handoff" in f ? { handoff: ["string"] as const } : {}),
+        ...("verdict" in f ? { verdict: ["string"] as const } : {}),
+      };
+    }
+    if (f.role === "turn_end") {
+      return {
+        stopped: ["string"],
+        llm_calls: ["number"],
+        tool_calls: ["number"],
+        tool_executions: ["number"],
+        duplicates_rejected: ["number"],
+        checkpoints: ["number"],
+        wrapup: ["string"],
+        duration_s: ["number"],
+        prompt_chars: ["number"],
+        prompt_tokens: ["number", "null"],
+        lookups: ["object", "null"],
+        compacted: ["boolean"],
+        tokens_before: ["number", "null"],
+        tokens_after: ["number", "null"],
+        ...("thoughts_tokens" in f ? { thoughts_tokens: ["number"] as const } : {}),
+      };
+    }
+    return null;
+  },
   // D80：bash 另带 description（模型给的用途，工具行主文本）；与 command 同为模型参数、不是工具结果
   // D82：成功的 tickets open 带 handoff（交接文本，core 模板生成）；有键才查，必须是字符串
   // D118：退出码 1 属正常结果的失败调用带 verdict（有差异 / 无匹配 / 机检未通过，core 判定）；有键才查
+  // D173（3A）：core 侧受控提炼的工具结果元信息与截断预览（桌面端不解析工具 JSON）；有键才查
   tool: (f) => {
     const extra: Record<string, readonly Kind[]> = {
       ...(f.name === "bash" ? { command: ["string"], description: ["string"] } : {}),
+      ...("result_meta" in f ? { result_meta: ["string"] } : {}),
+      ...("result_preview" in f ? { result_preview: ["string"] } : {}),
       ...("handoff" in f ? { handoff: ["string"] } : {}),
       ...("verdict" in f ? { verdict: ["string"] } : {}),
     };
     return Object.keys(extra).length > 0 ? extra : null;
   },
+  // D173（1A）：服务商报告的思考 token（如 Google thoughtsTokenCount）；有键才查，必须是整数
+  turn_finished: (f) => ("thoughts_tokens" in f ? { thoughts_tokens: ["number"] } : null),
   // D82 Q5（人选 K1）：开单卡带卡面摘要；有键才查，必须是字符串（其余卡不带）
   request: (f) => ("card_summary" in f ? { card_summary: ["string"] } : null),
 };

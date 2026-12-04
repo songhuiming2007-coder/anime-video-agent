@@ -57,15 +57,43 @@ function mergeEntries(cur: readonly ConvEntry[], incoming: readonly ConvEntry[])
   if (incoming.length === 0) return [...cur];
   const next = [...cur];
   for (const e of incoming) {
-    if (e.k === "frame" && e.frame.t === "assistant_delta") {
+    if (e.k === "frame" && (e.frame.t === "assistant_delta" || e.frame.t === "thinking_delta")) {
+      const kind = e.frame.t;
       const turnId = String(e.frame.turn_id ?? "");
       const prev = next[next.length - 1];
-      if (prev && prev.k === "frame" && prev.frame.t === "assistant_delta" && String(prev.frame.turn_id ?? "") === turnId) {
+      if (prev && prev.k === "frame" && prev.frame.t === kind && String(prev.frame.turn_id ?? "") === turnId) {
         // 保留首段到达时刻 prev.at，避免流式输出时活动指示器的秒表每块都被归零
         next[next.length - 1] = {
           ...prev,
           frame: { ...prev.frame, seq: e.frame.seq, text: `${String(prev.frame.text ?? "")}${String(e.frame.text ?? "")}` },
         };
+        continue;
+      }
+    } else if (e.k === "frame" && e.frame.t === "thinking") {
+      const turnId = String(e.frame.turn_id ?? "");
+      let replaceAt = -1;
+      let firstAssistantDelta = -1;
+      for (let i = next.length - 1; i >= 0; i -= 1) {
+        const item = next[i];
+        if (item.k !== "frame") break;
+        if (item.frame.t === "thinking_delta" && String(item.frame.turn_id ?? "") === turnId) {
+          if (replaceAt !== -1) next.splice(replaceAt, 1);
+          replaceAt = i;
+          continue;
+        }
+        if (item.frame.t === "assistant_delta" && String(item.frame.turn_id ?? "") === turnId) {
+          firstAssistantDelta = i;
+          continue;
+        }
+        if (item.frame.t === "notice" || item.frame.t === "log") continue;
+        break;
+      }
+      if (replaceAt !== -1) {
+        next[replaceAt] = e;
+        continue;
+      }
+      if (firstAssistantDelta !== -1) {
+        next.splice(firstAssistantDelta, 0, e);
         continue;
       }
     } else if (e.k === "frame" && e.frame.t === "assistant" && String(e.frame.kind ?? "") !== "local_note") {
@@ -79,7 +107,7 @@ function mergeEntries(cur: readonly ConvEntry[], incoming: readonly ConvEntry[])
           replaceAt = i;
           continue;
         }
-        if (item.frame.t === "notice" || item.frame.t === "log") continue;
+        if (item.frame.t === "notice" || item.frame.t === "log" || item.frame.t === "thinking") continue;
         break;
       }
       if (replaceAt !== -1) {

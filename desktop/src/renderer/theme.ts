@@ -20,6 +20,7 @@ const THEME_KEY = "ava.theme";
 const ACCENT_KEY = "ava.accent";
 const VIEW_KEY = "ava.episodeView";
 const LAYOUT_KEY = "ava.layout";
+const THINKING_EXPANDED_KEY = "ava.thinkingExpanded";
 
 /** 非法值、缺失或读取抛错一律返回 "system"（主题不是安全面，取中性默认值，不当故障） */
 export function readTheme(): Theme {
@@ -130,6 +131,25 @@ export function readLayout(): Layout {
 export function saveLayout(l: Layout): boolean {
   try {
     localStorage.setItem(LAYOUT_KEY, serializeLayout(l));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** D173（4A / Ctrl+T）：思考块常驻展开偏好。默认 false（流式展开、定型自动收拢）；读取失败或非法值回落 false */
+export function readThinkingExpanded(): boolean {
+  try {
+    return localStorage.getItem(THINKING_EXPANDED_KEY) === "1";
+  } catch {
+    /* 读取失败按缺省 */
+  }
+  return false;
+}
+
+export function saveThinkingExpanded(expanded: boolean): boolean {
+  try {
+    localStorage.setItem(THINKING_EXPANDED_KEY, expanded ? "1" : "0");
     return true;
   } catch {
     return false;

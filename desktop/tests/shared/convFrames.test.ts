@@ -7,6 +7,8 @@ const valid: Record<string, Record<string, unknown>> = {
   ready: { episode: "E", scope: "pipeline", continue_status: "new", llm: "ok", degrade_reason: null, code_freeze_ok: true, history_count: 0, session_bytes: 0, other_sessions: [], resume_prompt_tokens: null, resume_prompt_chars: null, context_window: null, session_kind: "volume", project: "P", model: "fake", reasoning_effort: null, model_source: "default", effort_source: "default" },
   history: { index: 0, role: "user", text: "hi", name: null },
   turn_started: { turn_id: "t1" },
+  thinking_delta: { turn_id: "t1", text: "先核对时间码" },
+  thinking: { turn_id: "t1", text: "先核对时间码，再读草稿" },
   assistant_delta: { turn_id: "t1", text: "你好" },
   assistant: { turn_id: "t1", kind: "answer", text: "ok" },
   tool: { turn_id: "t1", phase: "start", index: 0, name: "read_episode_file", summary: "02-script.md", ok: null, observation: null, duplicate: false },
@@ -112,5 +114,51 @@ describe("TV-1 parseOutFrame", () => {
   it("sid 允许 null，不允许数字", () => {
     expect(parseOutFrame(JSON.stringify({ v: 1, t: "bye", seq: 1, sid: null, reason: "x" })).ok).toBe(true);
     expect(parseOutFrame(JSON.stringify({ v: 1, t: "bye", seq: 1, sid: 3, reason: "x" })).ok).toBe(false);
+  });
+
+  it("D173：tool / history(tool) 条件键 result_meta / result_preview、turn_finished.thoughts_tokens 与 history(turn_end)", () => {
+    const tool = { ...base, t: "tool", ...valid.tool, phase: "end", ok: true };
+    expect(parseOutFrame(JSON.stringify({ ...tool, result_meta: "120 行 · 4.1KB", result_preview: "第 1 行" })).ok).toBe(true);
+    expect(parseOutFrame(JSON.stringify({ ...tool, result_meta: 123 })).ok).toBe(false);
+    expect(parseOutFrame(JSON.stringify({ ...tool, result_preview: null })).ok).toBe(false);
+
+    const histTool = { ...base, t: "history", index: 0, role: "tool", text: "", name: "read_artifact", ok: true };
+    expect(parseOutFrame(JSON.stringify({ ...histTool, result_meta: "共 80 行", result_preview: "preview" })).ok).toBe(true);
+    expect(parseOutFrame(JSON.stringify({ ...histTool, result_meta: false })).ok).toBe(false);
+
+    expect(parseOutFrame(JSON.stringify({ ...base, t: "history", index: 1, role: "thinking", text: "先查字幕", name: null })).ok).toBe(true);
+
+    const fin = { ...base, t: "turn_finished", ...valid.turn_finished };
+    expect(parseOutFrame(JSON.stringify({ ...fin, thoughts_tokens: 2400 })).ok).toBe(true);
+    expect(parseOutFrame(JSON.stringify({ ...fin, thoughts_tokens: null })).ok).toBe(false);
+    expect(parseOutFrame(JSON.stringify({ ...fin, thoughts_tokens: "2400" })).ok).toBe(false);
+
+    const histTurnEnd = {
+      ...base,
+      t: "history",
+      index: 2,
+      role: "turn_end",
+      text: "",
+      name: null,
+      stopped: "done",
+      llm_calls: 2,
+      tool_calls: 1,
+      tool_executions: 1,
+      duplicates_rejected: 0,
+      checkpoints: 0,
+      wrapup: "none",
+      duration_s: 5.4,
+      prompt_chars: 1200,
+      lookups: { subs: 0, presence: 0, notes: 1, web: 0 },
+      prompt_tokens: 4200,
+      compacted: false,
+      tokens_before: null,
+      tokens_after: null,
+    };
+    expect(parseOutFrame(JSON.stringify(histTurnEnd)).ok).toBe(true);
+    expect(parseOutFrame(JSON.stringify({ ...histTurnEnd, thoughts_tokens: 900 })).ok).toBe(true);
+    const { stopped: _dropStopped, ...missingStopped } = histTurnEnd;
+    expect(parseOutFrame(JSON.stringify(missingStopped)).ok).toBe(false);
+    expect(parseOutFrame(JSON.stringify({ ...histTurnEnd, thoughts_tokens: "bad" })).ok).toBe(false);
   });
 });

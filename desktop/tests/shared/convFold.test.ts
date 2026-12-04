@@ -396,10 +396,10 @@ describe("ADR-0030 本会话都批准", () => {
 
 describe("D80 R5 / R6.3：短摘要、停机点去重、卡片短语", () => {
   const stops = (types: string[], seq: number) => F("stop_points", { items: types.map((type) => ({ type })), turn_id: "t1" }, seq);
-  it("回合末短摘要：调用次数 + 上下文读数；完整遥测仍在 text", () => {
+  it("回合末短摘要：工具数 + 调用次数 + 用时 + 上下文读数；完整遥测仍在 text", () => {
     const { rows } = foldConv([{ k: "frame", at: 1, frame: TURN_FINISHED() }]);
     const foot = rows[0];
-    expect(foot.k === "footer" && [foot.brief, foot.stopped]).toEqual(["2 次模型调用 · 上下文约 100 字", "done"]);
+    expect(foot.k === "footer" && [foot.brief, foot.stopped]).toEqual(["3 个工具 · 2 次模型调用 · 用时 14 秒 · 上下文约 100 字", "done"]);
     // D166：检查点已取消，恒 0 不占脚注宽度
     expect(foot.k === "footer" && foot.text).not.toContain("检查点");
   });
@@ -478,5 +478,144 @@ describe("D105 没调工具却声称核查过", () => {
     ];
     const rows = foldConv([...prev, ...turn("好的。", 0)]).rows.filter((r) => r.k === "footer");
     expect(rows.map((r) => (r.k === "footer" ? r.claims : null))).toEqual([[], []]);
+  });
+});
+
+describe("D173 思考块流式与定型、结果摘要、0 工具页脚透明度、历史 turn_end 回放", () => {
+  it("thinking_delta 流式合并 → assistant_delta 到达即收起 → thinking 帧原地定型替换", () => {
+    const entries: ConvEntry[] = [
+      { k: "user", at: 1, text: "帮我查一下" },
+      { k: "frame", at: 2, frame: F("thinking_delta", { turn_id: "t1", text: "先看" }, 1) },
+      { k: "frame", at: 3, frame: F("thinking_delta", { turn_id: "t1", text: "草稿。" }, 2) },
+    ];
+    const streaming = foldConv(entries);
+    expect(streaming.rows).toHaveLength(2);
+    expect(streaming.rows[1]).toMatchObject({ k: "thinking", text: "先看草稿。", streaming: true, unfinalized: true });
+
+    const withTextDelta = foldConv([
+      ...entries,
+      { k: "frame", at: 4, frame: F("assistant_delta", { turn_id: "t1", text: "好的" }, 3) },
+    ]);
+    expect(withTextDelta.rows[1]).toMatchObject({ k: "thinking", text: "先看草稿。", unfinalized: true });
+    expect("streaming" in withTextDelta.rows[1] && withTextDelta.rows[1].streaming).toBeFalsy();
+    expect(withTextDelta.rows[2]).toMatchObject({ k: "assistant", text: "好的", streaming: true });
+
+    const finalized = foldConv([
+      ...entries,
+      { k: "frame", at: 4, frame: F("assistant_delta", { turn_id: "t1", text: "好的" }, 3) },
+      { k: "frame", at: 5, frame: F("thinking", { turn_id: "t1", text: "先看草稿（完整版）。" }, 4) },
+      { k: "frame", at: 6, frame: F("assistant", { turn_id: "t1", kind: "answer", text: "好的，已看。" }, 5) },
+    ]);
+    expect(finalized.rows.map((r) => r.k)).toEqual(["user", "thinking", "assistant"]);
+    expect(finalized.rows[1]).toMatchObject({ k: "thinking", text: "先看草稿（完整版）。" });
+    expect("unfinalized" in finalized.rows[1] && finalized.rows[1].unfinalized).toBeFalsy();
+  });
+
+  it("thinking_delta 在 llm_retry / error 场景下丢弃，避免残留残缺思考块", () => {
+    const retried = foldConv([
+      { k: "user", at: 1, text: "问" },
+      { k: "frame", at: 2, frame: F("thinking_delta", { turn_id: "t1", text: "半截" }, 1) },
+      { k: "frame", at: 3, frame: F("notice", { level: "warn", code: "llm_retry", text: "重试中" }, 2) },
+    ]);
+    expect(retried.rows.map((r) => r.k)).toEqual(["user", "notice"]);
+
+    const errored = foldConv([
+      { k: "user", at: 1, text: "问" },
+      { k: "frame", at: 2, frame: F("thinking_delta", { turn_id: "t1", text: "半截" }, 1) },
+      { k: "frame", at: 3, frame: F("error", { code: "E_LLM", message: "boom" }, 2) },
+    ]);
+    expect(errored.rows.map((r) => r.k)).toEqual(["user", "notice"]);
+  });
+
+  it("0 工具回合页脚显式标「未调工具」；thoughts_tokens 与用时一并透出", () => {
+    const f0 = foldConv([
+      {
+        k: "frame",
+        at: 1,
+        frame: TURN_FINISHED({
+          llm_calls: 1,
+          tool_calls: 0,
+          tool_executions: 0,
+          duration_s: 0.4,
+          prompt_tokens: 12_345,
+          thoughts_tokens: 2400,
+        }),
+      },
+    ]).rows[0];
+    expect(f0.k).toBe("footer");
+    if (f0.k === "footer") {
+      expect(f0.brief).toBe("未调工具 · 1 次模型调用 · 思考 2.4k token · 上下文 12.3k token");
+      expect(f0.text).toContain("思考 2.4k token");
+      expect([f0.llmCalls, f0.toolCalls, f0.thoughtsTokens]).toEqual([1, 0, 2400]);
+    }
+  });
+
+  it("实时 tool{end} 与历史 history(tool / thinking / turn_end) 全量还原摘要、思考与页脚", () => {
+    const live = foldConv([
+      { k: "frame", at: 1, frame: toolStart("read_artifact", "02-script.md", 0, 1) },
+      {
+        k: "frame",
+        at: 2,
+        frame: F("tool", {
+          turn_id: "t1",
+          phase: "end",
+          index: 0,
+          name: "read_artifact",
+          summary: "",
+          ok: true,
+          observation: null,
+          duplicate: false,
+          result_meta: "共 120 行 · 4.1KB",
+          result_preview: "## 第 1 段\n旁白内容",
+        }, 2),
+      },
+    ]);
+    expect(live.rows[0]).toMatchObject({
+      k: "tool",
+      resultMeta: "共 120 行 · 4.1KB",
+      resultPreview: "## 第 1 段\n旁白内容",
+    });
+
+    const hist = foldConv([
+      { k: "frame", at: 1, frame: F("history", { index: 0, role: "user", text: "核对第 2 段", name: null }, 1) },
+      { k: "frame", at: 2, frame: F("history", { index: 1, role: "thinking", text: "先回忆原稿", name: null }, 2) },
+      { k: "frame", at: 3, frame: F("history", { index: 2, role: "tool", text: "", name: "read_artifact", ok: true, summary: "02-script.md", result_meta: "共 90 行", result_preview: "片段" }, 3) },
+      { k: "frame", at: 4, frame: F("history", { index: 3, role: "assistant", text: "已经核实过了。", name: null }, 4) },
+      {
+        k: "frame",
+        at: 5,
+        frame: F("history", {
+          index: 4,
+          role: "turn_end",
+          text: "",
+          name: null,
+          stopped: "done",
+          llm_calls: 1,
+          tool_calls: 0,
+          tool_executions: 0,
+          duplicates_rejected: 0,
+          checkpoints: 0,
+          wrapup: "none",
+          duration_s: 7.8,
+          prompt_chars: 1200,
+          lookups: { subs: 0, presence: 0, notes: 0, web: 0 },
+          prompt_tokens: 5000,
+          compacted: false,
+          tokens_before: null,
+          tokens_after: null,
+          context_window: 128_000,
+          thoughts_tokens: 1200,
+        }, 5),
+      },
+    ]);
+    expect(hist.rows.map((r) => r.k)).toEqual(["historySeparator", "user", "thinking", "tool", "assistant", "footer"]);
+    expect(hist.rows[2]).toMatchObject({ k: "thinking", text: "先回忆原稿", hist: true });
+    expect(hist.rows[3]).toMatchObject({ k: "tool", summary: "02-script.md", resultMeta: "共 90 行", resultPreview: "片段", hist: true });
+    expect(hist.rows[5]).toMatchObject({
+      k: "footer",
+      hist: true,
+      brief: "未调工具 · 1 次模型调用 · 思考 1.2k token · 用时 7 秒 · 上下文 5.0k / 128k token",
+      claims: ["核实"],
+    });
   });
 });

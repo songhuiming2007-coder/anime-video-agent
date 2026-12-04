@@ -256,14 +256,7 @@ test("D82 PR-C（人选按钮 C、卡面 K1）：开单卡先给摘要且 1280×
     await page().getByTestId("handoff-strip-copy").click();
     await expect(page().getByTestId("handoff-strip-copy")).toHaveText("✓ 已复制");
     expect(await clipboardText(L)).toBe(handoff);
-    // 工具行：展开回合，工单那条主文本是「已开工单 T-…」、行尾按钮复制同一段原文；失败的 bash 行没有这个按钮
-    // 这一回合含失败的 bash，默认就是展开的（toolView.turnDefaultOpen）；没展开才点，免得把它点收起
-    const expand = async (pg: Page) => {
-      const fold = pg.getByTestId("turn-fold").last();
-      if ((await fold.getAttribute("aria-expanded")) !== "true") await fold.click();
-      await expect(fold).toHaveAttribute("aria-expanded", "true");
-    };
-    await expand(page());
+    // 工具行：D173 起常规回合扁平直出，工单那条主文本是「已开工单 T-…」、行尾按钮复制同一段原文；失败的 bash 行没有这个按钮
     const rowBtn = page().getByTestId("tool-handoff");
     await expect(rowBtn).toHaveCount(1);
     await expect(rowBtn.locator("xpath=ancestor::*[@data-kind='tool'][1]")).toContainText(`已开工单 ${id}`);
@@ -289,7 +282,6 @@ test("D82 PR-C（人选按钮 C、卡面 K1）：开单卡先给摘要且 1280×
     await expect(L.page.getByTestId("handoff-strip")).toContainText(id);
     const hist = framesOf(await convSnapshot(L, "ep:SESS-A")).filter((f) => f.t === "history" && f.role === "tool");
     expect(hist.filter((f) => f.handoff === handoff).length).toBe(1);
-    await expand(L.page);
     await expect(L.page.getByTestId("tool-handoff")).toHaveCount(1);
     await armClipboard(L);
     await L.page.getByTestId("tool-handoff").click();
@@ -376,8 +368,9 @@ test("D56 真实 core：服务商给了 usage.prompt_tokens → 会话头与脚�
     await send(L.page, "第一句");
     await waitTurns(L, "ep:SESS-A", 1);
     await expect(L.page.getByTestId("context-readout")).toHaveText("上下文 12.3k token");
-    // D80 R5：脚注默认只显示短摘要，完整遥测点 ⓘ 展开
-    await expect(L.page.getByTestId("footer-brief")).toHaveText("1 次模型调用 · 上下文 12.3k token");
+    // D80 R5 → D173：脚注短摘要显式标出「未调工具」与上下文，完整遥测点 ⓘ 展开
+    await expect(L.page.getByTestId("footer-notool")).toHaveText("未调工具");
+    await expect(L.page.getByTestId("footer-brief")).toHaveText(/^未调工具 · 1 次模型调用 · (?:用时 \d+ 秒 · )?上下文 12\.3k token$/);
     await L.page.getByTestId("footer-more").click();
     await expect(L.page.getByText(/· 查证 字幕 0 · 在场 0 · 笔记 0 · 网页 0 · 上下文 12\.3k token$/)).toBeVisible();
     await send(L.page, "第二句");
@@ -819,10 +812,7 @@ test("D77 / ADR-0030 真实 core：bash 清旧图并拷图进期目录 → 硬�
       await waitTurns(L, "ep:SESS-A", 1);
       // 帧契约：bash 的 tool 帧带 command，键集合与 TS 表（REQUIRED + CONDITIONAL）两个方向都一致
       assertFrameContract(framesOf(await convSnapshot(L, "ep:SESS-A")));
-      // D76 ②工具行：两条 bash 行各有「复制命令」，第一条复制出来是完整命令（摘要截在 80 字）。
-      // D80：这一轮全成功 → 回合已收起、两条 bash 折成终端组也收起，先依次展开
-      await L.page.getByTestId("turn-fold").click();
-      await L.page.getByTestId("group-toggle").click();
+      // D76 ② → D173：两条 bash 工具行直接扁平可见，各有「复制命令」，第一条复制出来是完整命令（摘要截在 80 字）。
       const toolCopies = L.page.getByTestId("tool-copy");
       await expect(toolCopies).toHaveCount(2);
       await armClipboard(L);
@@ -865,8 +855,7 @@ test("D76 真实 core：继续上次会话 → 恢复出来的 bash 旧工具行
     await expect(L.page.getByTestId("conv-stream")).toContainText("以下为恢复的历史", { timeout: 15_000 });
     // history 帧键集合两个方向都与 TS 表一致（bash 条目带 command）
     assertFrameContract(framesOf(await convSnapshot(L, "ep:SESS-A")).filter((f) => f.t === "history"));
-    // D80：恢复出来的一轮视为已结束 → 收起；展开后工具行显示类别词、用途（history 帧带 description）与命令摘要
-    await L.page.getByTestId("turn-fold").last().click();
+    // D173：恢复出来的常规回合工具行直接扁平可见，显示类别词、用途（history 帧带 description）与命令摘要
     const row = L.page.locator("[data-testid=conv-row][data-kind=tool]").filter({ has: L.page.getByTestId("tool-copy") });
     await expect(row).toHaveCount(1);
     await expect(row).toContainText("终端");

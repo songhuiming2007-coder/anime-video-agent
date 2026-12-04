@@ -391,6 +391,24 @@ class ProtocolChannel:
                 "t": "assistant", "turn_id": str(payload.get("turn_id") or self.slots.get("turn_id") or ""),
                 "kind": "answer", "text": str(payload.get("text", "")),
             })
+        elif kind == "thinking_delta":
+            # D173：流式思考增量帧，模型思考期间实时推上屏
+            text = str(payload.get("text", ""))
+            if text:
+                self.writer.send({
+                    "t": "thinking_delta",
+                    "turn_id": str(payload.get("turn_id") or self.slots.get("turn_id") or ""),
+                    "text": text,
+                })
+        elif kind == "thinking":
+            # D173：定型思考帧，取代同步骤的 thinking_delta，与历史回放 role="thinking" 同构
+            text = str(payload.get("text", ""))
+            if text:
+                self.writer.send({
+                    "t": "thinking",
+                    "turn_id": str(payload.get("turn_id") or self.slots.get("turn_id") or ""),
+                    "text": text,
+                })
         elif kind == "assistant_delta":
             # 流式正文增量帧：模型生成期间实时推上屏，消除长回复全量阻塞黑屏
             text = str(payload.get("text", ""))
@@ -939,6 +957,14 @@ def _history_calls(message: dict[str, Any], calls: dict[str, tuple[str, Any]]) -
         calls[call_id] = (name, args)
 
 
+def _opt_int(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _int_or_zero(value: Any) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
 def _send_history(writer: FrameWriter, records: list[dict[str, Any]]) -> None:
     from pipeline.agent.compact import STATUS_CARD_PREFIX, is_file_sync, is_status_card
 
@@ -965,7 +991,44 @@ def _send_history(writer: FrameWriter, records: list[dict[str, Any]]) -> None:
         if is_card_record(record, live=True):
             last_card_seq = record.get("seq")
     for record in records:
-        if record.get("k") != "msg":
+        # D173：与 session_log.rebuild_messages 同一口径，整回合滤除 turn_rollback 残留（含 user / tool / turn_end）
+        turn_id = record.get("turn_id")
+        if turn_id is not None and str(turn_id) in rolled_back:
+            continue
+        kind = record.get("k")
+        if kind == "turn_end":
+            # D173：回放非回滚回合的 turn_end 遥测，让历史回合拥有真实用时、工具数、0 工具标示与 D105 提醒
+            stopped = str(record.get("stopped") or "done")
+            if stopped == "command":
+                continue
+            thoughts_tok = _opt_int(record.get("thoughts_tokens"))
+            end_frame: dict[str, Any] = {
+                "t": "history",
+                "index": index,
+                "role": "turn_end",
+                "text": "",
+                "name": None,
+                "stopped": stopped,
+                "llm_calls": _int_or_zero(record.get("llm_calls")),
+                "tool_calls": _int_or_zero(record.get("tool_calls")),
+                "tool_executions": _int_or_zero(record.get("tool_executions")),
+                "duplicates_rejected": _int_or_zero(record.get("duplicates_rejected")),
+                "checkpoints": _int_or_zero(record.get("checkpoints")),
+                "wrapup": str(record.get("wrapup") or "none"),
+                "duration_s": round(float(record.get("duration_s") or 0.0), 3),
+                "prompt_chars": _int_or_zero(record.get("prompt_chars")),
+                "prompt_tokens": _opt_int(record.get("prompt_tokens")),
+                "lookups": record.get("lookups") if isinstance(record.get("lookups"), dict) else None,
+                "compacted": bool(record.get("compacted")),
+                "tokens_before": _opt_int(record.get("tokens_before")),
+                "tokens_after": _opt_int(record.get("tokens_after")),
+            }
+            if thoughts_tok is not None:
+                end_frame["thoughts_tokens"] = thoughts_tok
+            writer.send(end_frame)
+            index += 1
+            continue
+        if kind != "msg":
             continue
         message = record.get("message") or {}
         if is_file_sync(message):
@@ -974,6 +1037,27 @@ def _send_history(writer: FrameWriter, records: list[dict[str, Any]]) -> None:
             continue
         _history_calls(message, calls)
         role = _role_of(str(record.get("origin", "")))
+        if role == "assistant":
+            # 延迟 import：协议进程 fd 隔离（main ②）必须先于任何 pipeline.* import（N48）
+            from pipeline.agent.session import extract_thinking_text
+
+            thinking_text = extract_thinking_text(message)
+            if thinking_text:
+                writer.send({
+                    "t": "history", "index": index, "role": "thinking",
+                    "text": thinking_text, "name": None,
+                })
+                index += 1
+            text_str = str(message.get("content") or "")
+            # D173：仅含 tool_calls 且无可见正文的 assistant 不再发成幽灵空助手行
+            if not text_str.strip() and message.get("tool_calls"):
+                continue
+            writer.send({
+                "t": "history", "index": index, "role": "assistant",
+                "text": text_str, "name": None,
+            })
+            index += 1
+            continue
         frame: dict[str, Any] = {
             "t": "history", "index": index, "role": role,
             "text": str(message.get("content") or ""), "name": None,
@@ -981,7 +1065,7 @@ def _send_history(writer: FrameWriter, records: list[dict[str, Any]]) -> None:
         if role == "tool":
             # 延迟 import：协议进程 fd 隔离（main ②）必须先于任何 pipeline.* import，
             # 本函数是模块级的，拿不到 main() 里的局部 import（N48 实测 NameError）
-            from pipeline.agent.session import _clean, tool_flags, tool_summary
+            from pipeline.agent.session import _clean, tool_flags, tool_result_preview, tool_summary
 
             ok, text = tool_flags(message.get("content"))
             frame["ok"] = ok
@@ -1000,6 +1084,15 @@ def _send_history(writer: FrameWriter, records: list[dict[str, Any]]) -> None:
                 # D80：用途同 tool 帧的条件键（工具行主文本），剥控制字符
                 description = args.get("description") if isinstance(args, dict) else None
                 frame["description"] = _clean(description).strip() if isinstance(description, str) else ""
+            if isinstance(name, str):
+                # D173（3A）：与实时 tool 帧共用 tool_result_preview，实时与历史预览口径完全一致
+                r_meta, r_preview = tool_result_preview(
+                    name, args if isinstance(args, dict) else None, message.get("content")
+                )
+                if r_meta is not None:
+                    frame["result_meta"] = r_meta
+                if r_preview is not None:
+                    frame["result_preview"] = r_preview
             if ok is False and isinstance(name, str):
                 # D118：历史重建的工具行同样带中性状态词（与 tool 帧同一条件键）
                 from pipeline.agent.session import tool_verdict
@@ -1103,6 +1196,7 @@ def _run_turn(host, writer, slots, messages, tracker, ep_dir, frame, rid) -> int
         rolled = "本轮已回滚，消息没有送到模型，修好后重发即可" if outcome.get("rollback") else "本轮已停止"
         writer.send({"t": "notice", "level": "error", "code": "turn_failed",
                      "text": f"{rolled}。报错：{turn_error_text(outcome.get('error'), host.root)}"})
+    thoughts_tok = _opt_int(outcome.get("thoughts_tokens"))
     writer.send({
         "t": "turn_finished",
         "turn_id": turn_id,
@@ -1122,6 +1216,8 @@ def _run_turn(host, writer, slots, messages, tracker, ep_dir, frame, rid) -> int
         "tokens_before": outcome.get("tokens_before"),
         "tokens_after": outcome.get("tokens_after"),
         "context_window": _context_window(host, ep_dir, status, scope),
+        # D173（1A）：服务商报告的思考 token（如 Google thoughtsTokenCount）；拿不到时不带此条件键
+        **({"thoughts_tokens": thoughts_tok} if thoughts_tok is not None else {}),
     })
     # 「收尾后」区（§2.2 状态表）：中断落在这里只置标志、不抛（回合内已无事可中断）。
     with host.interrupt.absorbed():

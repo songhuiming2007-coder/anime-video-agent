@@ -115,10 +115,52 @@ def new_request_id() -> str:
 
 
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+# D173：多行结果预览剥离除换行/制表外的控制字符，防终端转义与 NUL 污染 UI
+_PREVIEW_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+# D173（3A）：工具结果受控提炼上限（严守 S9-R1：大文件不整份入帧，桌面端不解析工具 JSON）
+# - RESULT_META_MAX_CHARS = 80：与 bash 摘要 80 字同尺度，单行行尾不挤占主文本与状态词；
+# - RESULT_PREVIEW_MAX_LINES = 12：对齐 Pi 5–15 行预览上限，防止结果块刷屏；
+# - RESULT_PREVIEW_MAX_CHARS = 1500：单条结果预览字数硬上限，避免撑爆 host 环形缓冲。
+RESULT_META_MAX_CHARS = 80
+RESULT_PREVIEW_MAX_LINES = 12
+RESULT_PREVIEW_MAX_CHARS = 1500
 
 
 def _clean(text: Any) -> str:
     return _CONTROL_CHARS.sub("", str(text if text is not None else ""))
+
+
+def _clean_preview(text: Any) -> str:
+    return _PREVIEW_CONTROL_CHARS.sub("", str(text if text is not None else "").replace("\r\n", "\n").replace("\r", "\n"))
+
+
+def extract_thinking_text(message: dict[str, Any] | None) -> str | None:
+    """D173：从助手消息提取可展示的思考文本（实时 _commit 与历史 _send_history 共用同一口径）。"""
+    if not isinstance(message, dict):
+        return None
+    rc = message.get("reasoning_content")
+    if isinstance(rc, str) and rc.strip():
+        return _clean_preview(rc).strip()
+    raw_blocks = message.get("thinking_blocks")
+    if isinstance(raw_blocks, list) and raw_blocks:
+        parts: list[str] = []
+        has_redacted = False
+        for blk in raw_blocks:
+            if not isinstance(blk, dict):
+                continue
+            btype = blk.get("type")
+            if btype == "thinking":
+                t = str(blk.get("thinking") or "").strip()
+                if t:
+                    parts.append(_clean_preview(t))
+            elif btype == "redacted_thinking" and blk.get("data"):
+                has_redacted = True
+        if parts:
+            return "\n\n".join(parts)
+        if has_redacted:
+            return "[已加密思考块]"
+    return None
 
 
 class TurnInterrupt:
@@ -782,6 +824,254 @@ def tool_verdict(name: str, command: str, content: Any) -> str | None:
     return None
 
 
+def _fmt_bytes(n: int) -> str:
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024:.1f} KB"
+    return f"{n / (1024 * 1024):.1f} MB"
+
+
+def _clip_preview(text: str, *, keep: Literal["start", "end"] = "start") -> str | None:
+    cleaned = _clean_preview(text).strip("\n")
+    if not cleaned.strip():
+        return None
+    lines = cleaned.splitlines()
+    if len(lines) > RESULT_PREVIEW_MAX_LINES:
+        hidden = len(lines) - RESULT_PREVIEW_MAX_LINES
+        if keep == "end":
+            kept = lines[-RESULT_PREVIEW_MAX_LINES:]
+            out = f"…（省略前 {hidden} 行）\n" + "\n".join(kept)
+        else:
+            kept = lines[:RESULT_PREVIEW_MAX_LINES]
+            out = "\n".join(kept) + f"\n…（余 {hidden} 行）"
+    else:
+        out = "\n".join(lines)
+    if len(out) > RESULT_PREVIEW_MAX_CHARS:
+        if keep == "end":
+            out = "…" + out[-(RESULT_PREVIEW_MAX_CHARS - 1) :]
+        else:
+            out = out[: RESULT_PREVIEW_MAX_CHARS - 1] + "…"
+    return out
+
+
+def _edits_preview(edits: list[Any]) -> str | None:
+    lines: list[str] = []
+    for idx, item in enumerate(edits, 1):
+        if not isinstance(item, dict):
+            continue
+        old_s = _clean_preview(item.get("old") or "").strip()
+        new_s = _clean_preview(item.get("new") or "").strip()
+        old_first = old_s.splitlines()[0] if old_s else ""
+        new_first = new_s.splitlines()[0] if new_s else ""
+        if len(edits) > 1:
+            lines.append(f"#{idx}")
+        if old_first:
+            lines.append(f"- {old_first[:120]}{'…' if len(old_first) > 120 else ''}")
+        if new_first:
+            lines.append(f"+ {new_first[:120]}{'…' if len(new_first) > 120 else ''}")
+    return _clip_preview("\n".join(lines), keep="start") if lines else None
+
+
+def tool_result_preview(
+    name: str, args: dict[str, Any] | None, content: Any
+) -> tuple[str | None, str | None]:
+    """D173（3A）：在 core 侧为工具结果提炼受控的 `(result_meta, result_preview)`。
+
+    实时 `_on_trace` 与历史 `_send_history` 共用本函数；桌面端不解析工具 JSON，
+    且大文件原文绝不整份入帧（硬限 80 字元信息 / 12 行 1500 字预览）。
+    """
+    raw = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, json.JSONDecodeError):
+        return None, None
+    if not isinstance(parsed, dict):
+        return None, None
+    res = parsed.get("result")
+    if not isinstance(res, dict):
+        return None, None
+    safe_args = args if isinstance(args, dict) else {}
+
+    meta: str | None = None
+    preview: str | None = None
+
+    if name == "read_artifact":
+        txt = str(res.get("text") or "")
+        n_bytes = len(txt.encode("utf-8"))
+        n_lines = txt.count("\n") + (1 if txt else 0)
+        trunc = " · 已截断" if res.get("truncated") else ""
+        if res.get("sliced"):
+            if isinstance(res.get("matched_segments"), list):
+                m_cnt = len(res["matched_segments"])
+                tot = res.get("total_segments")
+                seg_part = f"命中 {m_cnt}/{tot} 段" if isinstance(tot, int) else f"命中 {m_cnt} 段"
+                meta = f"{seg_part} · {_fmt_bytes(n_bytes)}{trunc}"
+            elif isinstance(res.get("matched_count"), int):
+                tot = res.get("total_records")
+                meta = f"命中 {res['matched_count']}/{tot} 条{trunc}" if isinstance(tot, int) else f"命中 {res['matched_count']} 条{trunc}"
+            elif isinstance(res.get("matched_lines"), int):
+                blks = res.get("returned_blocks")
+                meta = f"命中 {res['matched_lines']} 行 · {blks} 块{trunc}" if isinstance(blks, int) else f"命中 {res['matched_lines']} 行{trunc}"
+            elif isinstance(res.get("start_line"), int):
+                el = res.get("end_line")
+                tot = res.get("total_lines")
+                rng = f"L{res['start_line']}-{el}" if isinstance(el, int) else f"L{res['start_line']}-"
+                meta = f"{rng}/{tot} · {_fmt_bytes(n_bytes)}{trunc}" if isinstance(tot, int) else f"{rng} · {_fmt_bytes(n_bytes)}{trunc}"
+            else:
+                meta = f"切片 · {_fmt_bytes(n_bytes)}{trunc}"
+        else:
+            meta = f"{_fmt_bytes(n_bytes)} · {n_lines} 行{trunc}"
+        preview = _clip_preview(txt, keep="start")
+    elif name in ("write_episode_file", "write_note"):
+        n_bytes = res.get("bytes")
+        size_s = _fmt_bytes(n_bytes) if isinstance(n_bytes, int) and not isinstance(n_bytes, bool) else ""
+        edits = safe_args.get("edits")
+        if isinstance(edits, list) and edits:
+            meta = f"局部 {len(edits)} 处" + (f" · {size_s}" if size_s else "")
+            preview = _edits_preview(edits)
+        else:
+            meta = f"已写入 {size_s}".strip() if size_s else "已写入"
+            body = safe_args.get("content")
+            if isinstance(body, str) and body.strip():
+                preview = _clip_preview(body, keep="start")
+    elif name in ("bash", "run_pipeline"):
+        rc = res.get("returncode")
+        stdout = _clean_preview(res.get("stdout_tail") or "").strip("\n")
+        stderr = _clean_preview(res.get("stderr_tail") or "").strip("\n")
+        combined = f"{stdout}\n{stderr}" if (stdout and stderr) else (stdout or stderr)
+        out_lines = len(combined.splitlines()) if combined.strip() else 0
+        parts: list[str] = []
+        if isinstance(rc, int) and not isinstance(rc, bool):
+            parts.append(f"退出码 {rc}")
+        parts.append(f"{out_lines} 行输出" if out_lines else "无输出")
+        if res.get("truncated"):
+            parts.append("已截断")
+        meta = " · ".join(parts)
+        preview = _clip_preview(combined, keep="end") if combined.strip() else None
+    elif name == "read_status":
+        step = str(res.get("current_step") or "").strip()
+        blocked = bool(res.get("is_blocked"))
+        if step:
+            meta = f"{step} · 待审批" if blocked else step
+        card = str(res.get("card") or "")
+        if card.strip():
+            preview = _clip_preview(card, keep="start")
+    elif name == "list_episodes":
+        eps = res.get("episodes") if isinstance(res.get("episodes"), list) else []
+        projs = res.get("projects") if isinstance(res.get("projects"), list) else []
+        parts = [f"{len(eps)} 期"]
+        if projs:
+            parts.append(f"{len(projs)} 个企划")
+        meta = " · ".join(parts)
+        if eps:
+            preview = _clip_preview("\n".join(str(x) for x in eps), keep="start")
+    elif name == "search_notes":
+        hits = res.get("hits") if isinstance(res.get("hits"), list) else None
+        if hits is not None:
+            meta = f"命中 {len(hits)} 条"
+            lines: list[str] = []
+            for h in hits[:RESULT_PREVIEW_MAX_LINES]:
+                if isinstance(h, dict):
+                    head = " ".join(
+                        str(h.get(k) or "").strip()
+                        for k in ("episode", "file", "time", "start", "source")
+                        if h.get(k)
+                    )
+                    snip = _clean(h.get("text") or h.get("snippet") or h.get("line") or "").strip()
+                    lines.append(f"[{head}] {snip}" if head and snip else (snip or head))
+                elif isinstance(h, str):
+                    lines.append(_clean(h))
+            preview = _clip_preview("\n".join(x for x in lines if x), keep="start")
+        elif isinstance(res.get("text"), str):
+            txt = res["text"]
+            meta = f"整集字幕 · {_fmt_bytes(len(txt.encode('utf-8')))}"
+            preview = _clip_preview(txt, keep="start")
+    elif name == "web_search":
+        items = res.get("results") if isinstance(res.get("results"), list) else []
+        prov = str(res.get("provider") or "").strip()
+        meta = f"{len(items)} 条结果" + (f" · {prov}" if prov else "")
+        lines = []
+        for it in items[:RESULT_PREVIEW_MAX_LINES]:
+            if isinstance(it, dict):
+                t = _clean(it.get("title") or "").strip()
+                u = _clean(it.get("url") or "").strip()
+                lines.append(f"{t} — {u}" if t and u else (t or u))
+        preview = _clip_preview("\n".join(x for x in lines if x), keep="start")
+    elif name in ("web_fetch", "crawl", "browser", "chrome"):
+        pages = res.get("pages") if isinstance(res.get("pages"), list) else None
+        if pages is not None:
+            meta = f"{len(pages)} 个标签页"
+            lines = []
+            for pg in pages[:RESULT_PREVIEW_MAX_LINES]:
+                if isinstance(pg, dict):
+                    pid = pg.get("id") or pg.get("page_id")
+                    t = _clean(pg.get("title") or "").strip()
+                    u = _clean(pg.get("url") or "").strip()
+                    prefix = f"#{pid} " if pid is not None else ""
+                    lines.append(f"{prefix}{t} — {u}" if t and u else f"{prefix}{t or u}")
+            preview = _clip_preview("\n".join(x for x in lines if x), keep="start")
+        else:
+            txt = str(res.get("text") or res.get("markdown") or res.get("content") or res.get("snapshot") or "")
+            saved = res.get("saved") or res.get("screenshot_path") or res.get("path")
+            title = _clean(res.get("title") or "").strip()
+            if saved and not txt.strip():
+                meta = f"已保存 {Path(str(saved)).name}"
+            elif txt.strip():
+                n_bytes = len(txt.encode("utf-8"))
+                meta = f"{_fmt_bytes(n_bytes)}" + (f" · {title[:40]}" if title else "")
+                preview = _clip_preview(txt, keep="start")
+            elif title:
+                meta = title[:RESULT_META_MAX_CHARS]
+    elif name == "write_memory":
+        summary = str(res.get("summary") or "").strip()
+        after_len = res.get("after_len")
+        meta = summary or (f"{after_len} 字" if isinstance(after_len, int) else "已更新")
+        preview = _clip_preview(str(res.get("text") or ""), keep="start")
+    elif name == "fact_add":
+        items = res.get("results") if isinstance(res.get("results"), list) else []
+        if items:
+            verified = sum(1 for x in items if isinstance(x, dict) and x.get("status") == "已核实")
+            meta = f"写入 {len(items)} 条" + (f"（已核实 {verified}）" if verified else "")
+            lines = []
+            for x in items[:RESULT_PREVIEW_MAX_LINES]:
+                if isinstance(x, dict):
+                    fid = _clean(x.get("id") or "").strip()
+                    st = _clean(x.get("status") or "").strip()
+                    cl = _clean(x.get("claim") or "").strip()
+                    lines.append(" · ".join(p for p in (fid, st, cl[:80]) if p))
+            preview = _clip_preview("\n".join(lines), keep="start")
+    elif name == "acquire_propose":
+        added = res.get("added")
+        skipped = res.get("skipped")
+        a_n = len(added) if isinstance(added, list) else (added if isinstance(added, int) else 0)
+        s_n = len(skipped) if isinstance(skipped, list) else (skipped if isinstance(skipped, int) else 0)
+        meta = f"登记 {a_n} 条" + (f" · 跳过 {s_n}" if s_n else "")
+    elif name == "cover_edit":
+        out = res.get("output") or res.get("path")
+        meta = f"已生成 {Path(str(out)).name}" if out else "已完成"
+    elif name == "view_image":
+        w, h = res.get("width"), res.get("height")
+        if isinstance(w, int) and isinstance(h, int):
+            meta = f"{w}×{h}"
+        else:
+            meta = "已载入图片"
+    else:
+        for key in ("summary", "message", "text"):
+            val = res.get(key)
+            if isinstance(val, str) and val.strip():
+                preview = _clip_preview(val, keep="start")
+                break
+
+    if meta is not None:
+        meta = _clean(meta).strip()
+        if len(meta) > RESULT_META_MAX_CHARS:
+            meta = meta[: RESULT_META_MAX_CHARS - 1] + "…"
+        if not meta:
+            meta = None
+    return meta, preview
+
+
 def _echo_line(name: str, args: dict[str, Any]) -> str:
     """终端 `[tool]` 回显（与 Spec 1 cli.py:803-819 同一规则，扩展到全部工具）。"""
     return _clean(f"[tool] {name} {tool_summary(name, args)}".strip())
@@ -1116,6 +1406,7 @@ class AgentSession:
         self._last_records: list[dict[str, Any]] = []
         self._injected_docs: dict[str, str] = {}
         self._tool_summaries: dict[int, str] = {}  # 本条回复内 index → start 帧的 summary（end 帧复用）
+        self._tool_args: dict[int, dict[str, Any]] = {}  # D173：本条回复内 index → start 帧的 args（end 帧提炼结果预览用）
         self._tool_commands: dict[int, str] = {}   # D76：bash 调用 index → 完整命令（摘要只有 80 字，复制要原文）
         self._tool_descriptions: dict[int, str] = {}  # D80：bash 调用 index → 模型给的用途（工具行主文本）
         # D62 上下文压缩：摘要器失败 / 膨胀 / 压不了之后本会话不再自动压缩（spec §4.5）
@@ -1133,6 +1424,10 @@ class AgentSession:
         self._stream_buf: list[str] = []
         self._stream_buf_chars = 0
         self._stream_last_flush = 0.0
+        # D173：流式思考增量聚合缓冲（与正文增量同策略批攒刷出）
+        self._think_buf: list[str] = []
+        self._think_buf_chars = 0
+        self._think_last_flush = 0.0
 
     # ---- 会话记录 ----
 
@@ -1157,6 +1452,10 @@ class AgentSession:
     def _commit(self, message: dict[str, Any], origin: str, docs: list[dict[str, str]] | None = None) -> None:
         """唯一提交入口：写盘 → 追加进内存（§2.5）。中断不可能落在两步之间。"""
         if origin == "assistant":
+            self._discard_thinking_delta()
+            thinking_text = extract_thinking_text(message)
+            if thinking_text and self.channel is not None:
+                self.channel.show("thinking", {"turn_id": self._turn_id, "text": thinking_text})
             self._flush_text_delta()
         record: dict[str, Any] = {"k": "msg", "message": message}
         if docs:
@@ -1355,8 +1654,10 @@ class AgentSession:
         from pipeline.agent.tools import turn_error_text  # 延迟 import：与本文件其余 tools 引用同口径（避循环）
 
         if outcome.get("rollback") or not outcome.get("final"):
+            self._discard_thinking_delta()
             self._discard_text_delta()
         else:
+            self._discard_thinking_delta()
             self._flush_text_delta()
         sync_state = getattr(tracker, "script_sync", None) or {}
         sync_meta = None if outcome.get("rollback") else _script_sync_meta(sync_state)
@@ -2302,14 +2603,41 @@ class AgentSession:
             on_llm_retry=self._on_llm_retry,
             on_context_guard=self._on_context_guard,
             on_text_delta=self._on_text_delta,
+            on_thinking_delta=self._on_thinking_delta,
             stale_paths=self._stale_script_paths,
             on_tool_committed=self._on_tool_committed,
         )
+
+    def _on_thinking_delta(self, text: str) -> None:
+        if not text:
+            return
+        now = time.monotonic()
+        self._think_buf.append(text)
+        self._think_buf_chars += len(text)
+        if self._think_last_flush == 0.0 or self._think_buf_chars >= 48 or "\n" in text or (now - self._think_last_flush) >= 0.05:
+            self._flush_thinking_delta(now)
+
+    def _flush_thinking_delta(self, now: float | None = None) -> None:
+        if not self._think_buf:
+            return
+        chunk = "".join(self._think_buf)
+        self._think_buf.clear()
+        self._think_buf_chars = 0
+        self._think_last_flush = time.monotonic() if now is None else now
+        if self.channel is not None:
+            self.channel.show("thinking_delta", {"turn_id": self._turn_id, "text": chunk})
+
+    def _discard_thinking_delta(self) -> None:
+        self._think_buf.clear()
+        self._think_buf_chars = 0
+        self._think_last_flush = 0.0
 
     def _on_text_delta(self, text: str) -> None:
         if not text:
             return
         now = time.monotonic()
+        if self._think_buf:
+            self._flush_thinking_delta(now)
         self._stream_buf.append(text)
         self._stream_buf_chars += len(text)
         if self._stream_last_flush == 0.0 or self._stream_buf_chars >= 48 or "\n" in text or (now - self._stream_last_flush) >= 0.05:
@@ -2332,6 +2660,7 @@ class AgentSession:
 
     def _on_context_guard(self, text: str) -> None:
         """回合内防爆仓老化或超限重试生效时的前端提示。"""
+        self._discard_thinking_delta()
         self._discard_text_delta()
         self.channel.show("notice", {"level": "warn", "code": "context_guard", "text": text})
 
@@ -2339,6 +2668,7 @@ class AgentSession:
         """D93：模型请求遇可重试错误、即将自动重发——上屏一行，人看得到「在重试」而不是干等。"""
         from pipeline.agent.tools import turn_error_text  # 延迟 import：与 turn_end 同口径（脱敏、截断）
 
+        self._discard_thinking_delta()
         self._discard_text_delta()
         self.channel.show("notice", {
             "level": "warn", "code": "llm_retry",
@@ -2368,11 +2698,13 @@ class AgentSession:
         name = str(payload.get("name", ""))
         index = int(payload.get("index", 0))
         if payload.get("phase") == "start":
-            summary = tool_summary(name, payload.get("args") or {})
+            args_dict = payload.get("args") if isinstance(payload.get("args"), dict) else {}
+            summary = tool_summary(name, args_dict)
             self._tool_summaries[index] = summary
+            self._tool_args[index] = dict(args_dict)
             if name == "bash":
-                self._tool_commands[index] = str((payload.get("args") or {}).get("command", ""))
-                self._tool_descriptions[index] = _clean((payload.get("args") or {}).get("description", "")).strip()
+                self._tool_commands[index] = str(args_dict.get("command", ""))
+                self._tool_descriptions[index] = _clean(args_dict.get("description", "")).strip()
             ok, observation = None, None
         else:
             summary = self._tool_summaries.get(index, "")
@@ -2390,6 +2722,13 @@ class AgentSession:
         if name == "bash":
             frame["command"] = self._tool_commands.get(index, "")
             frame["description"] = self._tool_descriptions.get(index, "")
+        if payload.get("phase") != "start":
+            # D173（3A）：core 侧受控提炼结果元信息与截断预览（条件键，TS 侧 CONDITIONAL 登记）
+            r_meta, r_preview = tool_result_preview(name, self._tool_args.get(index), payload.get("content"))
+            if r_meta is not None:
+                frame["result_meta"] = r_meta
+            if r_preview is not None:
+                frame["result_preview"] = r_preview
         if name == "run_pipeline" and payload.get("phase") != "start":
             # D82 §4.7：成功的 tickets open 带交接文本（core 模板生成；条件键，TS 侧 CONDITIONAL 登记）
             from pipeline.agent.tools import ticket_handoff

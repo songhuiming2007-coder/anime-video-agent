@@ -31,3 +31,48 @@ describe("待答区跟随 delta 的 open（D36）", () => {
     expect(store.convs["ep:A"].open.map((o) => o.request_id)).toEqual(["q7"]);
   });
 });
+
+describe("D173 thinking_delta 归并与 thinking 原地替换", () => {
+  it("连续 thinking_delta 合并为一条，定型 thinking 帧即使在 assistant_delta 之后到达也原地替换", () => {
+    let store = reduceConvs(emptyConvStore, { type: "snapshot", snap: snap([]) }).store;
+    const d1 = reduceConvs(store, {
+      type: "delta",
+      delta: {
+        convKey: "ep:A",
+        generation: "boot:1",
+        seq: 4,
+        entries: [
+          { k: "frame", at: 1, frame: { v: 1, t: "thinking_delta", seq: 1, sid: "s1", turn_id: "t1", text: "第一句" } },
+          { k: "frame", at: 2, frame: { v: 1, t: "thinking_delta", seq: 2, sid: "s1", turn_id: "t1", text: "第二句" } },
+        ],
+        phase: "running",
+        turnId: "t1",
+        open: [],
+        keyProblem: null,
+      },
+    });
+    store = d1.store;
+    expect(store.convs["ep:A"].entries).toHaveLength(1);
+    expect(store.convs["ep:A"].entries[0]).toMatchObject({ k: "frame", frame: { t: "thinking_delta", text: "第一句第二句" } });
+
+    const d2 = reduceConvs(store, {
+      type: "delta",
+      delta: {
+        convKey: "ep:A",
+        generation: "boot:1",
+        seq: 5,
+        entries: [
+          { k: "frame", at: 3, frame: { v: 1, t: "assistant_delta", seq: 3, sid: "s1", turn_id: "t1", text: "正文" } },
+          { k: "frame", at: 4, frame: { v: 1, t: "thinking", seq: 4, sid: "s1", turn_id: "t1", text: "第一句第二句（完整）" } },
+        ],
+        phase: "running",
+        turnId: "t1",
+        open: [],
+        keyProblem: null,
+      },
+    });
+    store = d2.store;
+    expect(store.convs["ep:A"].entries.map((e) => (e.k === "frame" ? e.frame.t : e.k))).toEqual(["thinking", "assistant_delta"]);
+    expect(store.convs["ep:A"].entries[0]).toMatchObject({ k: "frame", frame: { t: "thinking", text: "第一句第二句（完整）" } });
+  });
+});

@@ -1,8 +1,9 @@
-// D80（R2 / R4）：对话流的工具行与回合折叠——纯函数、零 DOM。只决定「怎么显示」，ConvRow 的数据一条不删。
-// 人选方案 A（2026-10-12，plans/2026-10-12-conv-liveliness-shots/options.shots.spec.ts）。
+// D173（2A / 3A / 4A）：对齐 Pi Agent 1.7.0 的对话流时间线与工具/思考展示模型——纯函数、零 DOM。
+// 核心变化：取消 D80「成功回合结束自动整块折叠」与连续 bash 的二次折叠壳；常规回合（工具 ≤ 6）全量扁平直出；
+// 超长回合（> 6）保留运行中 / 真失败 / 审批卡 / 工单与末尾 4 条工具可见，早期连续成功步骤收拢为带按类计数的摘要折条。
 import type { ConvRow, ToolRow } from "./convFold";
 
-/** 工具名 → 中文类别词（R2 ②）。17 个名字与 config/agent/tools.json 逐一核对（2026-10-13，D90 加 view_image；2026-10-15 D99 加 fact_add）；未登记的原样显示 */
+/** 工具名 → 中文类别词。18 个名字与 config/agent/tools.json 逐一核对；未登记的原样显示 */
 export const TOOL_CATEGORY: Readonly<Record<string, string>> = {
   bash: "终端",
   read_artifact: "读取",
@@ -32,11 +33,32 @@ export function toolCategory(name: string): string {
 const MAIN_FALLBACK: Readonly<Record<string, string>> = { read_status: "期状态", list_episodes: "期列表" };
 
 /**
- * 状态词（R2 ②）。`run` 只在所属回合还在跑时成立：回合已结束却没收到结束帧的行（中断、进程退出）是「已停止」，
+ * D173（2A）：常规回合扁平直出上限与长任务防刷屏窗口。
+ * - INLINE_TOOL_THRESHOLD = 6：02.5 协同改稿与常规核查通常为 1–6 个工具，全部直接可见不折叠；
+ * - TAIL_VISIBLE_TOOLS = 4：真实生产存在 50–115 步调研回合，保留末尾 4 步与全部失败/运行中/卡/工单可见，
+ *   其余早期连续成功步骤收拢为一条带按类计数的折条（点击或 Ctrl+O 可展开）。
+ */
+export const INLINE_TOOL_THRESHOLD = 6;
+export const TAIL_VISIBLE_TOOLS = 4;
+
+/** D173（3A）：工具块紧凑态默认露出的预览行数上限（对齐 Pi bash 5 行 / edit diff，兼顾桌面 GUI 密度） */
+export const COMPACT_PREVIEW_LINES = 4;
+export const SEARCH_COMPACT_LINES = 3;
+
+/** D173（4A）：定型思考块单行摘要标题最大字数 */
+export const THINKING_HEADLINE_MAX = 72;
+
+/**
+ * 状态词。`run` 只在所属回合还在跑时成立：回合已结束却没收到结束帧的行（中断、进程退出）是「已停止」，
  * 不能假装还在动（D46 同一条）。「已拒绝」不在这里：拒绝是卡片行的状态，host 不解析工具原文去猜（S9-R1）。
  */
 export type ToolStatus = "run" | "ok" | "fail" | "stopped" | "note";
-export const STATUS_WORD: Readonly<Record<Exclude<ToolStatus, "note">, string>> = { run: "执行中", ok: "已执行", fail: "执行失败", stopped: "已停止" };
+export const STATUS_WORD: Readonly<Record<Exclude<ToolStatus, "note">, string>> = {
+  run: "执行中",
+  ok: "已执行",
+  fail: "执行失败",
+  stopped: "已停止",
+};
 
 /**
  * D118（人选 A）：`note` = 失败调用里退出码 1 属正常结果（diff 有差异、grep 无匹配、机检有 FAIL 项），状态词用 core 给的
@@ -53,13 +75,11 @@ export function statusWord(row: ToolRow, status: ToolStatus): string {
   return status === "note" ? (row.verdict ?? "") : STATUS_WORD[status];
 }
 
-/** 真失败：没结束的、成功的、带 verdict 的都不算（回合 outcome、终端组默认展开与组头图标用同一口径） */
+/** 真失败：没结束的、成功的、带 verdict 的都不算（回合 outcome、防刷屏保护与状态色用同一口径） */
 export function isToolFail(r: ToolRow): boolean {
   return r.ok === false && r.verdict === null;
 }
-const isFail = isToolFail;
 
-/** 主文本：bash 用模型给的用途，没有时用命令摘要；其余用 core 给的摘要 */
 /** D82：交接文本里的工单号（路径的文件名部分；core 模板生成，形状同 pipeline.tickets._TICKET_ID）。取不到为 null */
 export function ticketIdOf(handoff: string | null): string | null {
   return handoff === null ? null : (/T-\d{8}T\d{6}Z-[0-9a-f]{6}(?:-\d+)?/.exec(handoff)?.[0] ?? null);
@@ -76,6 +96,7 @@ export function handoffTickets(rows: readonly ConvRow[]): { id: string; handoff:
   return [...out].map(([id, handoff]) => ({ id, handoff }));
 }
 
+/** 主文本：工单优先；bash 用模型给的用途，没有时用命令摘要；其余用 core 给的摘要 */
 export function mainText(row: ToolRow): string {
   const ticket = ticketIdOf(row.handoff);
   if (ticket !== null) return `已开工单 ${ticket}`;
@@ -88,28 +109,122 @@ export function subText(row: ToolRow): string {
   return row.name === "bash" && row.description !== null ? row.summary : "";
 }
 
-/** 耗时 < TOOL_SECS_MIN_MS 不显示（R2 ④）：亚秒级耗时对人没有信息量，≥1s 才可能是「这一步慢」的线索 */
+/** 耗时 < TOOL_SECS_MIN_MS 不显示：亚秒级耗时对人没有信息量，≥1s 才可能是「这一步慢」的线索 */
 export const TOOL_SECS_MIN_MS = 1000;
 export function durText(ms: number | null): string {
   return ms === null || ms < TOOL_SECS_MIN_MS ? "" : `${(ms / 1000).toFixed(1)}s`;
 }
 
-/** 失败状态词的悬停提示：原文第一处非空行（只作提示；展开区仍逐字不截断，S9-R1） */
+/** 失败状态词的提示或首行摘录：原文第一处非空行（只作紧凑摘要；展开区仍逐字不截断，S9-R1） */
 export function firstLine(text: string | null): string {
   if (text === null) return "";
   return text.split("\n").find((l) => l.trim() !== "")?.trim() ?? "";
 }
 
-/** 回合用时：<60 秒写「N 秒」，否则「M分S秒」（照 ZCode 的「已工作 1分12秒」） */
+/** 回合用时：<60 秒写「N 秒」，否则「M分S秒」 */
 export function spanText(ms: number): string {
   const s = Math.max(0, Math.floor(ms / 1000));
   return s < 60 ? `${String(s)} 秒` : `${String(Math.floor(s / 60))}分${String(s % 60)}秒`;
 }
 
-// ---------------- 分组与回合切段 ----------------
+/** D173（4A）：定型思考块单行摘要——取首处非空行，剥除常见 Markdown 标题/列表/引用符号后截断 */
+export function thinkingHeadline(text: string): string {
+  const first = text
+    .split("\n")
+    .map((line) => line.trim())
+    .find((line) => line !== "");
+  if (!first) return "";
+  const cleaned = first
+    .replace(/^#{1,6}\s+/, "")
+    .replace(/^[-*+>]\s+/, "")
+    .replace(/\*\*|__/g, "")
+    .trim();
+  const base = cleaned || first;
+  return base.length > THINKING_HEADLINE_MAX ? `${base.slice(0, THINKING_HEADLINE_MAX - 1)}…` : base;
+}
 
-/** 过程里的一项：单行，或同一回合内连续 ≥2 条 bash 折成的终端组（R2 ⑦） */
-export type ProcItem = { k: "row"; index: number } | { k: "group"; key: string; indices: number[] };
+/** D173（4A）：思考块字数标签 */
+export function thinkingCharsText(text: string): string {
+  const n = text.length;
+  return n < 10_000 ? `${String(n)} 字` : `${(n / 1000).toFixed(1)}k 字`;
+}
+
+export interface CompactPreview {
+  text: string;
+  truncated: boolean;
+  tone: "normal" | "fail";
+}
+
+const TAIL_PREVIEW_TOOLS = new Set(["bash", "run_pipeline"]);
+const HEAD_PREVIEW_TOOLS = new Set(["write_episode_file", "write_note", "fact_add"]);
+const SEARCH_PREVIEW_TOOLS = new Set(["web_search", "search_notes"]);
+
+/**
+ * D173（3A）：按工具类别决定紧凑态是否直接露出精简预览（对齐 Pi renderers/*.js）：
+ * - 真失败：直接露出 1–2 行错误摘要（不再藏进 hover title）；
+ * - bash / run_pipeline：露出末 4 行输出（对齐 Pi bash.js `keep: "end"`）；
+ * - write_episode_file / write_note / fact_add：露出前 4 行变更/写入摘要；
+ * - web_search / search_notes：露出前 3 条命中；
+ * - read_artifact 等大段只读/抓取工具：紧凑态仅显标题 + resultMeta（对齐 Pi read.js），展开或 Ctrl+O 再看预览。
+ */
+export function compactPreview(row: ToolRow, turnRunning: boolean): CompactPreview | null {
+  const status = toolStatus(row, turnRunning);
+  if (status === "fail") {
+    const raw = row.resultPreview ?? row.observation;
+    if (raw === null) return null;
+    const nonEmpty = raw
+      .split("\n")
+      .map((l) => l.trimEnd())
+      .filter((l) => l.trim() !== "");
+    if (nonEmpty.length === 0) return null;
+    const kept = nonEmpty.slice(0, 2);
+    const text = kept.join("\n");
+    return { text, truncated: nonEmpty.length > 2 || (row.observation !== null && row.observation.trim() !== text.trim()), tone: "fail" };
+  }
+  const preview = row.resultPreview;
+  if (preview === null || preview.trim() === "") return null;
+  const lines = preview.split("\n");
+  if (TAIL_PREVIEW_TOOLS.has(row.name)) {
+    const kept = lines.slice(-COMPACT_PREVIEW_LINES);
+    return {
+      text: kept.join("\n"),
+      truncated: lines.length > COMPACT_PREVIEW_LINES || preview.startsWith("…（省略"),
+      tone: "normal",
+    };
+  }
+  if (HEAD_PREVIEW_TOOLS.has(row.name)) {
+    const kept = lines.slice(0, COMPACT_PREVIEW_LINES);
+    return {
+      text: kept.join("\n"),
+      truncated: lines.length > COMPACT_PREVIEW_LINES || preview.endsWith("）"),
+      tone: "normal",
+    };
+  }
+  if (SEARCH_PREVIEW_TOOLS.has(row.name)) {
+    const kept = lines.slice(0, SEARCH_COMPACT_LINES);
+    return {
+      text: kept.join("\n"),
+      truncated: lines.length > SEARCH_COMPACT_LINES || preview.endsWith("）"),
+      tone: "normal",
+    };
+  }
+  return null;
+}
+
+// ---------------- 扁平时间线与长任务早期步骤收拢 ----------------
+
+export type CategoryCount = { category: string; count: number };
+
+/** D173（2A）：回合时间线里的一项——普通行，或长任务超限回合内早期连续成功步骤收拢成的摘要折条 */
+export type TimelineItem =
+  | { k: "row"; index: number }
+  | {
+      k: "collapsed";
+      key: string;
+      indices: number[];
+      toolCount: number;
+      counts: CategoryCount[];
+    };
 
 export type TurnOutcome = "running" | "done" | "fail" | "rejected" | "stopped";
 
@@ -120,49 +235,115 @@ export type Segment =
       /** 段首 user 行的下标——在一次挂载内稳定（行序列只追加） */
       key: string;
       user: number;
-      process: ProcItem[];
-      /** 折叠块之后照常显示的行（终稿答复、页脚、停机点、提示……），按原序 */
-      tail: number[];
+      /** D173（2A）：按真实发生顺序排列的扁平时间线（思考、工具、卡片、插话、答复、页脚全按原序） */
+      items: TimelineItem[];
       running: boolean;
       outcome: TurnOutcome;
       tools: number;
       fails: number;
-      /** 段首 user 行时刻；结束时刻 = 页脚时刻（历史重建的段没有页脚，为 null，不显示用时） */
+      /** 段首 user 行时刻；结束时刻 = 页脚时刻（无页脚时为 null） */
       startAt: number;
       endAt: number | null;
     };
 
-/** 进折叠块的行（R4 ①）：工具、作业输出、卡片记录、系统注入，以及不是终稿的答复 */
-const PROCESS_KINDS = new Set<ConvRow["k"]>(["tool", "log", "card", "injection"]);
-/** 真正代表回合内执行中过程的行（不含回合前置的静态系统注入 injection，防止误判 D79 steer） */
-const ACTIVE_PROCESS_KINDS = new Set<ConvRow["k"]>(["tool", "log", "card"]);
+/** 真正代表回合内执行中过程的行（不含静态系统注入 injection，防止误判 D79 steer） */
+const ACTIVE_PROCESS_KINDS = new Set<ConvRow["k"]>(["tool", "log", "card", "thinking"]);
 
-/** 连续 ≥2 条 bash 折成一组；其余原样 */
-export function groupRuns(rows: readonly ConvRow[], indices: readonly number[]): ProcItem[] {
-  const out: ProcItem[] = [];
-  let run: number[] = [];
-  const flush = () => {
-    if (run.length >= 2) out.push({ k: "group", key: `g:${String(run[0])}`, indices: run });
-    else for (const i of run) out.push({ k: "row", index: i });
-    run = [];
-  };
+function countByCategory(rows: readonly ConvRow[], indices: readonly number[]): CategoryCount[] {
+  const map = new Map<string, number>();
   for (const i of indices) {
     const r = rows[i];
-    if (r.k === "tool" && r.name === "bash") run.push(i);
-    else {
-      flush();
-      out.push({ k: "row", index: i });
-    }
+    if (r.k !== "tool") continue;
+    const cat = toolCategory(r.name);
+    map.set(cat, (map.get(cat) ?? 0) + 1);
   }
-  flush();
-  return out;
+  return [...map.entries()].map(([category, count]) => ({ category, count }));
+}
+
+function isCollapsibleEarlyRow(row: ConvRow, running: boolean): boolean {
+  if (row.k === "tool") {
+    return !isToolFail(row) && !(row.ok === null && running) && row.handoff === null;
+  }
+  if (row.k === "thinking") {
+    return !row.streaming && !row.unfinalized;
+  }
+  return row.k === "log" || row.k === "injection";
 }
 
 /**
- * 把行序列切成回合段（R4 ①）。段 = 一条 user 行起，到该回合页脚（含）为止；页脚之后、下一条 user 之前的行（停机点等）
- * 归入该段的 tail。回合中途送达的插话（D79 steer：user 行紧跟在工具行之后、回合未结束）不另起一段，
- * 但也进 tail 不进折叠块（T-20261103T091500Z：进过程会被回合折叠吞掉，答复落地后整条消息消失）。
- * 历史重建没有页脚：一条 user 行若跟在答复之后，即视为新一轮。第一条 user 之前的行是 loose（会话开头的提示等）。
+ * D173（2A）：构建单回合扁平时间线。
+ * - 工具数 ≤ INLINE_TOOL_THRESHOLD（6）：全量扁平直出，零收拢；
+ * - 工具数 > 6：保护末尾 TAIL_VISIBLE_TOOLS（4）条工具及全部失败 / 运行中 / 审批卡 / 工单 / 答复 / 插话 / 页脚，
+ *   把更早期的连续成功步骤（含夹在中间的定型思考与日志，且至少含 2 个工具）收拢为一条带按类计数的折条。
+ */
+export function buildTimeline(rows: readonly ConvRow[], body: readonly number[], running: boolean): TimelineItem[] {
+  const toolIndices = body.filter((i) => rows[i].k === "tool");
+  if (toolIndices.length <= INLINE_TOOL_THRESHOLD) {
+    return body.map((index) => ({ k: "row", index }));
+  }
+  const tailStartIdx = toolIndices[toolIndices.length - TAIL_VISIBLE_TOOLS];
+  const out: TimelineItem[] = [];
+  let run: number[] = [];
+
+  const flushRun = () => {
+    if (run.length === 0) return;
+    let firstTool = -1;
+    let lastTool = -1;
+    let toolCount = 0;
+    for (let k = 0; k < run.length; k += 1) {
+      if (rows[run[k]].k === "tool") {
+        if (firstTool === -1) firstTool = k;
+        lastTool = k;
+        toolCount += 1;
+      }
+    }
+    if (toolCount < 2) {
+      for (const idx of run) out.push({ k: "row", index: idx });
+      run = [];
+      return;
+    }
+    // 剥离边缘非工具行（如开篇思考保留在外，只收拢夹在工具群里的中间步骤）
+    for (let k = 0; k < firstTool; k += 1) {
+      out.push({ k: "row", index: run[k] });
+    }
+    const core = run.slice(firstTool, lastTool + 1);
+    out.push({
+      k: "collapsed",
+      key: `c:${String(core[0])}`,
+      indices: core,
+      toolCount,
+      counts: countByCategory(rows, core),
+    });
+    for (let k = lastTool + 1; k < run.length; k += 1) {
+      out.push({ k: "row", index: run[k] });
+    }
+    run = [];
+  };
+
+  for (const idx of body) {
+    if (idx < tailStartIdx && isCollapsibleEarlyRow(rows[idx], running)) {
+      run.push(idx);
+    } else {
+      flushRun();
+      out.push({ k: "row", index: idx });
+    }
+  }
+  flushRun();
+  return out;
+}
+
+/** 长任务早期收拢条的展示文案 */
+export function collapsedLabel(item: Extract<TimelineItem, { k: "collapsed" }>): string {
+  const breakdown = item.counts.map((c) => `${c.category} ${String(c.count)}`).join(" · ");
+  return breakdown !== ""
+    ? `已收起早期 ${String(item.toolCount)} 个步骤（${breakdown}）`
+    : `已收起早期 ${String(item.toolCount)} 个步骤`;
+}
+
+/**
+ * 把行序列切成回合段。段 = 一条 user 行起，到该回合页脚（含）为止；页脚之后、下一条 user 之前的行归入该段。
+ * 回合中途送达的插话（D79 steer：user 行紧跟在未结束的执行过程之后）不另起一段，保持在原位置可见。
+ * 旧历史无页脚时：一条 user 行若跟在答复之后即视为新一轮；第一条 user 之前的行是 loose。
  */
 export function turnSegments(rows: readonly ConvRow[], convRunning: boolean): Segment[] {
   type Open = { user: number; body: number[]; closed: boolean; footer: number | null };
@@ -179,8 +360,7 @@ export function turnSegments(rows: readonly ConvRow[], convRunning: boolean): Se
       }
     }
     if (lastNonInjPos >= 0 && rows[t.body[lastNonInjPos]].k === "assistant" && lastNonInjPos < t.body.length - 1) {
-      // 历史回放（无 footer）中，上一轮 assistant 终稿之后紧跟的系统注入不属于该轮过程，
-      // 剥离出 body 免得 finish() 把终稿误判进折叠过程（含最后一轮尾部存在孤立注入的场景）。
+      // 无 footer 的旧历史回放中，上一轮 assistant 终稿之后紧跟的系统注入不属于该轮，剥离为 loose
       const trailingInjections = t.body.splice(lastNonInjPos + 1);
       for (const injIdx of trailingInjections) {
         out.push({ k: "loose", index: injIdx });
@@ -231,28 +411,10 @@ export function turnSegments(rows: readonly ConvRow[], convRunning: boolean): Se
 }
 
 function finish(rows: readonly ConvRow[], t: { user: number; body: number[]; footer: number | null }, running: boolean): Segment {
-  // 终稿答复：段内最后一条 assistant 行，且它之后再没有过程类行
-  let finalAnswer = -1;
-  for (let j = t.body.length - 1; j >= 0; j -= 1) {
-    const r = rows[t.body[j]];
-    if (r.k === "assistant") {
-      finalAnswer = t.body[j];
-      break;
-    }
-    if (PROCESS_KINDS.has(r.k) || r.k === "user") break;
-  }
-  const process: number[] = [];
-  const tail: number[] = [];
-  for (const i of t.body) {
-    const r = rows[i];
-    if (i === finalAnswer) tail.push(i);
-    else if (PROCESS_KINDS.has(r.k) || r.k === "assistant") process.push(i);
-    else tail.push(i); // steer 插话（body 里的 user 行）落这里：终稿上方常驻可见，不随过程折叠
-  }
-  const toolRows = process.map((i) => rows[i]).filter((r): r is ToolRow => r.k === "tool");
-  const fails = toolRows.filter(isFail).length;
+  const toolRows = t.body.map((i) => rows[i]).filter((r): r is ToolRow => r.k === "tool");
+  const fails = toolRows.filter(isToolFail).length;
   const footer = t.footer === null ? null : rows[t.footer];
-  const rejected = process.some((i) => {
+  const rejected = t.body.some((i) => {
     const r = rows[i];
     return r.k === "card" && r.status === "rejected";
   });
@@ -265,8 +427,7 @@ function finish(rows: readonly ConvRow[], t: { user: number; body: number[]; foo
     k: "turn",
     key: `t:${String(t.user)}`,
     user: t.user,
-    process: groupRuns(rows, process),
-    tail,
+    items: buildTimeline(rows, t.body, running),
     running,
     outcome,
     tools: toolRows.length,
@@ -274,25 +435,4 @@ function finish(rows: readonly ConvRow[], t: { user: number; body: number[]; foo
     startAt: rows[t.user].at,
     endAt: footer !== null ? footer.at : null,
   };
-}
-
-/** 默认开合（R4 ②③）：运行中展开；正常结束收起；有失败 / 被拒 / 被中断的回合不自动收起，免得藏住出问题的现场 */
-export function turnDefaultOpen(seg: Extract<Segment, { k: "turn" }>): boolean {
-  return seg.outcome !== "done";
-}
-
-/** 终端组默认开合（R2 ⑦）：组内有失败或正在跑的命令就展开，否则收起 */
-export function groupDefaultOpen(rows: readonly ConvRow[], indices: readonly number[], turnRunning: boolean): boolean {
-  return indices.some((i) => {
-    const r = rows[i];
-    return r.k === "tool" && (isFail(r) || (r.ok === null && turnRunning));
-  });
-}
-
-/** 折叠行的标签（R4 ①②）：运行中「工作中 N 秒」；被中断「已停止 …」；其余「已工作 …」；历史段不知用时，只写「工作过程」 */
-export function foldLabel(seg: Extract<Segment, { k: "turn" }>, now: number): string {
-  if (seg.running) return `工作中 ${spanText(now - seg.startAt)}`;
-  if (seg.endAt === null) return seg.outcome === "stopped" ? "已停止" : "工作过程";
-  const span = spanText(seg.endAt - seg.startAt);
-  return seg.outcome === "stopped" ? `已停止 · 用时 ${span}` : `已工作 ${span}`;
 }
