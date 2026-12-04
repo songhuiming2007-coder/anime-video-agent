@@ -242,12 +242,12 @@ export function claimWords(text: string): string[] {
   return [...new Set(Array.from(text.matchAll(CLAIM_WORDS), (m) => m[1]))];
 }
 
-/** 本回合（上一个用户消息之后）的回复全文 */
+/** 本回合（上一个非插话用户消息之后）的回复全文 */
 function turnReplyText(rows: readonly ConvRow[]): string {
   const parts: string[] = [];
   for (let i = rows.length - 1; i >= 0; i--) {
     const r = rows[i];
-    if (r.k === "user" || r.k === "footer") break;
+    if ((r.k === "user" && !r.steer) || r.k === "footer") break;
     if (r.k === "assistant") parts.unshift(r.text);
   }
   return parts.join("\n");
@@ -964,9 +964,18 @@ export function foldConv(entries: readonly ConvEntry[]): FoldedConv {
           case "steer_delivered": {
             finalizeAllThinking(rows);
             settleStreamingAssistant(rows);
-            // 送达模型的那一刻才进时间线（位置 = 这批工具结果之后），气泡随之消失
+            // 送达模型的那一刻才进时间线（位置 = 这批工具结果之后），气泡随之消失；
+            // 仅当真正于运行中回合内送达（running && turn_id !== ""）时标 steer: true；
+            // 回合结束后顺延开下一回合（如 carry / /compact / /model 排队）首条不带 steer，另起新回合
+            const inRunningTurn = running && String(f.turn_id ?? "") !== "";
             const ids = new Set(Array.isArray(f.ids) ? (f.ids as unknown[]).map(String) : []);
-            for (const q of queued) if (ids.has(q.id)) rows.push({ k: "user", at: e.at, text: q.text, steer: true });
+            let delivered = 0;
+            for (const q of queued) {
+              if (!ids.has(q.id)) continue;
+              const isSteer = inRunningTurn || delivered > 0;
+              rows.push(isSteer ? { k: "user", at: e.at, text: q.text, steer: true } : { k: "user", at: e.at, text: q.text });
+              delivered += 1;
+            }
             queued = queued.filter((q) => !ids.has(q.id));
             break;
           }

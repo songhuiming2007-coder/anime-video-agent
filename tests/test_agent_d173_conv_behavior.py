@@ -300,6 +300,32 @@ def test_tool_result_preview_covers_core_tools_and_enforces_hard_bounds(tmp_path
     assert st_meta == "02.5-审改 · 待审批"
     assert st_prev == "当前停在 02.5"
 
+    # P2-3：4 类列表工具超 12 条时保留完整省略提示「…（余 N 行）」，且总行数严格 <= 12
+    _, sn_many = session.tool_result_preview(
+        "search_notes",
+        {"query": "q"},
+        {"ok": True, "result": {"hits": [{"path": f"n/{i}.md", "snippet": f"s{i}"} for i in range(20)]}},
+    )
+    assert sn_many is not None and sn_many.endswith("…（余 9 行）") and sn_many.count("\n") + 1 == 12
+    _, ws_many = session.tool_result_preview(
+        "web_search",
+        {"query": "q"},
+        {"ok": True, "result": {"provider": "tavily", "results": [{"title": f"t{i}", "url": f"https://a.test/{i}"} for i in range(18)]}},
+    )
+    assert ws_many is not None and ws_many.endswith("…（余 7 行）") and ws_many.count("\n") + 1 == 12
+    _, pg_many = session.tool_result_preview(
+        "browser",
+        {"action": "tabs"},
+        {"ok": True, "result": {"pages": [{"id": i, "title": f"p{i}", "url": f"https://a.test/{i}"} for i in range(15)]}},
+    )
+    assert pg_many is not None and pg_many.endswith("…（余 4 行）") and pg_many.count("\n") + 1 == 12
+    _, fa_many = session.tool_result_preview(
+        "fact_add",
+        {"entries": [{"claim": f"c{i}"} for i in range(16)]},
+        {"ok": True, "result": {"results": [{"ok": True, "id": f"F{i:03d}", "level": "待核", "match": "exact"} for i in range(16)]}},
+    )
+    assert fa_many is not None and fa_many.endswith("…（余 5 行）") and fa_many.count("\n") + 1 == 12
+
     # 非法 JSON / 非 dict 优雅返回 None
     assert session.tool_result_preview("bash", {}, "not-json") == (None, None)
 
@@ -378,6 +404,21 @@ def test_send_history_filters_rollback_removes_ghost_assistant_and_replays_think
         {"k": "msg", "seq": 10, "turn_id": "t3", "origin": "assistant", "message": {"role": "assistant", "content": "好的。"}},
         {"k": "msg", "seq": 105, "turn_id": "t3", "origin": "user_steer", "message": {"role": "user", "content": "顺便补一句"}},
         {"k": "msg", "seq": 106, "turn_id": "t3", "origin": "assistant", "message": {"role": "assistant", "content": "补上了。"}},
+        # P2-4a：仅含 reasoning_content（无正文、无 tool_calls）以及纯空正文 assistant 均不得产出空 assistant 历史行
+        {
+            "k": "msg",
+            "seq": 107,
+            "turn_id": "t3",
+            "origin": "assistant",
+            "message": {"role": "assistant", "content": None, "reasoning_content": "纯思考无正文"},
+        },
+        {
+            "k": "msg",
+            "seq": 108,
+            "turn_id": "t3",
+            "origin": "assistant",
+            "message": {"role": "assistant", "content": None},
+        },
         {
             "k": "turn_end",
             "seq": 11,
@@ -400,10 +441,12 @@ def test_send_history_filters_rollback_removes_ghost_assistant_and_replays_think
 
     frames = _capture_frames(records)
     roles = [f["role"] for f in frames]
-    assert roles == ["user", "thinking", "tool", "assistant", "turn_end", "user", "assistant", "user", "assistant", "turn_end"]
+    assert roles == ["user", "thinking", "tool", "assistant", "turn_end", "user", "assistant", "user", "assistant", "thinking", "turn_end"]
 
     # 回滚回合的 user 绝不泄漏
     assert all("这条要被回滚" not in f.get("text", "") for f in frames)
+    # 绝无空白正文 assistant 历史帧
+    assert all(f["text"].strip() for f in frames if f["role"] == "assistant")
     # 思考块排在 tool 之前，且没有幽灵空正文 assistant 行
     assert frames[1]["text"] == "先读稿件正文"
     assert frames[2]["name"] == "read_artifact"
@@ -415,8 +458,9 @@ def test_send_history_filters_rollback_removes_ghost_assistant_and_replays_think
     assert frames[4]["tool_calls"] == 1
     assert "steer" not in frames[5]
     assert frames[7]["steer"] is True
-    assert frames[9]["tool_calls"] == 0
-    assert "thoughts_tokens" not in frames[9]
+    assert frames[9]["text"] == "纯思考无正文"
+    assert frames[10]["tool_calls"] == 0
+    assert "thoughts_tokens" not in frames[10]
     # index 连续递增
     assert [f["index"] for f in frames] == list(range(len(frames)))
 
@@ -603,3 +647,68 @@ def test_session_real_lifecycle_commit_on_trace_protocol_channel_and_thoughts_ac
     assert acc_finished["thoughts_tokens"] == 3000
     assert acc_finished["llm_calls"] == 2
     assert acc_finished["tool_calls"] == 1
+
+
+def test_compact_and_model_command_emit_steer_delivered_after_turn_finished(tmp_path):
+    """二轮 P1-1：/compact 与 /model 期间的排队消息，必须先发 turn_finished + stop_points 再发 steer_delivered。"""
+    import os
+    import queue
+    import shutil
+    import threading
+
+    from pipeline import paths
+    from pipeline.agent.assembly import SessionContextTracker
+    from pipeline.agent.protocol import (
+        FrameWriter,
+        ProtocolChannel,
+        _run_compact_turn,
+        _run_model_command_turn,
+    )
+    from pipeline.agent.session import SessionHost
+
+    ep_dir = tmp_path / "data" / "episodes" / "EP-1"
+    ep_dir.mkdir(parents=True)
+    (tmp_path / "data" / "library").mkdir(parents=True)
+    shutil.copytree(paths.ROOT / "config" / "agent", tmp_path / "config" / "agent")
+    (ep_dir / "01-topic.md").write_text("番: 测试\n类型: 杂谈\n", encoding="utf-8")
+
+    r_fd, w_fd = os.pipe()
+    writer = FrameWriter(w_fd)
+    writer.sid = "sid-order"
+    out_q: queue.SimpleQueue = queue.SimpleQueue()
+    slots: dict[str, Any] = {
+        "in_flight": True,
+        "turn_id": None,
+        "steer": [{"id": "q1", "text": "改第 3 段"}],
+        "steer_lock": threading.Lock(),
+        "out": out_q,
+        "shutdown": False,
+        "eof": False,
+    }
+    host = SessionHost(ep_dir, root=tmp_path, channel=ProtocolChannel(writer, slots), ephemeral=True)
+    try:
+        _run_compact_turn(host, writer, slots, [], SessionContextTracker(), ep_dir, rid="rc")
+        slots["steer"] = [{"id": "q2", "text": "继续写第 4 段"}]
+        slots["in_flight"] = True
+        _run_model_command_turn(host, writer, slots, [], ep_dir, "/model", rid="rm")
+    finally:
+        writer.close()
+        os.close(w_fd)
+
+    with os.fdopen(r_fd, "rb") as rf:
+        frames = [json.loads(line) for line in rf.read().decode("utf-8").splitlines() if line.strip()]
+
+    # /compact 回合：turn_finished 与 stop_points 均严格在 steer_delivered(q1) 之前
+    fin_c = next(i for i, f in enumerate(frames) if f["t"] == "turn_finished" and f["stopped"] in ("compacted", "not_compacted"))
+    sp_c = next(i for i, f in enumerate(frames) if f["t"] == "stop_points" and i > fin_c)
+    deliv_c = next(i for i, f in enumerate(frames) if f["t"] == "steer_delivered" and f["ids"] == ["q1"])
+    assert fin_c < sp_c < deliv_c
+
+    # /model 回合：turn_finished(command) 与 stop_points 均严格在 steer_delivered(q2) 之前
+    fin_m = next(i for i, f in enumerate(frames) if f["t"] == "turn_finished" and f["stopped"] == "command")
+    sp_m = next(i for i, f in enumerate(frames) if f["t"] == "stop_points" and i > fin_m)
+    deliv_m = next(i for i, f in enumerate(frames) if f["t"] == "steer_delivered" and f["ids"] == ["q2"])
+    assert fin_m < sp_m < deliv_m
+
+    queued_msgs = [out_q.get_nowait()[1]["text"], out_q.get_nowait()[1]["text"]]
+    assert queued_msgs == ["改第 3 段", "继续写第 4 段"]

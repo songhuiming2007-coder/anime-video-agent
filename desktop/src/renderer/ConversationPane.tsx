@@ -146,6 +146,8 @@ export function HandoffStrip({ rows }: { rows: ConvRow[] }) {
  * thinkingExpanded（Ctrl+T）：全局切换定型思考块的常驻展开态。
  * `cards`：D80 R6（人选方案 C）待答的请求卡，挂在对话流末尾（由 App 传入——本组件不含任何答复方法，TG-4′）。
  */
+const EMPTY_OPENED: Readonly<Record<string, boolean>> = {};
+
 export function ConversationPane({
   rows,
   lead,
@@ -176,20 +178,29 @@ export function ConversationPane({
   const mountedAt = useRef(Date.now());
   // 已完成首帧播入场的可折叠子行不再在重新展开 Disclosure 时重复播放滑入动画
   const playedInnerRef = useRef<Set<string>>(new Set());
-  const [opened, setOpened] = useState<Readonly<Record<string, boolean>>>({});
-  const jump = usePresence(showJump, 140);
-
-  // D173（P2-3）：同期内切换不同历史会话（sid A → sid B，generation 变更）时清空单项展开覆盖，防止串用
+  // D173（P2-3 / 二轮 P2-2）：按 sessionGen 分桶存储单项展开覆盖，同期切会话同步生效（零 1 帧闪烁），
+  // 并同步推进 mountedAt 避免切回已看过的活会话时整屏重播入场动画
+  const [openedState, setOpenedState] = useState<{ gen: string; map: Readonly<Record<string, boolean>> }>(() => ({
+    gen: sessionGen,
+    map: {},
+  }));
+  const opened = openedState.gen === sessionGen ? openedState.map : EMPTY_OPENED;
+  const setOpened = useCallback(
+    (updater: (prev: Readonly<Record<string, boolean>>) => Readonly<Record<string, boolean>>) => {
+      setOpenedState((s) => ({ gen: sessionGen, map: updater(s.gen === sessionGen ? s.map : EMPTY_OPENED) }));
+    },
+    [sessionGen],
+  );
   const prevGenRef = useRef(sessionGen);
-  useEffect(() => {
-    if (prevGenRef.current === sessionGen) return;
+  if (prevGenRef.current !== sessionGen) {
     const hadSession = prevGenRef.current !== "";
     prevGenRef.current = sessionGen;
     if (hadSession) {
-      setOpened({});
       playedInnerRef.current.clear();
+      if (rows.length > 0) mountedAt.current = Date.now();
     }
-  }, [sessionGen]);
+  }
+  const jump = usePresence(showJump, 140);
 
   // D173（对齐 Pi setToolsExpanded / setHideThinkingBlock）：全局快捷键切换时清掉对应单项覆盖，确保一键全展开/全收起
   const prevToolsExpanded = useRef(toolsExpanded);
@@ -203,7 +214,7 @@ export function ConversationPane({
       }
       return next;
     });
-  }, [toolsExpanded]);
+  }, [toolsExpanded, setOpened]);
 
   const prevThinkingExpanded = useRef(thinkingExpanded);
   useEffect(() => {
@@ -216,7 +227,7 @@ export function ConversationPane({
       }
       return next;
     });
-  }, [thinkingExpanded]);
+  }, [thinkingExpanded, setOpened]);
 
   const cancelJump = (restorePill = false) => {
     if (!jumpingRef.current) return;
@@ -326,7 +337,7 @@ export function ConversationPane({
         {showActivity && !activityPlaced && <Activity rows={rows} />}
       </>
     );
-  }, [rows, running, awaiting, opened, markPlayed, toolsExpanded, thinkingExpanded]);
+  }, [rows, running, awaiting, opened, setOpened, markPlayed, toolsExpanded, thinkingExpanded]);
 
   return (
     <div className="conv-stream-wrap">

@@ -1053,8 +1053,8 @@ def _send_history(writer: FrameWriter, records: list[dict[str, Any]]) -> None:
                 })
                 index += 1
             text_str = str(message.get("content") or "")
-            # D173：仅含 tool_calls 且无可见正文的 assistant 不再发成幽灵空助手行
-            if not text_str.strip() and message.get("tool_calls"):
+            # D173：无可见正文的 assistant（含仅 tool_calls、仅 reasoning_content 或空壳消息）不发空助手行；思考文本已在上方单独发出
+            if not text_str.strip():
                 continue
             writer.send({
                 "t": "history", "index": index, "role": "assistant",
@@ -1288,17 +1288,30 @@ def _take_steer_unlocked(slots: dict[str, Any]) -> list[dict[str, str]]:
     return items
 
 
-def _release_in_flight(slots: dict[str, Any], writer: FrameWriter) -> None:
-    """命令 / 压缩回合结束（D79）：期间排进来的消息没有工具循环可送达，合成一条新回合消息开跑。"""
+def _claim_in_flight_leftovers(slots: dict[str, Any]) -> list[dict[str, str]]:
+    """锁内取走排队消息；无待顺延消息或已 shutdown/eof 时释放 in_flight（否则保持 in_flight=True 待本轮收尾后衔接下一轮）。"""
     with slots.get("steer_lock") or contextlib.nullcontext():
         leftovers = _take_steer_unlocked(slots)
         if not leftovers or slots.get("shutdown") or slots.get("eof"):
             slots["in_flight"] = False
+    return leftovers
+
+
+def _dispatch_in_flight_leftovers(
+    slots: dict[str, Any], writer: FrameWriter, leftovers: list[dict[str, str]]
+) -> None:
+    """在当前回合的 turn_finished / stop_points 发完之后再发 steer_delivered 或 steer_returned（与 _run_turn 口径一致）。"""
     if leftovers and not slots.get("shutdown") and not slots.get("eof"):
         writer.send({"t": "steer_delivered", "turn_id": "", "ids": [i["id"] for i in leftovers]})
         slots["out"].put(("user_message", {"text": "\n\n".join(i["text"] for i in leftovers)}, None))
     elif leftovers:
         writer.send({"t": "steer_returned", "items": leftovers})
+
+
+def _release_in_flight(slots: dict[str, Any], writer: FrameWriter) -> None:
+    """命令回合结束（D79）：期间排进来的消息没有工具循环可送达，合成一条新回合消息开跑。"""
+    leftovers = _claim_in_flight_leftovers(slots)
+    _dispatch_in_flight_leftovers(slots, writer, leftovers)
 
 
 def _take_steer(slots: dict[str, Any]) -> list[dict[str, str]]:
@@ -1441,12 +1454,13 @@ def _run_model_command_turn(host, writer, slots, messages, ep_dir, text: str, ri
     writer.send({"t": "turn_started", "turn_id": turn_id, **({"rid": rid} if rid else {})})
     started = time.monotonic()
     status = None if ep_dir is None or host.session_kind == "project" else inspect_episode(ep_dir)
+    leftovers: list[dict[str, str]] = []
     try:
         ok, reply = _apply_model_line(host, ep_dir, status, text)
     except Exception as exc:  # 任何失败都如实告诉人，不假装换过
         ok, reply = False, f"{type(exc).__name__}: {exc}"
     finally:
-        _release_in_flight(slots, writer)
+        leftovers = _claim_in_flight_leftovers(slots)
         slots["turn_id"] = None
     writer.send({"t": "notice", "level": "info" if ok else "warn",
                  "code": "model" if ok else "model_err", "text": reply})   # 代号短：对话流的代号列窄
@@ -1473,6 +1487,7 @@ def _run_model_command_turn(host, writer, slots, messages, ep_dir, text: str, ri
         else:
             _ensure_pending(ep_dir, status)
             _send_stop_points(writer, ep_dir, turn_id)
+    _dispatch_in_flight_leftovers(slots, writer, leftovers)
     host.interrupt.clear_dropped()
     return 0
 
@@ -1558,6 +1573,7 @@ def _run_compact_turn(host, writer, slots, messages, tracker, ep_dir, rid) -> in
     status = None if idea or proj else inspect_episode(ep_dir)
     override = None if idea or proj else slots.get("scope_override")
     scope = "idea" if idea else "project" if proj else (override or _scope_of(status))
+    leftovers: list[dict[str, str]] = []
     try:
         card = None if idea else _session_card(host, ep_dir, status, scope)
         session = host.session(persist=True, scope_mode=scope)
@@ -1565,7 +1581,7 @@ def _run_compact_turn(host, writer, slots, messages, tracker, ep_dir, rid) -> in
     except Exception as exc:  # 任何失败都如实告诉人，不假装压过
         result = {"ok": False, "text": f"{type(exc).__name__}: {exc}"}
     finally:
-        _release_in_flight(slots, writer)
+        leftovers = _claim_in_flight_leftovers(slots)
         slots["turn_id"] = None
     ok = bool(result.get("ok"))
     if not ok:
@@ -1593,6 +1609,7 @@ def _run_compact_turn(host, writer, slots, messages, tracker, ep_dir, rid) -> in
         else:
             _ensure_pending(ep_dir, status)
             _send_stop_points(writer, ep_dir, turn_id)
+    _dispatch_in_flight_leftovers(slots, writer, leftovers)
     host.interrupt.clear_dropped()
     return 0
 

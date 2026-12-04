@@ -2,6 +2,7 @@
 import { describe, expect, it } from "vitest";
 import type { OutFrame } from "../../src/shared/convFrames";
 import { bashSummary, cardParts, cardPhrase, charsText, claimWords, contextText, foldConv, lastContextReading, lookupsText, tokensText } from "../../src/shared/convFold";
+import { turnSegments } from "../../src/shared/toolView";
 import type { ConvEntry } from "../../src/shared/protocol";
 
 const F = (t: string, o: Record<string, unknown>, seq = 1): OutFrame => ({ v: 1, t: t as OutFrame["t"], seq, sid: "s1", ...o });
@@ -636,11 +637,61 @@ describe("D173 思考块流式与定型、结果摘要、0 工具页脚透明度
     }
 
     const steered = foldConv([
+      { k: "frame", at: 0, frame: F("turn_started", { turn_id: "t1" }, 0) },
       { k: "frame", at: 1, frame: F("queued", { id: "q1", text: "中途插话" }, 1) },
       { k: "frame", at: 2, frame: F("steer_delivered", { turn_id: "t1", ids: ["q1"] }, 2) },
       { k: "frame", at: 3, frame: F("history", { index: 0, role: "user", text: "历史插话", name: null, steer: true }, 3) },
     ]);
     expect(steered.rows[0]).toMatchObject({ k: "user", text: "中途插话", steer: true });
     expect(steered.rows[2]).toMatchObject({ k: "user", text: "历史插话", hist: true, steer: true });
+  });
+
+  it("二轮 P1-1 / P2-1：/compact 与 /model 后顺延送达开启独立回合（零 loose 孤儿）；0 工具中途 steer 后不漏报 D105", () => {
+    // 1) /compact 结束（turn_finished(compacted) 后 steer_delivered{turn_id:""}）→ 精确 2 个 turn、0 个 loose
+    const cmpFolded = foldConv([
+      { k: "user", at: 1, text: "/compact" },
+      { k: "frame", at: 2, frame: F("turn_started", { turn_id: "t1" }, 1) },
+      { k: "frame", at: 3, frame: F("queued", { id: "q1", text: "改第 3 段" }, 2) },
+      { k: "frame", at: 4, frame: TURN_FINISHED({ turn_id: "t1", stopped: "compacted", llm_calls: 1, tool_calls: 0, tool_executions: 0, compacted: true }) },
+      { k: "frame", at: 5, frame: F("steer_delivered", { turn_id: "", ids: ["q1"] }, 4) },
+      { k: "frame", at: 6, frame: F("turn_started", { turn_id: "t2" }, 5) },
+      { k: "frame", at: 7, frame: F("assistant", { turn_id: "t2", kind: "answer", text: "已改好" }, 6) },
+      { k: "frame", at: 8, frame: TURN_FINISHED({ turn_id: "t2", stopped: "done", llm_calls: 1, tool_calls: 0, tool_executions: 0 }) },
+    ]);
+    const cmpSegs = turnSegments(cmpFolded.rows, false);
+    expect(cmpSegs.filter((s) => s.k === "turn")).toHaveLength(2);
+    expect(cmpSegs.filter((s) => s.k === "loose")).toHaveLength(0);
+
+    // 2) /model 命令无 footer，结束后的排队消息同样开启独立新回合（不被吞进 /model 回合）
+    const cmdFolded = foldConv([
+      { k: "user", at: 1, text: "/model" },
+      { k: "frame", at: 2, frame: F("turn_started", { turn_id: "t1" }, 1) },
+      { k: "frame", at: 3, frame: F("queued", { id: "q1", text: "查一下第 2 段" }, 2) },
+      { k: "frame", at: 4, frame: F("notice", { level: "info", code: "model", text: "当前模型" }, 3) },
+      { k: "frame", at: 5, frame: TURN_FINISHED({ turn_id: "t1", stopped: "command", llm_calls: 0, tool_calls: 0, tool_executions: 0 }) },
+      { k: "frame", at: 6, frame: F("steer_delivered", { turn_id: "", ids: ["q1"] }, 5) },
+      { k: "frame", at: 7, frame: F("turn_started", { turn_id: "t2" }, 6) },
+      { k: "frame", at: 8, frame: F("assistant", { turn_id: "t2", kind: "answer", text: "第 2 段没问题" }, 7) },
+      { k: "frame", at: 9, frame: TURN_FINISHED({ turn_id: "t2", stopped: "done", llm_calls: 1, tool_calls: 0, tool_executions: 0 }) },
+    ]);
+    const cmdSegs = turnSegments(cmdFolded.rows, false);
+    expect(cmdSegs.filter((s) => s.k === "turn")).toHaveLength(2);
+    expect(cmdSegs.filter((s) => s.k === "loose")).toHaveLength(0);
+
+    // 3) P2-1：0 工具回合先宣称「核实」，中途 steer 一句后再普通收尾 → 仍捕获前段无工具核查宣称
+    const steerClaim = foldConv([
+      { k: "user", at: 1, text: "帮我查一下" },
+      { k: "frame", at: 2, frame: F("turn_started", { turn_id: "t1" }, 1) },
+      { k: "frame", at: 3, frame: F("assistant", { turn_id: "t1", kind: "answer", text: "我已核实过原稿。" }, 2) },
+      { k: "frame", at: 4, frame: F("queued", { id: "q1", text: "顺便改下语气" }, 3) },
+      { k: "frame", at: 5, frame: F("steer_delivered", { turn_id: "t1", ids: ["q1"] }, 4) },
+      { k: "frame", at: 6, frame: F("assistant", { turn_id: "t1", kind: "answer", text: "好的，语气改柔和了。" }, 5) },
+      { k: "frame", at: 7, frame: TURN_FINISHED({ turn_id: "t1", stopped: "done", llm_calls: 2, tool_calls: 0, tool_executions: 0 }) },
+    ]);
+    const foot = steerClaim.rows[steerClaim.rows.length - 1];
+    expect(foot.k).toBe("footer");
+    if (foot.k === "footer") {
+      expect(foot.claims).toEqual(["核实"]);
+    }
   });
 });

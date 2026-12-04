@@ -975,7 +975,7 @@ def tool_result_preview(
         if hits is not None:
             meta = f"命中 {len(hits)} 条"
             lines: list[str] = []
-            for h in hits[:RESULT_PREVIEW_MAX_LINES]:
+            for h in hits:
                 if isinstance(h, dict):
                     # 真实返回键：notes 用 path/snippet，subs 用 ep/time/text，兼顾旧键 episode/file/start/source
                     head = " ".join(
@@ -999,7 +999,7 @@ def tool_result_preview(
         prov = str(res.get("provider") or "").strip()
         meta = f"{len(items)} 条结果" + (f" · {prov}" if prov else "")
         lines = []
-        for it in items[:RESULT_PREVIEW_MAX_LINES]:
+        for it in items:
             if isinstance(it, dict):
                 t = _clean(it.get("title") or "").strip()
                 u = _clean(it.get("url") or "").strip()
@@ -1010,7 +1010,7 @@ def tool_result_preview(
         if pages is not None:
             meta = f"{len(pages)} 个标签页"
             lines = []
-            for pg in pages[:RESULT_PREVIEW_MAX_LINES]:
+            for pg in pages:
                 if isinstance(pg, dict):
                     pid = pg.get("id") or pg.get("page_id")
                     t = _clean(pg.get("title") or "").strip()
@@ -1060,7 +1060,7 @@ def tool_result_preview(
             meta = " · ".join(meta_parts) if meta_parts else None
             match_labels = {"exact": "逐字命中", "approx": "标点偏差", "none": "未命中"}
             lines = []
-            for idx, x in enumerate(items[:RESULT_PREVIEW_MAX_LINES]):
+            for idx, x in enumerate(items):
                 if not isinstance(x, dict):
                     continue
                 if x.get("ok") is False:

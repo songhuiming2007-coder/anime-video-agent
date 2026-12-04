@@ -69,7 +69,12 @@ export function domAudit(rootSelector?: string | void) {
   const bgImage: unknown[] = [];
   let n = 0;
   let skippedMedia = 0;
-  const root = (rootSelector ? document.querySelector(rootSelector) : null) ?? document.body;
+  let root: Element = document.body;
+  if (rootSelector) {
+    const matched = document.querySelector(rootSelector);
+    if (!matched) return { n: 0, fails: [], small: [], nonText: [], bgImage: [], skippedMedia: 0 };
+    root = matched;
+  }
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   const seen = new Set<Element>();
   for (let t = walker.nextNode(); t; t = walker.nextNode()) {
