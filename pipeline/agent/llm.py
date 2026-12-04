@@ -3233,13 +3233,16 @@ def run_tool_loop(
             if prefix_chars == anchor_chars:
                 return anchor_tokens + estimate_tokens(aged[anchor_len:]) + delta_img_tokens
             # 前缀因较早批老化或释放跨回合保鲜主稿件而缩水：
-            # 1) 若存在非文本开销（anchor_tokens > anchor_chars，如 Schema/附图），保留开销叠加全文估算；
-            # 2) 常规文本（anchor_tokens <= anchor_chars）按缩水比例缩放实测锚点，防止释放大文本后
-            #    口径从实测跳回 CHARS_PER_TOKEN=1.0 导致 projected 反向暴涨误砍本回合最新批次（P0-5）。
-            non_text_overhead = max(0, anchor_tokens - math.ceil(anchor_chars / CHARS_PER_TOKEN))
-            full_est = estimate_tokens(aged) + non_text_overhead + delta_img_tokens
+            # 1) 固定图像预算（anchor_img_est）不随文本缩水，防止带图会话 unpin 文本后把真实图像 token 一并缩没（R2-P1-2）；
+            # 2) 若扣除图像后仍存在非文本开销（如 Schema），保留开销叠加全文估算；
+            # 3) 常规文本按前缀缩水比例缩放文本部分，防止释放大文本后口径从实测跳回 CHARS_PER_TOKEN=1.0
+            #    导致 projected 反向暴涨误砍本回合最新批次（P0-5）。
+            anchor_img_est = min(anchor_tokens, min(cur_images, anchor_images) * _EST_TOKENS_PER_IMAGE)
+            anchor_text_est = anchor_tokens - anchor_img_est
+            non_text_overhead = max(0, anchor_text_est - math.ceil(anchor_chars / CHARS_PER_TOKEN))
+            full_est = estimate_tokens(aged) + anchor_img_est + non_text_overhead + delta_img_tokens
             if non_text_overhead == 0 and anchor_chars > 0 and prefix_chars < anchor_chars:
-                scaled_prefix = math.ceil(anchor_tokens * (prefix_chars / anchor_chars))
+                scaled_prefix = anchor_img_est + math.ceil(anchor_text_est * (prefix_chars / anchor_chars))
                 scaled_est = scaled_prefix + estimate_tokens(aged[anchor_len:]) + delta_img_tokens
                 return min(full_est, scaled_est)
             return full_est

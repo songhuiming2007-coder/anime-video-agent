@@ -845,7 +845,7 @@ def sys_python() -> str:
 # 补丁池素材物理上就在期目录里，但属「一律不出网」清单——读域该拒的必须在这里拒，
 # 不能靠发送前的字符串断言补漏（漏一个文件名就是一次静默出网）。
 # 放行文本与结构化数据后缀（含 facts.jsonl / 字幕 / 配置等），二进制产物与会话/审计日志依然拒读。
-READ_DENY_PARTS = frozenset({"03-audio", "04-patch", "session-trash"})
+READ_DENY_PARTS = frozenset({"03-audio", "04-patch", "session-trash", "script-sync"})
 READ_DENY_BASENAMES = frozenset({
     "session.jsonl",
     "events.jsonl",

@@ -208,6 +208,50 @@ describe("R4 ① 回合切段", () => {
     const noTool = turns(turnSegments([user("u1"), { k: "injection", at: 0, text: "[系统]" }, { k: "notice", at: 0, level: "info", code: "x", text: "提示" }, user("u2"), answer("a2")], false));
     expect(noTool).toHaveLength(2);
   });
+
+  it("D172 R2-P1-3：末轮终稿后的孤立 injection 与带工具回合后的跨轮 injection 均不吞没终稿答复", () => {
+    // 1) 末轮 assistant 之后存在孤立 injection（如回滚残留或末张状态卡）
+    const trailingRows: ConvRow[] = [
+      user("问"),
+      answer("终稿"),
+      { k: "injection", at: 0, text: "[系统提示更新]" },
+    ];
+    const trailingSegs = turnSegments(trailingRows, false);
+    const trailingTurns = turns(trailingSegs);
+    expect(trailingTurns).toHaveLength(1);
+    expect(trailingTurns[0].tail).toEqual([1]);
+    expect(trailingTurns[0].process).toEqual([]);
+    expect(trailingSegs[1]).toEqual({ k: "loose", index: 2 });
+
+    // 2) 带工具调用回合 + 末尾跨轮 injection + 下一轮 user
+    const toolPlusInj: ConvRow[] = [
+      user("读稿"),
+      tool("read_artifact", true),
+      answer("读完了"),
+      { k: "injection", at: 0, text: "[系统提示更新]" },
+      user("继续"),
+      answer("好的"),
+    ];
+    const segs2 = turns(turnSegments(toolPlusInj, false));
+    expect(segs2).toHaveLength(2);
+    expect(segs2[0].process).toEqual([{ k: "row", index: 1 }]);
+    expect(segs2[0].tail).toEqual([2]);
+    expect(segs2[1].tail).toEqual([5]);
+
+    // 3) 真实 D79 steer（工具过程进行中插话）：历史回放与实时运行均保持单回合且插话留在 tail
+    const steerRows: ConvRow[] = [
+      user("先跑检查"),
+      tool("bash", true),
+      user("顺便看第5段"),
+      tool("read_artifact", true),
+      answer("都看完了"),
+    ];
+    for (const running of [false, true]) {
+      const st = turns(turnSegments(steerRows, running));
+      expect(st).toHaveLength(1);
+      expect(st[0].tail).toEqual([2, 4]);
+    }
+  });
 });
 
 describe("D82 PR-C 工单号、主文本与提示条", () => {

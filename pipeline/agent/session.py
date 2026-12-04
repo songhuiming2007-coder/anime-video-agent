@@ -1129,10 +1129,6 @@ class AgentSession:
         self._egress_skip_turn = ""   # 本回合已提示过「预检不过、这次不压」
         self._root: Path | None = None
         self._ep_dir: Path | None = host.ep_dir
-        # D172：--continue 恢复时暂存的稿件同步基准（不主动消费，仅当 tracker.script_sync 为空时深拷贝载入，
-        # 从而在恢复首轮触发回滚时自动保留供下轮重试）。
-        self._resume_script_sync: dict[str, Any] | None = None
-        self._resume_script_sync_meta: dict[str, Any] | None = None
         # 流式正文增量聚合缓冲（避免逐 token 发海量 IPC 帧：满 48 字、遇换行或距上次推送 >=50 ms 即刷出）
         self._stream_buf: list[str] = []
         self._stream_buf_chars = 0
@@ -1211,10 +1207,6 @@ class AgentSession:
             "resumed_from_seq": int(resume.get("last_seq", 0)),
         })
         self._injected_docs = dict(resume.get("docs") or {})
-        raw_sync = resume.get("script_sync")
-        raw_sync_meta = resume.get("script_sync_meta")
-        self._resume_script_sync = copy.deepcopy(raw_sync) if isinstance(raw_sync, dict) else None
-        self._resume_script_sync_meta = dict(raw_sync_meta) if isinstance(raw_sync_meta, dict) else None
         if resume.get("resident_sha256") and resume["resident_sha256"] != resident_sha:
             self.channel.show("notice", {
                 "level": "info", "code": "resident_changed",
@@ -1402,6 +1394,9 @@ class AgentSession:
                 and self.host.sid
             ):
                 _persist_script_sync_snapshot(self._ep_dir, self.host.sid, sync_state)
+            if sync_meta is not None and isinstance(self.host.resume_state, dict):
+                self.host.resume_state["script_sync"] = copy.deepcopy(sync_state)
+                self.host.resume_state["script_sync_meta"] = copy.deepcopy(sync_meta)
             if self._log_broken:
                 self.channel.show("notice", {
                     "level": "error", "code": "session_log_broken",
@@ -1670,120 +1665,50 @@ class AgentSession:
                 return True
         return False
 
+    def _resume_sync_pair(self) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """D172（R2-P0-1）：统一从 host.resume_state 取恢复态稿件同步快照与元数据。
+
+        桌面端 protocol.py 在启动阶段即设置 host.sid，导致 _open_session 提前返回且每轮新建 AgentSession，
+        因此不依赖实例属性缓存，直接按只读深拷贝读取 host.resume_state（首轮回滚时天然保留基准）。
+        """
+        resume = self.host.resume_state
+        if not isinstance(resume, dict):
+            return None, None
+        raw_sync = resume.get("script_sync")
+        raw_meta = resume.get("script_sync_meta")
+        sync = copy.deepcopy(raw_sync) if isinstance(raw_sync, dict) and raw_sync.get("path") else None
+        meta = dict(raw_meta) if isinstance(raw_meta, dict) and raw_meta.get("path") else None
+        return sync, meta
+
+    def _compact_script_sync_source(
+        self, messages: list[dict[str, Any]], tracker: Any, ep_dir: Path | None
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """D172（R2-P1-1）：压缩时统一取回活跃稿件同步状态（含 --continue 后未发新消息直接 /compact）。"""
+        existing = getattr(tracker, "script_sync", None)
+        if isinstance(existing, dict) and existing.get("path"):
+            return copy.deepcopy(existing), None
+        rs_sync, rs_meta = self._resume_sync_pair()
+        if rs_sync is not None:
+            return rs_sync, None
+        seeded = self._seed_script_sync_from_history(messages, ep_dir)
+        if rs_meta is not None:
+            if (
+                seeded is not None
+                and seeded.get("path") == rs_meta["path"]
+                and seeded.get("last_sync_sha") == rs_meta["last_sync_sha"]
+            ):
+                seeded["stale"] = bool(rs_meta.get("stale"))
+                return seeded, None
+            return {}, dict(rs_meta)
+        if seeded is not None:
+            return seeded, None
+        return {}, None
+
     def _seed_script_sync_from_history(
         self, messages: list[dict[str, Any]], ep_dir: Path | None
     ) -> dict[str, Any] | None:
         """无持久化快照时的兜底还原（P0-2）：按时间正序回放主稿件（定稿与草稿）的读/写与同步记录。"""
-        import hashlib
-
-        from pipeline.agent import aging
-        from pipeline.agent import compact as cp
-        from pipeline.agent.artifact_slice import (
-            SCRIPT_SYNC_MAX_DRIFT_SEGMENTS,
-            count_script_drift,
-        )
-        from pipeline.agent.tools import DRAFT_FILENAME, SCRIPT_FILENAME
-
-        if ep_dir is None:
-            return None
-        try:
-            base = Path(ep_dir).resolve()
-        except OSError:
-            return None
-        script_targets = {
-            str(base / SCRIPT_FILENAME): SCRIPT_FILENAME,
-            str(base / DRAFT_FILENAME): DRAFT_FILENAME,
-        }
-        name_to_path = {fn: p for p, fn in script_targets.items()}
-
-        meta = aging._tool_calls_meta(messages)
-        state: dict[str, Any] | None = None
-
-        for msg in messages:
-            if not isinstance(msg, dict):
-                continue
-            role = msg.get("role")
-            if role == "user" and cp.is_file_sync(msg):
-                content = str(msg.get("content") or "")
-                if state is not None and ("已有较大变动" in content or "累计大幅漂移" in content):
-                    state["stale"] = True
-                continue
-            if role != "tool" or not isinstance(msg.get("content"), str):
-                continue
-            call_id = str(msg.get("tool_call_id") or "")
-            tool_name, call_args = meta.get(call_id, ("", {}))
-            if tool_name == "read_artifact":
-                res_path = aging._read_artifact_full_path(msg["content"], call_args)
-                if res_path not in script_targets:
-                    continue
-                try:
-                    obj = json.loads(msg["content"])
-                    text = obj.get("result", {}).get("text")
-                except (json.JSONDecodeError, AttributeError):
-                    continue
-                if not isinstance(text, str):
-                    continue
-                sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
-                state = {
-                    "path": res_path,
-                    "filename": script_targets[res_path],
-                    "last_sync_sha": sha,
-                    "last_sync_text": text,
-                    "full_read_sha": sha,
-                    "full_read_text": text,
-                    "stale": False,
-                }
-            elif tool_name == "write_episode_file":
-                try:
-                    obj = json.loads(msg["content"])
-                except json.JSONDecodeError:
-                    continue
-                if not (isinstance(obj, dict) and obj.get("ok") is True):
-                    continue
-                written_name = Path(str(call_args.get("filename", ""))).name
-                if written_name not in name_to_path:
-                    continue
-                w_path = name_to_path[written_name]
-                content_arg = call_args.get("content")
-                edits_arg = call_args.get("edits")
-                if isinstance(content_arg, str):
-                    new_sha = hashlib.sha256(content_arg.encode("utf-8")).hexdigest()
-                    if state is None or state.get("path") != w_path:
-                        state = {
-                            "path": w_path,
-                            "filename": written_name,
-                            "last_sync_sha": new_sha,
-                            "last_sync_text": content_arg,
-                            "full_read_sha": "",
-                            "full_read_text": "",
-                            "stale": False,
-                        }
-                    else:
-                        state["last_sync_sha"] = new_sha
-                        state["last_sync_text"] = content_arg
-                        if state.get("full_read_sha") and new_sha != state["full_read_sha"]:
-                            state["stale"] = True
-                elif isinstance(edits_arg, list) and state is not None and state.get("path") == w_path:
-                    cur = str(state.get("last_sync_text") or "")
-                    applied = True
-                    for item in edits_arg:
-                        if not isinstance(item, dict):
-                            applied = False
-                            break
-                        old_s, new_s = item.get("old"), item.get("new")
-                        if not (isinstance(old_s, str) and isinstance(new_s, str)) or cur.count(old_s) != 1:
-                            applied = False
-                            break
-                        cur = cur.replace(old_s, new_s, 1)
-                    if applied:
-                        new_sha = hashlib.sha256(cur.encode("utf-8")).hexdigest()
-                        state["last_sync_sha"] = new_sha
-                        state["last_sync_text"] = cur
-                        if state.get("full_read_text"):
-                            cum, _ = count_script_drift(str(state["full_read_text"]), cur)
-                            if len(cum) > SCRIPT_SYNC_MAX_DRIFT_SEGMENTS:
-                                state["stale"] = True
-        return state
+        return _replay_script_sync_messages(messages, ep_dir)
 
     def _sync_active_script(self, messages: list[dict[str, Any]], tracker: Any) -> None:
         """D172：检测当期活跃主稿件是否被人类在编辑器中修改，并在本轮 user 前同步增量原文或标脏重读。"""
@@ -1818,12 +1743,12 @@ class AgentSession:
 
         state: dict[str, Any] = getattr(tracker, "script_sync", None) or {}
         if not state:
-            if isinstance(self._resume_script_sync, dict) and self._resume_script_sync.get("path"):
-                tracker.script_sync = copy.deepcopy(self._resume_script_sync)
+            rs_sync, rmeta = self._resume_sync_pair()
+            if rs_sync is not None:
+                tracker.script_sync = rs_sync
                 state = tracker.script_sync
             else:
                 seeded = self._seed_script_sync_from_history(messages, self._ep_dir)
-                rmeta = self._resume_script_sync_meta
                 if isinstance(rmeta, dict) and rmeta.get("path"):
                     if seeded is not None and seeded.get("path") == rmeta["path"] and seeded.get("last_sync_sha") == rmeta["last_sync_sha"]:
                         seeded["stale"] = bool(rmeta.get("stale"))
@@ -2099,10 +2024,11 @@ class AgentSession:
         ep_for_pin = getattr(self, "_ep_dir", None) or self.host.ep_dir
         active_sp = active_script_path(ep_for_pin)
         pin_paths = frozenset({str(active_sp)}) if active_sp is not None else frozenset()
-        sync_state = getattr(tracker, "script_sync", None) or {}
+        sync_state, fallback_sync_meta = self._compact_script_sync_source(messages, tracker, ep_for_pin)
+        stale_source = sync_state or fallback_sync_meta or {}
         stale_paths = (
-            frozenset({str(sync_state["path"])})
-            if sync_state.get("stale") and sync_state.get("path")
+            frozenset({str(stale_source["path"])})
+            if stale_source.get("stale") and stale_source.get("path")
             else frozenset()
         )
 
@@ -2178,13 +2104,22 @@ class AgentSession:
         kept_docs = self._kept_injected(tracker, tail, effective_scope, root)
         # D81：企划注入的正文没留在尾部 → 下一轮重注（与规程同一判据）
         kept_project = cp.kept_doc_paths(tracker.project_texts, tail)
-        post_sync = copy.deepcopy(tracker.script_sync) if isinstance(getattr(tracker, "script_sync", None), dict) else {}
-        if active_sp is not None and post_sync.get("path") == str(active_sp):
-            if not self._has_full_script_read(tail, str(active_sp)):
-                post_sync["full_read_sha"] = ""
-                post_sync["full_read_text"] = ""
-                post_sync["stale"] = False
-        post_sync_meta = _script_sync_meta(post_sync)
+        post_sync = copy.deepcopy(sync_state) if sync_state else {}
+        if post_sync:
+            if active_sp is not None and post_sync.get("path") == str(active_sp):
+                if not self._has_full_script_read(tail, str(active_sp)):
+                    post_sync["full_read_sha"] = ""
+                    post_sync["full_read_text"] = ""
+                    post_sync["stale"] = False
+            post_sync_meta = _script_sync_meta(post_sync)
+        elif fallback_sync_meta is not None:
+            post_sync_meta = dict(fallback_sync_meta)
+            if active_sp is not None and post_sync_meta.get("path") == str(active_sp):
+                if not self._has_full_script_read(tail, str(active_sp)):
+                    post_sync_meta["full_read_sha"] = ""
+                    post_sync_meta["stale"] = False
+        else:
+            post_sync_meta = None
         info = {
             "ok": True,
             "trigger": trigger,
@@ -2226,6 +2161,12 @@ class AgentSession:
                     tracker.script_sync = post_sync
                     if self.persist and not self._log_broken and ep_for_pin is not None and self.host.sid:
                         _persist_script_sync_snapshot(ep_for_pin, self.host.sid, post_sync)
+                    if isinstance(self.host.resume_state, dict):
+                        self.host.resume_state["script_sync"] = copy.deepcopy(post_sync)
+                        self.host.resume_state["script_sync_meta"] = copy.deepcopy(post_sync_meta)
+                elif post_sync_meta is not None and isinstance(self.host.resume_state, dict):
+                    self.host.resume_state["script_sync"] = None
+                    self.host.resume_state["script_sync_meta"] = copy.deepcopy(post_sync_meta)
                 tracker.memory_warn_injected = False
                 if not manual:
                     self._rollback_mark = (len(messages), copy.deepcopy(tracker))
@@ -2785,6 +2726,156 @@ def project_injections(project_dir: Path, root: Path | None) -> list[tuple[str, 
     return out
 
 
+def _replay_script_sync_messages(
+    messages: list[dict[str, Any]],
+    ep_dir: Path | str | None,
+    *,
+    initial_state: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """D172：按时间正序回放主稿件（定稿与草稿）的读/写与同步记录，支持从快照增量续演（崩溃恢复）。"""
+    import hashlib
+
+    from pipeline.agent import aging
+    from pipeline.agent import compact as cp
+    from pipeline.agent.artifact_slice import (
+        SCRIPT_SYNC_MAX_DRIFT_SEGMENTS,
+        count_script_drift,
+    )
+    from pipeline.agent.tools import DRAFT_FILENAME, SCRIPT_FILENAME
+
+    if ep_dir is None:
+        return copy.deepcopy(initial_state) if isinstance(initial_state, dict) else None
+    try:
+        base = Path(ep_dir).resolve()
+    except OSError:
+        return copy.deepcopy(initial_state) if isinstance(initial_state, dict) else None
+    script_targets = {
+        str(base / SCRIPT_FILENAME): SCRIPT_FILENAME,
+        str(base / DRAFT_FILENAME): DRAFT_FILENAME,
+    }
+    name_to_path = {fn: p for p, fn in script_targets.items()}
+
+    meta = aging._tool_calls_meta(messages)
+    state: dict[str, Any] | None = copy.deepcopy(initial_state) if isinstance(initial_state, dict) else None
+
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        if role == "user" and cp.is_file_sync(msg):
+            content = str(msg.get("content") or "")
+            if state is not None and ("已有较大变动" in content or "累计大幅漂移" in content):
+                state["stale"] = True
+            continue
+        if role != "tool" or not isinstance(msg.get("content"), str):
+            continue
+        call_id = str(msg.get("tool_call_id") or "")
+        tool_name, call_args = meta.get(call_id, ("", {}))
+        if tool_name == "read_artifact":
+            res_path = aging._read_artifact_full_path(msg["content"], call_args)
+            if res_path not in script_targets:
+                continue
+            try:
+                obj = json.loads(msg["content"])
+                text = obj.get("result", {}).get("text")
+            except (json.JSONDecodeError, AttributeError):
+                continue
+            if not isinstance(text, str):
+                continue
+            sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            state = {
+                "path": res_path,
+                "filename": script_targets[res_path],
+                "last_sync_sha": sha,
+                "last_sync_text": text,
+                "full_read_sha": sha,
+                "full_read_text": text,
+                "stale": False,
+            }
+        elif tool_name == "write_episode_file":
+            try:
+                obj = json.loads(msg["content"])
+            except json.JSONDecodeError:
+                continue
+            if not (isinstance(obj, dict) and obj.get("ok") is True):
+                continue
+            written_name = Path(str(call_args.get("filename", ""))).name
+            if written_name not in name_to_path:
+                continue
+            w_path = name_to_path[written_name]
+            content_arg = call_args.get("content")
+            edits_arg = call_args.get("edits")
+            if isinstance(content_arg, str):
+                new_sha = hashlib.sha256(content_arg.encode("utf-8")).hexdigest()
+                if state is None or state.get("path") != w_path:
+                    state = {
+                        "path": w_path,
+                        "filename": written_name,
+                        "last_sync_sha": new_sha,
+                        "last_sync_text": content_arg,
+                        "full_read_sha": "",
+                        "full_read_text": "",
+                        "stale": False,
+                    }
+                else:
+                    state["last_sync_sha"] = new_sha
+                    state["last_sync_text"] = content_arg
+                    if state.get("full_read_sha") and new_sha != state["full_read_sha"]:
+                        state["stale"] = True
+            elif isinstance(edits_arg, list) and state is not None and state.get("path") == w_path:
+                cur = str(state.get("last_sync_text") or "")
+                applied = True
+                for item in edits_arg:
+                    if not isinstance(item, dict):
+                        applied = False
+                        break
+                    old_s, new_s = item.get("old"), item.get("new")
+                    if not (isinstance(old_s, str) and isinstance(new_s, str)) or cur.count(old_s) != 1:
+                        applied = False
+                        break
+                    cur = cur.replace(old_s, new_s, 1)
+                if applied:
+                    new_sha = hashlib.sha256(cur.encode("utf-8")).hexdigest()
+                    state["last_sync_sha"] = new_sha
+                    state["last_sync_text"] = cur
+                    if state.get("full_read_text"):
+                        cum, _ = count_script_drift(str(state["full_read_text"]), cur)
+                        if len(cum) > SCRIPT_SYNC_MAX_DRIFT_SEGMENTS:
+                            state["stale"] = True
+    return state
+
+
+def _messages_after_last_sync_meta(loaded: Any) -> list[dict[str, Any]]:
+    """D172（P2-2）：提取末条有效 `script_sync_meta` 之后未回滚的 `msg` 列表，用于回合中途 SIGKILL 崩溃续演。"""
+    rolled_back = {str(r.get("turn_id")) for r in loaded.records if r.get("k") == "turn_rollback"}
+    meta_idx = -1
+    last_compaction_idx = -1
+    for idx, record in enumerate(loaded.records):
+        kind = record.get("k")
+        if kind == "compaction":
+            last_compaction_idx = idx
+        if kind == "turn_end":
+            if str(record.get("turn_id")) in rolled_back:
+                continue
+        elif kind != "compaction":
+            continue
+        meta = record.get("script_sync_meta")
+        if isinstance(meta, dict) and isinstance(meta.get("path"), str) and isinstance(meta.get("last_sync_sha"), str):
+            meta_idx = idx
+    if meta_idx < 0 or last_compaction_idx > meta_idx:
+        return []
+    out: list[dict[str, Any]] = []
+    for record in loaded.records[meta_idx + 1:]:
+        if record.get("k") != "msg":
+            continue
+        if str(record.get("turn_id")) in rolled_back:
+            continue
+        msg = record.get("message")
+        if isinstance(msg, dict):
+            out.append(msg)
+    return out
+
+
 def _script_sync_meta(state: dict[str, Any] | None) -> dict[str, Any] | None:
     """D172：从 tracker.script_sync 提取可写进 session.jsonl 的轻量校验元数据（不含全文）。"""
     if not isinstance(state, dict):
@@ -2925,6 +3016,14 @@ def prepare_resume(host: "SessionHost", sid: str) -> dict[str, Any]:
     ]
     sync_meta = last_script_sync_meta(loaded)
     sync_snapshot = _load_script_sync_snapshot(host.ep_dir, sid, sync_meta)
+    trailing_msgs = _messages_after_last_sync_meta(loaded)
+    if trailing_msgs:
+        replayed = _replay_script_sync_messages(
+            trailing_msgs, host.ep_dir, initial_state=sync_snapshot
+        )
+        if replayed is not None and replayed != sync_snapshot:
+            sync_snapshot = replayed
+            sync_meta = _script_sync_meta(replayed)
     state = {
         "status": "resumed",
         "sid": sid,

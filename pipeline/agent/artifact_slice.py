@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from dataclasses import dataclass
 from typing import Any
 
@@ -461,7 +462,8 @@ def _segment_map(sections: list[ScriptSection]) -> tuple[list[str], dict[str, li
 
 
 def _non_segment_blocks(sections: list[ScriptSection]) -> list[ScriptSection]:
-    return [s for s in sections if s.kind != "segment"]
+    # 过滤纯空白块（如稿件首行空行产生的 preamble），防止删除空行误报变更或触发 splitlines()[0] 越界（R2-P0-2）
+    return [s for s in sections if s.kind != "segment" and s.text.strip()]
 
 
 def count_script_drift(base_text: str, current_text: str) -> tuple[list[str], bool]:
@@ -580,8 +582,18 @@ def diff_script_for_sync(
     o_non_deleted_blocks = [s for s in o_non if s.text.rstrip() not in n_non_set]
     non_seg_changed = [s.text.rstrip() for s in o_non] != [s.text.rstrip() for s in n_non]
 
-    # 仅空行/尾空格差异（所有段落与非段落块 rstrip 后完全一致）不构成实质改动，避免误标脏驱逐稿件
-    if not changed_labels and not non_seg_changed:
+    o_struct = [(s.kind, s.label) for s in o_secs if s.text.strip()]
+    n_struct = [(s.kind, s.label) for s in n_secs if s.text.strip()]
+    o_counts = Counter(o_struct)
+    n_counts = Counter(n_struct)
+    unique_common = {k for k, v in o_counts.items() if v == 1 and n_counts.get(k) == 1}
+    reordered = (
+        [x for x in o_struct if x in unique_common]
+        != [x for x in n_struct if x in unique_common]
+    ) or (not changed_labels and not non_seg_changed and o_struct != n_struct)
+
+    # 仅空行/尾空格差异（所有段落、非段落块与结构顺序完全一致）不构成实质改动，避免误标脏驱逐稿件
+    if not changed_labels and not non_seg_changed and not reordered:
         return None
 
     # 拼装候选内联正文（按新文原序，变动段落 + 变动非段落块）
@@ -592,14 +604,22 @@ def diff_script_for_sync(
         inline_parts.append(sec.text.rstrip())
     inline_body = "\n\n".join(p for p in inline_parts if p)
 
-    has_pure_delete_or_reorder = bool(deleted_labels or o_non_deleted_blocks or non_seg_changed)
+    has_pure_delete = bool(deleted_labels or o_non_deleted_blocks or non_seg_changed)
+    # 纯顺序重排或跨章节挪段（reordered=True）会使上下文中旧全量读本的章节/段落次序整体失真，强制走 summary 标脏重读
     can_inline = (
-        len(changed_labels) <= max_drift_segments
+        not reordered
+        and len(changed_labels) <= max_drift_segments
         and len(deleted_labels) <= 3
         and len(o_non_deleted_blocks) <= 3
         and len(inline_body) <= max_inline_chars
-        and (bool(inline_body) or has_pure_delete_or_reorder)
+        and (bool(inline_body) or has_pure_delete)
     )
+
+    def _non_seg_head(sec: ScriptSection) -> str:
+        if sec.label:
+            return sec.label[:30]
+        lines = sec.text.strip().splitlines()
+        return (lines[0] if lines else "空白块")[:30]
 
     change_desc_items: list[str] = []
     if modified_or_added_labels:
@@ -607,12 +627,12 @@ def diff_script_for_sync(
     if deleted_labels:
         change_desc_items.append(f"已删段落：{format_segment_list(deleted_labels)}")
     if o_non_deleted_blocks and not n_non_changed_blocks:
-        del_heads = "、".join(
-            (b.label or b.text.strip().splitlines()[0])[:30] for b in o_non_deleted_blocks[:3]
-        )
+        del_heads = "、".join(_non_seg_head(b) for b in o_non_deleted_blocks[:3])
         change_desc_items.append(f"已删非段落块：{del_heads}")
     elif non_seg_changed:
         change_desc_items.append("含章节/音乐段或非段落区修改")
+    if reordered:
+        change_desc_items.append("结构顺序重排")
     change_desc = "；".join(change_desc_items) or "结构顺序微调"
 
     cum_note = ""

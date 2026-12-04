@@ -1036,3 +1036,327 @@ def test_diff_whitespace_heading_delete_slice_edge_cases_short_stale_and_degrade
     assert vision.count_turn_images(img_msgs) == 1
 
 
+def test_desktop_resume_with_preset_host_sid_loads_snapshot_across_compact_and_zero_edit(
+    root: Path, episode: Path, monkeypatch,
+) -> None:
+    """R2-P0-1：桌面端 protocol.py 启动即置 host.sid 且每轮新建 AgentSession，必须仍正常恢复 script_sync 快照。"""
+    import hashlib
+
+    _compact_cfg(root, window=100_000, tail_ratio=0.05)
+    sf = episode / "02-script.md"
+    v1 = "\n".join(f"## 段落 {i}\n配音：第{i}段。" + "甲" * 450 + "\n" for i in range(1, 11))
+    sf.write_text(v1, encoding="utf-8")
+
+    # 子场景 A：/compact 压掉旧全量读本 → 模拟桌面端 protocol.py 恢复（host.sid 预置）→ 离线改稿必须检出
+    script_c = CompactScript(summaries=[{"role": "assistant", "content": "## 1. 目标\n" + "摘要" * 750}])
+    host, sess, msgs, tr = _compact_main(root, episode, monkeypatch, script_c)
+    sha1 = hashlib.sha256(v1.encode("utf-8")).hexdigest()
+    tr.script_sync = {
+        "path": str(sf.resolve()), "filename": "02-script.md",
+        "last_sync_sha": sha1, "last_sync_text": v1,
+        "full_read_sha": sha1, "full_read_text": v1, "stale": False,
+    }
+    msgs.extend([
+        _user("读"),
+        _call("c1", "read_artifact", path="02-script.md"),
+        _tool("c1", _ok_read_payload(str(sf.resolve()), v1)),
+        {"role": "assistant", "content": "已读"},
+        *[m for i in range(12) for m in (_user(f"问{i}"), {"role": "assistant", "content": f"答{i}"})],
+    ])
+    assert sess.compact(msgs, tracker=tr, root=root, scope="creative", trigger="manual")["ok"]
+
+    # 离线改稿
+    v2 = v1.replace("第4段。", "第4段离线改。")
+    sf.write_text(v2, encoding="utf-8")
+
+    hd = SessionHost(episode, root=root, channel=FakeChannel([]))
+    hd.ensure_lease()
+    st = prepare_resume(hd, host.sid)
+    assert st["status"] == "resumed"
+    hd.sid = host.sid  # 桌面端 protocol.py:701 启动即置 sid
+    md = [{"role": "system", "content": "S"}, *st["messages"]]
+    hd.bind_main(md)
+    trd = SessionContextTracker()
+    sd = hd.session(persist=True, scope_mode="creative")
+    sd.messages = md
+    sd._open_session("creative", trd, root)
+    sd._sync_active_script(md, trd)
+    assert any("第4段离线改。" in m["content"] for m in md if cp.is_file_sync(m))
+
+    # 子场景 B：模拟桌面端首轮回滚（tracker.script_sync 恢复为空），下一轮新建 AgentSession 重试仍能载入基准
+    trd_retry = SessionContextTracker()
+    md_retry = [{"role": "system", "content": "S"}, *st["messages"]]
+    sd_retry = hd.session(persist=True, scope_mode="creative")
+    sd_retry.messages = md_retry
+    sd_retry._sync_active_script(md_retry, trd_retry)
+    assert any("第4段离线改。" in m["content"] for m in md_retry if cp.is_file_sync(m))
+
+    # 子场景 C：Turn 1 读稿 → Turn 2 人工内联改稿 → 桌面端重启且离线零改动，绝不得误报重复改稿
+    sd._finish_turn(
+        (len(md), copy.deepcopy(trd)),
+        trd,
+        {"stopped": "done", "llm_calls": 1, "tool_calls_made": 0, "tool_executions": 0},
+        md,
+    )
+    hd2 = SessionHost(episode, root=root, channel=FakeChannel([]))
+    hd2.ensure_lease()
+    st2 = prepare_resume(hd2, host.sid)
+    hd2.sid = host.sid
+    md2 = [{"role": "system", "content": "S"}, *st2["messages"]]
+    hd2.bind_main(md2)
+    before_syncs = sum(1 for m in md2 if cp.is_file_sync(m))
+    trd2 = SessionContextTracker()
+    sd2 = hd2.session(persist=True, scope_mode="creative")
+    sd2.messages = md2
+    sd2._sync_active_script(md2, trd2)
+    after_syncs = sum(1 for m in md2 if cp.is_file_sync(m))
+    assert after_syncs == before_syncs, "桌面端恢复后离线零改动不得误报重复改稿"
+
+
+def test_resume_then_immediate_compact_persists_sync_meta_and_clears_evicted_full_read(
+    root: Path, episode: Path, monkeypatch,
+) -> None:
+    """R2-P1-1：--continue 恢复后未发新消息直接 /compact，必须继承同步态、落盘 script_sync_meta 并清理被压掉的 full_read。"""
+    import hashlib
+
+    _compact_cfg(root, window=100_000, tail_ratio=0.05)
+    sf = episode / "02-script.md"
+    v1 = "\n".join(f"## 段落 {i}\n配音：第{i}段。" + "乙" * 450 + "\n" for i in range(1, 11))
+    sf.write_text(v1, encoding="utf-8")
+
+    script_c = CompactScript(summaries=[{"role": "assistant", "content": "## 1. 目标\n" + "摘要" * 750}])
+    host, sess, msgs, tr = _compact_main(root, episode, monkeypatch, script_c)
+    sess._open_session("creative", tr, root)
+    sha1 = hashlib.sha256(v1.encode("utf-8")).hexdigest()
+    tr.script_sync = {
+        "path": str(sf.resolve()), "filename": "02-script.md",
+        "last_sync_sha": sha1, "last_sync_text": v1,
+        "full_read_sha": sha1, "full_read_text": v1, "stale": False,
+    }
+    sess._turn_id = "t1"
+    for role_m, orig in [
+        (_user("读"), "user"),
+        (_call("c1", "read_artifact", path="02-script.md"), "assistant"),
+        (_tool("c1", _ok_read_payload(str(sf.resolve()), v1)), "tool"),
+        ({"role": "assistant", "content": "已读"}, "assistant"),
+    ]:
+        sess._commit(role_m, orig)
+    for i in range(12):
+        sess._commit(_user(f"问{i}"), "user")
+        sess._commit({"role": "assistant", "content": f"答{i}"}, "assistant")
+    sess._finish_turn(
+        (1, SessionContextTracker()),
+        tr,
+        {"stopped": "done", "llm_calls": 1, "tool_calls_made": 1, "tool_executions": 1},
+        msgs,
+    )
+
+    # 模拟桌面端重启后未发任何新消息，直接手动 /compact
+    hd = SessionHost(episode, root=root, channel=FakeChannel([]))
+    hd.ensure_lease()
+    st = prepare_resume(hd, host.sid)
+    assert st["status"] == "resumed"
+    hd.sid = host.sid
+    md = [{"role": "system", "content": "S"}, *st["messages"]]
+    hd.bind_main(md)
+    trd = SessionContextTracker()
+    assert trd.script_sync == {}
+    sd = hd.session(persist=True, scope_mode="creative")
+    sd.messages = md
+    res = sd.compact(md, tracker=trd, root=root, scope="creative", trigger="manual")
+    assert res["ok"] is True, res
+    # 旧全量读本已被压出 tail：full_read_* 必须清空，last_sync_* 必须保留
+    assert trd.script_sync["last_sync_sha"] == sha1
+    assert trd.script_sync["full_read_sha"] == ""
+    assert trd.script_sync["full_read_text"] == ""
+    assert hd.resume_state["script_sync"]["full_read_sha"] == ""
+
+    # 再重启一次 + 离线改稿，依然能精确检出离线改动且不带旧 full_read 漂移
+    v2 = v1.replace("第3段。", "第3段压缩后再离线改。")
+    sf.write_text(v2, encoding="utf-8")
+    hd2 = SessionHost(episode, root=root, channel=FakeChannel([]))
+    hd2.ensure_lease()
+    st2 = prepare_resume(hd2, host.sid)
+    assert st2["script_sync_meta"]["full_read_sha"] == ""
+    assert st2["script_sync"]["last_sync_sha"] == sha1
+    hd2.sid = host.sid
+    md2 = [{"role": "system", "content": "S"}, *st2["messages"]]
+    hd2.bind_main(md2)
+    trd2 = SessionContextTracker()
+    sd2 = hd2.session(persist=True, scope_mode="creative")
+    sd2.messages = md2
+    sd2._sync_active_script(md2, trd2)
+    assert any("第3段压缩后再离线改。" in m["content"] for m in md2 if cp.is_file_sync(m))
+
+
+def test_proactive_guard_preserves_image_tokens_when_unpinning_text(
+    root: Path, episode: Path, monkeypatch,
+) -> None:
+    """R2-P1-2：anchor_tokens<=anchor_chars 且含本回合图片时，unpin 文本不得把固定图像 token 一并缩水。"""
+    monkeypatch.setenv("AVA_TEST_KEY", "k")
+    sf = episode / "02-script.md"
+    sf.write_text("## 段落 1\n配音：t\n", encoding="utf-8")
+    # window=100k → safe=75k, hard=95k, max_pinned=25k；12 图 = 12 * 2000 = 24k 图像 token
+    _compact_cfg(root, window=100_000, auto=False)
+    old_p = _ok_read_payload(str(sf.resolve()), "p" * 23_800 + "-PINEND")
+    r_b1 = "B1-" + "x" * 15_000 + "-B1END"
+    r_b2 = "B2-" + "y" * 38_000 + "-B2END"
+    results = iter([
+        {"ok": True, "result": {"data": r_b1}},
+        {"ok": True, "result": {"data": r_b2}},
+    ])
+    patch_execute(monkeypatch, lambda n, a, c: next(results))
+
+    monkeypatch.setattr(vision, "count_turn_images", lambda msgs: 12)
+    monkeypatch.setattr(vision, "attach_images", lambda msgs, **kw: msgs)
+
+    sent: list[list[dict]] = []
+    call_idx = 0
+
+    def fake_chat(m, tools=None, **kw):
+        nonlocal call_idx
+        call_idx += 1
+        sent.append(copy.deepcopy(m))
+        if call_idx == 1:
+            # Call 1：prefix≈48k chars + 12 图(24k) = 72k <= safe(75k)，保持 pinned；实测 40k + r_b1(15k) = 55k <= 75k
+            llm_mod._LAST_USAGE.set({"prompt_tokens": 40_000})
+            return _call("c_b1", "read_artifact", path="b1.md")
+        if call_idx == 2:
+            # Call 2：prefix≈63k chars（24k pinned + 24k 文本 + 15k r_b1）+ 12 图，实测 48k <= 63k（non_text_overhead==0）
+            llm_mod._LAST_USAGE.set({"prompt_tokens": 48_000})
+            return _call("c_b2", "read_artifact", path="b2.md")
+        llm_mod._LAST_USAGE.set({"prompt_tokens": 60_000})
+        return {"role": "assistant", "content": "完成"}
+
+    monkeypatch.setattr(llm_mod, "chat_complete", fake_chat)
+    convo = [
+        {"role": "system", "content": "S"},
+        _user("t1"),
+        _call("c1", "read_artifact", path="02-script.md"),
+        _tool("c1", old_p),
+        {"role": "assistant", "content": "R" * 24_000},
+        _user("t2"),
+    ]
+    out = run_tool_loop(
+        convo,
+        ctx=ToolContext(scope="creative", episode_dir=episode, root=root),
+        config=LOOP_CFG,
+        control=build_control(convo),
+    )
+    assert out["stopped"] == "done"
+    # 确认 Call 2 期间 old_p 真实处于 pinned 状态（否则不会走 unpin 缩水路径）
+    req2_tools = [m["content"] for m in sent[1] if m.get("role") == "tool"]
+    assert "-PINEND" in req2_tools[0], "Call 2 前跨回合主稿件必须处于 pinned 保鲜状态"
+    # Call 3 前：unpin 释放 24k pinned（prefix 63k→39k）：
+    # - 正确保留 12 图 24k token + 文本缩水 24k*39/63≈14.9k → 38.9k + r_b2(38k) ≈ 76.9k > safe(75k) → 必老化 r_b1、保留 r_b2；
+    # - 若错误将图像预算一并缩水：48k*39/63≈29.7k + 38k ≈ 67.7k < 75k → 漏老 r_b1。
+    req3_tools = [m["content"] for m in sent[2] if m.get("role") == "tool"]
+    assert req3_tools[0].startswith("[工具结果已老化｜"), "跨回合 pinned 已释放"
+    assert req3_tools[1].startswith("[工具结果已老化｜"), "保留图像 token 后 projected 超 safe，必须老化较早批次 r_b1"
+    assert r_b2 in req3_tools[2], "最新批次 r_b2 仍应完整保留"
+
+
+def test_diff_leading_blank_line_no_crash_and_reorder_triggers_summary() -> None:
+    """R2-P0-2 + R2-P1-4：删首行空行不崩且返回 None；段落对调与跨章挪段触发 summary 标脏，纯删段仍 inline。"""
+    # R2-P0-2：首行空行 / 多行空白删除不抛 IndexError 且视为无实质变动
+    assert diff_script_for_sync("\n## 段落 1\n配音：甲\n", "## 段落 1\n配音：甲\n", filename="02-script.md") is None
+    assert diff_script_for_sync("   \n\n## 段落 1\n配音：甲\n", "## 段落 1\n配音：甲\n", filename="02-script.md") is None
+
+    # R2-P1-4：① 段落对调
+    d_swap = diff_script_for_sync(
+        "## 段落 1\n配音：甲\n\n## 段落 2\n配音：乙\n",
+        "## 段落 2\n配音：乙\n\n## 段落 1\n配音：甲\n",
+        filename="02-script.md",
+    )
+    assert d_swap is not None and d_swap.mode == "summary" and "结构顺序重排" in d_swap.message
+
+    # R2-P1-4：② 跨章节挪段
+    d_move = diff_script_for_sync(
+        "## 章节一\n\n## 段落 1\n配音：甲\n\n## 段落 2\n配音：乙\n\n## 章节二\n\n## 段落 3\n配音：丙\n",
+        "## 章节一\n\n## 段落 1\n配音：甲\n\n## 章节二\n\n## 段落 2\n配音：乙\n\n## 段落 3\n配音：丙\n",
+        filename="02-script.md",
+    )
+    assert d_move is not None and d_move.mode == "summary" and "结构顺序重排" in d_move.message
+
+    # 回归确认：单纯删除 1 段不是重排，仍保持 inline
+    d_del = diff_script_for_sync(
+        "## 段落 1\n配音：甲\n\n## 段落 2\n配音：乙\n\n## 段落 3\n配音：丙\n",
+        "## 段落 1\n配音：甲\n\n## 段落 3\n配音：丙\n",
+        filename="02-script.md",
+    )
+    assert d_del is not None and d_del.mode == "inline" and "结构顺序重排" not in d_del.message
+
+
+def test_read_artifact_denies_script_sync_and_sigkill_mid_turn_write_recovers(
+    root: Path, episode: Path,
+) -> None:
+    """P2-1 + P2-2：禁止 read_artifact 读 _agent/script-sync；回合中途 write 后强杀恢复不误报人工改稿。"""
+    import hashlib
+
+    # P2-1：_agent/script-sync/ 在 READ_DENY_PARTS 中，拒绝被模型直读
+    sync_file = episode / "_agent" / "script-sync" / "deadbeef.json"
+    sync_file.parent.mkdir(parents=True, exist_ok=True)
+    sync_file.write_text('{"path":"x"}', encoding="utf-8")
+    ctx = ToolContext(scope="creative", episode_dir=episode, root=root)
+    res_deny = execute_tool("read_artifact", {"path": "_agent/script-sync/deadbeef.json"}, ctx)
+    assert res_deny["ok"] is False and "script-sync" in res_deny["error"]
+
+    # P2-2：Turn 1 读 V1 正常结束 → Turn 2 write_episode_file(edits) 落盘 V2 并提交 tool 后进程 SIGKILL（无 turn_end）
+    sf = episode / "02-script.md"
+    v1 = "## 段落 1\n配音：旧台词。\n\n## 段落 2\n配音：保持。\n"
+    v2 = "## 段落 1\n配音：模型崩溃前刚改完。\n\n## 段落 2\n配音：保持。\n"
+    sf.write_text(v1, encoding="utf-8")
+
+    host1 = SessionHost(episode, root=root, channel=FakeChannel([]))
+    host1.ensure_lease()
+    sess1 = host1.session(persist=True, scope_mode="creative")
+    msgs1: list[dict] = [{"role": "system", "content": "S"}]
+    sess1.messages = msgs1
+    tr1 = SessionContextTracker()
+    sess1._open_session("creative", tr1, root)
+    sess1._turn_id = "t1"
+    sess1._record({"k": "turn_start", "step_key": "02"})
+    sess1._commit(_user("读稿"), "user")
+    sess1._commit(_call("c1", "read_artifact", path="02-script.md"), "assistant")
+    sess1._commit(_tool("c1", _ok_read_payload(str(sf.resolve()), v1)), "tool")
+    sess1._commit({"role": "assistant", "content": "已读"}, "assistant")
+    sha1 = hashlib.sha256(v1.encode("utf-8")).hexdigest()
+    tr1.script_sync = {
+        "path": str(sf.resolve()), "filename": "02-script.md",
+        "last_sync_sha": sha1, "last_sync_text": v1,
+        "full_read_sha": sha1, "full_read_text": v1, "stale": False,
+    }
+    sess1._finish_turn(
+        (1, SessionContextTracker()),
+        tr1,
+        {"stopped": "done", "llm_calls": 1, "tool_calls_made": 1, "tool_executions": 1},
+        msgs1,
+    )
+
+    # Turn 2：模型执行 edits 写盘 V2 并提交工具消息后进程强杀（不调 _finish_turn）
+    sess1._turn_id = "t2"
+    sess1._record({"k": "turn_start", "step_key": "02"})
+    sess1._commit(_user("把第1段改一下"), "user")
+    sess1._commit(
+        _call("c2", "write_episode_file", filename="02-script.md", edits=[{"old": "旧台词。", "new": "模型崩溃前刚改完。"}]),
+        "assistant",
+    )
+    sf.write_text(v2, encoding="utf-8")
+    sess1._commit(_tool("c2", json.dumps({"ok": True, "result": {"written": str(sf.resolve())}}, ensure_ascii=False)), "tool")
+
+    # 重启恢复（模拟桌面端预置 sid）：应自动续演 Turn 2 的 write_episode_file，离线零改动不误报
+    host2 = SessionHost(episode, root=root, channel=FakeChannel([]))
+    host2.ensure_lease()
+    st = prepare_resume(host2, host1.sid)
+    assert st["status"] == "resumed"
+    host2.sid = host1.sid
+    msgs2 = [{"role": "system", "content": "S"}, *st["messages"]]
+    host2.bind_main(msgs2)
+    tr2 = SessionContextTracker()
+    sess2 = host2.session(persist=True, scope_mode="creative")
+    sess2.messages = msgs2
+    sess2._sync_active_script(msgs2, tr2)
+    assert not [m for m in msgs2 if cp.is_file_sync(m)], "崩溃前模型自写 V2 恢复后绝不得误报人工编辑"
+
+
+

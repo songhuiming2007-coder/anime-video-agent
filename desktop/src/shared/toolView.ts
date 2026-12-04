@@ -169,6 +169,24 @@ export function turnSegments(rows: readonly ConvRow[], convRunning: boolean): Se
   const turns: Open[] = [];
   const out: (Segment | Open)[] = [];
   let cur: Open | null = null;
+  const flushTrailingInjections = (t: Open | null) => {
+    if (t === null || t.closed) return;
+    let lastNonInjPos = -1;
+    for (let k = t.body.length - 1; k >= 0; k -= 1) {
+      if (rows[t.body[k]].k !== "injection") {
+        lastNonInjPos = k;
+        break;
+      }
+    }
+    if (lastNonInjPos >= 0 && rows[t.body[lastNonInjPos]].k === "assistant" && lastNonInjPos < t.body.length - 1) {
+      // 历史回放（无 footer）中，上一轮 assistant 终稿之后紧跟的系统注入不属于该轮过程，
+      // 剥离出 body 免得 finish() 把终稿误判进折叠过程（含最后一轮尾部存在孤立注入的场景）。
+      const trailingInjections = t.body.splice(lastNonInjPos + 1);
+      for (const injIdx of trailingInjections) {
+        out.push({ k: "loose", index: injIdx });
+      }
+    }
+  };
   rows.forEach((r, i) => {
     if (r.k === "user") {
       let lastNonInjPos = -1;
@@ -191,14 +209,7 @@ export function turnSegments(rows: readonly ConvRow[], convRunning: boolean): Se
         cur.body.push(i);
         return;
       }
-      if (cur !== null && !cur.closed && lastNonInjPos >= 0 && lastNonInj?.k === "assistant" && lastNonInjPos < cur.body.length - 1) {
-        // 历史回放（无 footer）中，上一轮 assistant 终稿之后紧跟的系统注入属于下一轮前置上下文，
-        // 剥离出上一轮 body 免得 finish() 把上一轮终稿误判进折叠过程。
-        const trailingInjections = cur.body.splice(lastNonInjPos + 1);
-        for (const injIdx of trailingInjections) {
-          out.push({ k: "loose", index: injIdx });
-        }
-      }
+      flushTrailingInjections(cur);
       cur = { user: i, body: [], closed: false, footer: null };
       turns.push(cur);
       out.push(cur);
@@ -214,6 +225,7 @@ export function turnSegments(rows: readonly ConvRow[], convRunning: boolean): Se
       cur.footer = i;
     }
   });
+  flushTrailingInjections(cur);
   const lastTurn = turns.length > 0 ? turns[turns.length - 1] : null;
   return out.map((o) => ("k" in o ? o : finish(rows, o, convRunning && o === lastTurn && !o.closed)));
 }
