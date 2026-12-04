@@ -869,16 +869,36 @@ MAX_SLICE_SOURCE_BYTES = 10_000_000
 MAX_NOTE_BYTES = 1_000_000    # search_notes 单文件扫描上限
 
 
+def read_bounded_bytes(path: Path, max_bytes: int) -> bytes | None:
+    """受控上限读取文件字节（最多读 max_bytes+1 字节），超限返回 None，消除 stat→read TOCTOU。"""
+    with path.open("rb") as fh:
+        blob = fh.read(max_bytes + 1)
+    if len(blob) > max_bytes:
+        return None
+    return blob
+
+
 def active_script_path(ep_dir: Path | str | None) -> Path | None:
-    """D172：当前期/卷的活跃主稿件规范路径（定稿 02-script.md 优先，否则草稿 02-script.draft.md）。"""
+    """D172：当前期/卷的活跃主稿件规范路径（定稿 02-script.md 优先，否则草稿 02-script.draft.md）。
+
+    强制双端 resolve 同目录护栏（对齐 write_episode_file），拒绝软链逃逸出当期目录及受限文件。
+    """
     if ep_dir is None:
         return None
-    d = Path(ep_dir)
+    try:
+        base = Path(ep_dir).resolve()
+    except OSError:
+        return None
     for name in (SCRIPT_FILENAME, DRAFT_FILENAME):
-        cand = d / name
+        cand = base / name
         try:
-            if cand.is_file():
-                return cand.resolve()
+            resolved = cand.resolve()
+            if resolved.parent != base:
+                continue
+            if deny_dir_hit(resolved) or _is_denied_read_file(resolved):
+                continue
+            if resolved.is_file():
+                return resolved
         except OSError:
             continue
     return None
@@ -1824,15 +1844,17 @@ def _tool_read_artifact(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
         if not any(target == r or r in target.parents for r in cand_roots):
             continue
         if target.is_file():
-            size = target.stat().st_size
             if has_segments or has_lines or has_query:
-                if size > MAX_SLICE_SOURCE_BYTES:
+                blob = read_bounded_bytes(target, MAX_SLICE_SOURCE_BYTES)
+                if blob is None:
                     raise ValueError(
-                        f"文件过大（{size} 字节，超出切片读取上限 {MAX_SLICE_SOURCE_BYTES} 字节）: {raw}"
+                        f"文件过大（超出切片读取上限 {MAX_SLICE_SOURCE_BYTES} 字节）: {raw}"
                     )
                 from pipeline.agent.artifact_slice import query_artifact, slice_lines, slice_segments
 
-                full_text = target.read_bytes().decode("utf-8", errors="replace")
+                full_text = blob.decode("utf-8", errors="replace")
+                if full_text.startswith("\ufeff"):
+                    full_text = full_text[1:]
                 if has_segments:
                     sliced = slice_segments(full_text, segments, max_bytes=MAX_READ_BYTES)
                 elif has_lines:
@@ -1846,6 +1868,7 @@ def _tool_read_artifact(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
                     )
                 return {"path": str(target), "sliced": True, **sliced}
 
+            size = target.stat().st_size
             with target.open("rb") as fh:
                 blob = fh.read(MAX_READ_BYTES)
             truncated = size > MAX_READ_BYTES

@@ -33,15 +33,26 @@ SCRIPT_SYNC_MAX_INLINE_CHARS = 3_000
 # 02.5 协同改稿常规每轮改 1–3 段；累计超 6 段后，历史中的全量旧本已有过多过时段，应标脏促重读。
 SCRIPT_SYNC_MAX_DRIFT_SEGMENTS = 6
 
-# 标题匹配（对齐 pipeline/script_fields.py 的段落与结构块口径）
+# 标题匹配（对齐 pipeline/script_fields.py 的段落与结构块口径，不用 \b 以免漏匹配中文紧接的 `## 章节一`/`### 子节一`）
 _SEG_HEAD_RE = re.compile(r"^##\s*段落\s*(\S+)[ \t]*$")
 _MUS_HEAD_RE = re.compile(r"^##\s*音乐段\s*([^\s·:：]+).*$")
-_CHAP_HEAD_RE = re.compile(r"^##\s*章节\b.*$")
-_SUB_HEAD_RE = re.compile(r"^###\s*子节\b.*$")
+_CHAP_HEAD_RE = re.compile(r"^##\s*章节.*$")
+_SUB_HEAD_RE = re.compile(r"^###\s*子节.*$")
 _H2_HEAD_RE = re.compile(r"^##\s+\S.*$")
 
 _RANGE_TOKEN_RE = re.compile(r"^(\d+)\s*[-–~～]\s*(\d+)$")
+_LEADING_DIGITS_SUFFIX_RE = re.compile(r"^([0-9]+)[A-Za-z]$")
 _ID_TOKEN_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
+_EXPLICIT_SEP_RE = re.compile(r"[,，、;；]")
+
+
+def _strip_bom(text: str) -> str:
+    return text[1:] if text.startswith("\ufeff") else text
+
+
+def _is_ascii_digits(text: str) -> bool:
+    """只认 ASCII 0-9，避免 `①`/`²` 等 Unicode 数字触发 `int()` ValueError。"""
+    return bool(text) and text.isascii() and text.isdigit()
 
 
 @dataclass(frozen=True)
@@ -59,7 +70,7 @@ class ScriptSection:
 
 def parse_script_sections(text: str) -> list[ScriptSection]:
     """将稿件按标题边界拆成完整覆盖原文的 `ScriptSection` 序列。纯函数。"""
-    norm = text.replace("\r\n", "\n")
+    norm = _strip_bom(text).replace("\r\n", "\n")
     if not norm:
         return []
     raw_lines = norm.splitlines(keepends=True)
@@ -164,8 +175,15 @@ def parse_segment_spec(spec: str) -> tuple[set[str], list[tuple[int, int]], list
 def _label_matches(label: str, exact: set[str], ranges: list[tuple[int, int]]) -> bool:
     if label in exact:
         return True
-    if label.isdigit():
+    if _is_ascii_digits(label):
         num = int(label)
+        if any(_is_ascii_digits(e) and int(e) == num for e in exact):
+            return True
+        return any(lo <= num <= hi for lo, hi in ranges)
+    # 兼容插入子段（如 `148a`）落入数字区间 `147-150`
+    m = _LEADING_DIGITS_SUFFIX_RE.match(label)
+    if m and ranges:
+        num = int(m.group(1))
         return any(lo <= num <= hi for lo, hi in ranges)
     return False
 
@@ -182,7 +200,11 @@ def slice_segments(text: str, spec: str, *, max_bytes: int) -> dict[str, Any]:
 
     matched = [s for s in seg_sections if _label_matches(s.label, exact, ranges)]
     matched_set = {s.label for s in matched}
-    missing = [lbl for lbl in requested if lbl not in matched_set]
+    matched_nums = {int(s.label) for s in matched if _is_ascii_digits(s.label)}
+    missing = [
+        lbl for lbl in requested
+        if lbl not in matched_set and not (_is_ascii_digits(lbl) and int(lbl) in matched_nums)
+    ]
 
     out_parts: list[str] = []
     used_bytes = 0
@@ -243,7 +265,7 @@ def slice_lines(
     if s > e:
         raise ValueError(f"start_line({s}) 不能大于 end_line({e})")
 
-    norm = text.replace("\r\n", "\n")
+    norm = _strip_bom(text).replace("\r\n", "\n")
     lines = norm.splitlines(keepends=True)
     total = len(lines)
     if total == 0 or s > total:
@@ -286,7 +308,7 @@ def slice_lines(
 
 def _query_jsonl(text: str, query: str, *, max_bytes: int) -> dict[str, Any]:
     """在 JSONL 文件（如 facts.jsonl）中按 ID 精确匹配或关键词检索完整条目。"""
-    raw_lines = [ln for ln in text.replace("\r\n", "\n").splitlines() if ln.strip()]
+    raw_lines = [ln for ln in _strip_bom(text).replace("\r\n", "\n").splitlines() if ln.strip()]
     total = len(raw_lines)
     parsed: list[tuple[str, str | None]] = []
     all_ids: set[str] = set()
@@ -302,13 +324,23 @@ def _query_jsonl(text: str, query: str, *, max_bytes: int) -> dict[str, Any]:
             pass
         parsed.append((ln, rec_id))
 
-    # 1. 判定是否为 ID 列表精确查询（如 "F078" 或 "F051, F078"）
-    id_tokens = [t.strip() for t in re.split(r"[,，、;；\s]+", query.strip()) if t.strip()]
-    id_mode = bool(
-        id_tokens
-        and all(_ID_TOKEN_RE.match(t) for t in id_tokens)
-        and any(t.casefold() in all_ids for t in id_tokens)
-    )
+    # 1. 判定是否为 ID 精确查询：
+    #    - 单个词（"F078"）：直接属于已知 ID 即走 id_mode；
+    #    - 显式逗号/顿号/分号分隔的多项（"F001, F155"）：每项为合法短标识符且至少一项命中已知 ID；
+    #    - 纯空白分隔的多词（如 "S1 ending"）：要求**全部**词都属于已知 ID 才走 id_mode，避免劫持自然短语关键词查询。
+    q_stripped = query.strip()
+    id_tokens = [t.strip() for t in re.split(r"[,，、;；\s]+", q_stripped) if t.strip()]
+    has_explicit_sep = bool(_EXPLICIT_SEP_RE.search(q_stripped))
+    if len(id_tokens) == 1:
+        id_mode = bool(_ID_TOKEN_RE.match(id_tokens[0]) and id_tokens[0].casefold() in all_ids)
+    elif len(id_tokens) > 1 and all(_ID_TOKEN_RE.match(t) for t in id_tokens):
+        id_mode = (
+            any(t.casefold() in all_ids for t in id_tokens)
+            if has_explicit_sep
+            else all(t.casefold() in all_ids for t in id_tokens)
+        )
+    else:
+        id_mode = False
 
     matched_lines: list[str] = []
     if id_mode:
@@ -353,7 +385,7 @@ def _query_jsonl(text: str, query: str, *, max_bytes: int) -> dict[str, Any]:
 
 def _query_plain_text(text: str, query: str, *, max_bytes: int) -> dict[str, Any]:
     """在普通文本中按子串/多词检索，返回合并重叠后的 ±2 行上下文区块。"""
-    norm = text.replace("\r\n", "\n")
+    norm = _strip_bom(text).replace("\r\n", "\n")
     lines = norm.splitlines()
     total = len(lines)
     q_low = query.strip().casefold()
@@ -437,8 +469,8 @@ def count_script_drift(base_text: str, current_text: str) -> tuple[list[str], bo
 
     用于判断会话早期保留的全量读本是否累计漂移过多（超 `SCRIPT_SYNC_MAX_DRIFT_SEGMENTS` 则标脏）。
     """
-    b_norm = base_text.replace("\r\n", "\n")
-    c_norm = current_text.replace("\r\n", "\n")
+    b_norm = _strip_bom(base_text).replace("\r\n", "\n")
+    c_norm = _strip_bom(current_text).replace("\r\n", "\n")
     if b_norm == c_norm:
         return [], False
 
@@ -472,11 +504,11 @@ def format_segment_list(labels: list[str], *, limit: int = 16) -> str:
     groups: list[str] = []
     i = 0
     while i < len(labels):
-        if labels[i].isdigit():
+        if _is_ascii_digits(labels[i]):
             start_n = int(labels[i])
             end_n = start_n
             j = i + 1
-            while j < len(labels) and labels[j].isdigit() and int(labels[j]) == end_n + 1:
+            while j < len(labels) and _is_ascii_digits(labels[j]) and int(labels[j]) == end_n + 1:
                 end_n += 1
                 j += 1
             if end_n - start_n >= 2:
@@ -515,9 +547,9 @@ def diff_script_for_sync(
     max_inline_chars: int = SCRIPT_SYNC_MAX_INLINE_CHARS,
     max_drift_segments: int = SCRIPT_SYNC_MAX_DRIFT_SEGMENTS,
 ) -> ScriptSyncDiff | None:
-    """计算外部改稿相对模型上次所见版本的同步注入消息。无变更返回 None。纯函数。"""
-    o_norm = old_text.replace("\r\n", "\n")
-    n_norm = new_text.replace("\r\n", "\n")
+    """计算外部改稿相对模型上次所见版本的同步注入消息。无实质变更返回 None。纯函数。"""
+    o_norm = _strip_bom(old_text).replace("\r\n", "\n")
+    n_norm = _strip_bom(new_text).replace("\r\n", "\n")
     if o_norm == n_norm:
         return None
 
@@ -527,24 +559,30 @@ def diff_script_for_sync(
     n_order, n_map = _segment_map(n_secs)
 
     updated_blocks: list[ScriptSection] = []
-    changed_labels: list[str] = []
+    modified_or_added_labels: list[str] = []
     deleted_labels: list[str] = []
     for lbl in n_order:
         old_list = o_map.get(lbl)
         new_list = n_map[lbl]
         if old_list is None or [s.text.rstrip() for s in old_list] != [s.text.rstrip() for s in new_list]:
-            changed_labels.append(lbl)
+            modified_or_added_labels.append(lbl)
             updated_blocks.extend(new_list)
     for lbl in o_order:
         if lbl not in n_map:
             deleted_labels.append(lbl)
-            changed_labels.append(lbl)
+    changed_labels = [*modified_or_added_labels, *deleted_labels]
 
     o_non = _non_segment_blocks(o_secs)
     n_non = _non_segment_blocks(n_secs)
     o_non_set = {s.text.rstrip() for s in o_non}
+    n_non_set = {s.text.rstrip() for s in n_non}
     n_non_changed_blocks = [s for s in n_non if s.text.rstrip() not in o_non_set]
+    o_non_deleted_blocks = [s for s in o_non if s.text.rstrip() not in n_non_set]
     non_seg_changed = [s.text.rstrip() for s in o_non] != [s.text.rstrip() for s in n_non]
+
+    # 仅空行/尾空格差异（所有段落与非段落块 rstrip 后完全一致）不构成实质改动，避免误标脏驱逐稿件
+    if not changed_labels and not non_seg_changed:
+        return None
 
     # 拼装候选内联正文（按新文原序，变动段落 + 变动非段落块）
     inline_parts: list[str] = []
@@ -554,21 +592,28 @@ def diff_script_for_sync(
         inline_parts.append(sec.text.rstrip())
     inline_body = "\n\n".join(p for p in inline_parts if p)
 
+    has_pure_delete_or_reorder = bool(deleted_labels or o_non_deleted_blocks or non_seg_changed)
     can_inline = (
         len(changed_labels) <= max_drift_segments
         and len(deleted_labels) <= 3
+        and len(o_non_deleted_blocks) <= 3
         and len(inline_body) <= max_inline_chars
-        and (bool(inline_body) or bool(deleted_labels))
+        and (bool(inline_body) or has_pure_delete_or_reorder)
     )
 
     change_desc_items: list[str] = []
-    if changed_labels:
-        change_desc_items.append(f"变动段落：{format_segment_list(changed_labels)}")
+    if modified_or_added_labels:
+        change_desc_items.append(f"变动段落：{format_segment_list(modified_or_added_labels)}")
     if deleted_labels:
         change_desc_items.append(f"已删段落：{format_segment_list(deleted_labels)}")
-    if non_seg_changed:
+    if o_non_deleted_blocks and not n_non_changed_blocks:
+        del_heads = "、".join(
+            (b.label or b.text.strip().splitlines()[0])[:30] for b in o_non_deleted_blocks[:3]
+        )
+        change_desc_items.append(f"已删非段落块：{del_heads}")
+    elif non_seg_changed:
         change_desc_items.append("含章节/音乐段或非段落区修改")
-    change_desc = "；".join(change_desc_items) or "文本有微调"
+    change_desc = "；".join(change_desc_items) or "结构顺序微调"
 
     cum_note = ""
     if cumulative_changed and len(cumulative_changed) > len(changed_labels):
@@ -581,16 +626,27 @@ def diff_script_for_sync(
     )
 
     if can_inline:
-        stale_tail = (
-            f"此前全量版本已累计大幅漂移并移出上下文，核对其他段落请先用 {read_hint} 读取；"
-            if stale_full_read
-            else "此前对话中的对应旧版已过期，"
-        )
-        header = (
-            f"[工作文件更新] 自上次读取后，{filename} 已被人工编辑（{change_desc}）{cum_note}。"
-            f"{stale_tail}以下为本次变动后的最新原文："
-        )
-        msg = f"{header}\n\n{inline_body}" if inline_body else header
+        if inline_body:
+            stale_tail = (
+                f"此前全量版本已累计大幅漂移并移出上下文，核对其他段落请先用 {read_hint} 读取；"
+                if stale_full_read
+                else "此前对话中的对应旧版已过期，"
+            )
+            header = (
+                f"[工作文件更新] 自上次读取后，{filename} 已被人工编辑（{change_desc}）{cum_note}。"
+                f"{stale_tail}以下为本次变动后的最新原文："
+            )
+            msg = f"{header}\n\n{inline_body}"
+        else:
+            stale_tail = (
+                f"此前全量版本已累计大幅漂移并移出上下文，核对其他段落请先用 {read_hint} 读取。"
+                if stale_full_read
+                else "此前对话中对应的已删内容已过期。"
+            )
+            msg = (
+                f"[工作文件更新] 自上次读取后，{filename} 已被人工编辑（{change_desc}）{cum_note}。"
+                f"{stale_tail}"
+            )
         return ScriptSyncDiff(
             mode="inline",
             changed_segments=tuple(changed_labels),

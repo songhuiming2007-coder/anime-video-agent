@@ -134,6 +134,8 @@ export type Segment =
 
 /** 进折叠块的行（R4 ①）：工具、作业输出、卡片记录、系统注入，以及不是终稿的答复 */
 const PROCESS_KINDS = new Set<ConvRow["k"]>(["tool", "log", "card", "injection"]);
+/** 真正代表回合内执行中过程的行（不含回合前置的静态系统注入 injection，防止误判 D79 steer） */
+const ACTIVE_PROCESS_KINDS = new Set<ConvRow["k"]>(["tool", "log", "card"]);
 
 /** 连续 ≥2 条 bash 折成一组；其余原样 */
 export function groupRuns(rows: readonly ConvRow[], indices: readonly number[]): ProcItem[] {
@@ -169,11 +171,33 @@ export function turnSegments(rows: readonly ConvRow[], convRunning: boolean): Se
   let cur: Open | null = null;
   rows.forEach((r, i) => {
     if (r.k === "user") {
-      const last = cur && cur.body.length > 0 ? rows[cur.body[cur.body.length - 1]] : null;
-      const steer = cur !== null && !cur.closed && last !== null && last.k !== "assistant" && cur.body.some((j) => PROCESS_KINDS.has(rows[j].k));
+      let lastNonInjPos = -1;
+      if (cur !== null) {
+        for (let k = cur.body.length - 1; k >= 0; k -= 1) {
+          if (rows[cur.body[k]].k !== "injection") {
+            lastNonInjPos = k;
+            break;
+          }
+        }
+      }
+      const lastNonInj = cur !== null && lastNonInjPos >= 0 ? rows[cur.body[lastNonInjPos]] : null;
+      const steer =
+        cur !== null &&
+        !cur.closed &&
+        lastNonInj !== null &&
+        lastNonInj.k !== "assistant" &&
+        cur.body.some((j) => ACTIVE_PROCESS_KINDS.has(rows[j].k));
       if (steer && cur) {
         cur.body.push(i);
         return;
+      }
+      if (cur !== null && !cur.closed && lastNonInjPos >= 0 && lastNonInj?.k === "assistant" && lastNonInjPos < cur.body.length - 1) {
+        // 历史回放（无 footer）中，上一轮 assistant 终稿之后紧跟的系统注入属于下一轮前置上下文，
+        // 剥离出上一轮 body 免得 finish() 把上一轮终稿误判进折叠过程。
+        const trailingInjections = cur.body.splice(lastNonInjPos + 1);
+        for (const injIdx of trailingInjections) {
+          out.push({ k: "loose", index: injIdx });
+        }
       }
       cur = { user: i, body: [], closed: false, footer: null };
       turns.push(cur);

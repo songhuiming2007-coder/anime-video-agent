@@ -522,6 +522,8 @@ def render_transcript(region: list[Any]) -> str:
             head = f"[{index}] 更早的压缩摘要"
         elif is_marked(message, MARK_CARD):
             head = f"[{index}] 当时的期状态卡（已过时）"
+        elif is_file_sync(message):
+            head = f"[{index}] 系统同步（工作文件更新）"
         elif role == "tool":
             head = f"[{index}] 工具结果（{message.get('tool_call_id', '')}）"
         else:

@@ -47,6 +47,7 @@ from pipeline.agent.session_log import (
     SessionLogBroken,
     list_sessions,
     last_context_reading,
+    last_script_sync_meta,
     load_session,
     plan_repairs,
     rebuild_messages,
@@ -1128,6 +1129,10 @@ class AgentSession:
         self._egress_skip_turn = ""   # 本回合已提示过「预检不过、这次不压」
         self._root: Path | None = None
         self._ep_dir: Path | None = host.ep_dir
+        # D172：--continue 恢复时暂存的稿件同步基准（不主动消费，仅当 tracker.script_sync 为空时深拷贝载入，
+        # 从而在恢复首轮触发回滚时自动保留供下轮重试）。
+        self._resume_script_sync: dict[str, Any] | None = None
+        self._resume_script_sync_meta: dict[str, Any] | None = None
         # 流式正文增量聚合缓冲（避免逐 token 发海量 IPC 帧：满 48 字、遇换行或距上次推送 >=50 ms 即刷出）
         self._stream_buf: list[str] = []
         self._stream_buf_chars = 0
@@ -1206,6 +1211,10 @@ class AgentSession:
             "resumed_from_seq": int(resume.get("last_seq", 0)),
         })
         self._injected_docs = dict(resume.get("docs") or {})
+        raw_sync = resume.get("script_sync")
+        raw_sync_meta = resume.get("script_sync_meta")
+        self._resume_script_sync = copy.deepcopy(raw_sync) if isinstance(raw_sync, dict) else None
+        self._resume_script_sync_meta = dict(raw_sync_meta) if isinstance(raw_sync_meta, dict) else None
         if resume.get("resident_sha256") and resume["resident_sha256"] != resident_sha:
             self.channel.show("notice", {
                 "level": "info", "code": "resident_changed",
@@ -1357,6 +1366,8 @@ class AgentSession:
             self._discard_text_delta()
         else:
             self._flush_text_delta()
+        sync_state = getattr(tracker, "script_sync", None) or {}
+        sync_meta = None if outcome.get("rollback") else _script_sync_meta(sync_state)
         with self.interrupt.absorbed():
             self._record({
                 "k": "turn_end",
@@ -1381,7 +1392,16 @@ class AgentSession:
                 "tokens_before": outcome["tokens_before"],
                 "tokens_after": outcome["tokens_after"],
                 "llm_retries": outcome.get("llm_retries", 0),  # D93：本回合模型请求自动重试次数
+                **({"script_sync_meta": sync_meta} if sync_meta is not None else {}),
             })
+            if (
+                sync_meta is not None
+                and self.persist
+                and not self._log_broken
+                and self._ep_dir is not None
+                and self.host.sid
+            ):
+                _persist_script_sync_snapshot(self._ep_dir, self.host.sid, sync_state)
             if self._log_broken:
                 self.channel.show("notice", {
                     "level": "error", "code": "session_log_broken",
@@ -1502,7 +1522,6 @@ class AgentSession:
         self._inject_memory(messages, tracker, scope, root=root)
         self._reinject_changed(messages, tracker, scope, status, root=root)
         self._inject_project(tracker, root=root)
-        self._sync_active_script(messages, tracker)
         if status_card and status_card.strip():
             # 若最近一张状态卡与本轮完全逐字相同，不再重复追加（保持前缀稳定以命中 Implicit KV Cache，
             # 实测 02-长夜盲行连续 70+ 轮处于同一工序时状态卡字节级不变）。
@@ -1519,6 +1538,8 @@ class AgentSession:
 
         if load_llm_config(root) is None:
             return local_directive_message(scope, "缺少 config/agent.json 或环境变量密钥")
+        # P1-5：仅在确定进入正常回合（非 degraded）后才同步外部改稿，避免降级时落盘孤立 _ava_file_sync
+        self._sync_active_script(messages, tracker)
         self._commit({"role": "user", "content": line}, "user")
         return None
 
@@ -1635,12 +1656,8 @@ class AgentSession:
             return frozenset({state["path"]})
         return frozenset()
 
-    def _seed_script_sync_from_history(
-        self, messages: list[dict[str, Any]], target_str: str, filename: str
-    ) -> dict[str, Any] | None:
-        """恢复会话（--continue）时，从历史最后一次全量 read_artifact 还原稿件同步基准。"""
-        import hashlib
-
+    def _has_full_script_read(self, messages: list[dict[str, Any]], target_str: str) -> bool:
+        """检查消息序列中是否仍留存对 `target_str` 的成功全量 `read_artifact` 读本。"""
         from pipeline.agent import aging
 
         meta = aging._tool_calls_meta(messages)
@@ -1649,29 +1666,124 @@ class AgentSession:
                 continue
             call_id = str(msg.get("tool_call_id") or "")
             tool_name, call_args = meta.get(call_id, ("", {}))
-            if tool_name != "read_artifact":
+            if tool_name == "read_artifact" and aging._read_artifact_full_path(msg["content"], call_args) == target_str:
+                return True
+        return False
+
+    def _seed_script_sync_from_history(
+        self, messages: list[dict[str, Any]], ep_dir: Path | None
+    ) -> dict[str, Any] | None:
+        """无持久化快照时的兜底还原（P0-2）：按时间正序回放主稿件（定稿与草稿）的读/写与同步记录。"""
+        import hashlib
+
+        from pipeline.agent import aging
+        from pipeline.agent import compact as cp
+        from pipeline.agent.artifact_slice import (
+            SCRIPT_SYNC_MAX_DRIFT_SEGMENTS,
+            count_script_drift,
+        )
+        from pipeline.agent.tools import DRAFT_FILENAME, SCRIPT_FILENAME
+
+        if ep_dir is None:
+            return None
+        try:
+            base = Path(ep_dir).resolve()
+        except OSError:
+            return None
+        script_targets = {
+            str(base / SCRIPT_FILENAME): SCRIPT_FILENAME,
+            str(base / DRAFT_FILENAME): DRAFT_FILENAME,
+        }
+        name_to_path = {fn: p for p, fn in script_targets.items()}
+
+        meta = aging._tool_calls_meta(messages)
+        state: dict[str, Any] | None = None
+
+        for msg in messages:
+            if not isinstance(msg, dict):
                 continue
-            res_path = aging._read_artifact_full_path(msg["content"], call_args)
-            if res_path != target_str:
+            role = msg.get("role")
+            if role == "user" and cp.is_file_sync(msg):
+                content = str(msg.get("content") or "")
+                if state is not None and ("已有较大变动" in content or "累计大幅漂移" in content):
+                    state["stale"] = True
                 continue
-            try:
-                obj = json.loads(msg["content"])
-                text = obj.get("result", {}).get("text")
-            except (json.JSONDecodeError, AttributeError):
+            if role != "tool" or not isinstance(msg.get("content"), str):
                 continue
-            if not isinstance(text, str):
-                continue
-            sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
-            return {
-                "path": target_str,
-                "filename": filename,
-                "last_sync_sha": sha,
-                "last_sync_text": text,
-                "full_read_sha": sha,
-                "full_read_text": text,
-                "stale": False,
-            }
-        return None
+            call_id = str(msg.get("tool_call_id") or "")
+            tool_name, call_args = meta.get(call_id, ("", {}))
+            if tool_name == "read_artifact":
+                res_path = aging._read_artifact_full_path(msg["content"], call_args)
+                if res_path not in script_targets:
+                    continue
+                try:
+                    obj = json.loads(msg["content"])
+                    text = obj.get("result", {}).get("text")
+                except (json.JSONDecodeError, AttributeError):
+                    continue
+                if not isinstance(text, str):
+                    continue
+                sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
+                state = {
+                    "path": res_path,
+                    "filename": script_targets[res_path],
+                    "last_sync_sha": sha,
+                    "last_sync_text": text,
+                    "full_read_sha": sha,
+                    "full_read_text": text,
+                    "stale": False,
+                }
+            elif tool_name == "write_episode_file":
+                try:
+                    obj = json.loads(msg["content"])
+                except json.JSONDecodeError:
+                    continue
+                if not (isinstance(obj, dict) and obj.get("ok") is True):
+                    continue
+                written_name = Path(str(call_args.get("filename", ""))).name
+                if written_name not in name_to_path:
+                    continue
+                w_path = name_to_path[written_name]
+                content_arg = call_args.get("content")
+                edits_arg = call_args.get("edits")
+                if isinstance(content_arg, str):
+                    new_sha = hashlib.sha256(content_arg.encode("utf-8")).hexdigest()
+                    if state is None or state.get("path") != w_path:
+                        state = {
+                            "path": w_path,
+                            "filename": written_name,
+                            "last_sync_sha": new_sha,
+                            "last_sync_text": content_arg,
+                            "full_read_sha": "",
+                            "full_read_text": "",
+                            "stale": False,
+                        }
+                    else:
+                        state["last_sync_sha"] = new_sha
+                        state["last_sync_text"] = content_arg
+                        if state.get("full_read_sha") and new_sha != state["full_read_sha"]:
+                            state["stale"] = True
+                elif isinstance(edits_arg, list) and state is not None and state.get("path") == w_path:
+                    cur = str(state.get("last_sync_text") or "")
+                    applied = True
+                    for item in edits_arg:
+                        if not isinstance(item, dict):
+                            applied = False
+                            break
+                        old_s, new_s = item.get("old"), item.get("new")
+                        if not (isinstance(old_s, str) and isinstance(new_s, str)) or cur.count(old_s) != 1:
+                            applied = False
+                            break
+                        cur = cur.replace(old_s, new_s, 1)
+                    if applied:
+                        new_sha = hashlib.sha256(cur.encode("utf-8")).hexdigest()
+                        state["last_sync_sha"] = new_sha
+                        state["last_sync_text"] = cur
+                        if state.get("full_read_text"):
+                            cum, _ = count_script_drift(str(state["full_read_text"]), cur)
+                            if len(cum) > SCRIPT_SYNC_MAX_DRIFT_SEGMENTS:
+                                state["stale"] = True
+        return state
 
     def _sync_active_script(self, messages: list[dict[str, Any]], tracker: Any) -> None:
         """D172：检测当期活跃主稿件是否被人类在编辑器中修改，并在本轮 user 前同步增量原文或标脏重读。"""
@@ -1683,28 +1795,82 @@ class AgentSession:
             diff_script_for_sync,
         )
         from pipeline.agent.compact import FILE_SYNC_KEY
-        from pipeline.agent.tools import MAX_SLICE_SOURCE_BYTES, active_script_path, scrub_restricted
+        from pipeline.agent.tools import (
+            MAX_SLICE_SOURCE_BYTES,
+            active_script_path,
+            read_bounded_bytes,
+            scrub_restricted,
+        )
 
         target = active_script_path(self._ep_dir)
         if target is None:
             return
         try:
-            if target.stat().st_size > MAX_SLICE_SOURCE_BYTES:
-                return
-            disk_text = target.read_bytes().decode("utf-8", errors="replace")
+            blob = read_bounded_bytes(target, MAX_SLICE_SOURCE_BYTES)
         except OSError:
             return
+        if blob is None:
+            return
+        disk_text = blob.decode("utf-8", errors="replace")
         disk_sha = hashlib.sha256(disk_text.encode("utf-8")).hexdigest()
         target_str = str(target)
         filename = target.name
 
         state: dict[str, Any] = getattr(tracker, "script_sync", None) or {}
         if not state:
-            seeded = self._seed_script_sync_from_history(messages, target_str, filename)
-            if seeded is None:
-                return
-            tracker.script_sync = seeded
-            state = tracker.script_sync
+            if isinstance(self._resume_script_sync, dict) and self._resume_script_sync.get("path"):
+                tracker.script_sync = copy.deepcopy(self._resume_script_sync)
+                state = tracker.script_sync
+            else:
+                seeded = self._seed_script_sync_from_history(messages, self._ep_dir)
+                rmeta = self._resume_script_sync_meta
+                if isinstance(rmeta, dict) and rmeta.get("path"):
+                    if seeded is not None and seeded.get("path") == rmeta["path"] and seeded.get("last_sync_sha") == rmeta["last_sync_sha"]:
+                        seeded["stale"] = bool(rmeta.get("stale"))
+                        tracker.script_sync = seeded
+                        state = tracker.script_sync
+                    elif rmeta["path"] == target_str and rmeta["last_sync_sha"] == disk_sha:
+                        # 缓存文件丢失但 sha 一致：离线零改动，直接用当前磁盘版无声重建基准（零误报）
+                        tracker.script_sync = {
+                            "path": target_str,
+                            "filename": filename,
+                            "last_sync_sha": disk_sha,
+                            "last_sync_text": disk_text,
+                            "full_read_sha": str(rmeta.get("full_read_sha") or ""),
+                            "full_read_text": (
+                                seeded["full_read_text"]
+                                if seeded and seeded.get("full_read_sha") == rmeta.get("full_read_sha")
+                                else ""
+                            ),
+                            "stale": bool(rmeta.get("stale")),
+                        }
+                        return
+                    else:
+                        # 缓存文件丢失且磁盘离线变更：无旧原文可算增量，发摘要提示并标脏旧全文
+                        stale_flag = bool(rmeta.get("full_read_sha")) and rmeta["path"] == target_str
+                        notice = (
+                            f"[工作文件更新] 会话恢复期间，{filename} 已有变动。"
+                            f'此前对话中的旧版已过期，引用或核对稿件原文前请先调用 read_artifact(path="{filename}", segments="...") 读取最新内容。'
+                        )
+                        self._commit(
+                            {"role": "user", "content": scrub_restricted(notice), FILE_SYNC_KEY: True},
+                            "injection",
+                        )
+                        tracker.script_sync = {
+                            "path": target_str,
+                            "filename": filename,
+                            "last_sync_sha": disk_sha,
+                            "last_sync_text": disk_text,
+                            "full_read_sha": str(rmeta.get("full_read_sha") or "") if rmeta["path"] == target_str else "",
+                            "full_read_text": "",
+                            "stale": stale_flag,
+                        }
+                        return
+                elif seeded is not None:
+                    tracker.script_sync = seeded
+                    state = tracker.script_sync
+                else:
+                    return
 
         if state.get("path") != target_str:
             old_filename = str(state.get("filename") or Path(str(state.get("path") or "")).name)
@@ -1775,7 +1941,15 @@ class AgentSession:
         if name not in ("read_artifact", "write_episode_file"):
             return
 
-        from pipeline.agent.tools import MAX_SLICE_SOURCE_BYTES, active_script_path
+        from pipeline.agent.artifact_slice import (
+            SCRIPT_SYNC_MAX_DRIFT_SEGMENTS,
+            count_script_drift,
+        )
+        from pipeline.agent.tools import (
+            MAX_SLICE_SOURCE_BYTES,
+            active_script_path,
+            read_bounded_bytes,
+        )
 
         target = active_script_path(self._ep_dir)
         if target is None:
@@ -1805,48 +1979,57 @@ class AgentSession:
             # 首次直接切片读当期主稿件时建立同步基准，便于后续检测人类外部编辑
             if (self._tracker.script_sync or {}).get("path") != target_str:
                 try:
-                    if target.stat().st_size <= MAX_SLICE_SOURCE_BYTES:
-                        disk_text = target.read_bytes().decode("utf-8", errors="replace")
-                        disk_sha = hashlib.sha256(disk_text.encode("utf-8")).hexdigest()
-                        self._tracker.script_sync = {
-                            "path": target_str,
-                            "filename": filename,
-                            "last_sync_sha": disk_sha,
-                            "last_sync_text": disk_text,
-                            "full_read_sha": "",
-                            "full_read_text": "",
-                            "stale": False,
-                        }
+                    blob = read_bounded_bytes(target, MAX_SLICE_SOURCE_BYTES)
                 except OSError:
-                    pass
+                    blob = None
+                if blob is not None:
+                    disk_text = blob.decode("utf-8", errors="replace")
+                    disk_sha = hashlib.sha256(disk_text.encode("utf-8")).hexdigest()
+                    self._tracker.script_sync = {
+                        "path": target_str,
+                        "filename": filename,
+                        "last_sync_sha": disk_sha,
+                        "last_sync_text": disk_text,
+                        "full_read_sha": "",
+                        "full_read_text": "",
+                        "stale": False,
+                    }
             return
 
-        # write_episode_file：更新基准防止下轮把模型自己的写入误报成人类改稿
+        # write_episode_file（P0-3）：更新 last_sync 防止误报人工编辑；
+        # 绝不清零 stale 或覆盖 full_read_text（整篇覆写不复活早先的 read_artifact 旧本；edits 漂移超限同样标脏）。
         written_name = Path(str(args.get("filename", ""))).name
         if written_name != filename:
             return
         try:
-            if target.stat().st_size > MAX_SLICE_SOURCE_BYTES:
-                return
-            disk_text = target.read_bytes().decode("utf-8", errors="replace")
+            blob = read_bounded_bytes(target, MAX_SLICE_SOURCE_BYTES)
         except OSError:
             return
+        if blob is None:
+            return
+        disk_text = blob.decode("utf-8", errors="replace")
         disk_sha = hashlib.sha256(disk_text.encode("utf-8")).hexdigest()
         state = self._tracker.script_sync
-        if args.get("content") is not None or not state or state.get("path") != target_str:
-            is_full_write = args.get("content") is not None
+        if not state or state.get("path") != target_str:
             self._tracker.script_sync = {
                 "path": target_str,
                 "filename": filename,
                 "last_sync_sha": disk_sha,
                 "last_sync_text": disk_text,
-                "full_read_sha": disk_sha if is_full_write else "",
-                "full_read_text": disk_text if is_full_write else "",
+                "full_read_sha": "",
+                "full_read_text": "",
                 "stale": False,
             }
-        else:
-            state["last_sync_sha"] = disk_sha
-            state["last_sync_text"] = disk_text
+            return
+        state["last_sync_sha"] = disk_sha
+        state["last_sync_text"] = disk_text
+        if args.get("content") is not None:
+            if state.get("full_read_sha") and disk_sha != state["full_read_sha"]:
+                state["stale"] = True
+        elif state.get("full_read_text"):
+            cum_changed, _ = count_script_drift(str(state["full_read_text"]), disk_text)
+            if len(cum_changed) > SCRIPT_SYNC_MAX_DRIFT_SEGMENTS:
+                state["stale"] = True
 
     # ---- 上下文压缩（D62） ----
 
@@ -1932,10 +2115,11 @@ class AgentSession:
         )
         cut = cp.choose_cut(aged, token_budget=budget, max_messages=ccfg.tail_max_messages)
         raw_region = aged[1:cut] if cut > 1 else []
-        region = [m for m in raw_region if not cp.is_status_card(m)]
-        if not region or not cp.strip_marked(region):
+        sent_region = [m for m in raw_region if not cp.is_status_card(m)]
+        if not sent_region or not cp.strip_marked(sent_region):
             return fail("nothing", "没有可压缩的内容：较早的历史已经全在保留的近期原文里")
-        region = aging.age_tool_results(region, exempt_last_turn=False)
+        # P1-2：摘要器吃全老化后的 summary_region（不吃 27KB 全文）；膨胀尺用实际发送口径 sent_region
+        summary_region = aging.age_tool_results(sent_region, exempt_last_turn=False)
 
         # 读数连同口径一起传进来（审查 #5）：自动触发的读数可能是估算，不许记成实测
         before = reading if reading is not None else cp.context_reading(None, aged)
@@ -1952,7 +2136,7 @@ class AgentSession:
                 assert_egress_boundary(cfg.endpoint, {"messages": kept_wire}, trusted_texts=self._egress_trusted)
             except PermissionError as exc:
                 return fail("egress", f"压缩后留下的原文过不了出网断言（{exc}），不压")
-        request, input_hits = cp.build_summary_request(region, status_card=status_card)
+        request, input_hits = cp.build_summary_request(summary_region, status_card=status_card)
         try:
             reply = llm_module.chat_complete(
                 request, None, config=cfg, root=root, timeout=cp.COMPACT_TIMEOUT_S,
@@ -1967,7 +2151,7 @@ class AgentSession:
         text = str(reply.get("content") or "").strip()
         if reply.get("degraded") or not text:
             return fail("empty", "摘要器没有返回可用摘要，历史未改动", disable=True)
-        if cp.is_bloated(text, region):
+        if cp.is_bloated(text, sent_region):
             return fail(
                 "bloated",
                 f"按实际发送口径（大体积工具结果已老化占位），摘要省不出更多"
@@ -1994,17 +2178,24 @@ class AgentSession:
         kept_docs = self._kept_injected(tracker, tail, effective_scope, root)
         # D81：企划注入的正文没留在尾部 → 下一轮重注（与规程同一判据）
         kept_project = cp.kept_doc_paths(tracker.project_texts, tail)
+        post_sync = copy.deepcopy(tracker.script_sync) if isinstance(getattr(tracker, "script_sync", None), dict) else {}
+        if active_sp is not None and post_sync.get("path") == str(active_sp):
+            if not self._has_full_script_read(tail, str(active_sp)):
+                post_sync["full_read_sha"] = ""
+                post_sync["full_read_text"] = ""
+                post_sync["stale"] = False
+        post_sync_meta = _script_sync_meta(post_sync)
         info = {
             "ok": True,
             "trigger": trigger,
-            "compacted": len(region),
+            "compacted": len(sent_region),
             "kept": len(tail),
             "tokens_before": before.tokens,
             "tokens_before_source": before.source,
             "tokens_after": tokens_after,
             "tokens_after_source": after_source,
         }
-        record = {
+        record: dict[str, Any] = {
             "k": "compaction",
             **{k: v for k, v in info.items() if k != "ok"},
             "summary": summary,
@@ -2016,6 +2207,8 @@ class AgentSession:
             # 手动压缩不属于任何回合：给自己的 id，免得挂在上一回合名下、跟着它的回滚记录走
             "turn_id": f"compact-{secrets.token_hex(4)}" if manual or not self._turn_id else self._turn_id,
         }
+        if post_sync_meta is not None:
+            record["script_sync_meta"] = post_sync_meta
         try:
             # 写盘、原地改写、登记与记账必须一起成立（审查 #3）。`defer()` 只在 yield 处接住异常，
             # 挡不住信号打断区内语句（见 _commit 注释）；所以这段在主线程上**屏蔽 SIGINT**，
@@ -2028,12 +2221,11 @@ class AgentSession:
                 tracker.project_injected = {k: v for k, v in tracker.project_injected.items() if k in kept_project}
                 tracker.project_texts = {k: v for k, v in tracker.project_texts.items() if k in kept_project}
                 tracker.active_step_key = None  # 下一轮装配按当前工序重注被压掉的规程
-                # D172：压缩若把旧全量稿件读本移出了尾部，清除 full_read 基准（保留 last_sync 继续追踪人工增量改稿）
-                if active_sp is not None and (tracker.script_sync or {}).get("path") == str(active_sp):
-                    if self._seed_script_sync_from_history(tail, str(active_sp), active_sp.name) is None:
-                        tracker.script_sync["full_read_sha"] = ""
-                        tracker.script_sync["full_read_text"] = ""
-                        tracker.script_sync["stale"] = False
+                # D172：同步更新压缩后的 script_sync 并持久化，确保 --continue 后不失明
+                if post_sync:
+                    tracker.script_sync = post_sync
+                    if self.persist and not self._log_broken and ep_for_pin is not None and self.host.sid:
+                        _persist_script_sync_snapshot(ep_for_pin, self.host.sid, post_sync)
                 tracker.memory_warn_injected = False
                 if not manual:
                     self._rollback_mark = (len(messages), copy.deepcopy(tracker))
@@ -2042,7 +2234,7 @@ class AgentSession:
                 self.channel.show("notice", {
                     "level": "info", "code": "compacted",
                     "text": (
-                        f"上下文已压缩（{'手动' if manual else '自动'}）：{len(region)} 条较早消息并成一条摘要，"
+                        f"上下文已压缩（{'手动' if manual else '自动'}）：{len(sent_region)} 条较早消息并成一条摘要，"
                         f"保留近期 {len(tail)} 条；约 {_k(before.tokens)} → 约 {_k(tokens_after)} token。"
                     ),
                 })
@@ -2593,6 +2785,77 @@ def project_injections(project_dir: Path, root: Path | None) -> list[tuple[str, 
     return out
 
 
+def _script_sync_meta(state: dict[str, Any] | None) -> dict[str, Any] | None:
+    """D172：从 tracker.script_sync 提取可写进 session.jsonl 的轻量校验元数据（不含全文）。"""
+    if not isinstance(state, dict):
+        return None
+    path = state.get("path")
+    last_sha = state.get("last_sync_sha")
+    if not (isinstance(path, str) and path and isinstance(last_sha, str) and last_sha):
+        return None
+    return {
+        "path": path,
+        "filename": str(state.get("filename") or Path(path).name),
+        "last_sync_sha": last_sha,
+        "full_read_sha": str(state.get("full_read_sha") or ""),
+        "stale": bool(state.get("stale")),
+    }
+
+
+def _script_sync_cache_file(ep_dir: Path | str, sid: str) -> Path:
+    safe_sid = Path(sid).name
+    return Path(ep_dir) / "_agent" / "script-sync" / f"{safe_sid}.json"
+
+
+def _persist_script_sync_snapshot(ep_dir: Path | str, sid: str, state: dict[str, Any]) -> None:
+    """D172：原子落盘当前 sid 的最新稿件同步快照（单文件覆盖不膨胀；写失败不阻断回合）。"""
+    from pipeline import paths as paths_mod
+
+    meta = _script_sync_meta(state)
+    if meta is None:
+        return
+    payload = {
+        **meta,
+        "last_sync_text": str(state.get("last_sync_text") or ""),
+        "full_read_text": str(state.get("full_read_text") or ""),
+    }
+    try:
+        target = _script_sync_cache_file(ep_dir, sid)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        paths_mod.atomic_write(target, json.dumps(payload, ensure_ascii=False))
+    except OSError:
+        pass
+
+
+def _load_script_sync_snapshot(
+    ep_dir: Path | str | None, sid: str, expected_meta: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    """D172：加载并严格校验持久化的稿件同步快照（必须与 session.jsonl 末条非回滚 meta 逐项吻合）。"""
+    if ep_dir is None or not sid or not isinstance(expected_meta, dict):
+        return None
+    cache_file = _script_sync_cache_file(ep_dir, sid)
+    try:
+        raw = json.loads(cache_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    for key in ("path", "filename", "last_sync_sha", "full_read_sha", "stale"):
+        if raw.get(key) != expected_meta.get(key):
+            return None
+    if not isinstance(raw.get("last_sync_text"), str) or not isinstance(raw.get("full_read_text"), str):
+        return None
+    return {
+        "path": raw["path"],
+        "filename": raw["filename"],
+        "last_sync_sha": raw["last_sync_sha"],
+        "last_sync_text": raw["last_sync_text"],
+        "full_read_sha": raw["full_read_sha"],
+        "full_read_text": raw["full_read_text"],
+        "stale": bool(raw["stale"]),
+    }
+
+
 def _doc_shas(docs: list[Any]) -> list[dict[str, str]]:
     """注入时记下每份文档的路径与正文 sha（N56）：恢复后 `_reinject_changed` 据此比对、重注入改过的。
 
@@ -2660,6 +2923,8 @@ def prepare_resume(host: "SessionHost", sid: str) -> dict[str, Any]:
         else m
         for m in rebuild_messages(loaded)
     ]
+    sync_meta = last_script_sync_meta(loaded)
+    sync_snapshot = _load_script_sync_snapshot(host.ep_dir, sid, sync_meta)
     state = {
         "status": "resumed",
         "sid": sid,
@@ -2670,6 +2935,8 @@ def prepare_resume(host: "SessionHost", sid: str) -> dict[str, Any]:
         "resident_sha256": resident_sha,
         "last_seq": loaded.last_seq,
         "last_reading": last_context_reading(loaded),  # D64：(prompt_tokens, prompt_chars)，随 ready 帧下发
+        "script_sync_meta": sync_meta,
+        "script_sync": sync_snapshot,
     }
     host.resume_state = state
     return state

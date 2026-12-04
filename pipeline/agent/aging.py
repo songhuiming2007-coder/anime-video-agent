@@ -12,7 +12,7 @@ from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
-from pipeline.agent.compact import message_chars
+from pipeline.agent.compact import FILE_SYNC_KEY, message_chars
 
 # 阈值（spec §3.3）：2026-10-10 全量 session.jsonl 实测（含全部 sid、排除回滚消息）——
 # 91 条 tool 消息，中位数 319 字符、P90 = 2,666；>4000 的恰 5 条（5.5%）占 67.8% 字符体量。
@@ -156,7 +156,7 @@ def _placeholder(tool_name: str | None, content: str) -> str:
 
 
 def _last_turn_boundary(messages: list[Any]) -> int | None:
-    """最后一条不带 wrapup / steer（D79）标记的 user 消息下标（兼容 summary / card 作为起点）。"""
+    """最后一条不带 wrapup / steer（D79）/ file_sync（D172）标记的 user 消息下标（兼容 summary / card 作为起点）。"""
     wrapup_key = _wrapup_key()
     steer_key = _steer_key()
     for i in range(len(messages) - 1, -1, -1):
@@ -166,6 +166,7 @@ def _last_turn_boundary(messages: list[Any]) -> int | None:
             and message.get("role") == "user"
             and wrapup_key not in message
             and steer_key not in message
+            and FILE_SYNC_KEY not in message
         ):
             return i
     return None
@@ -219,7 +220,9 @@ def age_tool_results(
             if boundary is not None and i >= boundary:
                 reread_in_current.add(res_path)
             else:
-                if res_path in stale_set and len(message["content"]) > AGED_TOOL_MAX_CHARS:
+                if res_path in stale_set:
+                    # P1-4：短稿件（≤4000 字）标脏后同样须替换为 `[文件已过期]`，避免旧全文留在上下文与通知矛盾；
+                    # 替换后正文不再是 JSON，二次调用 `_read_artifact_full_path` 返回 None，天然幂等。
                     stale_indices[i] = res_path
                 if res_path in pin_set:
                     # 无条件记录同路径最后一次读本，绝不让更早的短旧版顶替较新的长版本复活
@@ -239,16 +242,18 @@ def age_tool_results(
             and isinstance(message, dict)
             and message.get("role") == "tool"
             and isinstance(message.get("content"), str)
-            and len(message["content"]) > AGED_TOOL_MAX_CHARS
         ):
-            if i in pinned_indices:
-                aged.append(message)
-            elif i in stale_indices:
+            if i in stale_indices:
                 aged.append({**message, "content": _stale_placeholder(stale_indices[i], message["content"])})
+            elif len(message["content"]) > AGED_TOOL_MAX_CHARS:
+                if i in pinned_indices:
+                    aged.append(message)
+                else:
+                    call_id = str(message.get("tool_call_id") or "")
+                    tool_name = meta[call_id][0] if call_id in meta else None
+                    aged.append({**message, "content": _placeholder(tool_name, message["content"])})
             else:
-                call_id = str(message.get("tool_call_id") or "")
-                tool_name = meta[call_id][0] if call_id in meta else None
-                aged.append({**message, "content": _placeholder(tool_name, message["content"])})
+                aged.append(message)
         else:
             aged.append(message)
     return aged
@@ -285,6 +290,9 @@ def age_current_turn_tool_results(
     *,
     keep_recent_batches: int = 1,
     target_chars: int | None = None,
+    pin_latest_paths: Collection[str] = (),
+    stale_paths: Collection[str] = (),
+    max_pinned_chars: int = PINNED_TOOL_MAX_CHARS,
 ) -> tuple[list[Any], int]:
     """回合内防爆仓老化投影：在跨回合老化基础上，按「本回合工具批」从早到晚老化大体积 tool 结果。
 
@@ -293,7 +301,13 @@ def age_current_turn_tool_results(
     - 给了 `target_chars` 时，总字符降到阈值及以下即停，尽量少动还能用得上的近期结果。
     - 纯函数：不改 `messages` 与其中的消息字典。返回 `(projected_messages, newly_aged_count)`。
     """
-    aged = age_tool_results(messages, exempt_last_turn=True)
+    aged = age_tool_results(
+        messages,
+        exempt_last_turn=True,
+        pin_latest_paths=pin_latest_paths,
+        stale_paths=stale_paths,
+        max_pinned_chars=max_pinned_chars,
+    )
     boundary = _last_turn_boundary(aged)
     if boundary is None:
         return aged, 0

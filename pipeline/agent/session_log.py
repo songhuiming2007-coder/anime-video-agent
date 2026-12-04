@@ -685,6 +685,29 @@ def last_context_reading(session: LoadedSession) -> tuple[int | None, int | None
     return out
 
 
+def last_script_sync_meta(session: LoadedSession) -> dict[str, Any] | None:
+    """D172：恢复时带回最后一条有效（非回滚）的稿件同步元数据（来自 `turn_end` 或 `compaction`）。"""
+    rolled_back = {str(r.get("turn_id")) for r in session.records if r.get("k") == "turn_rollback"}
+    out: dict[str, Any] | None = None
+    for record in session.records:
+        kind = record.get("k")
+        if kind == "turn_end":
+            if str(record.get("turn_id")) in rolled_back:
+                continue
+        elif kind != "compaction":
+            continue
+        meta = record.get("script_sync_meta")
+        if isinstance(meta, dict) and isinstance(meta.get("path"), str) and isinstance(meta.get("last_sync_sha"), str):
+            out = {
+                "path": meta["path"],
+                "filename": str(meta.get("filename") or ""),
+                "last_sync_sha": meta["last_sync_sha"],
+                "full_read_sha": str(meta.get("full_read_sha") or ""),
+                "stale": bool(meta.get("stale")),
+            }
+    return out
+
+
 def resume_target(
     summaries: list[SessionSummary], prefix: str | None = None
 ) -> tuple[SessionSummary | None, list[SessionSummary]]:

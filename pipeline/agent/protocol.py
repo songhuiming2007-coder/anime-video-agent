@@ -940,7 +940,7 @@ def _history_calls(message: dict[str, Any], calls: dict[str, tuple[str, Any]]) -
 
 
 def _send_history(writer: FrameWriter, records: list[dict[str, Any]]) -> None:
-    from pipeline.agent.compact import STATUS_CARD_PREFIX, is_status_card
+    from pipeline.agent.compact import STATUS_CARD_PREFIX, is_file_sync, is_status_card
 
     index = 0
     calls: dict[str, tuple[str, Any]] = {}
@@ -968,6 +968,8 @@ def _send_history(writer: FrameWriter, records: list[dict[str, Any]]) -> None:
         if record.get("k") != "msg":
             continue
         message = record.get("message") or {}
+        if is_file_sync(message):
+            continue
         if is_card_record(record, live=False) and record.get("seq") != last_card_seq:
             continue
         _history_calls(message, calls)

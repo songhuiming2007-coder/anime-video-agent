@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from pipeline.agent import aging
+from pipeline.agent import aging, protocol as proto_mod, vision
 from pipeline.agent import compact as cp
 from pipeline.agent import llm as llm_mod
 from pipeline.agent import session_log as slog
@@ -31,12 +31,16 @@ from pipeline.agent.artifact_slice import (
     SCRIPT_SYNC_MAX_DRIFT_SEGMENTS,
     count_script_drift,
     diff_script_for_sync,
+    parse_script_sections,
+    query_artifact,
+    slice_segments,
 )
 from pipeline.agent.assembly import SessionContextTracker
 from pipeline.agent.llm import run_tool_loop
-from pipeline.agent.session import AgentSession, SessionHost, tool_summary
+from pipeline.agent.session import AgentSession, SessionHost, prepare_resume, tool_summary
 from pipeline.agent.tools import (
     MAX_READ_BYTES,
+    MAX_SLICE_SOURCE_BYTES,
     ToolContext,
     active_script_path,
     execute_tool,
@@ -508,18 +512,39 @@ def test_session_external_edit_sync_model_write_drift_rollback_and_resume(
     summaries = slog.list_sessions(raw_log)
     assert summaries and summaries[0].first_user == "先读稿"
 
-    # 模拟 `--continue` 重启：全新 tracker，离线期间人类再改段落 1
-    script_file.write_text(
-        v_large.replace("第1段原文内容。", "第1段离线改稿。"),
-        encoding="utf-8",
-    )
-    rebuilt = slog.rebuild_messages(slog.load_session(raw_log, host.sid))
-    tracker2 = SessionContextTracker()
-    session2 = AgentSession(host, scope_mode="creative", persist=False)
-    session2.messages = rebuilt
-    session2._assemble(rebuilt, tracker2, None, "creative", "我回来了", root=root)
-    new_syncs = [m for m in rebuilt if cp.is_file_sync(m)]
-    assert "已有较大变动" in new_syncs[-1]["content"] or "第1段离线改稿。" in new_syncs[-1]["content"]
+    # 模拟 `--continue` 重启（经真实 prepare_resume，先验证离线零改动零误报，再验证离线改段 1 精准内联检出）
+    host_r1 = SessionHost(episode, root=root, channel=FakeChannel([]))
+    host_r1.llm_config = LOOP_CFG
+    host_r1.ensure_lease()
+    resumed1 = prepare_resume(host_r1, host.sid)
+    assert resumed1["status"] == "resumed"
+    msgs_r1: list[dict] = [{"role": "system", "content": "R"}, *resumed1["messages"]]
+    host_r1.bind_main(msgs_r1)
+    tr_r1 = SessionContextTracker()
+    s_r1 = host_r1.session(persist=True, scope_mode="creative")
+    s_r1.messages = msgs_r1
+    s_r1._open_session("creative", tr_r1, root)
+    before_count = len([m for m in msgs_r1 if cp.is_file_sync(m)])
+    s_r1._sync_active_script(msgs_r1, tr_r1)
+    assert len([m for m in msgs_r1 if cp.is_file_sync(m)]) == before_count, "离线零改动不得误报或重复注入"
+    assert tr_r1.script_sync["stale"] is True, "恢复后保持原有的 stale 状态"
+
+    # 离线期间人类改了段落 1，重新恢复应精准内联检出「第1段离线改稿。」（绝非误打大改摘要）
+    script_file.write_text(v_large.replace("第1段原文内容。", "第1段离线改稿。"), encoding="utf-8")
+    host_r2 = SessionHost(episode, root=root, channel=FakeChannel([]))
+    host_r2.llm_config = LOOP_CFG
+    host_r2.ensure_lease()
+    resumed2 = prepare_resume(host_r2, host.sid)
+    msgs_r2: list[dict] = [{"role": "system", "content": "R"}, *resumed2["messages"]]
+    host_r2.bind_main(msgs_r2)
+    tr_r2 = SessionContextTracker()
+    s_r2 = host_r2.session(persist=True, scope_mode="creative")
+    s_r2.messages = msgs_r2
+    s_r2._open_session("creative", tr_r2, root)
+    s_r2._sync_active_script(msgs_r2, tr_r2)
+    new_syncs = [m for m in msgs_r2 if cp.is_file_sync(m)]
+    assert len(new_syncs) == before_count + 1
+    assert "第1段离线改稿。" in new_syncs[-1]["content"] and "累计大幅漂移" in new_syncs[-1]["content"]
 
 
 def test_compact_summarizer_still_ages_pinned_region_and_preserves_sync_baseline(
@@ -642,4 +667,372 @@ def test_cumulative_small_edits_trigger_stale_then_reread_clears_and_draft_switc
     t12_tools = [m["content"] for m in sent[-1] if m.get("role") == "tool"]
     assert t12_tools[-2].startswith("[工具结果已老化｜"), "更早的定稿副本已被老化"
     assert "第7段越线微调。" in t12_tools[-1] and not t12_tools[-1].startswith("["), "重读后的新全量定稿恢复保鲜"
+
+
+# ---- 红队评审 7 组回归用例（P0-1 ~ P0-5 / P1-1 ~ P1-5 / P2-1） ----
+
+
+def test_send_history_filters_file_sync_and_render_transcript_labels_sync() -> None:
+    """P0-1 + P2-1：_send_history 滤除 _ava_file_sync 不发前端气泡；render_transcript 标为系统同步而非 user。"""
+    sync_msg = {"role": "user", "content": "[工作文件更新] 变动段落：2", cp.FILE_SYNC_KEY: True}
+    records = [
+        {"k": "msg", "seq": 1, "turn_id": "t1", "origin": "user", "message": {"role": "user", "content": "先读稿"}},
+        {"k": "msg", "seq": 2, "turn_id": "t1", "origin": "assistant", "message": {"role": "assistant", "content": "A1"}},
+        {"k": "msg", "seq": 3, "turn_id": "t2", "origin": "injection", "message": sync_msg},
+        {"k": "msg", "seq": 4, "turn_id": "t2", "origin": "user", "message": {"role": "user", "content": "看段2"}},
+        {"k": "msg", "seq": 5, "turn_id": "t2", "origin": "assistant", "message": {"role": "assistant", "content": "A2"}},
+    ]
+
+    class _Writer:
+        def __init__(self) -> None:
+            self.frames: list[dict] = []
+
+        def send(self, frame: dict) -> None:
+            self.frames.append(frame)
+
+    w = _Writer()
+    proto_mod._send_history(w, records)  # type: ignore[arg-type]
+    assert [f["text"] for f in w.frames] == ["先读稿", "A1", "看段2", "A2"]
+    assert all(f["role"] != "system_note" for f in w.frames)
+
+    transcript = cp.render_transcript([sync_msg])
+    assert "[1] 系统同步（工作文件更新）" in transcript
+    assert "[1] user" not in transcript
+
+
+def test_resume_no_false_sync_after_model_edit_and_keeps_sync_after_compact_and_draft_switch(
+    root: Path, episode: Path, monkeypatch,
+) -> None:
+    """P0-2 全景：① 模型自改后恢复零误报（持久化 + 纯历史回放双路径）；② /compact 后恢复仍检出离线改稿；③ 离线草稿切定稿。"""
+    monkeypatch.setenv("AVA_TEST_KEY", "k")
+    sf = episode / "02-script.md"
+    v1 = _make_script(10, body_pad="甲" * 450)
+    v2 = v1.replace("第1段原文内容。", "第1段模型自改。")
+    sf.write_text(v2, encoding="utf-8")
+
+    # ① 纯历史回放兜底（无持久化缓存）：读 V1 → 模型 edits 改为 V2 → 恢复离线零改动不得误报
+    msgs_mem = [
+        {"role": "system", "content": "S"},
+        _user("读"),
+        _call("c1", "read_artifact", path="02-script.md"),
+        _tool("c1", _ok_read_payload(str(sf.resolve()), v1)),
+        {"role": "assistant", "content": "已读"},
+        _user("改"),
+        _call("c2", "write_episode_file", filename="02-script.md", edits=[{"old": "第1段原文内容。", "new": "第1段模型自改。"}]),
+        _tool("c2", json.dumps({"ok": True, "result": {"written": str(sf.resolve()), "bytes": len(v2.encode())}})),
+        {"role": "assistant", "content": "改好"},
+    ]
+    sess_mem = AgentSession(SessionHost(episode, root=root, channel=FakeChannel([]), ephemeral=True), scope_mode="creative", persist=False)
+    sess_mem.messages = msgs_mem
+    sess_mem._sync_active_script(msgs_mem, SessionContextTracker())
+    assert not [m for m in msgs_mem if cp.is_file_sync(m)], "历史回放模型自改后离线零改动不得误报"
+
+    # ② /compact 压出全量读本后持久化 script_sync → 重启恢复仍能检出离线改 1 段
+    _compact_cfg(root, window=100_000, tail_ratio=0.05)
+    script_c = CompactScript(summaries=[{"role": "assistant", "content": "## 1. 目标\n" + "摘要" * 750}])
+    host, sess, msgs, tr = _compact_main(root, episode, monkeypatch, script_c)
+    tr.script_sync = {
+        "path": str(sf.resolve()),
+        "filename": "02-script.md",
+        "last_sync_sha": "dummy",
+        "last_sync_text": v2,
+        "full_read_sha": "dummy",
+        "full_read_text": v2,
+        "stale": False,
+    }
+    import hashlib
+    sha_v2 = hashlib.sha256(v2.encode("utf-8")).hexdigest()
+    tr.script_sync["last_sync_sha"] = sha_v2
+    tr.script_sync["full_read_sha"] = sha_v2
+    msgs.extend([
+        _user("读"),
+        _call("c1", "read_artifact", path="02-script.md"),
+        _tool("c1", _ok_read_payload(str(sf.resolve()), v2)),
+        {"role": "assistant", "content": "已读"},
+        *[m for i in range(12) for m in (_user(f"问{i}"), {"role": "assistant", "content": f"答{i}"})],
+    ])
+    cres = sess.compact(msgs, tracker=tr, root=root, scope="creative", trigger="manual")
+    assert cres["ok"] is True, cres
+
+    # 离线期间人类改了段落 4
+    sf.write_text(v2.replace("第4段原文内容。", "第4段压缩后离线改。"), encoding="utf-8")
+    host2 = SessionHost(episode, root=root, channel=FakeChannel([]))
+    host2.ensure_lease()
+    resumed = prepare_resume(host2, host.sid)
+    assert resumed["status"] == "resumed" and resumed["script_sync"] is not None
+    msgs2: list[dict] = [{"role": "system", "content": "S"}, *resumed["messages"]]
+    host2.bind_main(msgs2)
+    tr2 = SessionContextTracker()
+    s2 = host2.session(persist=True, scope_mode="creative")
+    s2.messages = msgs2
+    s2._open_session("creative", tr2, root)
+    s2._sync_active_script(msgs2, tr2)
+    syncs = [m for m in msgs2 if cp.is_file_sync(m)]
+    assert len(syncs) == 1 and "第4段压缩后离线改。" in syncs[0]["content"]
+
+    # ③ 离线草稿切定稿（纯历史只有草稿读本，离线人新建定稿）→ 必须触发切换通知
+    sf.unlink()
+    df = episode / "02-script.draft.md"
+    df.write_text(v1, encoding="utf-8")
+    msgs_sw = [
+        {"role": "system", "content": "S"},
+        _user("读草稿"),
+        _call("c1", "read_artifact", path="02-script.draft.md"),
+        _tool("c1", _ok_read_payload(str(df.resolve()), v1)),
+        {"role": "assistant", "content": "已读草稿"},
+    ]
+    sf.write_text(v1, encoding="utf-8")  # 离线人由草稿新建同内容定稿
+    sess_sw = AgentSession(SessionHost(episode, root=root, channel=FakeChannel([]), ephemeral=True), scope_mode="creative", persist=False)
+    sess_sw.messages = msgs_sw
+    sess_sw._sync_active_script(msgs_sw, SessionContextTracker())
+    sw_syncs = [m for m in msgs_sw if cp.is_file_sync(m)]
+    assert len(sw_syncs) == 1 and "切换为 02-script.md" in sw_syncs[0]["content"]
+
+
+def test_model_full_write_does_not_resurrect_stale_read_and_edits_drift_marks_stale(
+    root: Path, episode: Path,
+) -> None:
+    """P0-3：① 模型整篇覆写草稿不得复活更早的 read_artifact 旧本；② 模型 edits 累计改 >6 段必须标脏旧读本。"""
+    import hashlib
+
+    df = episode / "02-script.draft.md"
+    v1 = _make_script(10, body_pad="旧" * 500)
+    v2 = v1.replace("旧" * 500, "新" * 500)
+    df.write_text(v2, encoding="utf-8")
+    p_draft = str(df.resolve())
+    sha_v1 = hashlib.sha256(v1.encode("utf-8")).hexdigest()
+
+    sess = AgentSession(SessionHost(episode, root=root, channel=FakeChannel([]), ephemeral=True), scope_mode="creative", persist=False)
+    tr = SessionContextTracker()
+    sess._tracker = tr
+    tr.script_sync = {
+        "path": p_draft, "filename": "02-script.draft.md",
+        "last_sync_sha": sha_v1, "last_sync_text": v1,
+        "full_read_sha": sha_v1, "full_read_text": v1, "stale": False,
+    }
+    sess._on_tool_committed("write_episode_file", {"filename": "02-script.draft.md", "content": v2}, {"ok": True, "result": {"written": p_draft}})
+    assert tr.script_sync["stale"] is True, "整篇覆写必须把早先的 read_artifact 旧本标脏，不得复活"
+    msgs = [
+        _user("t1"),
+        _call("c1", "read_artifact", path="02-script.draft.md"),
+        _tool("c1", _ok_read_payload(p_draft, v1)),
+        _user("t2"),
+    ]
+    aged = age_tool_results(msgs, pin_latest_paths={p_draft}, stale_paths=sess._stale_script_paths())
+    assert aged[2]["content"].startswith("[文件已过期｜")
+
+    # ② 模型 edits 累计修改 7 段（>6）同样标脏旧读本
+    sf = episode / "02-script.md"
+    s_v1 = _make_script(10, body_pad="甲" * 500)
+    sf.write_text(s_v1, encoding="utf-8")
+    p_script = str(sf.resolve())
+    sha_s1 = hashlib.sha256(s_v1.encode("utf-8")).hexdigest()
+    tr.script_sync = {
+        "path": p_script, "filename": "02-script.md",
+        "last_sync_sha": sha_s1, "last_sync_text": s_v1,
+        "full_read_sha": sha_s1, "full_read_text": s_v1, "stale": False,
+    }
+    cur = s_v1
+    for i in range(1, SCRIPT_SYNC_MAX_DRIFT_SEGMENTS + 2):
+        cur = cur.replace(f"第{i}段原文内容。", f"第{i}段模型改。")
+        sf.write_text(cur, encoding="utf-8")
+        sess._on_tool_committed(
+            "write_episode_file",
+            {"filename": "02-script.md", "edits": [{"old": f"第{i}段原文内容。", "new": f"第{i}段模型改。"}]},
+            {"ok": True, "result": {"written": p_script}},
+        )
+    assert tr.script_sync["stale"] is True, "模型 edits 累计改超 6 段后必须标脏旧全量读本"
+
+
+def test_active_script_path_and_slice_reject_symlink_escape_and_oversize(
+    root: Path, episode: Path, monkeypatch,
+) -> None:
+    """P0-4 + 切片安全：拒绝软链逃逸出当期目录、拒绝越界/记忆/本地凭据、拒绝超 MAX_SLICE_SOURCE_BYTES。"""
+    sec = root / "config" / "auth.local.json"
+    sec.parent.mkdir(parents=True, exist_ok=True)
+    sec.write_text('{"token":"sk-secret-do-not-leak"}', encoding="utf-8")
+    (episode / "02-script.md").symlink_to(sec)
+    assert active_script_path(episode) is None, "指向期目录外凭据的软链必须被 active_script_path 拒绝"
+
+    # 指向期外普通非凭据文件也必须被 resolved.parent == base 拒绝（专杀同目录护栏缺失）
+    outside = root / "outside_note.md"
+    outside.write_text("## 段落 1\n配音：期外机密\n", encoding="utf-8")
+    (episode / "02-script.md").unlink()
+    (episode / "02-script.md").symlink_to(outside)
+    assert active_script_path(episode) is None, "指向期外任意普通文件的软链也必须被拒绝"
+    (episode / "02-script.md").unlink()
+    (episode / "02-script.md").symlink_to(sec)
+
+    # 哪怕曾有草稿同步基准，软链 02-script.md 出现后 _sync_active_script 绝不读取并泄露凭据
+    draft = episode / "02-script.draft.md"
+    draft.write_text("## 段落 1\n配音：原草稿\n", encoding="utf-8")
+    assert active_script_path(episode) == draft.resolve()
+    sess = AgentSession(SessionHost(episode, root=root, channel=FakeChannel([]), ephemeral=True), scope_mode="creative", persist=False)
+    msgs: list[dict] = [{"role": "system", "content": "S"}]
+    sess.messages = msgs
+    tr = SessionContextTracker()
+    tr.script_sync = {
+        "path": str(draft.resolve()), "filename": "02-script.draft.md",
+        "last_sync_sha": "old", "last_sync_text": "old",
+        "full_read_sha": "", "full_read_text": "", "stale": False,
+    }
+    sess._sync_active_script(msgs, tr)
+    assert all("sk-secret-do-not-leak" not in str(m) for m in msgs)
+
+    # 切片模式同样守住全部安全边界
+    ctx = ToolContext(scope="creative", episode_dir=episode, root=root)
+    assert not execute_tool("read_artifact", {"path": "../../config/auth.local.json", "query": "token"}, ctx)["ok"]
+    assert not execute_tool("read_artifact", {"path": "config/auth.local.json", "area": "repo", "query": "token"}, ctx)["ok"]
+    assert not execute_tool("read_artifact", {"path": "02-script.md", "query": "token"}, ctx)["ok"]
+    mem = root / "data" / "library" / "memory.md"
+    mem.parent.mkdir(parents=True, exist_ok=True)
+    mem.write_text("secret memory", encoding="utf-8")
+    assert not execute_tool("read_artifact", {"path": "memory.md", "area": "library", "query": "secret"}, ctx)["ok"]
+
+    # 超 MAX_SLICE_SOURCE_BYTES 拒读（用小 monkeypatch 避免真写 10MB 文件）
+    import pipeline.agent.tools as tools_mod
+    big_txt = episode / "big.txt"
+    big_txt.write_text("x" * 200, encoding="utf-8")
+    monkeypatch.setattr(tools_mod, "MAX_SLICE_SOURCE_BYTES", 100)
+    r_big = execute_tool("read_artifact", {"path": "big.txt", "query": "x"}, ctx)
+    assert not r_big["ok"] and "上限" in r_big["error"]
+    assert MAX_SLICE_SOURCE_BYTES == 10_000_000
+
+
+def test_proactive_guard_with_real_usage_anchor_preserves_current_turn_after_unpin(
+    root: Path, episode: Path, monkeypatch,
+) -> None:
+    """P0-5：真实 _LAST_USAGE（0.5 tok/char）下，释放 pinned 后 projected 严格下降，不误砍本回合最新批次。"""
+    monkeypatch.setenv("AVA_TEST_KEY", "k")
+    sf = episode / "02-script.md"
+    sf.write_text("## 段落 1\n配音：t\n", encoding="utf-8")
+    _compact_cfg(root, window=40_000, auto=False)  # safe=30k, hard=38k
+    old_p = _ok_read_payload(str(sf.resolve()), "a" * 8_000)
+    r_cur = "CUR-" + "x" * 19_000 + "-END"
+    patch_execute(monkeypatch, lambda n, a, c: {"ok": True, "result": {"data": r_cur}})
+
+    sent: list[list[dict]] = []
+    reps = [_call("c2", "read_artifact", path="a.md"), {"role": "assistant", "content": "ok"}]
+
+    def fake_chat(m, tools=None, **kw):
+        sent.append(copy.deepcopy(m))
+        llm_mod._LAST_USAGE.set({"prompt_tokens": int(sum(cp.message_chars(x) for x in m) * 0.5)})
+        return reps.pop(0)
+
+    monkeypatch.setattr(llm_mod, "chat_complete", fake_chat)
+    convo = [
+        {"role": "system", "content": "S"},
+        _user("t1"),
+        _call("c1", "read_artifact", path="02-script.md"),
+        _tool("c1", old_p),
+        {"role": "assistant", "content": "R" * 20_000},
+        _user("t2"),
+    ]
+    out = run_tool_loop(convo, ctx=ToolContext(scope="creative", episode_dir=episode, root=root), config=LOOP_CFG, control=build_control(convo))
+    assert out["stopped"] == "done"
+    req2_tools = [m["content"] for m in sent[1] if m.get("role") == "tool"]
+    assert req2_tools[0].startswith("[工具结果已老化｜"), "第一级减重先释放跨回合 pinned"
+    assert r_cur in req2_tools[1], "释放 pinned 后 projected 应单调下降，绝不得误砍本回合最新批次"
+
+
+def test_compact_with_pinned_script_normal_1500_char_summary_not_bloated(
+    root: Path, episode: Path, monkeypatch,
+) -> None:
+    """P1-2：1500 字正常摘要压缩含 24KB pinned 稿件的区间，按发送口径 sent_region 不得误判膨胀。"""
+    _compact_cfg(root, window=100_000, tail_ratio=0.05)
+    sf = episode / "02-script.md"
+    v = "\n".join(f"## 段落 {i}\n配音：{'甲' * 2000}\n" for i in range(1, 13))
+    sf.write_text(v, encoding="utf-8")
+
+    script_c = CompactScript(summaries=[{"role": "assistant", "content": "## 1. 目标\n" + "摘要" * 750}])
+    _, sess, msgs, tr = _compact_main(root, episode, monkeypatch, script_c)
+    msgs.extend([
+        _user("读"),
+        _call("c1", "read_artifact", path="02-script.md"),
+        _tool("c1", _ok_read_payload(str(sf.resolve()), v)),
+        {"role": "assistant", "content": "已读"},
+        *[m for i in range(12) for m in (_user(f"问{i}"), {"role": "assistant", "content": f"答{i}"})],
+    ])
+    res = sess.compact(msgs, tracker=tr, root=root, scope="creative", trigger="manual")
+    assert res["ok"] is True, res
+    assert sess.auto_compact_disabled is False
+    # 摘要器输入依然老化，绝不吃 24KB 全文
+    body = script_c.summarizer[0]["messages"][1]["content"]
+    assert "[工具结果已老化｜" in body and "甲" * 400 not in body
+
+
+def test_diff_whitespace_heading_delete_slice_edge_cases_short_stale_and_degraded(
+    root: Path, episode: Path, monkeypatch,
+) -> None:
+    """P1-1 / P1-3 / P1-4 / P1-5 全部边界覆盖。"""
+    # P1-1：① 仅空行/尾空格差异 → 返回 None，不误标脏
+    v1 = "## 章节一\n\n### 子节一\n\n## 段落 1\n配音：甲\n\n## 段落 2\n配音：乙\n"
+    assert diff_script_for_sync(v1, v1 + "\n  \n", filename="02-script.md") is None
+
+    # P1-1：② 仅删除章节标题 → inline 模式，不标脏驱逐整篇
+    v_del_chap = v1.replace("## 章节一\n\n", "")
+    d_chap = diff_script_for_sync(v1, v_del_chap, filename="02-script.md")
+    assert d_chap is not None and d_chap.mode == "inline" and "以下为本次变动后的最新原文：" not in d_chap.message
+
+    # P1-1：③ 纯删 1 段 → 不重复列段号、不留悬空冒号
+    v_del_seg = v1.replace("## 段落 2\n配音：乙\n", "")
+    d_seg = diff_script_for_sync(v1, v_del_seg, filename="02-script.md")
+    assert d_seg is not None and d_seg.mode == "inline"
+    assert "已删段落：2" in d_seg.message and "变动段落：2" not in d_seg.message
+    assert not d_seg.message.rstrip().endswith("：")
+
+    # P1-3：① BOM 稿件与 BOM JSONL；② 中文紧接章节/子节；③ 圆圈数字不崩；④ JSONL 短语不被 id_mode 劫持；⑤ 前导零不误报缺失；⑥ 148a 落区间
+    assert slice_segments("\ufeff## 段落 1\n配音：a\n", "1", max_bytes=9999)["matched_segments"] == ["1"]
+    assert query_artifact('\ufeff{"id":"F001"}\n{"id":"F002"}\n', "F001,F002", is_jsonl=True, max_bytes=9999)["matched_count"] == 2
+    assert [s.kind for s in parse_script_sections("## 章节一\n### 子节一\n## 段落 1\n配音：a\n")] == ["chapter", "subsection", "segment"]
+    assert slice_segments("## 段落 ①\n配音：a\n", "1-3", max_bytes=9999)["matched_segments"] == []
+    jsonl_phrase = '{"id":"S1","claim":"intro"}\n{"id":"S2","claim":"S1 ending climax"}\n'
+    q_phrase = query_artifact(jsonl_phrase, "S1 ending", is_jsonl=True, max_bytes=9999)
+    assert q_phrase["match_mode"] == "keyword" and q_phrase["matched_count"] == 1 and "S2" in q_phrase["text"]
+    r_pad = slice_segments("## 段落 01\n配音：a\n## 段落 02\n配音：b\n", "1-2", max_bytes=9999)
+    assert r_pad["matched_segments"] == ["01", "02"] and r_pad["missing_segments"] == []
+    r_sub = slice_segments("## 段落 147\n配音：a\n## 段落 148a\n配音：b\n## 段落 149\n配音：c\n", "147-149", max_bytes=9999)
+    assert r_sub["matched_segments"] == ["147", "148a", "149"]
+
+    # P1-4：短稿件（≤4000 字）标脏后同样换 `[文件已过期]`，且二次投影幂等
+    p = "/tmp/ep/02-script.md"
+    short_msgs = [
+        _user("t1"),
+        _call("c1", "read_artifact", path="02-script.md"),
+        _tool("c1", _ok_read_payload(p, "## 段落 1\n旧短稿")),
+        _user("t2"),
+    ]
+    aged_short = age_tool_results(short_msgs, pin_latest_paths={p}, stale_paths={p})
+    assert aged_short[2]["content"].startswith("[文件已过期｜")
+    assert age_tool_results(aged_short, pin_latest_paths={p}, stale_paths={p}) == aged_short
+
+    # P1-5：degraded 提前返回时不落盘孤立 _ava_file_sync；aging 与 vision 边界跳过 FILE_SYNC_KEY
+    monkeypatch.delenv("AVA_TEST_KEY", raising=False)
+    sf = episode / "02-script.md"
+    sf.write_text("## 段落 1\n配音：改后\n", encoding="utf-8")
+    host = SessionHost(episode, root=root, channel=FakeChannel([]), ephemeral=True)
+    sess = AgentSession(host, scope_mode="creative", persist=False)
+    tr = SessionContextTracker()
+    tr.script_sync = {
+        "path": str(sf.resolve()), "filename": "02-script.md",
+        "last_sync_sha": "old", "last_sync_text": "## 段落 1\n配音：改前\n",
+        "full_read_sha": "", "full_read_text": "", "stale": False,
+    }
+    msgs_deg: list[dict] = [{"role": "system", "content": "S"}]
+    sess.messages = msgs_deg
+    deg = sess._assemble(msgs_deg, tr, None, "creative", "问一句", root=root)
+    assert deg is not None and deg.get("degraded") is True
+    assert not [m for m in msgs_deg if cp.is_file_sync(m)], "degraded 不得落盘孤立 _ava_file_sync"
+
+    # aging & vision 边界跳过孤立的 FILE_SYNC_KEY
+    img_msgs = [
+        _user("真回合"),
+        _call("c1", "read_artifact", path="x.md"),
+        _tool("c1", _ok_read_payload("/tmp/x.md", "大" * 5_000)),
+        {"role": "tool", "tool_call_id": "v1", "content": "ok", vision.IMAGE_KEY: {"path": "/tmp/a.png"}},
+        {"role": "user", "content": "[工作文件更新]", cp.FILE_SYNC_KEY: True},
+    ]
+    assert age_tool_results(img_msgs)[2]["content"] == img_msgs[2]["content"]
+    assert vision.count_turn_images(img_msgs) == 1
+
 

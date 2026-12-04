@@ -185,6 +185,29 @@ describe("R4 ① 回合切段", () => {
     const [t] = turns(turnSegments([user("你好"), answer("在"), footer()], false));
     expect([t.process, t.tail, t.tools]).toEqual([[], [1, 2], 0]);
   });
+  it("D172（P0-1）：历史回放含回合间系统注入时不误判 steer，前序助手终稿不被吞进折叠区", () => {
+    const rows: ConvRow[] = [
+      user("先读稿"),
+      answer("A1"),
+      { k: "injection", at: 0, text: "[工作文件更新] 改段2" },
+      user("看段2"),
+      answer("A2"),
+      { k: "injection", at: 0, text: "[系统提示更新] 工序切换" },
+      user("看段3"),
+      answer("A3"),
+    ];
+    const segs = turnSegments(rows, false);
+    const ts = turns(segs);
+    expect(ts).toHaveLength(3);
+    expect(ts.map((t) => [t.user, t.process.length, t.tail])).toEqual([
+      [0, 0, [1]],
+      [3, 0, [4]],
+      [6, 0, [7]],
+    ]);
+    // 无工具仅系统注入后紧跟新 user（如降级/中断无答复回合后新起一轮），同样不误判 steer
+    const noTool = turns(turnSegments([user("u1"), { k: "injection", at: 0, text: "[系统]" }, { k: "notice", at: 0, level: "info", code: "x", text: "提示" }, user("u2"), answer("a2")], false));
+    expect(noTool).toHaveLength(2);
+  });
 });
 
 describe("D82 PR-C 工单号、主文本与提示条", () => {

@@ -155,8 +155,8 @@ def _encode(abs_path: str, sha: str) -> tuple[str, int, int] | None:
 
 
 def _turn_boundary(messages: list[Any]) -> int:
-    """本回合起点：最后一条真正的人类 user 消息（跳过收尾 / 排队标记，与 aging 同一判据）。"""
-    from pipeline.agent import llm
+    """本回合起点：最后一条真正的人类 user 消息（跳过收尾 / 排队 / 工作文件同步标记，与 aging 同一判据）。"""
+    from pipeline.agent import compact, llm
 
     for i in range(len(messages) - 1, -1, -1):
         m = messages[i]
@@ -165,6 +165,7 @@ def _turn_boundary(messages: list[Any]) -> int:
             and m.get("role") == "user"
             and llm._WRAPUP_KEY not in m
             and llm.STEER_KEY not in m
+            and compact.FILE_SYNC_KEY not in m
         ):
             return i
     return 0

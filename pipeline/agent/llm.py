@@ -3232,9 +3232,17 @@ def run_tool_loop(
             delta_img_tokens = max(0, cur_images - anchor_images) * _EST_TOKENS_PER_IMAGE
             if prefix_chars == anchor_chars:
                 return anchor_tokens + estimate_tokens(aged[anchor_len:]) + delta_img_tokens
-            # 前缀因较早批老化而缩水：保留上次实测里的非文本开销（附图/Schema/分词差），叠加当前全文估算
+            # 前缀因较早批老化或释放跨回合保鲜主稿件而缩水：
+            # 1) 若存在非文本开销（anchor_tokens > anchor_chars，如 Schema/附图），保留开销叠加全文估算；
+            # 2) 常规文本（anchor_tokens <= anchor_chars）按缩水比例缩放实测锚点，防止释放大文本后
+            #    口径从实测跳回 CHARS_PER_TOKEN=1.0 导致 projected 反向暴涨误砍本回合最新批次（P0-5）。
             non_text_overhead = max(0, anchor_tokens - math.ceil(anchor_chars / CHARS_PER_TOKEN))
-            return estimate_tokens(aged) + non_text_overhead + delta_img_tokens
+            full_est = estimate_tokens(aged) + non_text_overhead + delta_img_tokens
+            if non_text_overhead == 0 and anchor_chars > 0 and prefix_chars < anchor_chars:
+                scaled_prefix = math.ceil(anchor_tokens * (prefix_chars / anchor_chars))
+                scaled_est = scaled_prefix + estimate_tokens(aged[anchor_len:]) + delta_img_tokens
+                return min(full_est, scaled_est)
+            return full_est
         return estimate_tokens(aged) + cur_images * _EST_TOKENS_PER_IMAGE
 
     def _project_messages(force_keep_batches: int | None = None) -> list[dict[str, Any]]:
