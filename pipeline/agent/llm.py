@@ -47,10 +47,12 @@ from pipeline.agent.aging import (
     age_current_turn_tool_results,
     age_tool_results,
     age_tool_results_at_indices,
+    pinned_budget_chars,
 )
 from pipeline.agent.compact import (
     CHARS_PER_TOKEN,
     COMPACT_KEY,
+    FILE_SYNC_KEY,
     STATUS_CARD_KEY,
     CompactConfigError,
     estimate_tokens,
@@ -60,6 +62,7 @@ from pipeline.agent.compact import (
 from pipeline.agent.tools import (
     LOOKUP_KINDS,
     ToolContext,
+    active_script_path,
     assert_egress_boundary,
     build_tool_schemas,
     execute_tool,
@@ -192,8 +195,10 @@ STEER_KEY = "_ava_steer"
 # D90：view_image 结果消息上的图片引用（路径 + sha），附图由 vision.attach_images 在请求时投影
 _IMAGE_KEY = vision.IMAGE_KEY
 # 进请求体前一律删除的宿主内部字段：档位 + D62 压缩标记（摘要 / 一次性重注入卡）+ D65 收尾标记 + D79 排队标记
-# + D90 图片引用 + 状态卡身份键
-_INTERNAL_KEYS = frozenset({_TIER_KEY, COMPACT_KEY, _WRAPUP_KEY, STEER_KEY, _IMAGE_KEY, STATUS_CARD_KEY})
+# + D90 图片引用 + 状态卡身份键 + D172 工作文件同步标记
+_INTERNAL_KEYS = frozenset({
+    _TIER_KEY, COMPACT_KEY, _WRAPUP_KEY, STEER_KEY, _IMAGE_KEY, STATUS_CARD_KEY, FILE_SYNC_KEY,
+})
 
 # 进程级 WARN 锁存（Spec 7 §1.1 🔵-1）：键 = 配置文件路径 + 问题描述。
 _WARN_LATCH: set[tuple[str, str]] = set()
@@ -2881,6 +2886,10 @@ class LoopControl:
     """回合内上下文防爆仓保护生效时的通知：(说明文本)。"""
     on_text_delta: Callable[[str], None] | None = None
     """流式增量正文回调：模型输出可见正文 chunk 时实时推送，不阻塞等到整条回复结束。"""
+    stale_paths: Callable[[], frozenset[str]] | None = None
+    """D172：动态查询因外部大幅编辑或累计漂移超限而需标脏的规范文件路径集合。"""
+    on_tool_committed: Callable[[str, dict[str, Any], dict[str, Any]], None] | None = None
+    """D172：真实工具结果在主线程落史后的通知 `(name, args, outcome)`，用于同步工作文件基准快照。"""
 
 
 def dedup_key(name: str, args: dict[str, Any]) -> tuple[str, str]:
@@ -3166,9 +3175,12 @@ def run_tool_loop(
     # D62：触发读数提示的基准——最近一次请求时的实测 token、当时历史长度、完整消息字符数与附图数
     usage_anchor: tuple[int, int, int, int] | None = None
     model_window = _known_model_window(cfg, purpose, effective_root)
+    max_pinned_chars = pinned_budget_chars(model_window)
     # 单调老化水位：记录本回合内已老化为占位的 convo 消息下标。已老化下标不会复活，
     # 且未再次越过 safe_tokens 前不再改写新批次，避免每轮重写上一批击穿 KV Cache。
     intra_turn_aged_indices: set[int] = set()
+    # D172：回合内一旦因上下文接近上限或 400 超限释放了跨回合保鲜主稿件，则本回合单调不再复活。
+    pin_released = False
     proactive_notified = False
     proactive_hard_notified = False
     comp: dict[str, Any] = {"compacted": False, "tokens_before": None, "tokens_after": None}
@@ -3177,8 +3189,35 @@ def run_tool_loop(
     # 中断落点（Spec 9 §2.2 第 4 条的表）：handler 据此决定补哪一条合成结果。
     live: dict[str, Any] = {
         "calls": [], "index": 0, "call": None, "stage": None, "outcome": None, "name": "",
-        "parallel": None, "rest_from": None,
+        "args": {}, "parallel": None, "rest_from": None,
     }
+
+    def _active_pin_paths() -> frozenset[str]:
+        if pin_released:
+            return frozenset()
+        p = active_script_path(context.episode_dir)
+        return frozenset({str(p)}) if p is not None else frozenset()
+
+    def _current_stale_paths() -> frozenset[str]:
+        if control.stale_paths is None:  # type: ignore[union-attr]
+            return frozenset()
+        return frozenset(control.stale_paths())  # type: ignore[union-attr]
+
+    def _base_aged(msgs: list[dict[str, Any]], *, allow_pin: bool = True) -> list[dict[str, Any]]:
+        aged = age_tool_results(
+            msgs,
+            pin_latest_paths=_active_pin_paths() if allow_pin else frozenset(),
+            stale_paths=_current_stale_paths(),
+            max_pinned_chars=max_pinned_chars,
+        )
+        if intra_turn_aged_indices:
+            aged = age_tool_results_at_indices(aged, intra_turn_aged_indices)
+        return aged
+
+    def _commit_tool(call: dict[str, Any], name: str, args: dict[str, Any], outcome: dict[str, Any]) -> None:
+        control.commit(_tool_message(call, outcome), "tool")  # type: ignore[union-attr]
+        if control.on_tool_committed is not None:  # type: ignore[union-attr]
+            control.on_tool_committed(name, args, outcome)  # type: ignore[union-attr]
 
     def _record_aged_indices(base: list[dict[str, Any]], cand: list[dict[str, Any]]) -> None:
         for idx, (old_m, new_m) in enumerate(zip(base, cand)):
@@ -3199,19 +3238,27 @@ def run_tool_loop(
         return estimate_tokens(aged) + cur_images * _EST_TOKENS_PER_IMAGE
 
     def _project_messages(force_keep_batches: int | None = None) -> list[dict[str, Any]]:
-        nonlocal proactive_notified, proactive_hard_notified
-        aged = age_tool_results(convo)
-        if intra_turn_aged_indices:
-            aged = age_tool_results_at_indices(aged, intra_turn_aged_indices)
+        nonlocal pin_released, proactive_notified, proactive_hard_notified
         if force_keep_batches is not None:
+            # 紧急降重或超限收尾：优先释放跨回合保鲜主稿件，再老化本回合工具批
+            pin_released = True
+            aged = _base_aged(convo, allow_pin=False)
             aged, _ = age_current_turn_tool_results(
                 aged, keep_recent_batches=force_keep_batches, target_chars=None
             )
             return aged
+        aged = _base_aged(convo, allow_pin=True)
         if model_window is not None:
             safe_tokens = int(model_window * INTRA_TURN_AGE_RATIO)
             hard_tokens = int(model_window * INTRA_TURN_HARD_RATIO)
             projected = _estimate_projected_tokens(aged)
+            if projected > safe_tokens and not pin_released and _active_pin_paths():
+                # 第一级减重：先释放跨回合保鲜主稿件，尽量不动本回合刚取回的结果
+                cand_unpinned = _base_aged(convo, allow_pin=False)
+                if sum(message_chars(m) for m in cand_unpinned) < sum(message_chars(m) for m in aged):
+                    pin_released = True
+                    aged = cand_unpinned
+                    projected = _estimate_projected_tokens(aged)
             if projected > safe_tokens:
                 aged_chars = sum(message_chars(m) for m in aged)
                 excess_chars = math.ceil((projected - safe_tokens) * CHARS_PER_TOKEN)
@@ -3254,7 +3301,7 @@ def run_tool_loop(
 
         等待用 `_sleep`：人点停止 → SIGINT 打断等待 → KeyboardInterrupt 走调用方现有的中断落点。
         """
-        nonlocal llm_retries
+        nonlocal llm_retries, pin_released
         attempt = 0
         local_keep: int | None = 0 if overflow_wrapup else None
         while True:
@@ -3262,19 +3309,28 @@ def run_tool_loop(
                 return _chat_once(tool_choice, force_keep_batches=local_keep)
             except LLMError as exc:
                 if is_context_overflow_error(exc):
+                    if not pin_released and _active_pin_paths():
+                        unpinned = _base_aged(convo, allow_pin=False)
+                        if sum(message_chars(m) for m in unpinned) < sent_message_chars:
+                            pin_released = True
+                            if control.on_context_guard is not None:  # type: ignore[union-attr]
+                                control.on_context_guard(  # type: ignore[union-attr]
+                                    "请求超出模型上下文上限，已先释放跨回合保鲜的工作稿件占位并自动重试"
+                                    "（原文仍保留在本地）。"
+                                )
+                            continue
                     candidates: tuple[int, ...] = (
                         (1, 0) if local_keep is None else ((0,) if local_keep > 0 else ())
                     )
                     switched = False
-                    base_aged = age_tool_results(convo)
-                    if intra_turn_aged_indices:
-                        base_aged = age_tool_results_at_indices(base_aged, intra_turn_aged_indices)
+                    base_aged = _base_aged(convo, allow_pin=False)
                     for k in candidates:
                         cand_aged, _ = age_current_turn_tool_results(
                             base_aged, keep_recent_batches=k, target_chars=None
                         )
                         cand_chars = sum(message_chars(m) for m in cand_aged)
                         if cand_chars < sent_message_chars:
+                            pin_released = True
                             local_keep = k
                             _record_aged_indices(base_aged, cand_aged)
                             if control.on_context_guard is not None:  # type: ignore[union-attr]
@@ -3442,7 +3498,7 @@ def run_tool_loop(
                 kind = lookup_kind(entry["name"], entry["args"])
                 if kind is not None:
                     lookups[kind] += 1
-                control.commit(_tool_message(c, done_map[j]), "tool")  # type: ignore[union-attr]
+                _commit_tool(c, entry["name"], entry["args"], done_map[j])
             else:
                 control.commit(  # type: ignore[union-attr]
                     _tool_message(c, {"ok": False, "error": fallback_err}), "synthetic_tool"
@@ -3584,7 +3640,7 @@ def run_tool_loop(
                         if kind is not None:
                             lookups[kind] += 1
                         try:
-                            control.commit(_tool_message(call, outcome), "tool")  # type: ignore[union-attr]
+                            _commit_tool(call, name, args, outcome)
                         finally:
                             committed_set.add(j)
             live["parallel"] = None
@@ -3660,7 +3716,7 @@ def run_tool_loop(
                         if kind is not None:
                             lookups[kind] += 1
                         try:
-                            control.commit(_tool_message(call, outcome), "tool")  # type: ignore[union-attr]
+                            _commit_tool(call, name, args, outcome)
                         finally:
                             committed_set.add(j)
             live["parallel"] = None
@@ -3674,6 +3730,7 @@ def run_tool_loop(
             live["index"] = j
             live["call"] = call
             live["name"] = name
+            live["args"] = args
             live["stage"] = "tool"
             _trace(control, j, name, args)
             if control.on_exec_started is not None:  # type: ignore[union-attr]
@@ -3693,7 +3750,7 @@ def run_tool_loop(
             dedup.clear()
             with _deferring(control):
                 try:
-                    control.commit(_tool_message(call, outcome), "tool")  # type: ignore[union-attr]
+                    _commit_tool(call, name, args, outcome)
                 finally:
                     live["call"] = None
                     live["rest_from"] = j + 1
@@ -3750,9 +3807,7 @@ def run_tool_loop(
                 live["stage"] = "compact"
                 hint = None
                 if usage_anchor is not None and usage_anchor[1] <= len(convo):
-                    compact_base = age_tool_results(convo)
-                    if intra_turn_aged_indices:
-                        compact_base = age_tool_results_at_indices(compact_base, intra_turn_aged_indices)
+                    compact_base = _base_aged(convo, allow_pin=True)
                     anchor_chars = sum(message_chars(m) for m in compact_base[: usage_anchor[1]])
                     if anchor_chars == usage_anchor[2]:
                         delta_imgs = max(
@@ -3767,6 +3822,7 @@ def run_tool_loop(
                 if compacted is not None and compacted.get("ok"):
                     usage_anchor = None  # 历史已缩：旧实测不再对得上
                     intra_turn_aged_indices.clear()
+                    pin_released = False
                     if not comp["compacted"]:
                         comp["tokens_before"] = compacted.get("tokens_before")
                     comp["compacted"] = True
@@ -3837,6 +3893,7 @@ def run_tool_loop(
                 name = str(function.get("name", ""))
                 args = _parse_tool_args(function.get("arguments"))
                 live["name"] = name
+                live["args"] = args
                 tool_calls_made += 1
                 turn_tally[name] = turn_tally.get(name, 0) + 1
 
@@ -3920,7 +3977,7 @@ def run_tool_loop(
                     # 「改完再跑同一条 check_script」被判重复，模型换着写路径绕过去。只清写入后：只读检查免卡执行不清，
                     # 原地反复跑同一条检查仍判重
                     dedup.clear()
-                control.commit(_tool_message(call, outcome), "tool")  # type: ignore[union-attr]
+                _commit_tool(call, name, args, outcome)
                 index += 1
 
             # D79：这批工具结果已全部写史，下一次请求之前送达排队消息（Pi 的 steering 落点）
@@ -3937,16 +3994,12 @@ def run_tool_loop(
             if call is not None:
                 if live["stage"] == "hook":
                     # 抓取钩子里的中断：真实结果照常配对（执行计数在钩子之前已加过）
-                    control.commit(  # type: ignore[union-attr]
-                        _tool_message(call, live["outcome"]), "tool"
-                    )
+                    _commit_tool(call, str(live["name"]), dict(live.get("args") or {}), live["outcome"])
                     live["outcome"] = None
                 elif live["stage"] == "tool" and live["outcome"] is not None:
                     # 临界区工具已经跑完，中断在延迟区退出时才浮出：用**真实结果**，配对不受影响
                     tool_executions += 1
-                    control.commit(  # type: ignore[union-attr]
-                        _tool_message(call, live["outcome"]), "tool"
-                    )
+                    _commit_tool(call, str(live["name"]), dict(live.get("args") or {}), live["outcome"])
                     live["outcome"] = None
                 else:
                     text = _SYNTH_HUMAN_VOIDED if live["stage"] == "review" else _SYNTH_UNKNOWN

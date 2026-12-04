@@ -7,6 +7,9 @@ compact.py 同款的「纯函数层只管算」纪律：本模块不碰会话对
 
 from __future__ import annotations
 
+import json
+from collections.abc import Collection
+from pathlib import Path
 from typing import Any
 
 from pipeline.agent.compact import message_chars
@@ -19,6 +22,23 @@ AGED_TOOL_MAX_CHARS = 4_000
 # 占位保留的原文头部（spec §3.2）：现存 7 类工具结果全是 `{"ok":…, "result":{…}}` JSON，
 # `path`/`query`/`argv` 都在前 ~120 字符内，300 盖住身份区；再大就失去瘦身意义。
 AGE_HEAD_CHARS = 300
+
+# D172：跨回合保鲜的活跃主稿件单文件字符上限（80,000 字符）。
+# 2026-12-04 实测超长企划卷 03-破晓淬火（214 段）的 02-script.md 序列化后约 27,300 字符；
+# 80,000 字符可覆盖至 400+ 段长篇稿件，同时阻止 127K–200K 的 facts.jsonl 等巨型参考库常驻。
+PINNED_TOOL_MAX_CHARS = 80_000
+
+# D172：已知模型窗口时，跨回合保鲜主稿件最多占用窗口的 25%（如 128k → 32k 字符，1M → 80k 封顶）。
+PINNED_WINDOW_RATIO = 0.25
+
+_SLICE_ARG_KEYS = ("segments", "start_line", "end_line", "query")
+
+
+def pinned_budget_chars(model_window: int | None) -> int:
+    """D172：当前模型允许跨回合保鲜的活跃主稿件单文件字符上限（纯函数）。"""
+    if model_window is None or model_window <= 0:
+        return PINNED_TOOL_MAX_CHARS
+    return min(PINNED_TOOL_MAX_CHARS, int(model_window * PINNED_WINDOW_RATIO))
 
 
 def _wrapup_key() -> str:
@@ -38,22 +58,74 @@ def _steer_key() -> str:
     return llm.STEER_KEY
 
 
-def _tool_names(messages: list[Any]) -> dict[str, str]:
-    """`tool_call_id → 工具名`：扫描 assistant 消息的 tool_calls 建映射（spec §3.2）。"""
-    names: dict[str, str] = {}
+def _tool_calls_meta(messages: list[Any]) -> dict[str, tuple[str, dict[str, Any]]]:
+    """`tool_call_id → (工具名, 解析后的参数字典)`：扫描 assistant 消息的 tool_calls 建映射。"""
+    meta: dict[str, tuple[str, dict[str, Any]]] = {}
     for message in messages:
         if not isinstance(message, dict):
             continue
         for call in message.get("tool_calls") or []:
             call_id = str((call or {}).get("id") or "")
-            name = ((call or {}).get("function") or {}).get("name")
-            if call_id and name:
-                names[call_id] = str(name)
-    return names
+            fn = (call or {}).get("function") or {}
+            name = fn.get("name")
+            if not (call_id and name):
+                continue
+            raw_args = fn.get("arguments")
+            parsed: dict[str, Any] = {}
+            if isinstance(raw_args, dict):
+                parsed = raw_args
+            elif isinstance(raw_args, str) and raw_args.strip():
+                try:
+                    loaded = json.loads(raw_args)
+                    if isinstance(loaded, dict):
+                        parsed = loaded
+                except json.JSONDecodeError:
+                    pass
+            meta[call_id] = (str(name), parsed)
+    return meta
+
+
+def _tool_names(messages: list[Any]) -> dict[str, str]:
+    """`tool_call_id → 工具名`：兼容既有辅助接口。"""
+    return {cid: name for cid, (name, _args) in _tool_calls_meta(messages).items()}
+
+
+def _is_sliced_read_args(args: dict[str, Any]) -> bool:
+    return any(args.get(k) is not None for k in _SLICE_ARG_KEYS)
+
+
+def _read_artifact_full_path(content: str, args: dict[str, Any]) -> str | None:
+    """解析全量 `read_artifact` 成功结果中的规范文件路径；切片/截断/失败/非 JSON 一律返回 None。"""
+    if _is_sliced_read_args(args):
+        return None
+    try:
+        obj = json.loads(content)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(obj, dict) or obj.get("ok") is not True:
+        return None
+    result = obj.get("result")
+    if not isinstance(result, dict):
+        return None
+    if result.get("sliced") or result.get("truncated"):
+        return None
+    path = result.get("path")
+    return path if isinstance(path, str) and path else None
+
+
+def _stale_placeholder(path: str, content: str) -> str:
+    """D172：磁盘文件已被外部大幅修改/累计漂移超限时的过期占位串。"""
+    head = content[:AGE_HEAD_CHARS]
+    n = len(content)
+    basename = Path(path).name or path
+    return (
+        f"[文件已过期｜原 {n} 字符｜磁盘上的 {basename} 已被大幅修改，旧版正文已移出上下文；"
+        f"引用原文前请调用 read_artifact（支持 segments / start_line-end_line / query）重新读取]\n{head}"
+    )
 
 
 def _placeholder(tool_name: str | None, content: str) -> str:
-    """占位串（spec §3.2，按工具分文案）。head = 原文前 300 字符，盖住结果的身份区。"""
+    """占位串（spec §3.2 + D172 强化，按工具分文案）。head = 原文前 300 字符，盖住结果的身份区。"""
     head = content[:AGE_HEAD_CHARS]
     n = len(content)
     if tool_name == "run_pipeline":
@@ -69,10 +141,18 @@ def _placeholder(tool_name: str | None, content: str) -> str:
             f"[工具结果已老化｜原 {n} 字符｜该结果来自 bash，不要重放原命令；"
             f"需要现状请用只读命令（ls / cat / ffprobe 等）重新查看]\n{head}"
         )
+    if tool_name == "read_artifact":
+        return (
+            f"[工具结果已老化｜原 {n} 字符｜已移出，勿凭印象；需要全文请重新调用 read_artifact（可切片/检索）]\n{head}"
+        )
     if tool_name:
-        return f"[工具结果已老化｜原 {n} 字符｜需要全文请重新调用 {tool_name}]\n{head}"
+        return (
+            f"[工具结果已老化｜原 {n} 字符｜已移出，勿凭印象；需要全文请重新调用 {tool_name}]\n{head}"
+        )
     # 查不到名字（修复插入的合成结果等）→ 通用文案
-    return f"[工具结果已老化｜原 {n} 字符｜需要全文请重新调用同一工具]\n{head}"
+    return (
+        f"[工具结果已老化｜原 {n} 字符｜已移出，勿凭印象；需要全文请重新调用同一工具]\n{head}"
+    )
 
 
 def _last_turn_boundary(messages: list[Any]) -> int | None:
@@ -92,17 +172,66 @@ def _last_turn_boundary(messages: list[Any]) -> int | None:
 
 
 def age_tool_results(
-    messages: list[Any], *, exempt_last_turn: bool = True
+    messages: list[Any],
+    *,
+    exempt_last_turn: bool = True,
+    pin_latest_paths: Collection[str] = (),
+    stale_paths: Collection[str] = (),
+    max_pinned_chars: int = PINNED_TOOL_MAX_CHARS,
 ) -> list[Any]:
-    """老化投影（spec §3.1）：纯函数，返回新列表，只复制被替换的消息，不 mutate 入参。
+    """老化投影（spec §3.1 + D172 工作文件保鲜）：纯函数，返回新列表，只复制被替换的消息，不 mutate 入参。
 
     边界 = 最后一条不带 wrapup / steer（D79 回合中途送达的排队消息）标记的 user 消息；边界之后的全部原样（当前回合的工具结果
     模型正在用）；边界之前的 tool 消息超过 `AGED_TOOL_MAX_CHARS` 就换占位串。
     没有 user 消息 → 整条列表视为「当前回合之前」，全部按规则处理（防御分支）。
     `exempt_last_turn=False`（摘要器路径）：被压缩的 region 全是旧历史，没有当前回合可豁免。
+
+    D172 活跃工作文件保鲜（仅 `exempt_last_turn=True` 生效）：
+    - `pin_latest_paths` 中的规范路径，在边界之前**最后一次**成功的全量 `read_artifact` 读本（且长度 ≤ `max_pinned_chars`、
+      未在当前回合重读、未落入 `stale_paths`）原样保留以保前缀缓存并避免模型跨 1 轮失明；同路径更早的副本照常老化。
+    - `stale_paths` 中的规范路径（磁盘被外部大幅编辑或累计漂移超限），边界之前的全量读本换为明确的 `[文件已过期]` 占位。
     """
     boundary = _last_turn_boundary(messages) if exempt_last_turn else None
-    names = _tool_names(messages)
+    meta = _tool_calls_meta(messages)
+    pin_set = frozenset(p for p in pin_latest_paths if p) if exempt_last_turn else frozenset()
+    stale_set = frozenset(p for p in stale_paths if p) if exempt_last_turn else frozenset()
+
+    pinned_indices: set[int] = set()
+    stale_indices: dict[int, str] = {}
+    if pin_set or stale_set:
+        latest_before: dict[str, tuple[int, int]] = {}
+        reread_in_current: set[str] = set()
+        watch = pin_set | stale_set
+        for i, message in enumerate(messages):
+            if not (
+                isinstance(message, dict)
+                and message.get("role") == "tool"
+                and isinstance(message.get("content"), str)
+            ):
+                continue
+            call_id = str(message.get("tool_call_id") or "")
+            tool_name, call_args = meta.get(call_id, ("", {}))
+            if tool_name != "read_artifact":
+                continue
+            res_path = _read_artifact_full_path(message["content"], call_args)
+            if res_path not in watch:
+                continue
+            if boundary is not None and i >= boundary:
+                reread_in_current.add(res_path)
+            else:
+                if res_path in stale_set and len(message["content"]) > AGED_TOOL_MAX_CHARS:
+                    stale_indices[i] = res_path
+                if res_path in pin_set:
+                    # 无条件记录同路径最后一次读本，绝不让更早的短旧版顶替较新的长版本复活
+                    latest_before[res_path] = (i, len(message["content"]))
+        for p, (idx, length) in latest_before.items():
+            if (
+                p not in stale_set
+                and p not in reread_in_current
+                and AGED_TOOL_MAX_CHARS < length <= max_pinned_chars
+            ):
+                pinned_indices.add(idx)
+
     aged: list[Any] = []
     for i, message in enumerate(messages):
         if (
@@ -112,8 +241,14 @@ def age_tool_results(
             and isinstance(message.get("content"), str)
             and len(message["content"]) > AGED_TOOL_MAX_CHARS
         ):
-            tool_name = names.get(str(message.get("tool_call_id") or ""))
-            aged.append({**message, "content": _placeholder(tool_name, message["content"])})
+            if i in pinned_indices:
+                aged.append(message)
+            elif i in stale_indices:
+                aged.append({**message, "content": _stale_placeholder(stale_indices[i], message["content"])})
+            else:
+                call_id = str(message.get("tool_call_id") or "")
+                tool_name = meta[call_id][0] if call_id in meta else None
+                aged.append({**message, "content": _placeholder(tool_name, message["content"])})
         else:
             aged.append(message)
     return aged

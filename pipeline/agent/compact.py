@@ -31,6 +31,8 @@ COMPACT_KEY = "_ava_compact"
 MARK_SUMMARY = "summary"
 MARK_CARD = "card"
 STATUS_CARD_KEY = "_ava_status_card"
+# D172：当期活跃稿件外部编辑同步注入消息的内部标记（进请求体前由 _INTERNAL_KEYS 剥除）。
+FILE_SYNC_KEY = "_ava_file_sync"
 
 # 回落估算的口径：每 token 折多少字符（§4.1 usage=None 时、§4.2 尾部预算一律用它）。
 # spec 原写 ÷4，那是英文口径；本仓会话以中文为主，实测（伪恋期 session.jsonl 的 8 个 turn_end，
@@ -391,6 +393,11 @@ STATUS_CARD_PREFIX = "[状态卡]"
 def is_status_card(message: Any) -> bool:
     """认内部键，不认正文前缀——人说「[状态卡] …」不是卡。"""
     return isinstance(message, dict) and bool(message.get(STATUS_CARD_KEY))
+
+
+def is_file_sync(message: Any) -> bool:
+    """D172：认内部键，标识由宿主注入的当期主稿件外部编辑同步消息。"""
+    return isinstance(message, dict) and bool(message.get(FILE_SYNC_KEY))
 
 
 def drop_stale_status_cards(messages: list[Any]) -> list[Any]:

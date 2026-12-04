@@ -862,7 +862,26 @@ _REPO_READ_DIRS = frozenset({"docs", "skills", "config", "tickets"})
 _REPO_READ_FILES = frozenset({"AGENTS.md", "README.md", "pyproject.toml"})
 
 MAX_READ_BYTES = 200_000      # read_artifact 单次读出上限
+# D172：read_artifact 切片/检索模式的源文件读取上限（10 MB）。
+# 2026-12-04 实测 Aimer 卷三 facts.jsonl 已达 328,981 字节，超出 200 KB 导致末尾条目（如 F155）
+# 整篇直读被截断；切片/检索先在受控上限内读完整源文本，输出结果仍受 MAX_READ_BYTES 约束。
+MAX_SLICE_SOURCE_BYTES = 10_000_000
 MAX_NOTE_BYTES = 1_000_000    # search_notes 单文件扫描上限
+
+
+def active_script_path(ep_dir: Path | str | None) -> Path | None:
+    """D172：当前期/卷的活跃主稿件规范路径（定稿 02-script.md 优先，否则草稿 02-script.draft.md）。"""
+    if ep_dir is None:
+        return None
+    d = Path(ep_dir)
+    for name in (SCRIPT_FILENAME, DRAFT_FILENAME):
+        cand = d / name
+        try:
+            if cand.is_file():
+                return cand.resolve()
+        except OSError:
+            continue
+    return None
 MAX_NOTE_LIMIT = 20           # search_notes 命中条数上限
 NOTE_SUFFIXES = {".md", ".txt"}
 # data/library/ 下纯媒体/关键帧/索引/字幕/下载等非笔记顶层目录（2026-11-24 实测：shots/ 单目录含
@@ -907,7 +926,10 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         "description": (
             "读取与当前任务相关的文本及结构化数据文件（只读）：涵盖当期/当卷、所属企划总纲与全部兄弟卷、"
             "其他期目录（area=episodes）、data/library/ 笔记与资料，以及仓库文档/技能/非凭据配置（area=repo）；"
-            "支持 facts.jsonl。硬排除 03-audio/、04-patch/、记忆文件（memory.md / 00-memory.md 及日志由系统自动校验注入，未注入即当前为空，严禁用本工具直读）、"
+            "支持 facts.jsonl。支持可选切片/检索参数：核对稿件局部段落用 segments（如 \"147-153\"），"
+            "查 facts.jsonl 某条事实或关键词用 query（如 \"F078\" 或关键词，可穿透超过 200KB 的文件），"
+            "按行号读大文本用 start_line/end_line；不传则读取全文（上限 200KB）。"
+            "硬排除 03-audio/、04-patch/、记忆文件（memory.md / 00-memory.md 及日志由系统自动校验注入，未注入即当前为空，严禁用本工具直读）、"
             "会话/事件/审批日志与 *.local.* 凭据（skills/ 下的 *.local.md 本机写稿与声音指南例外）；对当期状态卡标为 ✗ 的产物（如当期尚未生成的 01-hero-shots.md / 02-script.draft.md）不要盲猜试读。"
         ),
         "parameters": {
@@ -925,6 +947,31 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
                         "library=data/library；episodes=data/episodes 下其他期（只读）；"
                         "repo=仓库 docs/、skills/、config/（非凭据）、tickets/、AGENTS.md、README.md。"
                         "省略则按 当期 → 所属企划（含兄弟卷）→ library → 明确前缀（data/episodes/...、docs/... 等）顺序查找"
+                    ),
+                },
+                "segments": {
+                    "type": "string",
+                    "description": (
+                        "可选，按稿件 `## 段落 N` 精确切片读取（与 start_line/end_line、query 互斥），"
+                        "如 \"147-153\"、\"151\"、\"136,142-146\"；自动附带所属章节/子节标题"
+                    ),
+                },
+                "start_line": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "可选，1-based 起始行号（与 segments、query 互斥）；省略 end_line 时默认向后读 200 行",
+                },
+                "end_line": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "可选，1-based 结束行号（含，与 segments、query 互斥）；省略 start_line 时从第 1 行起",
+                },
+                "query": {
+                    "type": "string",
+                    "description": (
+                        "可选，在目标文件内定点检索（与 segments、start_line/end_line 互斥）："
+                        "对 .jsonl（如 facts.jsonl）支持按 ID 精确查（如 \"F078\" 或 \"F051,F078\"）或关键词查完整记录；"
+                        "对普通文本返回命中行及前后上下文"
                     ),
                 },
             },
@@ -1727,6 +1774,30 @@ def _tool_read_artifact(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
     if denied_reason:
         raise PermissionError(f"{denied_reason}（拒读: {raw}）")
 
+    segments = args.get("segments")
+    start_line = args.get("start_line")
+    end_line = args.get("end_line")
+    query = args.get("query")
+    has_segments = segments is not None
+    has_lines = start_line is not None or end_line is not None
+    has_query = query is not None
+    if sum((has_segments, has_lines, has_query)) > 1:
+        raise ValueError("segments、start_line/end_line、query 每次只能选一种切片/检索模式")
+    if has_segments and not isinstance(segments, str):
+        raise ValueError(f"segments 必须是字符串，收到 {type(segments).__name__}")
+    if has_query and not isinstance(query, str):
+        raise ValueError(f"query 必须是字符串，收到 {type(query).__name__}")
+    if has_segments or has_lines or has_query:
+        from pipeline.agent.artifact_slice import parse_segment_spec, slice_lines
+
+        if has_segments:
+            parse_segment_spec(segments)
+        elif has_lines:
+            # 提前校验行号参数，避免非法参数先读大盘或报不存在
+            slice_lines("", start_line, end_line, max_bytes=MAX_READ_BYTES)
+        elif has_query and not query.strip():
+            raise ValueError("query 不能为空")
+
     for cand, cand_roots in _read_candidates(rel, area, ctx):
         target = cand.resolve()
         hit = deny_dir_hit(target)
@@ -1754,13 +1825,42 @@ def _tool_read_artifact(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
             continue
         if target.is_file():
             size = target.stat().st_size
+            if has_segments or has_lines or has_query:
+                if size > MAX_SLICE_SOURCE_BYTES:
+                    raise ValueError(
+                        f"文件过大（{size} 字节，超出切片读取上限 {MAX_SLICE_SOURCE_BYTES} 字节）: {raw}"
+                    )
+                from pipeline.agent.artifact_slice import query_artifact, slice_lines, slice_segments
+
+                full_text = target.read_bytes().decode("utf-8", errors="replace")
+                if has_segments:
+                    sliced = slice_segments(full_text, segments, max_bytes=MAX_READ_BYTES)
+                elif has_lines:
+                    sliced = slice_lines(full_text, start_line, end_line, max_bytes=MAX_READ_BYTES)
+                else:
+                    sliced = query_artifact(
+                        full_text,
+                        query,
+                        is_jsonl=(target.suffix.casefold() == ".jsonl"),
+                        max_bytes=MAX_READ_BYTES,
+                    )
+                return {"path": str(target), "sliced": True, **sliced}
+
             with target.open("rb") as fh:
                 blob = fh.read(MAX_READ_BYTES)
-            return {
+            truncated = size > MAX_READ_BYTES
+            res: dict[str, Any] = {
                 "path": str(target),
                 "text": blob.decode("utf-8", errors="replace"),
-                "truncated": size > MAX_READ_BYTES,
+                "truncated": truncated,
             }
+            if truncated:
+                res["total_bytes"] = size
+                res["hint"] = (
+                    f"文件共 {size} 字节，已截断至前 {MAX_READ_BYTES} 字节；"
+                    "读取后续或特定条目请用 segments / start_line+end_line / query 参数"
+                )
+            return res
     raise FileNotFoundError(f"文件不存在或不在读域内: {raw}")
 
 

@@ -38,8 +38,9 @@ from typing import Any, Iterator
 
 SCHEMA = 1
 LOG_NAME = "session.jsonl"
-# shortcut: 与 compact.STATUS_CARD_KEY / PREFIX 同字面量。本模块零重依赖，不 import compact；改键名时两处一起改。
+# shortcut: 与 compact.STATUS_CARD_KEY / FILE_SYNC_KEY / PREFIX 同字面量。本模块零重依赖，不 import compact；改键名时两处一起改。
 _STATUS_CARD_KEY = "_ava_status_card"
+_FILE_SYNC_KEY = "_ava_file_sync"
 _STATUS_CARD_PREFIX = "[状态卡]"
 FIRST_USER_CHARS = 60
 #: 选题会话的库级日志目录名（`data/_idea/`）。`_` 前缀：`_episode_name_problem` 禁止这样的期名，
@@ -164,6 +165,7 @@ def list_sessions(raw: bytes) -> list[SessionSummary]:
                 message.get("role") == "user"
                 and record.get("origin") in (None, "user")
                 and not message.get(_STATUS_CARD_KEY)
+                and not message.get(_FILE_SYNC_KEY)
                 and not (
                     record.get("origin") is None
                     and str(message.get("content") or "").startswith(_STATUS_CARD_PREFIX + "\n")

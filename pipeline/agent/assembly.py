@@ -10,6 +10,7 @@ import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from pipeline import paths
 
@@ -67,6 +68,9 @@ class SessionContextTracker:
     project_injected: dict[str, str] = field(default_factory=dict)
     project_texts: dict[str, str] = field(default_factory=dict)
     project_memory_notice_sent: bool = False
+    # D172：当期活跃稿件同步基准（检测编辑器中的人工改稿，随 _rollback 回退）：
+    # path / filename / last_sync_sha / last_sync_text / full_read_sha / full_read_text / stale
+    script_sync: dict[str, Any] = field(default_factory=dict)
 
     def trust(self, texts: list[str]) -> None:
         for text in texts:
