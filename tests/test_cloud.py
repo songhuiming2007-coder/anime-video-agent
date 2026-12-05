@@ -1188,46 +1188,100 @@ def test_up连不上时打印租机四项(monkeypatch, capsys):
     assert "ava-py312-torch28-cu128-20261015" in out and "cloud connect" in out
 
 
+def test_has_valid_active_session_for_target():
+    tgt = "root@connect.weste.seetacloud.com:34557"
+    assert cloud.has_valid_active_session_for_target({"session": "s1", "target": tgt}, tgt) is True
+    assert cloud.has_valid_active_session_for_target({"session": "s1"}, tgt) is True
+    assert cloud.has_valid_active_session_for_target({"session": "s1", "target": tgt}, None) is False
+    assert cloud.has_valid_active_session_for_target({"session": "s1", "target": "root@other:1"}, tgt) is False
+    assert cloud.has_valid_active_session_for_target({"target": tgt}, tgt) is False
+    assert cloud.has_valid_active_session_for_target(None, tgt) is False
+    assert cloud.has_valid_active_session_for_target(["broken"], tgt) is False
+
+
 def test_should_fast_fail_unreachable_up():
     assert cloud.should_fast_fail_unreachable_up("autodl", has_active_session=False) is True
     assert cloud.should_fast_fail_unreachable_up("autodl", has_active_session=True) is False
+    assert cloud.should_fast_fail_unreachable_up(
+        "autodl", has_active_session=False, explicit_timeout=True, timeout=60
+    ) is False
+    assert cloud.should_fast_fail_unreachable_up(
+        "autodl", has_active_session=False, explicit_timeout=True, timeout=0
+    ) is True
     assert cloud.should_fast_fail_unreachable_up("colab", has_active_session=False) is False
     assert cloud.should_fast_fail_unreachable_up("colab", has_active_session=True) is False
     assert cloud.should_fast_fail_unreachable_up("colab-drive", has_active_session=False) is False
 
 
-def test_up_autodl_无活跃会话离线时快速失败不轮询(monkeypatch, tmp_path, capsys):
+def test_up_autodl_无活跃会话离线时快速失败不轮询(monkeypatch, capsys):
     _no_config(monkeypatch)
-    monkeypatch.setattr(cloud.paths, "DATA", tmp_path / "data")
     cfg = {"provider": "autodl", "region": "西北B区", "image": "ava-py312-torch28-cu128-20261015"}
+
+    # A. 未配置 target：只探 1 次 SSH，0 次 sleep，立刻快速失败
     monkeypatch.setattr(cloud, "load_cloud_config", lambda *a, **k: (cfg, {}))
-    monkeypatch.setattr(cloud, "is_ssh_reachable", lambda host: False)
+    probes: list[str] = []
+    monkeypatch.setattr(cloud, "is_ssh_reachable", lambda host: probes.append(host) or False)
 
     def no_sleep(_sec):
-        raise AssertionError("AutoDL 无活跃会话离线时不应进入轮询等待")
+        raise AssertionError("未配置目标的 AutoDL 离线时不应 sleep 或轮询")
 
     monkeypatch.setattr(cloud.time, "sleep", no_sleep)
     with pytest.raises(SystemExit) as ei:
-        cloud.cmd_up(argparse.Namespace(provider="autodl", mode="gpu", timeout=300, episode=None))
+        cloud.cmd_up(cloud.build_parser().parse_args(["up", "--provider", "autodl"]))
     out = capsys.readouterr().out
-    assert "西北B区" in out and "cloud connect" in out and "--provider colab" in out
+    assert len(probes) == 1
+    assert "西北B区" in out and "cloud connect --provider autodl" in out and "--provider colab" in out
     assert "轮询等待" not in out
-    assert "AutoDL 实例不可达且当前槽位无活跃会话" in str(ei.value)
-    assert "--provider colab" in str(ei.value)
+    assert "--provider autodl" in str(ei.value) and "--provider colab" in str(ei.value)
+
+    # B. 已配置 target（例如刚 connect 完但实例离线）：只做 1 次 2s 退避复探（共 2 次探测），不进入 5s 轮询
+    local_cfg = {"profiles": {"autodl": {"server": "connect.weste.seetacloud.com", "port": 34557, "user": "root"}}}
+    monkeypatch.setattr(cloud, "load_cloud_config", lambda *a, **k: (cfg, local_cfg))
+    probes2: list[str] = []
+    sleeps2: list[float] = []
+    monkeypatch.setattr(cloud, "is_ssh_reachable", lambda host: probes2.append(host) or False)
+    monkeypatch.setattr(cloud.time, "sleep", lambda s: sleeps2.append(s))
+    with pytest.raises(SystemExit) as ei2:
+        cloud.cmd_up(cloud.build_parser().parse_args(["up", "--provider", "autodl"]))
+    out2 = capsys.readouterr().out
+    assert len(probes2) == 2
+    assert sleeps2 == [2]
+    assert "轮询等待" not in out2
+    assert "root@connect.weste.seetacloud.com:34557" in str(ei2.value)
+    assert "--timeout" in str(ei2.value) and "--provider autodl" in str(ei2.value)
 
 
-def test_up_autodl_存在活跃会话离线时保留轮询等待(monkeypatch, tmp_path, capsys):
+def test_up_autodl_connect后单次抖动重试恢复不误杀(monkeypatch):
     _no_config(monkeypatch)
-    data = tmp_path / "data"
-    monkeypatch.setattr(cloud.paths, "DATA", data)
-    sfile = cloud.session_file_for("autodl", "default", migrate=False)
-    sfile.parent.mkdir(parents=True, exist_ok=True)
-    sfile.write_text(json.dumps({"session": "s-existing", "provider": "autodl", "slot": "default"}), encoding="utf-8")
+    cfg = {"provider": "autodl", "region": "西北B区", "image": "ava-py312-torch28-cu128-20261015"}
+    local_cfg = {"profiles": {"autodl": {"server": "connect.weste.seetacloud.com", "port": 34557, "user": "root"}}}
+    monkeypatch.setattr(cloud, "load_cloud_config", lambda *a, **k: (cfg, local_cfg))
+    probes: list[str] = []
+    sleeps: list[float] = []
+    monkeypatch.setattr(cloud, "is_ssh_reachable", lambda host: (probes.append(host) or len(probes) >= 2))
+    monkeypatch.setattr(cloud.time, "sleep", lambda s: sleeps.append(s))
+    monkeypatch.setattr(cloud, "ensure_models_link", lambda host, c: True)
+    monkeypatch.setattr(cloud, "remote_boot_epoch", lambda host, now: now - 60)
 
+    def fake_ssh(cmd, host="autodl", check=False, timeout=None):
+        if "nvidia-smi -L" in cmd:
+            return _sp.CompletedProcess(["ssh"], 0, "GPU 0: RTX 4090\n", "")
+        if "query-gpu" in cmd:
+            return _sp.CompletedProcess(["ssh"], 0, "RTX 4090, 24564\n", "")
+        return _sp.CompletedProcess(["ssh"], 0, "12345\n", "")
+
+    monkeypatch.setattr(cloud, "_ssh", fake_ssh)
+    rc = cloud.cmd_up(cloud.build_parser().parse_args(["up", "--provider", "autodl"]))
+    assert rc == 0
+    assert len(probes) == 2
+    assert sleeps == [2]
+
+
+def test_up_autodl_显式timeout参数允许轮询等待(monkeypatch, capsys):
+    _no_config(monkeypatch)
     cfg = {"provider": "autodl", "region": "西北B区", "image": "ava-py312-torch28-cu128-20261015"}
     monkeypatch.setattr(cloud, "load_cloud_config", lambda *a, **k: (cfg, {}))
     monkeypatch.setattr(cloud, "is_ssh_reachable", lambda host: False)
-
     now = [1000.0]
     sleeps: list[float] = []
     monkeypatch.setattr(cloud.time, "time", lambda: now[0])
@@ -1238,11 +1292,144 @@ def test_up_autodl_存在活跃会话离线时保留轮询等待(monkeypatch, tm
 
     monkeypatch.setattr(cloud.time, "sleep", fake_sleep)
     with pytest.raises(SystemExit) as ei:
-        cloud.cmd_up(argparse.Namespace(provider="autodl", mode="gpu", timeout=10, episode=None))
+        cloud.cmd_up(cloud.build_parser().parse_args(["up", "--provider", "autodl", "--timeout", "10"]))
     out = capsys.readouterr().out
     assert "轮询等待 SSH 可达中" in out
-    assert sleeps and any(s == 5 for s in sleeps)
+    assert sleeps == [5, 5]
     assert "未能成功连接" in str(ei.value)
+
+
+def test_up_autodl_损坏与目标错配会话不得绕过快速失败(monkeypatch, capsys):
+    _no_config(monkeypatch)
+    cfg = {"provider": "autodl", "region": "西北B区", "image": "ava-py312-torch28-cu128-20261015"}
+    local_cfg = {"profiles": {"autodl": {"server": "connect.weste.seetacloud.com", "port": 34557, "user": "root"}}}
+    sfile = cloud.session_file_for("autodl", "default", migrate=False)
+    sfile.parent.mkdir(parents=True, exist_ok=True)
+
+    # 1. 损坏 JSON 会话文件
+    sfile.write_text("{broken-json", encoding="utf-8")
+    monkeypatch.setattr(cloud, "load_cloud_config", lambda *a, **k: (cfg, local_cfg))
+    monkeypatch.setattr(cloud, "is_ssh_reachable", lambda host: False)
+    sleeps: list[float] = []
+    monkeypatch.setattr(cloud.time, "sleep", lambda s: sleeps.append(s))
+    with pytest.raises(SystemExit) as ei:
+        cloud.cmd_up(cloud.build_parser().parse_args(["up", "--provider", "autodl"]))
+    cap = capsys.readouterr()
+    assert "会话文件已损坏" in cap.err
+    assert sleeps == [2]
+    assert "轮询等待" not in cap.out
+    assert "--provider autodl" in str(ei.value)
+
+    # 2. target 错配的旧会话残留
+    sfile.write_text(
+        json.dumps({"session": "s-old", "provider": "autodl", "slot": "default", "target": "root@old.host:11111"}),
+        encoding="utf-8",
+    )
+    sleeps.clear()
+    with pytest.raises(SystemExit) as ei2:
+        cloud.cmd_up(cloud.build_parser().parse_args(["up", "--provider", "autodl"]))
+    cap2 = capsys.readouterr()
+    assert sleeps == [2]
+    assert "轮询等待" not in cap2.out
+    assert "--provider autodl" in str(ei2.value)
+
+
+def test_up_autodl_存在活跃会话离线时保留轮询且中途连通可恢复(monkeypatch, capsys):
+    _no_config(monkeypatch)
+    tgt = "root@connect.weste.seetacloud.com:34557"
+    local_cfg = {"profiles": {"autodl": {"server": "connect.weste.seetacloud.com", "port": 34557, "user": "root"}}}
+    sfile = cloud.session_file_for("autodl", "default", migrate=False)
+    sfile.parent.mkdir(parents=True, exist_ok=True)
+    sfile.write_text(
+        json.dumps({
+            "session": "s-existing",
+            "provider": "autodl",
+            "slot": "default",
+            "target": tgt,
+            "up": "10:00:00",
+            "up_epoch": 950.0,
+        }),
+        encoding="utf-8",
+    )
+    cfg = {"provider": "autodl", "region": "西北B区", "image": "ava-py312-torch28-cu128-20261015"}
+    monkeypatch.setattr(cloud, "load_cloud_config", lambda *a, **k: (cfg, local_cfg))
+
+    # A. 一直不可达：初探 2s 重试 + 5s 轮询直到超时
+    monkeypatch.setattr(cloud, "is_ssh_reachable", lambda host: False)
+    now = [1000.0]
+    sleeps: list[float] = []
+    monkeypatch.setattr(cloud.time, "time", lambda: now[0])
+
+    def fake_sleep(sec):
+        sleeps.append(sec)
+        now[0] += sec
+
+    monkeypatch.setattr(cloud.time, "sleep", fake_sleep)
+    with pytest.raises(SystemExit) as ei:
+        cloud.cmd_up(cloud.build_parser().parse_args(["up", "--provider", "autodl", "--timeout", "10"]))
+    out = capsys.readouterr().out
+    assert "轮询等待 SSH 可达中" in out
+    assert sleeps == [2, 5, 5]
+    assert "未能成功连接" in str(ei.value)
+
+    # B. 前两次初探失败，进入轮询后恢复可达 → 返回 0 且沿用原会话
+    probes: list[str] = []
+    sleeps.clear()
+    now[0] = 1000.0
+    monkeypatch.setattr(cloud, "is_ssh_reachable", lambda host: (probes.append(host) or len(probes) >= 4))
+    monkeypatch.setattr(cloud, "ensure_models_link", lambda host, c: True)
+    monkeypatch.setattr(cloud, "remote_boot_epoch", lambda host, t: 900.0)
+
+    def fake_ssh(cmd, host="autodl", check=False, timeout=None):
+        if "nvidia-smi -L" in cmd:
+            return _sp.CompletedProcess(["ssh"], 0, "GPU 0: RTX 4090\n", "")
+        if "query-gpu" in cmd:
+            return _sp.CompletedProcess(["ssh"], 0, "RTX 4090, 24564\n", "")
+        return _sp.CompletedProcess(["ssh"], 0, "54321\n", "")
+
+    monkeypatch.setattr(cloud, "_ssh", fake_ssh)
+    rc = cloud.cmd_up(cloud.build_parser().parse_args(["up", "--provider", "autodl", "--timeout", "15"]))
+    assert rc == 0
+    assert sleeps == [2, 5]
+    saved = json.loads(sfile.read_text(encoding="utf-8"))
+    assert saved["session"] == "s-existing"
+
+
+def test_up_autodl_active_colab与非默认槽位报错带作用域参数及auto槽位释锁(monkeypatch):
+    _no_config(monkeypatch)
+    cfg = {"provider": "autodl", "region": "西北B区", "image": "ava-py312-torch28-cu128-20261015"}
+    local_colab = {"active_provider": "colab"}
+    monkeypatch.setattr(cloud, "load_cloud_config", lambda *a, **k: (cfg, local_colab))
+    monkeypatch.setattr(cloud, "is_ssh_reachable", lambda host: False)
+
+    # 1. active_provider=colab + slot=gpu2 报错必须带 --provider autodl --slot gpu2
+    with pytest.raises(SystemExit) as ei:
+        cloud.cmd_up(cloud.build_parser().parse_args(["up", "--provider", "autodl", "--slot", "gpu2"]))
+    msg = str(ei.value)
+    assert "--provider autodl --slot gpu2" in msg
+
+    # 2. --slot auto 在 default 占位后自动分到 gpu2，快速失败后必须带 --slot gpu2 且释放 .alloc_*.lock
+    default_sfile = cloud.session_file_for("autodl", "default", migrate=False)
+    default_sfile.parent.mkdir(parents=True, exist_ok=True)
+    default_sfile.write_text(json.dumps({"session": "s-busy", "provider": "autodl", "slot": "default"}), encoding="utf-8")
+    with pytest.raises(SystemExit) as ei_auto:
+        cloud.cmd_up(cloud.build_parser().parse_args(["up", "--provider", "autodl", "--slot", "auto"]))
+    assert "--provider autodl --slot gpu2" in str(ei_auto.value)
+    assert list((cloud.paths.DATA / "cloud").glob(".alloc_*.lock")) == []
+
+    # 3. --slot auto 拿到锁后 load_cloud_config 异常时，finally 仍必须清理 .alloc_*.lock（P2-2）
+    calls = [0]
+
+    def fail_on_second_load(*a, **k):
+        calls[0] += 1
+        if calls[0] == 1:
+            return (cfg, local_colab)
+        raise RuntimeError("boom during reload")
+
+    monkeypatch.setattr(cloud, "load_cloud_config", fail_on_second_load)
+    with pytest.raises(RuntimeError, match="boom during reload"):
+        cloud.cmd_up(cloud.build_parser().parse_args(["up", "--provider", "autodl", "--slot", "auto"]))
+    assert list((cloud.paths.DATA / "cloud").glob(".alloc_*.lock")) == []
 
 
 def _bash(script: str) -> str:

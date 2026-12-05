@@ -973,18 +973,46 @@ def rent_instructions(cfg_global: dict, provider: str = "autodl") -> list[str]:
         f"  · 镜像：「我的镜像」里的 {image}",
         "  · 控制台：https://www.autodl.com/market/list",
         "开机后把控制台的 SSH 登录指令（ssh -p … root@…）和这台的按量单价（元/小时）交给 AVA，"
-        "走 cloud connect，再 cloud up --rate <单价>（账本按这个数记，不报只能估算）。",
+        "走 cloud connect --provider autodl，再 cloud up --provider autodl --rate <单价>（账本按这个数记，不报只能估算）。",
         "  · 若需全自动无头开机，可改用 Colab：cloud up --provider colab（或 cloud use colab 切为默认后端）。",
     ]
 
 
-def should_fast_fail_unreachable_up(provider: str, has_active_session: bool) -> bool:
+def has_valid_active_session_for_target(
+    prev: Any,
+    current_target: str | None,
+) -> bool:
+    """判断本地会话记录是否属于当前连接目标的有效活跃会话（纯函数）。
+
+    损坏 JSON（prev 非 dict）、缺 session 标识、未配置连接目标、或 prev.target 与当前目标
+    不一致（换实例/过期残留）一律返回 False，避免绕过 AutoDL 快速失败护栏。
+    """
+    if not isinstance(prev, dict) or not prev.get("session") or not current_target:
+        return False
+    prev_target = prev.get("target")
+    if prev_target and prev_target != current_target:
+        return False
+    return True
+
+
+def should_fast_fail_unreachable_up(
+    provider: str,
+    has_active_session: bool,
+    *,
+    explicit_timeout: bool = False,
+    timeout: int = 300,
+) -> bool:
     """判断 `cloud up` 初探 SSH 不可达时是否应直接快速失败（纯函数）。
 
     AutoDL 实例用完即弃（D102），且 `cloud connect` 已前置验过连通；
-    当前槽位无活跃会话时，SSH 不可达说明尚未租机或旧实例已释放，继续 300s 轮询毫无意义。
+    当前槽位无匹配的有效活跃会话、且用户未显式传 `--timeout > 0` 等待时，
+    继续 300s 轮询毫无意义。
     """
-    return provider == "autodl" and not has_active_session
+    if provider != "autodl":
+        return False
+    if explicit_timeout and timeout > 0:
+        return False
+    return not has_active_session
 
 
 # 上行前的余量安全系数。为什么是 2×：
@@ -3186,20 +3214,20 @@ def cmd_up(args: argparse.Namespace) -> int:
     recreate = bool(getattr(args, "recreate", False))
 
     alloc_lock: Path | None = None
-    if slot == "auto":
-        slot, alloc_lock = _reserve_auto_slot(cfg_global, provider)
-        slot_explicit = True
-        ctx["slot"] = slot
-        ctx["slot_explicit"] = True
-        _, cfg_local = load_cloud_config()
-        ctx["cfg_local"] = cfg_local
-        ctx["profile"] = provider_profile(cfg_local, provider, slot=slot)
-        host = provider_ssh_host(cfg_global, cfg_local, provider, slot=slot)
-        ctx["host"] = host
-        ctx["drive_root"] = _resolve_drive_root(st, ctx["profile"]) if provider == "colab-drive" else None
-        print(f"[*] 自动分配并发槽位: {slot} (Host: {host})")
-
     try:
+        if slot == "auto":
+            slot, alloc_lock = _reserve_auto_slot(cfg_global, provider)
+            slot_explicit = True
+            ctx["slot"] = slot
+            ctx["slot_explicit"] = True
+            _, cfg_local = load_cloud_config()
+            ctx["cfg_local"] = cfg_local
+            ctx["profile"] = provider_profile(cfg_local, provider, slot=slot)
+            host = provider_ssh_host(cfg_global, cfg_local, provider, slot=slot)
+            ctx["host"] = host
+            ctx["drive_root"] = _resolve_drive_root(st, ctx["profile"]) if provider == "colab-drive" else None
+            print(f"[*] 自动分配并发槽位: {slot} (Host: {host})")
+
         if provider == "colab-drive":
             drive_root = _require_drive_root(ctx)
             cloud_drive.ensure_drive_layout(drive_root)
@@ -3282,12 +3310,24 @@ def cmd_up(args: argparse.Namespace) -> int:
         _require_local_cloudflared(ctx["profile"] or ({"proxy_type": "cloudflared"} if provider == "colab" else {}))
         print(f"[*] 检查云端实例连通性 (后端: {provider}, 槽位: {slot}, Host: {host}, 模式: {declared or '开机后探测'})...")
         sfile = session_file_for(provider, slot, migrate=True)
+        session_corrupt = False
         try:
             prev = json.loads(sfile.read_text(encoding="utf-8")) if sfile.exists() else None
         except (OSError, ValueError):
             prev = None
+            session_corrupt = True
+        if sfile.exists() and not isinstance(prev, dict):
+            prev = None
+            session_corrupt = True
+        if session_corrupt:
+            print(f"[WARN] 会话文件已损坏 ({sfile.name})，按无活跃会话处理。", file=sys.stderr)
 
-        reachable = _probe_reachable_with_retry(host, should_retry=sfile.exists())
+        cur_target = connection_target(ctx["cfg_local"], provider=provider, slot=slot)
+        has_active_session = has_valid_active_session_for_target(prev, cur_target)
+        # 已配置目标的 AutoDL 或已有有效活跃会话做一次 2s 短重试，吸收单次公网/隧道瞬断；
+        # 尚未配置目标的 AutoDL 不做额外退避，避免无谓等待。
+        should_retry_probe = has_active_session or (provider == "autodl" and bool(cur_target))
+        reachable = _probe_reachable_with_retry(host, should_retry=should_retry_probe)
 
         if reachable and (not slot_explicit or recreate):
             active_tasks = remote_active_tasks(host=host)
@@ -3410,10 +3450,24 @@ def cmd_up(args: argparse.Namespace) -> int:
                 print()
                 for line in rent_instructions(cfg_global, provider):
                     print(f"[!] {line}")
-                if should_fast_fail_unreachable_up(provider, sfile.exists()):
+                explicit_timeout = bool(getattr(args, "_timeout_explicit", False))
+                if should_fast_fail_unreachable_up(
+                    provider,
+                    has_active_session,
+                    explicit_timeout=explicit_timeout,
+                    timeout=int(getattr(args, "timeout", 300)),
+                ):
+                    autodl_flags = "--provider autodl" + (f" --slot {slot}" if slot != DEFAULT_SLOT else "")
+                    if cur_target:
+                        raise SystemExit(
+                            f"FAIL AutoDL 槽位 {slot}（{cur_target}）不可达且当前无匹配活跃会话："
+                            f'请确认实例已开机，或新租实例后执行 `cloud connect "<SSH指令>" {autodl_flags}`'
+                            "（等待刚开机实例可显式传 `--timeout <秒>`，免手动租机可改用 `--provider colab` / `cloud use colab`）。"
+                        )
                     raise SystemExit(
-                        "FAIL AutoDL 实例不可达且当前槽位无活跃会话：请先新租实例并执行 "
-                        '`cloud connect "<SSH指令>"`，或改用 `--provider colab`（`cloud use colab`）。'
+                        f"FAIL AutoDL 槽位 {slot} 不可达且当前无活跃会话："
+                        f'请先新租实例并执行 `cloud connect "<SSH指令>" {autodl_flags}`，'
+                        "或改用 `--provider colab`（`cloud use colab`）。"
                     )
                 print(f"[*] 轮询等待 SSH 可达中（超时 {args.timeout} 秒；期间 connect 换了连接也会接上）...")
 
@@ -5215,6 +5269,14 @@ def cmd_attach(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 
+class _ExplicitTimeoutAction(argparse.Action):
+    """记录 CLI 是否显式传入 `--timeout`，同时保持默认值 300 兼容既有调用。"""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        setattr(namespace, "_timeout_explicit", True)
+
+
 def build_parser() -> argparse.ArgumentParser:
     provider_parent = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     provider_parent.add_argument(
@@ -5286,7 +5348,8 @@ def build_parser() -> argparse.ArgumentParser:
                       help="声明开机模式 (cardless=无卡节能模式, gpu=带卡模式)；不填按 nvidia-smi 探测记")
     p_up.add_argument("--rate", type=float, default=None,
                       help="本次单价（AutoDL 元/小时；Colab CU/小时）")
-    p_up.add_argument("--timeout", type=int, default=300, help="开机等待超时秒数（默认 300s）")
+    p_up.add_argument("--timeout", type=int, default=300, action=_ExplicitTimeoutAction,
+                      help="开机等待超时秒数（默认 300s；AutoDL 无活跃会话时仅显式传入 >0 才轮询）")
     p_up.add_argument("--episode", type=str, default=None, help="关联合同期号")
     p_up.add_argument("--no-auto-boot", action="store_true", help="Colab 模式下禁用自动无头拉起，仅等待手动开机")
     p_up.add_argument("--recreate", action="store_true", help="忽略当前空闲隧道，重新拉起新 Colab 运行时（槽位正跑任务或 hold 中会被拒）")
