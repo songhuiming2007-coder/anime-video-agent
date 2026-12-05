@@ -52,10 +52,10 @@ from tests.test_agent_tools import make_agent_root, mock_llm_server, tool_call
 # ===========================================================================
 
 
-def test_m14_render_approval_card_cloud_billing():
+def test_m14_render_approval_card_cloud_billing(tmp_path: Path):
     """M14: cloud up/run/push/pull 渲染计费审批版式且打 ☁计费 标记 (Spec §3.2, §5.1 M14)。"""
     argv = [sys_python(), "-m", "pipeline.cloud", "up"]
-    card = render_approval_card("run_pipeline", {"command": "cloud up"}, argv=argv)
+    card = render_approval_card("run_pipeline", {"command": "cloud up"}, argv=argv, root=tmp_path)
 
     assert "执行审批" in card or "计费审批" in card
     assert "pipeline.cloud up" in card

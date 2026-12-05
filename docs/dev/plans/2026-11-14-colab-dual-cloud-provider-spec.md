@@ -109,3 +109,22 @@
 1. **多槽位并发与会话隔离**：活动会话文件由单文件 `active_session.json` 迁为按 `(provider, slot)` 隔离的 `data/cloud/sessions/<provider>_<slot>.json`；新增 `evaluate_slot_busy_guard` 占位保护、跨提供商同名槽位查找、`--recreate` 释放旧隧道并等待断连后再拉新、`colab_browser_lock` 串行化 Camoufox 拉起、`--browser-profile` 隔离多账号目录（`colab-browser-profile-firefox-<name>`）。agent 侧 `up --recreate` 与 `up --slot auto` 强制逐次弹审批卡。
 2. **Colab Worker 缓存与依赖硬化**：`tools/colab_worker.py` 新增 `.sha256` 校验与原子替换的 Drive venv 缓存恢复/发布（`restore_colab_venv_cache` / `publish_colab_venv_cache`），以及仅使用预编译轮子、跳过失败源码编译的 `ensure_colab_flash_attn`。
 3. **语音资产自动同步**：`cloud push`（SSH 与 Drive 路径）自动读取 `config/voice.json` / `config/voice.cloud.json` 中的 `ref_audio` 与 `icl_anchor_audio`（位于 `data/` 下）随当期一并上行（`cce8449`）。
+
+---
+
+## 五、后续升级回填（2026-12-05：google-colab-cli 主后端、端云健壮性与一次授权闭环）
+
+1. **Colab 接入层升级（`pipeline/cloud_colab_cli.py` + `config/cloud.json` `boot_mode: "cli"`）**：
+   - 主后端改用用户级安装的 Google 官方 `google-colab-cli`（`uv tool install google-colab-cli`，多项目共用、不写入本仓库 `.venv`），通过 `AVA_COLAB_CLI_BIN` → `PATH` → `~/.local/bin/colab` 等路径自动发现，摆脱 Camoufox 浏览器自动化与 `cloudflared` 隧道对 reCAPTCHA 的依赖；原 `cloud_colab_boot.py` 保留为 `--boot-mode browser` / `--browser-login` 显式回退。
+   - 接入 `pipeline.cloud_colab_cli proxy` 作为 `ssh_config` 的 `ProxyCommand` 守卫：在委托上游 `colab ssh --proxy-mode` 之前核查 `sessions.json` 中会话是否存在，阻断离线状态下误自动创建计费 VM；强制检查 Ed25519/ECDSA 私钥并延长 SSH `ControlPersist` 至 600s 避免 Colab 并发连接限流。
+   - `cloud connect --provider colab` 完成一次性 OAuth 认证（可选 `--drive-auth` 触发一次性 Drive 授权）；`cloud up --provider colab [--gpu T4|L4|A100] [--high-mem] [--no-drive]` 申请运行时、尝试非交互挂载 Drive 缓存、就地自举仓库/venv/`data/` 骨架并启动看门狗与内核释放监听；`cloud down` 调 `colab stop` 释放运行时并结算账簿；`cloud status` 附加展示 `colab usage` 余额与速率。
+2. **日志统一、骨架自愈与存活探针（`pipeline/cloud.py`）**：
+   - 统一 `build_tmux_launch_command` 与 `cmd_logs` / `cmd_wait` 到 `{remote_log_dir}/{session}.log` + `{remote_log_dir}/{session}.exit`（兼容读取旧路径 `.ava_task_<session>.log`），新增免卡阻塞等待命令 `cloud wait`、`cloud run ... --wait` 与 `cloud status --task <任务>`。
+   - `up` / `push` / `run` / `lib-push` / `lib-captions` 自动补齐远端 `data/{library,episodes,voice,cloud}` 骨架；`run` 与 `lib-captions` 在检测到代码漂移且无活跃任务时自动先 `sync-code`（可用 `--no-auto-sync` 关闭），并在拉起 tmux 后做短时存活探针，秒挂直接返回非零退出码并展示根因尾部。
+3. **全链路降噪与信号分层（`pipeline/cloud.py`、`pipeline/tts.py`、`pipeline/agent/session.py`、`desktop/`）**：
+   - 远端任务注入定向降噪环境变量（`TF_CPP_MIN_LOG_LEVEL=2`、`ABSL_MIN_LOG_LEVEL=2`、`TQDM_DISABLE=1`、`HF_HUB_DISABLE_PROGRESS_BARS=1`、`PYTHONWARNINGS`），`cloud logs` / `cloud wait` 默认过滤第三方 ML 启动噪音（`--raw` 可查全量，永远保留 `FAIL` / `Traceback` / 进度行）。
+   - `pipeline/tts.py` 日志输出经 `_resolve_cloud_model` 解析后的真实模型路径；`cloud pull` 先批量探测远端存在路径再 `rsync`，静默跳过未生成的可选产物，必选产物缺失返回退出码 `1`；`cloud doctor` 增 `--task` 参数（T4 `< 24GB` 常规记 `INFO`，仅 `--task captions` 报 `WARN`）；`cloud up --provider colab` 匹配 `cu_rates` 时输出 `INFO` 而非 `WARN`。
+   - `session.py` 与 `desktop/src/shared/toolView.ts` 实现成功时 stdout 优先、失败时高信号错误行置顶的预览策略，并将预检拦截归类为中性状态 `预检拦截`；`HumanCards.tsx` 在保持 `VS-12` 按钮同权与 `TG-4'` 显式点击的前提下完善选项提示与方向键切换。
+4. **审批前严格预检与云端一次授权（`pipeline/agent/tools.py`、`pipeline/agent/session.py`、`pipeline/agent/status_card.py`）**：
+   - `validate_pipeline_command` 对 `cloud push/run/pull` 自动补齐当期目录并将穿透 `data/` 软链的外置盘绝对路径折回 `data/episodes/...`，并在弹卡前调用 `validate_cloud_cli_args` 做完整 CLI 语法与目录校验。
+   - `sync-code` 移出 `CLOUD_CARD_SUBCOMMANDS`；获批 `cloud up` 的具体 `(provider, slot)` 在本会话内自动放行常规白名单 `cloud run`（审计记 `channel="cloud_session"`），`cloud down` 成功或 `cloud up` 失败时立即撤销；`bash` 防外泄硬危险规则原样保留。

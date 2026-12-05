@@ -168,15 +168,17 @@ MUTATIONS: list[dict] = [
     # ---- M15: 预校验优先 + 具体拒因 ----
     {"id": "M15a", "guard": "run_pipeline 预校验先于弹卡", "file": SESSION,
      # Spec 9 §6.1 重锚：确定性审查搬进 session.review_tool_call（打印/记账在调用方）
-     "old": ('        outcome = run_pipeline(cmd_str, episode_dir=ep_dir, scope=scope, confirmed=False, project_dir=project_dir)\n'
+     "old": ('        outcome = run_pipeline(\n'
+             '            cmd_str, episode_dir=ep_dir, scope=scope, confirmed=False, project_dir=project_dir, root=root\n'
+             '        )\n'
              '        if not outcome["ok"]:\n'
              '            # 先走既有的白名单/dry-run 拒因（--force 全量覆盖等），文案不许被下面的模型规则截走\n'
              '            return ToolVerdict("reject", reason=outcome["message"])\n'
              '        argv = list(outcome["argv"])\n'),
      "new": ''},
     {"id": "M15b", "guard": "拒因具体回喂（非固定文案）", "file": LLM,
-     "old": '    return {"ok": False, "error": decision.reason or "人类拒绝执行该工具调用"}\n',
-     "new": '    return {"ok": False, "error": "人类拒绝执行该工具调用"}\n'},
+     "old": '    out: dict[str, Any] = {"ok": False, "error": decision.reason or "人类拒绝执行该工具调用"}\n',
+     "new": '    out: dict[str, Any] = {"ok": False, "error": "人类拒绝执行该工具调用"}\n'},
     # ---- M16: side_effect fail-closed 三层 ----
     {"id": "M16-1", "guard": "审批分流从注册表读（非枚举拒绝名单，fail-open）", "file": SESSION,
      "old": '    elif not TOOL_SCHEMAS[name].get("side_effect", True):\n',

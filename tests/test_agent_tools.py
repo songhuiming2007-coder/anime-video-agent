@@ -316,10 +316,13 @@ def test_validate_pipeline_command_asset_side_commands():
         ok, msg, _ = validate_pipeline_command(f"vindex {sub} /path")
         assert ok, f"vindex {sub} 应该被放行: {msg}"
 
-    # cloud 子命令
-    for sub in ["status", "logs", "doctor", "up", "down", "push", "pull"]:
+    # cloud 子命令：无必填目标的子命令直接放行；push/pull 缺期目录在预检阶段即拦截
+    for sub in ["status", "logs", "wait", "doctor", "up", "down", "sync-code"]:
         ok, msg, _ = validate_pipeline_command(f"cloud {sub}")
         assert ok, f"cloud {sub} 应该被放行: {msg}"
+    for sub in ["push", "pull"]:
+        ok_miss, msg_miss, _ = validate_pipeline_command(f"cloud {sub}")
+        assert not ok_miss and "required" in msg_miss
 
     # asset 侧模块的子命令校验永远生效（合表后不被「不限子命令」侧吞掉）
     ok_bad, msg_bad, _ = validate_pipeline_command("faces unknown_action")
@@ -1862,3 +1865,51 @@ def test_d89_产物路径不再拦_凭据照拦() -> None:
     for secret in ("config/cloud.local.json", "CONFIG/Agent.Local.JSON"):
         with pytest.raises(PermissionError, match="拦截出网请求"):
             assert_egress_boundary(_ENDPOINT, {"messages": [{"role": "user", "content": secret}]})
+
+
+def test_cloud_episode_autofill_symlink_fold_and_pre_approval_validation(tmp_path: Path) -> None:
+    """2026-12-05 重构：cloud push/run/pull 自动补齐当期、安全折算外置盘软链绝对路径，并在审批前严格拦截错误参数。"""
+    repo = tmp_path / "repo"
+    ext_data = tmp_path / "ext_drive" / "ava_data"
+    ep_real = ext_data / "episodes" / "2026-12-05-春物"
+    vol_real = ext_data / "episodes" / "系列企划" / "卷一"
+    ep_real.mkdir(parents=True)
+    vol_real.mkdir(parents=True)
+    (repo / "pipeline").mkdir(parents=True)
+    (repo / "data").symlink_to(ext_data)
+
+    # 1. 自动补齐当期相对路径（含外置盘软链自动折回）
+    ok_p, msg_p, argv_p = validate_pipeline_command("cloud push --provider colab", ep_dir=ep_real, root=repo)
+    assert ok_p, msg_p
+    assert argv_p[3:] == ["push", "data/episodes/2026-12-05-春物", "--provider", "colab"]
+
+    ok_pl, msg_pl, argv_pl = validate_pipeline_command("cloud pull", ep_dir=ep_real, root=repo)
+    assert ok_pl, msg_pl
+    assert argv_pl[3:] == ["pull", "data/episodes/2026-12-05-春物"]
+
+    ok_r, msg_r, argv_r = validate_pipeline_command("cloud run tts --wait --provider colab", ep_dir=ep_real, root=repo)
+    assert ok_r, msg_r
+    assert argv_r[3:] == ["run", "data/episodes/2026-12-05-春物", "tts", "--wait", "--provider", "colab"]
+
+    # 2. 显式传入穿透软链的企划/卷外置盘绝对路径 → 保留完整中间目录层级
+    ok_v, msg_v, argv_v = validate_pipeline_command(f"cloud push {vol_real}", ep_dir=ep_real, root=repo)
+    assert ok_v, msg_v
+    assert argv_v[3:] == ["push", "data/episodes/系列企划/卷一"]
+
+    # 3. 越界目录 / 不存在的期目录 / 非法 GPU / 非法子命令参数在弹卡前拦截
+    for bad_cmd, needle in (
+        ("cloud push /etc/passwd", "期目录参数非法"),
+        ("cloud push pipeline", "期目录参数非法"),
+        ("cloud run data/episodes/不存在的期 tts", "本期目录不存在"),
+        ("cloud up --provider colab --gpu V100", "不支持的 Colab GPU"),
+        ("cloud logs --unknown-flag", "参数语法错误"),
+        ("cloud run data/episodes/2026-12-05-春物 hack_task", "白名单"),
+        ("cloud run data/episodes/2026-12-05-春物 probe --bad-flag", "不接受额外参数"),
+    ):
+        ok_b, msg_b, _ = validate_pipeline_command(bad_cmd, ep_dir=ep_real, root=repo)
+        assert not ok_b, f"{bad_cmd} 必须在审批前被拦截"
+        assert needle in msg_b, f"{bad_cmd} 报错应含 {needle!r}，实际: {msg_b}"
+
+    # 4. 新增免卡子命令 wait 与 logs --session --raw 通过预检
+    assert validate_pipeline_command("cloud wait ava-tts --interval 10 --timeout 600", ep_dir=ep_real, root=repo)[0]
+    assert validate_pipeline_command("cloud logs --session ava-tts --raw", ep_dir=ep_real, root=repo)[0]

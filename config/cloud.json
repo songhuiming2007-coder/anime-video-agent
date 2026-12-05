@@ -84,6 +84,9 @@
     "colab": {
       "transport": "ssh",
       "ssh_host": "ava-colab",
+      "boot_mode": "cli",
+      "default_gpu": "T4",
+      "_boot_mode_note": "2026-12-05：默认经官方 google-colab-cli（uv tool install google-colab-cli）选卡开机 + WebSocket SSH，不再依赖 Camoufox 浏览器与 cloudflared 隧道；应急可通过 --boot-mode browser 回退旧 Notebook 通道",
       "notebook_url": "https://colab.research.google.com/github/songhuiming2007-coder/anime-video-agent/blob/main/tools/ava_colab_bootstrap.ipynb",
       "billing_unit": "cu",
       "cu_rate_fallback": 1.5,

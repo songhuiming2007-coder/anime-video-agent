@@ -34,7 +34,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Iterator, Literal, Protocol
+from typing import Any, Callable, Iterator, Literal, Protocol, Sequence
 
 from pipeline import paths
 from pipeline.agent import llm as llm_module  # 晚绑定：测试打桩 pipeline.agent.llm.run_tool_loop 要生效
@@ -284,6 +284,10 @@ class ToolVerdict:
     allow_key: str | None = None
     # D81 §4.4 卡上绑定：弹卡时写入卡面所依据的状态（00-project.md 的 base_sha）；只在人批那一支带进 Decision
     bind: dict | None = None
+    # ADR-0030 修订：云端会话一次授权作用域 `(subcmd, effective_provider, norm_slot)`
+    cloud_scope: tuple[str, str, str] | None = None
+    # 本次调用属于白名单常规 `cloud run`（无 --force），若对应 `(provider, slot)` 已在本次会话获批开机则自动放行
+    cloud_run_auto_eligible: bool = False
 
 
 # ADR-0030 决策 3/4（D78）：可回退的写入与抓取类工具免卡。回退靠写前留底（草稿 / 定稿 / 笔记 /
@@ -292,12 +296,54 @@ AUTO_APPROVED_TOOLS = frozenset(
     {"write_episode_file", "write_note", "write_memory", "cover_edit", "acquire_propose", "browser",
      "fact_add"}  # D99：写的是本卷事实库（锁内追加、可人工核查），拒写由校验本身完成
 )
-# ADR-0030 决策 2：run_pipeline 只有这些 cloud 子命令弹卡——开机 / 跑任务花钱，down / 清理销毁云端东西
-CLOUD_CARD_SUBCOMMANDS = frozenset({"up", "run", "down", "clean-frames", "relocate-data", "sync-code", "lib-captions"})
+# ADR-0030 决策 2（修订）：run_pipeline 只有这些 cloud 子命令弹卡——开机 / 跑任务花钱，down / 清理销毁云端东西；
+# sync-code 为非破坏性代码对齐，已移出审批清单；已获批开机的活跃 `(provider, slot)` 内常规 `cloud run` 由会话授权自动放行
+CLOUD_CARD_SUBCOMMANDS = frozenset({"up", "run", "down", "clean-frames", "relocate-data", "lib-captions"})
 # AGENTS.md Code Freeze 的四条例外（读音表 / 标定值 / 曲库登记 / 云端连接）写 config/，规定「人审卡批准后」才写：
 # 与 bash「写 config/ 算硬危险」同一口径，逐条弹卡。D82：它是 tools.HUMAN_GATED_COMMANDS 的子集（审查走后者）
 CONFIG_WRITE_COMMANDS = frozenset({("corrections", "global"), ("calibration", "set"), ("bgm", "register"),
                                    ("cloud", "connect"), ("cloud", "use")})
+
+
+def _cloud_scope_from_argv(
+    argv: Sequence[str], *, root: Path | None = None
+) -> tuple[str, str, str, list[str], str | None, str | None] | None:
+    """从规范化 `pipeline.cloud` argv 提取 `(subcmd, effective_provider, norm_slot, rest, prov_flag, slot_flag)`。"""
+    argv_list = [str(a) for a in argv]
+    if _pipeline_module_of(argv_list) != "cloud" or "-m" not in argv_list:
+        return None
+    from pipeline import cloud
+    from pipeline.agent.tools import strip_cloud_flags
+
+    raw_rest = argv_list[argv_list.index("-m") + 2:]
+    prov_flag, slot_flag, rest = strip_cloud_flags(raw_rest)
+    if not rest:
+        return None
+    sub = rest[0]
+    eff_prov = cloud.resolve_effective_cloud_provider_for_agent(prov_flag, slot_flag, sub, root=root)
+    norm_slot = (slot_flag or "").strip() or "default"
+    return sub, eff_prov, norm_slot, rest, prov_flag, slot_flag
+
+
+def _is_auto_allowable_cloud_run(raw_rest: Sequence[str]) -> bool:
+    """判断 `cloud run` 是否属于白名单常规任务（无 `--force` / `--force-all`），满足开机后免重复弹卡条件。"""
+    tokens = [str(t) for t in raw_rest]
+    for tok in tokens:
+        bare = tok.split("=", 1)[0]
+        if bare.startswith("--") and len(bare) >= 3:
+            body = bare[2:]
+            if any(f.startswith(body) for f in ("force", "force-all")):
+                return False
+    from pipeline import cloud
+
+    parser = cloud.build_parser(parser_cls=cloud._SilentArgumentParser)
+    try:
+        ns = parser.parse_args(tokens)
+    except (ValueError, cloud._ParserHelpExit):
+        return False
+    if ns.cmd != "run":
+        return False
+    return str(getattr(ns, "task", "")).strip().lower() in cloud.ALLOWED_TASKS
 
 
 def review_tool_call(
@@ -359,7 +405,9 @@ def review_tool_call(
     argv: list[str] | None = None
     if name == "run_pipeline":
         cmd_str = str(args.get("command", ""))
-        outcome = run_pipeline(cmd_str, episode_dir=ep_dir, scope=scope, confirmed=False, project_dir=project_dir)
+        outcome = run_pipeline(
+            cmd_str, episode_dir=ep_dir, scope=scope, confirmed=False, project_dir=project_dir, root=root
+        )
         if not outcome["ok"]:
             # 先走既有的白名单/dry-run 拒因（--force 全量覆盖等），文案不许被下面的模型规则截走
             return ToolVerdict("reject", reason=outcome["message"])
@@ -506,6 +554,8 @@ def review_tool_call(
     # ADR-0030 决策 1（取代 ADR-0029 决策 4）：bash 只在命中硬危险时弹卡，其余免卡
     allow_key: str | None = None
     verdict_bind: dict[str, Any] | None = None
+    cloud_scope: tuple[str, str, str] | None = None
+    cloud_run_auto_eligible = False
     if name == "bash":
         from pipeline.agent.status_card import bash_danger_tags
 
@@ -575,20 +625,24 @@ def review_tool_call(
         else:
             prov_flag, slot_flag, rest = None, None, raw_rest
         if module == "cloud" and rest[:1] and rest[0] in CLOUD_CARD_SUBCOMMANDS:
+            from pipeline import cloud
+
             sub = rest[0]
+            eff_prov = cloud.resolve_effective_cloud_provider_for_agent(
+                prov_flag, slot_flag, sub, root=root
+            )
+            norm_slot = (slot_flag or "").strip() or "default"
             recreate_or_auto = sub == "up" and (
                 slot_flag == "auto"
                 or any(t == "--recreate" or t.startswith("--recreate=") for t in rest[1:])
             )
+            if not (sub == "up" and slot_flag == "auto"):
+                cloud_scope = (sub, eff_prov, norm_slot)
+            if sub == "run":
+                cloud_run_auto_eligible = _is_auto_allowable_cloud_run(raw_rest)
             if recreate_or_auto:
                 allow_key = None
             elif prov_flag is not None or (slot_flag is not None and slot_flag != "default"):
-                from pipeline import cloud
-
-                eff_prov = cloud.resolve_effective_cloud_provider_for_agent(
-                    prov_flag, slot_flag, sub, root=root
-                )
-                norm_slot = (slot_flag or "").strip() or "default"
                 allow_key = f"run_pipeline:cloud {sub}:{eff_prov}:{norm_slot}"
             else:
                 allow_key = f"run_pipeline:cloud {sub}"
@@ -617,6 +671,8 @@ def review_tool_call(
         ),
         allow_key=allow_key,
         bind=verdict_bind,
+        cloud_scope=cloud_scope,
+        cloud_run_auto_eligible=cloud_run_auto_eligible,
     )
 
 
@@ -813,9 +869,14 @@ def is_duplicate_tool_result(origin: str, content: Any) -> bool:
 _VERDICT_HEADS: dict[str, str] = {"diff": "有差异", "cmp": "有差异", "grep": "无匹配", "egrep": "无匹配",
                                   "fgrep": "无匹配", "rg": "无匹配"}
 _CHECK_NOT_PASSED = "机检未通过"
+_PRECHECK_BLOCKED = "预检拦截"
 _COMPOUND = re.compile(r";|&&|\|\||\||\n|`|\$\(")
 _ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _CHECK_SCRIPT = re.compile(r"(?:^|\s)-m\s+pipeline\.check_script(?:\s|$)")
+_ERROR_SIGNAL_LINE_RE = re.compile(
+    r"(?:^|\b)(?:FAIL\b|Traceback\b|Error:|Exception:|usage:|拒绝执行)",
+    re.IGNORECASE,
+)
 
 
 def _bash_verdict(command: str) -> str | None:
@@ -830,13 +891,15 @@ def _bash_verdict(command: str) -> str | None:
 
 
 def tool_verdict(name: str, command: str, content: Any) -> str | None:
-    """D118：失败的 bash / run_pipeline 若属上面这几类退出码 1，返回中性状态词；其余（含成功）返回 None。"""
-    if name not in ("bash", "run_pipeline"):
-        return None
+    """D118 + 预检分级：预检拦截或退出码 1 属正常结果时返回中性状态词；其余（含成功 / 真失败）返回 None。"""
     text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
     try:
         parsed = json.loads(text)
     except (TypeError, json.JSONDecodeError):
+        return None
+    if isinstance(parsed, dict) and parsed.get("ok") is False and parsed.get("precheck") is True:
+        return _PRECHECK_BLOCKED
+    if name not in ("bash", "run_pipeline"):
         return None
     result = parsed.get("result") if isinstance(parsed, dict) else None
     if not isinstance(result, dict) or result.get("ok") is not False or result.get("returncode") != 1:
@@ -915,6 +978,9 @@ def tool_result_preview(
         return None, None
     if not isinstance(parsed, dict):
         return None, None
+    if parsed.get("ok") is False and parsed.get("precheck") is True:
+        err_txt = _clean_preview(str(parsed.get("error") or "")).strip("\n")
+        return _PRECHECK_BLOCKED, (_clip_preview(err_txt, keep="start") if err_txt else None)
     res = parsed.get("result")
     if not isinstance(res, dict):
         return None, None
@@ -982,6 +1048,8 @@ def tool_result_preview(
         if isinstance(rc, int) and not isinstance(rc, bool):
             parts.append(f"退出码 {rc}")
             parts.append(f"{out_lines} 行输出" if out_lines else "无输出")
+            if rc == 0 and stdout.strip() and stderr.strip():
+                parts.append("含提示")
         elif combined.strip():
             parts.append(f"{out_lines} 行输出")
         elif err_msg:
@@ -991,7 +1059,19 @@ def tool_result_preview(
         if res.get("truncated"):
             parts.append("已截断")
         meta = " · ".join(parts)
-        if combined.strip():
+        if rc == 0 and stdout.strip():
+            # 信号分层：命令成功时优先展示 stdout（避免非致命 stderr 提示把 [OK] 挤出紧凑预览）
+            preview = _clip_preview(stdout, keep="end")
+        elif isinstance(rc, int) and not isinstance(rc, bool) and rc != 0 and combined.strip():
+            # 失败时置顶高信号错误行（FAIL / Error / Traceback / usage），便于一眼定位根因
+            search_lines = [ln for ln in (stderr.splitlines() + stdout.splitlines()) if ln.strip()]
+            first_sig = next((i for i, ln in enumerate(search_lines) if _ERROR_SIGNAL_LINE_RE.search(ln)), None)
+            if first_sig is not None:
+                focused = "\n".join(search_lines[first_sig:])
+                preview = _clip_preview(focused, keep="start")
+            else:
+                preview = _clip_preview(combined, keep="end")
+        elif combined.strip():
             preview = _clip_preview(combined, keep="end")
         elif err_msg and (rc is None or res.get("ok") is False):
             preview = _clip_preview(err_msg, keep="start")
@@ -1299,6 +1379,8 @@ class SessionHost:
         self.resume_state: dict[str, Any] | None = None
         # ADR-0030 决策 5：「本会话都批准」过的同类键。只在进程内存，换会话 / 重启即失效
         self.session_allow: set[str] = set()
+        # ADR-0030 修订：本会话已批准开机的活跃云端 `(provider, slot)`；`cloud down` 成功后自动撤销
+        self.cloud_session_authorized: set[tuple[str, str]] = set()
         # D79 排队消息（照 Pi 的 steering）：协议进程注入取队列函数，返回 [{id, text}]；
         # 终端没有排队，保持 None。送达通知同理（协议下发 steer_delivered 帧）
         self.steer_source: Callable[[], list[dict[str, str]]] | None = None
@@ -2263,8 +2345,23 @@ class AgentSession:
     def _on_tool_committed(
         self, name: str, args: dict[str, Any], outcome: dict[str, Any]
     ) -> None:
-        """D172：主线程落史后同步当期主稿件基准（区分模型自改与人类外部改稿）。"""
+        """D172 + 云端会话授权同步：主线程落史后更新云端槽位授权与主稿件基准。"""
         import hashlib
+
+        if name == "run_pipeline":
+            res = outcome.get("result") if isinstance(outcome, dict) else None
+            if isinstance(res, dict):
+                argv_done = [str(a) for a in (res.get("argv") or [])]
+                scope_info = _cloud_scope_from_argv(argv_done, root=self.host.root)
+                if scope_info is not None:
+                    sub_done, eff_prov, norm_slot, _, _, _ = scope_info
+                    rc_done = res.get("returncode")
+                    if sub_done == "down" and res.get("ok") is True and rc_done == 0:
+                        self.host.cloud_session_authorized.discard((eff_prov, norm_slot))
+                    elif sub_done == "up" and (res.get("ok") is not True or rc_done != 0):
+                        # 开机未成功则立即撤销本次槽位授权，不留失效授权
+                        self.host.cloud_session_authorized.discard((eff_prov, norm_slot))
+            return
 
         if not outcome.get("ok") or self._tracker is None or self._ep_dir is None:
             return
@@ -2940,8 +3037,23 @@ class AgentSession:
 
         request = verdict.request
         assert request is not None
+        if (
+            verdict.cloud_run_auto_eligible
+            and verdict.cloud_scope is not None
+            and (verdict.cloud_scope[1], verdict.cloud_scope[2]) in self.host.cloud_session_authorized
+        ):
+            # ADR-0030 修订：同一活跃 `(provider, slot)` 在本会话已批准开机，常规白名单 `cloud run` 自动放行并留审计记录
+            _, eff_prov, norm_slot = verdict.cloud_scope
+            log_approval_decision(
+                self.host.ep_dir, name, str(request.fields.get("target", "")), "y",
+                latency_s=None, channel="cloud_session",
+            )
+            self.channel.show("echo", {"text": f"[云端已授权] run_pipeline:cloud run:{eff_prov}:{norm_slot}"})
+            return Decision(ok=True, provenance="session_allow", allow_key=f"cloud_session:{eff_prov}:{norm_slot}")
         if verdict.allow_key is not None and verdict.allow_key in self.host.session_allow:
             # ADR-0030 决策 5：本会话已「都批准」过同类：不出卡，审批日志照记一行（可追溯谁放的行）
+            if verdict.cloud_scope is not None and verdict.cloud_scope[0] == "up":
+                self.host.cloud_session_authorized.add((verdict.cloud_scope[1], verdict.cloud_scope[2]))
             log_approval_decision(
                 self.host.ep_dir, name, str(request.fields.get("target", "")), "y",
                 latency_s=None, channel="session_allow",
@@ -2968,6 +3080,8 @@ class AgentSession:
         self._close_request(request, reason="answered", decision=answer.decision,
                             latency_s=answer.latency_s, cause=None)
         if approved:
+            if verdict.cloud_scope is not None and verdict.cloud_scope[0] == "up":
+                self.host.cloud_session_authorized.add((verdict.cloud_scope[1], verdict.cloud_scope[2]))
             if is_draft_write:
                 self._draft_writes = 0  # 人看过超限卡并放行：再给一个免卡额度
             # D81 §4.4：卡上绑定只走人在卡上批准的这一支（session_allow / card_free / approve_cb 一律不带）

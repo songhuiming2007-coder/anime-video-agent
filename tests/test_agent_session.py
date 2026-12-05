@@ -2161,3 +2161,134 @@ def test_d174_send_history_emits_duplicate_key_only_for_synthetic_duplicates() -
     assert "duplicate" not in tool_frames[2] and tool_frames[2]["ok"] is False
     assert tool_frames[3]["duplicate"] is True and tool_frames[3]["command"] == "ls -la" and tool_frames[3]["description"] == "列目录"
     assert "duplicate" not in tool_frames[4] and tool_frames[4]["ok"] is False
+
+
+def test_cloud_session_once_authorization_down_revocation_and_signal_preview(tmp_path: Path, monkeypatch):
+    """2026-12-05 审批重构核心回归：开机批一次 → 同槽位常规 run 免重复弹卡 → down 成功/up 失败即撤销；
+    保留 bash ssh 防外泄拦截；precheck 中性分级与信号优先预览。"""
+    from pipeline import paths as p_mod
+    from pipeline.agent.session import (
+        AgentSession,
+        HumanAnswer,
+        HumanChannel,
+        SessionHost,
+        review_tool_call,
+        tool_result_preview,
+        tool_verdict,
+    )
+
+    repo = tmp_path / "repo"
+    ep = repo / "data" / "episodes" / "2026-12-05-demo"
+    ep.mkdir(parents=True)
+    (repo / "config").mkdir(parents=True)
+    (repo / "config" / "cloud.json").write_text(
+        json.dumps({"provider": "colab", "providers": {"colab": {"ssh_host": "ava-colab", "billing_unit": "cu"}}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(p_mod, "ROOT", repo)
+    monkeypatch.setattr(p_mod, "DATA", repo / "data")
+    monkeypatch.setattr(p_mod, "CONFIG", repo / "config")
+
+    asked: list[str] = []
+
+    class RecordingChannel(HumanChannel):
+        name = "test"
+
+        def show(self, kind: str, payload: dict) -> None:
+            pass
+
+        def ask(self, request) -> HumanAnswer:
+            asked.append(str(request.fields.get("target", "")))
+            return HumanAnswer(
+                request_id=request.request_id, decision="approve", feedback=None, latency_s=0.5, channel="test"
+            )
+
+    ch = RecordingChannel()
+    host = SessionHost(ep, root=repo, channel=ch, ephemeral=True)
+    sess = AgentSession(host, scope_mode="pipeline", persist=False)
+    sess._scope = "pipeline"
+
+    # 1. cloud up --provider colab 弹卡一次（含 GPU 与授权范围说明），获批后记录 (colab, default)
+    v_up = review_tool_call(
+        "run_pipeline", {"command": "cloud up --provider colab --gpu T4"}, ep_dir=ep, scope="pipeline", root=repo
+    )
+    assert v_up.action == "ask"
+    assert "目标显卡: T4" in v_up.request.card_text
+    assert "自动放行" in v_up.request.card_text
+
+    d_up = sess._review("run_pipeline", {"command": "cloud up --provider colab"}, "t1", None, repo, None)
+    assert d_up.ok is True and d_up.provenance == "human"
+    assert len(asked) == 1
+    assert ("colab", "default") in host.cloud_session_authorized
+
+    # 2. 同槽位常规 cloud run tts 自动放行，不再弹卡，且审批日志记 channel="cloud_session"
+    d_run = sess._review("run_pipeline", {"command": "cloud run tts --wait --provider colab"}, "t1", None, repo, None)
+    assert d_run.ok is True and d_run.provenance == "session_allow"
+    assert len(asked) == 1, "已开机同槽位常规 cloud run 不得再次弹卡"
+    approvals = [
+        json.loads(line)
+        for line in (ep / "_agent" / "approvals.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert approvals[-1]["channel"] == "cloud_session" and approvals[-1]["decision"] == "y"
+
+    # 3. 跨槽位 / 跨后端 / 独立保护操作（down / lib-captions / clean-frames）仍然弹卡
+    d_other_slot = sess._review(
+        "run_pipeline", {"command": "cloud run tts --provider colab --slot captions"}, "t1", None, repo, None
+    )
+    assert d_other_slot.ok is True and len(asked) == 2
+    d_down = sess._review("run_pipeline", {"command": "cloud down --provider colab"}, "t1", None, repo, None)
+    assert d_down.ok is True and len(asked) == 3
+
+    # 4. cloud down 执行成功后立即撤销 (colab, default) 授权
+    sess._on_tool_committed(
+        "run_pipeline",
+        {"command": "cloud down --provider colab"},
+        {"ok": True, "result": {"ok": True, "returncode": 0, "argv": ["py", "-m", "pipeline.cloud", "down", "--provider", "colab"]}},
+    )
+    assert ("colab", "default") not in host.cloud_session_authorized
+    d_run_after_down = sess._review("run_pipeline", {"command": "cloud run tts --provider colab"}, "t1", None, repo, None)
+    assert d_run_after_down.ok is True and len(asked) == 4, "cloud down 成功后下次 cloud run 必须重新弹卡"
+
+    # 5. cloud up 获批但执行失败时，_on_tool_committed 必须撤销授权
+    sess._review("run_pipeline", {"command": "cloud up --provider colab"}, "t2", None, repo, None)
+    assert ("colab", "default") in host.cloud_session_authorized
+    sess._on_tool_committed(
+        "run_pipeline",
+        {"command": "cloud up --provider colab"},
+        {"ok": False, "result": {"ok": False, "returncode": 1, "argv": ["py", "-m", "pipeline.cloud", "up", "--provider", "colab"]}},
+    )
+    assert ("colab", "default") not in host.cloud_session_authorized
+
+    # 6. bash ssh 仍保留防外泄硬危险且不开放本会话都批准
+    v_ssh = review_tool_call("bash", {"command": "ssh ava-colab tail -n 20 /content/logs/ava-tts.log"}, ep_dir=ep, scope="pipeline", root=repo)
+    assert v_ssh.action == "ask" and v_ssh.allow_key is None
+
+    # 7. precheck 拦截产生中性 verdict 与预检摘要；成功时 stdout 优先不被 stderr 挤掉；失败时 FAIL 置顶
+    precheck_payload = json.dumps({"ok": False, "error": "cloud 参数语法错误：bad flag", "precheck": True})
+    assert tool_verdict("run_pipeline", "", precheck_payload) == "预检拦截"
+    p_meta, p_prev = tool_result_preview("run_pipeline", {}, precheck_payload)
+    assert p_meta == "预检拦截" and "bad flag" in (p_prev or "")
+
+    ok_meta, ok_prev = tool_result_preview(
+        "run_pipeline",
+        {},
+        {"ok": True, "result": {"returncode": 0, "stdout_tail": "[OK] pull 完成。", "stderr_tail": "WARN minor\nWARN noise"}},
+    )
+    assert ok_meta is not None and "含提示" in ok_meta
+    assert ok_prev == "[OK] pull 完成。"
+
+    fail_meta, fail_prev = tool_result_preview(
+        "run_pipeline",
+        {},
+        {
+            "ok": False,
+            "result": {
+                "returncode": 1,
+                "stdout_tail": "noise line 1\nnoise line 2",
+                "stderr_tail": "some preamble\nFAIL 远端启动失败：缺少 data/library\nmore detail\ntail line",
+            },
+        },
+    )
+    assert fail_meta is not None and "退出码 1" in fail_meta
+    assert fail_prev is not None and fail_prev.splitlines()[0].startswith("FAIL 远端启动失败")

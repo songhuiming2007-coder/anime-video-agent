@@ -21,7 +21,6 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Sequence
 
 from pipeline import paths
-from pipeline.cloud import validate_extra_args
 
 # 期文件写入白名单（§2.4）。D43 / Spec 17（ADR-0027）：所有模式开放全部工具，
 # 白名单不再按 scope 收窄——任何模式可写这三份。审卡：01-topic.md、07-titles.md 每次弹卡；
@@ -332,7 +331,7 @@ ASSET_COMMANDS: dict[str, set[str]] = {
     # D60：标定值写入 config（AGENTS.md Code Freeze 第二个例外）；set 弹卡前预检，show 只读
     "calibration": {"set", "show"},
     # D102：connect/use 写 cloud.local.json（Code Freeze 第 ④ 条例外），逐条人审见 HUMAN_GATED_COMMANDS
-    "cloud": {"status", "logs", "doctor", "up", "down", "run", "push", "pull", "relocate-data", "clean-frames", "fix-env",
+    "cloud": {"status", "logs", "wait", "doctor", "up", "down", "run", "push", "pull", "relocate-data", "clean-frames", "fix-env",
               "connect", "use", "sync-code", "lib-push", "lib-captions", "lib-pull",
               # D130（2026-10-24 人定不弹卡）：人说配完不关机就是同意；2 h 自动释放兜住忘了 release
               "hold", "release"},
@@ -605,10 +604,111 @@ def _positional_refusal(module: str, args: list[str]) -> str | None:
     return None
 
 
+_CLOUD_EPISODE_SUBCOMMANDS = frozenset({"push", "pull", "run"})
+_CLOUD_TOP_VALUED_FLAGS = frozenset({"--provider", "--slot", "--instance"})
+_CLOUD_SUB_VALUED_FLAGS: dict[str, frozenset[str]] = {
+    "push": _CLOUD_TOP_VALUED_FLAGS,
+    "pull": _CLOUD_TOP_VALUED_FLAGS,
+    "run": _CLOUD_TOP_VALUED_FLAGS | frozenset({"--wait-interval", "--wait-timeout"}),
+}
+_CLOUD_SUB_BOOL_FLAGS: dict[str, frozenset[str]] = {
+    "push": frozenset({"--with-audio"}),
+    "pull": frozenset(),
+    "run": frozenset({"--wait", "--no-auto-sync"}),
+}
+
+
+def _fold_cloud_episode_target(raw_target: Path | str, *, root: Path | None = None) -> str:
+    """把 `cloud push/run/pull` 的期目录参数规范化为仓库相对路径 `data/episodes/...`。
+
+    兼容穿透 `data/` 软链的外置盘绝对路径（如 `/Volumes/Samsung T7/.../episodes/<期>`），
+    同时确保折算后严格位于 `data/episodes/<期名>` 之下，绝不越界访问仓库其它目录。
+    """
+    from pipeline import cloud
+
+    _, rel_path = cloud.resolve_episode_rel_path(raw_target, root=root)
+    if not rel_path.startswith("data/episodes/") or len(Path(rel_path).parts) < 3:
+        raise ValueError(f"本期目录必须位于 data/episodes/<期名> 下，实际得到: {rel_path}")
+    return rel_path
+
+
+def _normalize_cloud_episode_args(
+    args: list[str],
+    subcmd: str,
+    *,
+    ep_dir: Path | str | None = None,
+    root: Path | None = None,
+) -> tuple[bool, str, list[str]]:
+    """为 `cloud push/run/pull` 自动补齐当期目录，并将外置盘软链绝对路径折回 `data/episodes/...`。"""
+    if subcmd not in _CLOUD_EPISODE_SUBCOMMANDS:
+        return True, "", list(args)
+
+    from pipeline import cloud
+
+    out = list(args)
+    # 定位子命令词下标（跳过前置 --provider / --slot / --instance）
+    i = 0
+    sub_idx: int | None = None
+    while i < len(out):
+        tok = out[i]
+        bare = tok.split("=", 1)[0]
+        if bare in _CLOUD_TOP_VALUED_FLAGS:
+            i += 1 if "=" in tok else 2
+            continue
+        if tok == subcmd:
+            sub_idx = i
+            break
+        i += 1
+    if sub_idx is None:
+        return True, "", out
+
+    valued = _CLOUD_SUB_VALUED_FLAGS[subcmd]
+    booleans = _CLOUD_SUB_BOOL_FLAGS[subcmd]
+    first_pos_idx: int | None = None
+    j = sub_idx + 1
+    while j < len(out):
+        tok = out[j]
+        if tok.startswith("-"):
+            bare = tok.split("=", 1)[0]
+            if bare in valued:
+                j += 1 if "=" in tok else 2
+                continue
+            if bare in booleans:
+                j += 1
+                continue
+            break
+        first_pos_idx = j
+        break
+
+    try:
+        if subcmd in ("push", "pull"):
+            if first_pos_idx is None:
+                if ep_dir is not None:
+                    rel = _fold_cloud_episode_target(ep_dir, root=root)
+                    out.insert(sub_idx + 1, rel)
+            else:
+                out[first_pos_idx] = _fold_cloud_episode_target(out[first_pos_idx], root=root)
+        elif subcmd == "run":
+            if first_pos_idx is not None:
+                first_tok = out[first_pos_idx]
+                if first_tok.strip().lower() in cloud.ALLOWED_TASKS:
+                    if ep_dir is not None:
+                        rel = _fold_cloud_episode_target(ep_dir, root=root)
+                        out.insert(first_pos_idx, rel)
+                else:
+                    out[first_pos_idx] = _fold_cloud_episode_target(first_tok, root=root)
+    except ValueError as exc:
+        return False, f"cloud {subcmd} 期目录参数非法: {exc}", []
+
+    return True, "", out
+
+
 def validate_pipeline_command(
     cmd_tokens: list[str] | str,
     ep_dir: Path | str | None = None,
     project_dir: Path | str | None = None,
+    *,
+    root: Path | str | None = None,
 ) -> tuple[bool, str, list[str]]:
     """白名单子命令校验执行器（Spec §2.4 Y1-r8, Y1-r11, R1-r10, B1-r10；D43 / Spec 17 合表）。
 
@@ -716,13 +816,17 @@ def validate_pipeline_command(
                         normalize_slot(sv, allow_auto=(subcmd in {"up", "connect"}))
                 except ValueError as exc:
                     return False, f"cloud --slot 参数非法: {exc}", []
-            if subcmd == "run" and len(cloud_tokens) >= 3:
-                extra_tokens = cloud_tokens[3:]
-                if extra_tokens:
-                    try:
-                        validate_extra_args(extra_tokens)
-                    except ValueError as exc:
-                        return False, f"cloud run 参数非法: {exc}", []
+            root_path = Path(root) if root is not None else None
+            ok_norm, norm_err, args = _normalize_cloud_episode_args(
+                args, subcmd, ep_dir=ep_dir, root=root_path
+            )
+            if not ok_norm:
+                return False, norm_err, []
+            from pipeline.cloud import validate_cloud_cli_args
+
+            ok_cli, cli_err = validate_cloud_cli_args(args, root=root_path)
+            if not ok_cli:
+                return False, cli_err, []
         else:
             if not args or args[0] not in allowed_subs:
                 return (
@@ -2530,7 +2634,7 @@ def _tool_run_pipeline(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
         # 实现层双保险（D43 / Spec 17 §3.4）：裸循环等绕过 review 层的路径也拿到同一文案。
         raise PermissionError(NO_EPISODE_MESSAGE)
     dry = run_pipeline(str(args.get("command", "")), episode_dir=ctx.episode_dir, scope=ctx.scope, confirmed=False,
-                       project_dir=ctx.project_dir)
+                       project_dir=ctx.project_dir, root=ctx.root)
     refusal = project_module_refusal(list(dry.get("argv") or []), ctx.session_kind, ctx.project_dir)
     if refusal:
         raise PermissionError(refusal)
@@ -2541,6 +2645,7 @@ def _tool_run_pipeline(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
         confirmed=ctx.confirmed,
         project_dir=ctx.project_dir,
         human_card=ctx.human_approved,
+        root=ctx.root,
     )
     if outcome["ok"] and outcome["returncode"] is None and not ctx.confirmed:
         # 只校验未执行：显式报「需人类确认」，不假装跑过了（静默 fallback 是家规禁项）。
@@ -3353,6 +3458,7 @@ def run_pipeline(
     confirmed: bool = False,
     project_dir: Path | str | None = None,
     human_card: bool = False,
+    root: Path | str | None = None,
 ) -> dict[str, Any]:
     """白名单执行器入口（向后兼容适配器，底层由 pipeline.jobs 全权驱动）。
 
@@ -3372,7 +3478,9 @@ def run_pipeline(
 
     # 阶段一：未确认状态，做纯 dry-run 校验，零事件发射，零幽灵对象
     if not confirmed:
-        valid, msg, argv = validate_pipeline_command(command, ep_dir=ep_path, project_dir=project_dir)
+        valid, msg, argv = validate_pipeline_command(
+            command, ep_dir=ep_path, project_dir=project_dir, root=root
+        )
         if not valid:
             return {
                 "ok": False,
@@ -3398,7 +3506,9 @@ def run_pipeline(
         }
 
     # 阶段二：已确认状态，正式立项并流转状态机
-    job, valid, msg = create_job(command, episode_dir=ep_path, scope=scope, project_dir=project_dir)
+    job, valid, msg = create_job(
+        command, episode_dir=ep_path, scope=scope, project_dir=project_dir, root=root
+    )
     if not valid:
         return {
             "ok": False,

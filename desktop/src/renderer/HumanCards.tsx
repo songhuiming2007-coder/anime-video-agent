@@ -513,6 +513,13 @@ const ENTER_GUARD_MS = 400;
 
 // ADR-0030 决策 5：approve_session = 批准本次，且本会话同类此后免卡（只出现在 bash 硬危险 / cloud 卡上）
 const DECISION_LABEL: Record<string, string> = { approve: "批准", approve_session: "本会话都批准", reject: "拒绝", continue: "继续", stop: "停止" };
+const DECISION_TITLE: Record<string, string> = {
+  approve: "批准本次操作（焦点在此按钮时按回车即可确认；方向键 ←/→ 可切换选项）",
+  approve_session: "批准本次，且本会话内同类操作自动放行（切换会话或重启后失效）",
+  reject: "拒绝本次操作（可先点「附说明…」告诉 AVA 如何调整）",
+  continue: "继续执行当前任务",
+  stop: "停止当前任务",
+};
 const KIND_LABEL: Record<string, string> = { tool_call: "工具卡", fetch: "抓取卡", checkpoint: "检查点", memory_ack: "记忆确认" };
 
 function dangerLabel(v: unknown): string | null {
@@ -562,7 +569,7 @@ export function RequestCard({ convKey, req, rpc, disabled, focusApprove = false,
   const [feedbackOpen, setFeedbackOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [approveFocused, setApproveFocused] = useState(false);
+  const [focusedDecision, setFocusedDecision] = useState<string | null>(null);
   const tool = kind === "tool_call" && typeof fields.tool === "string" ? fields.tool : null;
   const toolHeading = tool ? TOOL_TITLES[tool] ?? `${toolCategory(tool)} · ${tool}` : KIND_LABEL[kind] ?? "请求卡";
   // D76：bash 卡上的命令每行带「│」前缀，手选会连前缀一起复制；按钮复制的是请求参数里的命令原文
@@ -687,19 +694,32 @@ export function RequestCard({ convKey, req, rpc, disabled, focusApprove = false,
         </label>
       </Disclosure>
       <div className="ui-card-actions">
-        {options.map((decision) => (
+        {options.map((decision, idx) => (
           <button
             key={decision}
-            ref={decision === options[0] ? approveRef : undefined}
-            onFocus={decision === options[0] ? () => setApproveFocused(true) : undefined}
-            onBlur={decision === options[0] ? () => setApproveFocused(false) : undefined}
+            ref={idx === 0 ? approveRef : undefined}
+            onFocus={() => setFocusedDecision(decision)}
+            onBlur={() => setFocusedDecision((cur) => (cur === decision ? null : cur))}
             onKeyDown={(e) => {
               // 只拦不答：preventDefault 使这次回车/空格不派发 click；答复照旧只在 onClick 里（TG-4′）
-              if ((e.key === "Enter" || e.key === " ") && performance.now() - focusedAt.current < ENTER_GUARD_MS) e.preventDefault();
+              if ((e.key === "Enter" || e.key === " ") && performance.now() - focusedAt.current < ENTER_GUARD_MS) {
+                e.preventDefault();
+                return;
+              }
+              if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+                const parent = e.currentTarget.parentElement;
+                const btns = parent ? Array.from(parent.querySelectorAll<HTMLButtonElement>("button[data-testid^='request-answer-']:not(:disabled)")) : [];
+                const cur = btns.indexOf(e.currentTarget);
+                if (cur !== -1 && btns.length > 1) {
+                  e.preventDefault();
+                  const next = btns[(cur + (e.key === "ArrowRight" ? 1 : btns.length - 1)) % btns.length];
+                  next.focus();
+                }
+              }
             }}
             className="ui-btn"
             data-testid={`request-answer-${decision}`}
-            title={decision === options[0] ? "焦点在此按钮时按回车即可确认" : undefined}
+            title={DECISION_TITLE[decision] ?? (idx === 0 ? "焦点在此按钮时按回车即可确认" : undefined)}
             disabled={off}
             onClick={(e) => {
               if (!e.nativeEvent.isTrusted) return;
@@ -760,9 +780,9 @@ export function RequestCard({ convKey, req, rpc, disabled, focusApprove = false,
             {feedbackOpen ? "收起说明" : "附说明…"}
           </button>
         )}
-        {focusApprove && approveFocused && options.length > 0 && !busy && (
+        {focusedDecision !== null && options.includes(focusedDecision) && !busy && (
           // 提示放在按钮外，仅当按钮真正聚焦时显示，按钮文字只取 options 的标签（H-4）
-          <span className="muted request-enter-hint" data-testid="request-enter-hint">⏎ {DECISION_LABEL[options[0]] ?? options[0]}</span>
+          <span className="muted request-enter-hint" data-testid="request-enter-hint">⏎ {DECISION_LABEL[focusedDecision] ?? focusedDecision}</span>
         )}
         {busy && (
           <span className="notice">

@@ -663,4 +663,30 @@ describe("单一权威运行态 formatActivity 与高上下文 /compact 建议",
     expect(s1?.key).toBeDefined();
     expect(s1?.key).toBe(s2?.key);
   });
+
+  it("预检拦截（verdict='预检拦截'）归类为中性 note 态且紧凑预览从首部展示 1-2 行；信号置顶失败预览不裁掉顶部 FAIL 行", () => {
+    const pre = tool("run_pipeline", false, {
+      verdict: "预检拦截",
+      resultMeta: "预检拦截",
+      resultPreview: "cloud 参数语法错误：unrecognized arguments: --bad\n第二行详情\n第三行详情",
+    });
+    expect(toolStatus(pre, false)).toBe("note");
+    expect(statusWord(pre, "note")).toBe("预检拦截");
+    expect(isToolFail(pre)).toBe(false);
+    expect(compactPreview(pre, false)).toEqual({
+      text: "cloud 参数语法错误：unrecognized arguments: --bad\n第二行详情",
+      truncated: true,
+      tone: "normal",
+    });
+
+    const sigFail = tool("run_pipeline", false, {
+      resultPreview: "FAIL 远端任务 ava-tts 启动后立即退出（exit=1）：\nFAIL 找不到 data/library\n额外提示 1\n额外提示 2",
+      observation: "full err",
+    });
+    expect(compactPreview(sigFail, false)).toEqual({
+      text: "FAIL 远端任务 ava-tts 启动后立即退出（exit=1）：\nFAIL 找不到 data/library",
+      truncated: true,
+      tone: "fail",
+    });
+  });
 });

@@ -1148,7 +1148,7 @@ def render_approval_card(
     if "pipeline.render" in cmd_str:
         is_render = True
 
-    is_billing = is_cloud and (cloud_sub in {"up", "run", "push", "pull"})
+    is_billing = is_cloud and (cloud_sub in {"up", "run", "lib-captions", "push", "pull"})
     is_cloud_destructive = is_cloud and (cloud_sub in {"clean-frames", "relocate-data"})
     is_cloud_local_cfg = is_cloud and (cloud_sub in {"connect", "use"})
 
@@ -1258,6 +1258,19 @@ def render_approval_card(
         f"│ 性质: {nature}",
         f"│ 危险标记: {danger_str}",
     ]
+    if is_cloud and cloud_sub == "up":
+        gpu_val: str | None = None
+        for i, tok in enumerate(all_tokens):
+            if tok == "--gpu" and i + 1 < len(all_tokens):
+                gpu_val = all_tokens[i + 1]
+                break
+            if tok.startswith("--gpu="):
+                gpu_val = tok.split("=", 1)[1]
+                break
+        if cloud_provider == "colab":
+            lines.append(f"│ 目标显卡: {gpu_val.upper() if gpu_val else 'T4（默认）'}")
+        if cloud_slot != "auto":
+            lines.append("│ 授权范围: 批准本次开机后，本会话同一槽位的常规 cloud run 自动放行；down 与破坏性维护仍独立审批")
     lines += [f"│ {piece}" for raw in command_preview or [] for piece in str(raw).split("\n")]
     lines.append("└─ 执行? [y/N]: ")
     return "\n".join(lines)

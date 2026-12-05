@@ -2934,6 +2934,7 @@ def _run_repl_body(
                     argv=outcome["argv"],
                     stop_label=stop_label,
                     episode_dir=ep_dir,
+                    root=root,
                 )
                 cmd_str = " ".join(outcome["argv"])
                 print("\n" + card, end="")

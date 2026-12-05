@@ -323,12 +323,19 @@ def test_evaluate_doctor_gpu_sufficient_vram():
 
 
 def test_evaluate_doctor_gpu_insufficient_vram():
-    """显存低于 24GB 报 WARN 不判失败（D102：卡型按需租，只配音用小卡是正常选择），
-    但必须说清 VLM 打标在这张卡上跑不了。"""
+    """常规/TTS 检查下显存低于 24GB 报 INFO（T4 配音完全够用，避免误惊）；仅 --task captions 报 WARN。"""
     tag, desc, passed = cloud.evaluate_doctor_gpu("16384\n", returncode=0)
-    assert tag == "WARN"
-    assert "16.0GB < 24.0GB" in desc and "VLM 打标" in desc
+    assert tag == "INFO"
+    assert "16.0GB" in desc and "VLM 打标" in desc
     assert passed is True
+
+    tag_cap, desc_cap, passed_cap = cloud.evaluate_doctor_gpu("16384\n", returncode=0, task="captions")
+    assert tag_cap == "WARN"
+    assert "16.0GB < 24.0GB" in desc_cap and "VLM 打标" in desc_cap
+    assert passed_cap is True
+
+    tag_tts, _, passed_tts = cloud.evaluate_doctor_gpu("16384\n", returncode=0, task="tts")
+    assert tag_tts == "INFO" and passed_tts is True
 
 
 def test_evaluate_doctor_gpu_报型号():
@@ -359,18 +366,18 @@ def test_tmux_launch_base64_encodes_command():
     launch = cloud.build_tmux_launch_command("ava-probe", inner)
     assert _b64.b64encode(inner.encode()).decode() in launch, "命令体必须 base64 编码"
     assert "base64 -d >" in launch
-    assert "'/root/.ava_task_ava-probe.sh 2>&1 | tee /root/.ava_task_ava-probe.log'" in launch, \
-        "tmux 执行的是脚本文件（stdout tee 留证据），不是内联命令"
+    assert "bash /root/.ava_task_ava-probe.sh 2>&1 | tee /root/autodl-tmp/logs/ava-probe.log" in launch, \
+        "tmux 执行的是脚本文件，且日志必须写入与 cloud logs / wait 统一的路径"
+    assert "/root/autodl-tmp/logs/ava-probe.exit" in launch, "必须落盘真实退出码供 cloud wait 判定"
     # 核心断言：里头的单引号绝不能出现在 tmux 参数位置上
     assert inner not in launch, "原文不得直接内联，否则引号嵌套破裂"
 
 
 def test_tmux_launch_stdout_tee_留证据():
-    """D162：tmux 起的任务进程退出后 pane 一并消失，不 tee 就只剩
-    「跑到某段就没了」一个表象。启动命令必须把 stdout/stderr tee 落盘。"""
-    launch = cloud.build_tmux_launch_command("ava-tts-x", "python -m pipeline.tts /ep")
-    assert "2>&1 | tee /root/.ava_task_ava-tts-x.log" in launch, \
-        "stdout/stderr 必须 tee 到与会话同名的日志文件，失败才留得下证据"
+    """D162 + 统一日志路径：tmux 启动命令把 stdout/stderr tee 到 `{log_dir}/{session}.log`，并记录 `.exit`。"""
+    launch = cloud.build_tmux_launch_command("ava-tts-x", "python -m pipeline.tts /ep", log_dir="/content/logs")
+    assert "2>&1 | tee /content/logs/ava-tts-x.log" in launch
+    assert "> /content/logs/ava-tts-x.exit" in launch
 
 
 def test_tmux_launch_requires_ava_prefix():
@@ -743,7 +750,7 @@ def test_pull_rsync失败带上原话(monkeypatch, capsys, tmp_path):
                         lambda s, d, **k: cloud.subprocess.CompletedProcess(
                             s, 12, "", "rsync: connection unexpectedly closed"))
     rc = cloud.cmd_pull(argparse.Namespace(target="x"))
-    assert rc == 0
+    assert rc == 1, "必选产物未拉回时必须返回非零退出码（诚实失败）"
     out = capsys.readouterr().out
     assert "退出码 12" in out and "connection unexpectedly closed" in out
 
@@ -1533,7 +1540,7 @@ def _doctor_fake(gpu="NVIDIA vGPU-32GB, 32760", mount="MOUNTED", link="ALREADY",
     ({"mount": "NOT_MOUNTED"}, 1, "FAIL  [FS]"),
     ({"link": "MISSING"}, 1, "FAIL  [LINK]"),
     ({"link": "REALDIR"}, 0, "INFO  [LINK]"),
-    ({"gpu": "NVIDIA GeForce RTX 4080, 16376"}, 0, "WARN  [GPU] NVIDIA GeForce RTX 4080"),
+    ({"gpu": "NVIDIA GeForce RTX 4080, 16376"}, 0, "INFO  [GPU] NVIDIA GeForce RTX 4080"),
     ({}, 0, "OK    [CODE] 远端代码与本地一致"),
     ({"code_stale": True}, 1, "FAIL  [CODE] 远端代码与本地不一致：缺 1 个、内容不同 1 个"),
 ])
@@ -1790,10 +1797,32 @@ def test_run远端代码旧了不开跑(monkeypatch, tmp_path):
         return _sp.CompletedProcess(cmd, 0, "", "")
 
     monkeypatch.setattr(cloud, "_ssh", fake)
+    # 1. --no-auto-sync 时维持原行为：直接拒绝、不发任何远端命令
     with pytest.raises(SystemExit, match="没开跑：远端代码与本地不一致") as exc:
-        cloud.cmd_run(argparse.Namespace(task="tts", target=tmp_path, extra=[]))
+        cloud.cmd_run(argparse.Namespace(task="tts", target=tmp_path, extra=[], no_auto_sync=True))
     assert "sync-code" in str(exc.value)
-    assert launched == [], "不一致时一条远端命令都不许发（心跳、tmux 都不行）"
+    assert launched == [], "禁用自动同步时一条远端命令都不许发（心跳、tmux 都不行）"
+
+    # 2. 默认模式：无活跃任务时自动 sync-code 再继续启动任务
+    synced = {"done": False}
+    monkeypatch.setattr(cloud, "remote_active_tasks", lambda host="autodl": [])
+    monkeypatch.setattr(cloud, "STARTUP_PROBE_WAIT_S", 0.0)
+
+    def fake_rsync(src, dst, extra_excludes=None):
+        synced["done"] = True
+        return _sp.CompletedProcess([], 0, "", "")
+
+    def fake_ssh_auto(cmd, host="autodl", check=True, timeout=60, capture_output=True):
+        if ".ava_code_manifest.py" in cmd:
+            return _sp.CompletedProcess(cmd, 0, _remote_manifest(stale=not synced["done"]) + "\n", "")
+        launched.append(cmd)
+        return _sp.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(cloud, "run_rsync", fake_rsync)
+    monkeypatch.setattr(cloud, "_ssh", fake_ssh_auto)
+    assert cloud.cmd_run(argparse.Namespace(task="tts", target=tmp_path, extra=[])) == 0
+    assert synced["done"] is True
+    assert any("tmux new-session" in c for c in launched)
 
 
 def test_sync_code推三项且有任务在跑就拒(monkeypatch):
@@ -1815,12 +1844,15 @@ def test_sync_code推三项且有任务在跑就拒(monkeypatch):
     assert pushed[0][0].endswith("pipeline/") and pushed[2][0].endswith("pyproject.toml")
 
 
-def test_sync_code是计费卡():
-    from pipeline.agent.session import CLOUD_CARD_SUBCOMMANDS
+def test_sync_code免卡且在白名单():
+    """ADR-0030 2026-12-05 修订：sync-code 为非破坏性代码对齐，移出 CLOUD_CARD_SUBCOMMANDS。"""
+    from pipeline.agent.session import CLOUD_CARD_SUBCOMMANDS, review_tool_call
     from pipeline.agent.tools import validate_pipeline_command
 
-    assert "sync-code" in CLOUD_CARD_SUBCOMMANDS
+    assert "sync-code" not in CLOUD_CARD_SUBCOMMANDS
     assert validate_pipeline_command("python -m pipeline.cloud sync-code")[0]
+    v = review_tool_call("run_pipeline", {"command": "cloud sync-code"}, ep_dir=Path("."), scope="pipeline")
+    assert v.action == "allow"
 
 
 # ---------- D103 ②：番池素材云端打标 ----------
@@ -1917,10 +1949,12 @@ def test_lib_push缺输入整批拒_一条都不传(monkeypatch, tmp_path):
 
 
 def test_lib_captions代码旧了或上一批没跑完都不开跑(monkeypatch, tmp_path):
+    ns_no_sync = argparse.Namespace(pool="supercell", keys=["SP01"], batch=None, limit=None, confirm_cost=False, no_auto_sync=True)
     ns = argparse.Namespace(pool="supercell", keys=["SP01"], batch=None, limit=None, confirm_cost=False)
+    monkeypatch.setattr(cloud, "STARTUP_PROBE_WAIT_S", 0.0)
     sent, _, _ = _lib_env(monkeypatch, tmp_path, stale=True)
     with pytest.raises(SystemExit, match="没开跑：远端代码与本地不一致"):
-        cloud.cmd_lib_captions(ns)
+        cloud.cmd_lib_captions(ns_no_sync)
     assert sent == []
     sent, _, _ = _lib_env(monkeypatch, tmp_path, active=[cloud.LIB_CAPTIONS_SESSION])
     with pytest.raises(SystemExit, match="还在跑"):
@@ -2658,8 +2692,8 @@ def test_legacy_active_session_migration_and_multislot_lifecycle(monkeypatch, tm
     monkeypatch.setattr(cloud, "_ssh", fake_ssh)
     monkeypatch.setattr(cloud.time, "sleep", lambda s: None)
 
-    assert cloud.cmd_up(argparse.Namespace(provider="colab", slot="captions", mode=None, rate=None, timeout=60, episode=None, no_auto_boot=False, recreate=False, notebook_url=None, browser_profile=None)) == 0
-    assert cloud.cmd_up(argparse.Namespace(provider="colab", slot="tts", mode=None, rate=None, timeout=60, episode="02-demo", no_auto_boot=False, recreate=False, notebook_url=None, browser_profile=None)) == 0
+    assert cloud.cmd_up(argparse.Namespace(provider="colab", slot="captions", boot_mode="browser", mode=None, rate=None, timeout=60, episode=None, no_auto_boot=False, recreate=False, notebook_url=None, browser_profile=None)) == 0
+    assert cloud.cmd_up(argparse.Namespace(provider="colab", slot="tts", boot_mode="browser", mode=None, rate=None, timeout=60, episode="02-demo", no_auto_boot=False, recreate=False, notebook_url=None, browser_profile=None)) == 0
 
     assert boot_calls[0][0] == "captions"
     assert boot_calls[1][0] == "tts"
@@ -2686,10 +2720,10 @@ def test_legacy_active_session_migration_and_multislot_lifecycle(monkeypatch, tm
     assert cap_sess["tasks"] == ["captions"]
     assert tts_sess["tasks"] == ["tts"]
 
-    # 跨槽位不传 --provider 也能凭唯一槽位定位：缺少产物时 cmd_pull 必须在 stderr 报 FAIL，拉回后再通过
+    # 跨槽位不传 --provider 也能凭唯一槽位定位：缺少产物时 cmd_pull 必须在 stderr 报 FAIL 并返回退出码 1，拉回后再返回 0
     capsys.readouterr()
     monkeypatch.setattr(cloud, "run_rsync", lambda src, dst, extra_excludes=None: _sp.CompletedProcess([], 0, "", ""))
-    assert cloud.cmd_pull(argparse.Namespace(slot="tts", target=ep)) == 0
+    assert cloud.cmd_pull(argparse.Namespace(slot="tts", target=ep)) == 1
     miss_err = capsys.readouterr().err
     assert "FAIL 本次 tts 任务未拉回 03-audio/manifest.json" in miss_err
 
@@ -2956,7 +2990,7 @@ def test_concurrent_cmd_up_preserves_all_slots_and_auto_allocation(monkeypatch, 
     def _run_up(sl: str):
         try:
             rc = cloud.cmd_up(argparse.Namespace(
-                provider="colab", slot=sl, mode=None, rate=None, timeout=30,
+                provider="colab", slot=sl, boot_mode="browser", mode=None, rate=None, timeout=30,
                 episode=None, no_auto_boot=False, recreate=False, notebook_url=None, browser_profile=None,
             ))
             assert rc == 0
@@ -2980,11 +3014,11 @@ def test_concurrent_cmd_up_preserves_all_slots_and_auto_allocation(monkeypatch, 
     assert {s for s, _ in recorded_excludes} == {"default", "gpu2"}
     assert len(recorded_excludes[1][1]) >= 1
 
-    # 新槽位缺省应默认带 proxy_type=cloudflared 以便缺少 cloudflared 时开机前即截停
-    assert cloud.provider_profile({}, "colab", slot="fresh")["proxy_type"] == "cloudflared"
+    # 新槽位缺省应默认带 proxy_type=colab_cli；显式 --boot-mode browser 才检查 cloudflared
+    assert cloud.provider_profile({}, "colab", slot="fresh")["proxy_type"] == "colab_cli"
     monkeypatch.setattr(cloud.shutil, "which", lambda name: None)
     with pytest.raises(SystemExit, match="cloudflared"):
-        cloud.cmd_up(argparse.Namespace(provider="colab", slot="fresh", timeout=5))
+        cloud.cmd_up(argparse.Namespace(provider="colab", slot="fresh", boot_mode="browser", timeout=5))
 
 
 def test_rerate_last_entry_isolates_provider_and_recreate_settles_old_session(monkeypatch, tmp_path):
@@ -3064,7 +3098,7 @@ def test_rerate_last_entry_isolates_provider_and_recreate_settles_old_session(mo
 
     monkeypatch.setattr(cloud_colab_boot, "auto_boot_colab_ssh", _recreate_boot)
 
-    assert cloud.cmd_up(argparse.Namespace(provider="colab", slot="default", mode=None, rate=None, timeout=30, episode=None, no_auto_boot=False, recreate=True, notebook_url=None, browser_profile=None)) == 0
+    assert cloud.cmd_up(argparse.Namespace(provider="colab", slot="default", boot_mode="browser", mode=None, rate=None, timeout=30, episode=None, no_auto_boot=False, recreate=True, notebook_url=None, browser_profile=None)) == 0
     assert any("runtime.unassign" in c for c in ssh_cmds)
     assert old_disconnected is True and unassign_polls >= 3
     ledger_rows = [json.loads(x) for x in (data / "cloud" / "ledger.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
@@ -3271,6 +3305,258 @@ def test_cloud_push_auto_syncs_voice_ref_and_icl_anchor(tmp_path: Path, monkeypa
     assert (work_dir / "data/voice/reference/caocao.wav").read_bytes() == b"RIFF_CC"
     assert (work_dir / "data/voice/reference/liubei.wav").read_bytes() == b"RIFF_LB"
     assert (work_dir / "data/voice/reference/liubei_anchor.wav").read_bytes() == b"RIFF_LB_ANC"
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-05 端云重构专项测试：日志统一/过滤/wait、骨架自愈/存活探针、pull 去噪、Colab CLI 主后端
+# ---------------------------------------------------------------------------
+
+
+def test_filter_remote_task_log_strips_ml_noise_and_keeps_errors_and_progress():
+    raw = "\n".join([
+        "SoX could not be found!",
+        "Warning: flash-attn is not installed. Will only run the manual PyTorch version.",
+        "WARNING: All log messages before absl::InitializeLog() is called are written to STDERR",
+        "I0000 00:00:1733 cpu_feature_guard.cc:182] This TensorFlow binary is optimized",
+        "UserWarning: Pandas requires version '1.3.6' or newer of 'bottleneck'",
+        "Fetching 12 files:  50%|█████     | 6/12 [00:01<00:01]\rFetching 12 files: 100%|██████████| 12/12",
+        "载入 /content/models/Qwen3-TTS-12Hz-1.7B-Base …",
+        "OK   段落 1  12.4s  CER   0%  1 次  开场白…",
+        "FAIL 找不到 data/library，请先执行 ./pipeline/preflight.sh --init",
+        "Traceback (most recent call last):",
+        "RuntimeError: cuda out of memory",
+    ])
+    filtered, dropped = cloud.filter_remote_task_log(raw)
+    assert dropped >= 5
+    assert "SoX could not be found" not in filtered
+    assert "flash-attn is not installed" not in filtered
+    assert "absl::InitializeLog" not in filtered
+    assert "cpu_feature_guard" not in filtered
+    assert "bottleneck" not in filtered
+    # 真实进度与真实错误绝不能被滤掉
+    assert "OK   段落 1" in filtered
+    assert "FAIL 找不到 data/library" in filtered
+    assert "Traceback (most recent call last):" in filtered
+    assert "RuntimeError: cuda out of memory" in filtered
+
+
+def test_cmd_logs_and_cmd_wait_unified_path_and_structured_states(monkeypatch, capsys):
+    _no_config(monkeypatch)
+    monkeypatch.setattr(cloud, "load_cloud_config", lambda *a, **k: ({"remote_root": "/r", "remote_log_dir": "/r/logs"}, {}))
+    seen_cmds: list[str] = []
+
+    noisy_log = (
+        "SoX could not be found!\n"
+        "Warning: flash-attn is not installed\n"
+        "OK   段落 1  8.2s  CER  0%  1 次  测试…\n"
+    )
+
+    def fake_ssh_logs(cmd, host="autodl", check=True, timeout=60, capture_output=True):
+        seen_cmds.append(cmd)
+        return _sp.CompletedProcess(cmd, 0, noisy_log, "")
+
+    monkeypatch.setattr(cloud, "_ssh", fake_ssh_logs)
+    # 同时支持 --session 与默认过滤 / --raw
+    assert cloud.cmd_logs(argparse.Namespace(session="ava-tts", session_opt="ava-tts", follow=False, lines=20, raw=False)) == 0
+    out = capsys.readouterr().out
+    assert "OK   段落 1" in out and "SoX could not be found" not in out and "已过滤" in out
+    assert "/r/logs/ava-tts.log" in seen_cmds[-1]
+
+    assert cloud.cmd_logs(argparse.Namespace(session="ava-tts", session_opt=None, follow=False, lines=20, raw=True)) == 0
+    raw_out = capsys.readouterr().out
+    assert "SoX could not be found" in raw_out
+
+    # cloud wait: running -> succeeded 状态机
+    probes = iter([
+        f"{cloud._PROBE_ALIVE_MARK}\n1\n{cloud._PROBE_EXIT_MARK}\n\n{cloud._PROBE_LOG_MARK}\nOK   段落 1  8.2s  CER 0%  1 次  a\n",
+        f"{cloud._PROBE_ALIVE_MARK}\n0\n{cloud._PROBE_EXIT_MARK}\n0\n{cloud._PROBE_LOG_MARK}\nOK   段落 1  8.2s  CER 0%  1 次  a\nOK   段落 2  9.1s  CER 0%  1 次  b\nOK 2 段，总时长 0.3 分钟\n",
+    ])
+    monkeypatch.setattr(cloud.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(cloud, "_ssh", lambda cmd, **k: _sp.CompletedProcess(cmd, 0, next(probes), ""))
+    rc_ok = cloud.cmd_wait(argparse.Namespace(session="ava-tts", session_opt=None, interval=1.0, timeout=60.0, raw=False))
+    assert rc_ok == 0
+    wait_out = capsys.readouterr().out
+    assert "state=running" in wait_out and "state=succeeded" in wait_out and "已完成段数=2" in wait_out
+
+    # cloud wait: failed 状态直接返回退出码 1 并吐出根因
+    fail_probe = (
+        f"{cloud._PROBE_ALIVE_MARK}\n0\n{cloud._PROBE_EXIT_MARK}\n1\n{cloud._PROBE_LOG_MARK}\n"
+        "SoX could not be found!\nFAIL 找不到 data/library\n"
+    )
+    monkeypatch.setattr(cloud, "_ssh", lambda cmd, **k: _sp.CompletedProcess(cmd, 0, fail_probe, ""))
+    rc_fail = cloud.cmd_wait(argparse.Namespace(session="ava-tts", session_opt=None, interval=1.0, timeout=60.0, raw=False))
+    assert rc_fail == 1
+    fail_err = capsys.readouterr().err
+    assert "state=failed" in fail_err and "FAIL 找不到 data/library" in fail_err
+
+
+def test_remote_skeleton_self_heal_and_startup_alive_probe_catches_instant_crash(monkeypatch, tmp_path, capsys):
+    _no_config(monkeypatch)
+    ep = tmp_path / "data" / "episodes" / "ep1"
+    ep.mkdir(parents=True)
+    monkeypatch.setattr(cloud, "resolve_episode_rel_path", lambda t: (ep, "data/episodes/ep1"))
+    monkeypatch.setattr(cloud, "load_cloud_config", lambda *a, **k: ({"remote_root": "/r", "remote_log_dir": "/r/logs"}, {}))
+    monkeypatch.setattr(cloud, "STARTUP_PROBE_WAIT_S", 0.0)
+
+    cmds: list[str] = []
+
+    def fake_ssh_crash(cmd, host="autodl", check=True, timeout=60, capture_output=True):
+        cmds.append(cmd)
+        if ".ava_code_manifest.py" in cmd:
+            return _sp.CompletedProcess(cmd, 0, _remote_manifest() + "\n", "")
+        if cloud._PROBE_ALIVE_MARK in cmd:
+            return _sp.CompletedProcess(
+                cmd,
+                0,
+                f"{cloud._PROBE_ALIVE_MARK}\n0\n{cloud._PROBE_EXIT_MARK}\n1\n{cloud._PROBE_LOG_MARK}\n"
+                "FAIL 找不到 data/library\n",
+                "",
+            )
+        return _sp.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(cloud, "_ssh", fake_ssh_crash)
+    rc = cloud.cmd_run(argparse.Namespace(task="tts", target=ep, extra=[]))
+    assert rc == 1, "远端任务启动即挂绝不能假报 [OK]"
+    err = capsys.readouterr().err
+    assert "启动后立即退出" in err and "FAIL 找不到 data/library" in err
+    # 同时验证在启动前自动补齐了远端 data/{library,episodes,voice,cloud} 骨架
+    assert any("/r/data/library" in c and "/r/data/episodes" in c for c in cmds)
+
+
+def test_cmd_pull_probes_remote_existence_and_skips_absent_optional_silently(monkeypatch, tmp_path, capsys):
+    _no_config(monkeypatch)
+    ep = tmp_path / "data" / "episodes" / "ep1"
+    (ep / "03-audio").mkdir(parents=True)
+    (ep / "03-audio" / "manifest.json").write_text("{}", encoding="utf-8")
+    sfile = tmp_path / "active_session.json"
+    sfile.write_text(json.dumps({"session": "s1", "tasks": ["tts"]}), encoding="utf-8")
+
+    monkeypatch.setattr(cloud, "resolve_episode_rel_path", lambda t: (ep, "data/episodes/ep1"))
+    monkeypatch.setattr(cloud, "session_file_for", lambda *a, **k: sfile)
+    monkeypatch.setattr(cloud, "is_ssh_reachable", lambda host: True)
+    monkeypatch.setattr(cloud, "remote_active_tasks", lambda host="autodl": [])
+
+    # 仅第 0 项（03-audio/）存在于远端，其余 3 项可选目录不存在
+    def fake_ssh(cmd, host="autodl", check=True, timeout=60, capture_output=True):
+        if "[ -e " in cmd:
+            return _sp.CompletedProcess(cmd, 0, "0\n", "")
+        return _sp.CompletedProcess(cmd, 0, "", "")
+
+    rsync_calls: list[list[str]] = []
+
+    def fake_subprocess_run(argv, **kw):
+        rsync_calls.append(list(argv))
+        return _sp.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(cloud, "_ssh", fake_ssh)
+    monkeypatch.setattr(cloud.subprocess, "run", fake_subprocess_run)
+
+    rc = cloud.cmd_pull(argparse.Namespace(target=ep))
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert len(rsync_calls) == 1, f"只应 rsync 远端真实存在的 03-audio/，不应盲扫可选目录: {rsync_calls}"
+    assert "03-audio/" in " ".join(rsync_calls[0])
+    assert "退出码 23" not in out and "warning: child exited" not in out
+
+
+def test_colab_cli_primary_cmd_up_cu_rate_info_and_cmd_down_stops_cli(monkeypatch, tmp_path, capsys):
+    from pipeline import cloud_colab_cli
+
+    cfg, data = _fake_connect_env(monkeypatch, tmp_path, {"active_provider": "colab"})
+    (cfg / "cloud.json").write_text(
+        json.dumps({
+            "provider": "colab",
+            "providers": {
+                "colab": {
+                    "ssh_host": "ava-colab",
+                    "billing_unit": "cu",
+                    "boot_mode": "cli",
+                    "default_gpu": "T4",
+                    "cu_rates": {"T4": 1.96},
+                    "cu_rate_fallback": 1.96,
+                    "budget_per_episode_cu": 1.5,
+                    "remote_root": "/content/anime-video-agent",
+                    "remote_models": "/content/models",
+                    "remote_data_disk": "/content",
+                    "remote_log_dir": "/content/logs",
+                    "remote_python": "/content/venv/bin/python",
+                    "drive_cache_dir": "/content/drive/MyDrive/ava_cache",
+                }
+            },
+        }),
+        encoding="utf-8",
+    )
+    key = tmp_path / "id_ed25519"
+    key.write_text("KEY\n", encoding="utf-8")
+    (tmp_path / "id_ed25519.pub").write_text("ssh-ed25519 AAAA user@host\n", encoding="utf-8")
+
+    monkeypatch.setattr(cloud_colab_cli, "require_colab_cli_command", lambda explicit_bin=None: ["/usr/local/bin/colab"])
+    monkeypatch.setattr(cloud_colab_cli, "resolve_colab_cli_command", lambda explicit_bin=None: ["/usr/local/bin/colab"])
+    monkeypatch.setattr(cloud_colab_cli, "resolve_ssh_identity", lambda explicit=None: key)
+    monkeypatch.setattr(cloud_colab_cli, "check_auth_status", lambda cli_cmd=None: (True, "user@example.com"))
+    alloc_calls: list[tuple] = []
+    monkeypatch.setattr(
+        cloud_colab_cli,
+        "allocate_colab_runtime",
+        lambda name, **kw: alloc_calls.append((name, kw)) or "Allocated T4",
+    )
+    monkeypatch.setattr(cloud_colab_cli, "try_mount_drive_noninteractive", lambda *a, **k: (True, "mounted"))
+    monkeypatch.setattr(cloud_colab_cli, "start_kernel_unassign_watcher", lambda *a, **k: True)
+    stopped: list[str] = []
+    monkeypatch.setattr(cloud_colab_cli, "stop_colab_runtime", lambda name, **kw: stopped.append(name) or (True, "stopped"))
+
+    reachable = {"up": False}
+    monkeypatch.setattr(cloud, "is_ssh_reachable", lambda host: reachable["up"])
+    monkeypatch.setattr(cloud, "forget_known_host", lambda c: None)
+
+    def fake_ssh(cmd, host="ava-colab", check=True, timeout=60, capture_output=True):
+        if "nvidia-smi -L" in cmd:
+            return _sp.CompletedProcess(cmd, 0, "GPU 0: Tesla T4\n", "")
+        if "nvidia-smi --query-gpu" in cmd:
+            return _sp.CompletedProcess(cmd, 0, "Tesla T4, 15360\n", "")
+        return _sp.CompletedProcess(cmd, 0, "4321\n", "")
+
+    def alloc_then_online(name, **kw):
+        alloc_calls.append((name, kw))
+        reachable["up"] = True
+        return "Allocated T4"
+
+    monkeypatch.setattr(cloud_colab_cli, "allocate_colab_runtime", alloc_then_online)
+    monkeypatch.setattr(cloud, "_ssh", fake_ssh)
+
+    rc_up = cloud.cmd_up(
+        argparse.Namespace(
+            provider="colab", slot=None, mode=None, gpu="T4", high_mem=False, no_drive=False,
+            boot_mode=None, identity=None, cli_bin=None, rate=None, timeout=30,
+            episode="ep-test", no_auto_boot=False, recreate=False, browser_profile=None, notebook_url=None,
+        )
+    )
+    assert rc_up == 0
+    captured = capsys.readouterr()
+    assert alloc_calls and alloc_calls[0][0] == "ava-default"
+    assert "INFO 单价未显式指定" in captured.out
+    assert "WARN 没报单价" not in captured.err, "Colab 匹配 cu_rates 时只打 INFO，不再刷刺眼 WARN"
+
+    ssh_conf = (data / "cloud" / "ssh_config").read_text(encoding="utf-8")
+    assert "pipeline.cloud_colab_cli proxy" in ssh_conf
+    assert "ControlPersist 600" in ssh_conf
+
+    monkeypatch.setattr(cloud, "remote_active_tasks", lambda host="ava-colab": [])
+    rc_down = cloud.cmd_down(argparse.Namespace(provider="colab", slot=None, force=False, rate=None))
+    assert rc_down == 0
+    assert stopped == ["ava-default"]
+
+
+def test_tts_display_model_ref_uses_resolved_cloud_model(monkeypatch, tmp_path):
+    from pipeline import tts
+
+    models_dir = tmp_path / "colab_models" / "Qwen3-TTS-12Hz-1.7B-Base"
+    models_dir.mkdir(parents=True)
+    monkeypatch.setenv("AVA_REMOTE_MODELS", str(tmp_path / "colab_models"))
+    cfg = {"engine": "qwen3_tts_cuda", "model": "/root/autodl-tmp/models/Qwen3-TTS-12Hz-1.7B-Base"}
+    shown = tts._display_model_ref(cfg)
+    assert str(models_dir) == shown
+    assert "/root/autodl-tmp" not in shown
 
 
 

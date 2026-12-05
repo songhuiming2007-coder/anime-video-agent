@@ -3577,10 +3577,17 @@ def _tool_message(call: dict[str, Any], outcome: dict[str, Any]) -> dict[str, An
 
 
 def _reject_outcome(decision: Decision) -> dict[str, Any]:
-    """被拒时的合成工具结果（M15b：拒因**具体**回喂，不是一句固定文案）。"""
+    """被拒时的合成工具结果（M15b：拒因**具体**回喂，不是一句固定文案）。
+
+    预检拦截（`provenance == "precheck"`）额外标记 `precheck=True`，让会话层与桌面端将其归类为
+    中性状态「预检拦截」，与真实运行期崩溃及人类拒绝明确区分。
+    """
     if decision.feedback:
         return {"ok": False, "error": f"人类拒绝执行该工具调用：{decision.feedback}"}
-    return {"ok": False, "error": decision.reason or "人类拒绝执行该工具调用"}
+    out: dict[str, Any] = {"ok": False, "error": decision.reason or "人类拒绝执行该工具调用"}
+    if decision.provenance == "precheck":
+        out["precheck"] = True
+    return out
 
 
 # D174 / D175：防重拦截报文统一前缀（供 session.is_duplicate_tool_result 在历史回放中识别，严守 S9-R1）

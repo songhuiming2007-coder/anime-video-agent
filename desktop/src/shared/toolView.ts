@@ -167,6 +167,7 @@ const SEARCH_PREVIEW_TOOLS = new Set(["web_search", "search_notes"]);
 const OMIT_HEAD_LINE_RE = /^…（省略前 \d+ 行）$/;
 const TRUNC_START_RE = /^…（省略前 \d+ 行）|^…/;
 const TRUNC_END_RE = /…（余 \d+ 行）$|…$/;
+const ERROR_SIGNAL_LINE_RE = /(?:^|\b)(?:FAIL\b|Traceback\b|Error:|Exception:|usage:|拒绝执行)/i;
 
 /**
  * D173（3A）：按工具类别决定紧凑态是否直接露出精简预览（对齐 Pi renderers/*.js）：
@@ -191,7 +192,12 @@ export function compactPreview(row: ToolRow, turnRunning: boolean): CompactPrevi
     let kept: string[];
     if (fromPreview && TAIL_PREVIEW_TOOLS.has(row.name)) {
       const contentLines = nonEmpty.filter((l) => !OMIT_HEAD_LINE_RE.test(l));
-      kept = (contentLines.length > 0 ? contentLines : nonEmpty).slice(-2);
+      const pool = contentLines.length > 0 ? contentLines : nonEmpty;
+      // core 按高信号错误置顶（keep="start"）时从首部取根因；仍为尾部截取（带「省略前 N 行」头）时取末 2 行
+      const signalHead =
+        !OMIT_HEAD_LINE_RE.test(nonEmpty[0]) &&
+        (ERROR_SIGNAL_LINE_RE.test(pool[0]) || TRUNC_END_RE.test(raw));
+      kept = signalHead ? pool.slice(0, 2) : pool.slice(-2);
     } else {
       kept = nonEmpty.slice(0, 2);
     }
@@ -206,6 +212,14 @@ export function compactPreview(row: ToolRow, turnRunning: boolean): CompactPrevi
   const preview = row.resultPreview;
   if (preview === null || preview.trim() === "") return null;
   const lines = preview.split("\n");
+  if (status === "note" && row.verdict === "预检拦截") {
+    const kept = lines.slice(0, 2);
+    return {
+      text: kept.join("\n"),
+      truncated: lines.length > 2 || TRUNC_END_RE.test(preview),
+      tone: "normal",
+    };
+  }
   if (TAIL_PREVIEW_TOOLS.has(row.name)) {
     const contentLines = lines.filter((l) => !OMIT_HEAD_LINE_RE.test(l));
     const source = contentLines.length > 0 ? contentLines : lines;

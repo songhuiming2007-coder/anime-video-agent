@@ -214,6 +214,7 @@ def test_cmd_up_colab_auto_boot_refreshes_profile_and_ssh_config(monkeypatch, tm
     rc = cloud.cmd_up(
         argparse.Namespace(
             provider="colab",
+            boot_mode="browser",
             mode=None,
             rate=None,
             timeout=120,
@@ -289,6 +290,7 @@ def test_cmd_up_colab_auto_boot_failure_raises_clear_error(monkeypatch, tmp_path
         cloud.cmd_up(
             argparse.Namespace(
                 provider="colab",
+                boot_mode="browser",
                 mode=None,
                 rate=None,
                 timeout=60,

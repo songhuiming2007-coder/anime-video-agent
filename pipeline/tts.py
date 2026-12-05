@@ -573,6 +573,13 @@ def _resolve_model(ref: str) -> str | Path:
     return local if local.is_dir() else ref
 
 
+def _display_model_ref(cfg: dict) -> str:
+    """返回即将实际载入的模型路径/仓库名（修复 Colab 日志打印 AutoDL 残留路径的误导）。"""
+    if cfg.get("engine") == "qwen3_tts_cuda":
+        return str(_resolve_cloud_model(cfg["model"]))
+    return str(_resolve_model(cfg["model"]))
+
+
 def _resolve_cloud_model(ref: str) -> str | Path:
     """云端 CUDA 模型目录解析：AVA_REMOTE_MODELS → 给定目录 → cloud.json 当前 provider → HF 回退。"""
     repo_rel = ref.removeprefix("/root/autodl-tmp/models/").lstrip("/") if ref.startswith("/root/autodl-tmp/models/") else ref
@@ -3384,7 +3391,7 @@ def _run_loaded(
                     print(f"skip 段落 {seg.label}（已有 {t.duration:.1f}s{tag}）")
                     continue
                 if engine is None:
-                    print(f"载入 {cfg['model']} …")
+                    print(f"载入 {_display_model_ref(cfg)} …")
                     engine = Engine(cfg)
                 dest = out_dir / f"seg-{seg.index:02d}.wav"
                 prog.begin(str(seg.label))
