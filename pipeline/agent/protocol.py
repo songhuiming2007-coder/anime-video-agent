@@ -1860,18 +1860,25 @@ def _apply_model_line(host, ep_dir, status, line: str) -> tuple[bool, str]:
     purpose = llm.purpose_for_scope(scope)
     cfg = llm.load_llm_config(paths.ROOT)
     try:
-        new, text = model_switch.run_command(line, cfg, host.model_override, purpose)
+        new, text = model_switch.run_command(line, cfg, host.model_override, purpose, root=paths.ROOT)
     except model_switch.ModelSwitchError as exc:
         return False, str(exc)
     if new != host.model_override:
         host.set_model_override(new)
-        model = model_switch.describe(cfg, new, purpose)["model"]
-        try:
-            known = cp.load_compact_config(paths.ROOT).window_for(model) is not None
-        except cp.CompactConfigError:
-            known = True   # 窗口表坏了另有提示，这里不重复
-        if not known:
-            text += f"\n注意：config/agent/compact.json 的窗口表里没有 {model}，读数不显示分母、自动压缩不可用（不猜窗口）。"
+        eff_after = cfg
+        if eff_after is None and new.model:
+            try:
+                eff_after = host.effective_llm_config(paths.ROOT)
+            except llm.LLMError:
+                eff_after = None
+        model = model_switch.describe(eff_after, new, purpose)["model"]
+        if model:
+            try:
+                known = cp.load_compact_config(paths.ROOT).window_for(model) is not None
+            except cp.CompactConfigError:
+                known = True   # 窗口表坏了另有提示，这里不重复
+            if not known:
+                text += f"\n注意：config/agent/compact.json 的窗口表里没有 {model}，读数不显示分母、自动压缩不可用（不猜窗口）。"
     return True, text
 
 

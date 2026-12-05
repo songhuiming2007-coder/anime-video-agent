@@ -300,6 +300,8 @@ class LLMConfig:
             return raw
         if raw in spec.default_models:
             return raw
+        if spec.wire_models_have_org_prefix and "/" not in wire:
+            return raw
         if self.provider:
             return wire if spec.id == self.provider else raw
         base_specs = auth._known_providers_for_base_url(self.base_url)

@@ -2328,10 +2328,10 @@ def _run_agent_loop_body(
         return _run_repl_body(ep_dir, on_step=on_step, root=root)
 
     if scope_mode == "idea":
-        from pipeline.agent.llm import load_llm_config, local_directive_message
+        from pipeline.agent.llm import last_llm_config_error, load_llm_config, local_directive_message
 
         if load_llm_config(root) is None:
-            print(local_directive_message("idea", "缺少 config/agent.json 或环境变量密钥")["content"])
+            print(local_directive_message("idea", last_llm_config_error() or "缺少 config/agent.json 或环境变量密钥")["content"])
             return 0
 
         # Spec 18 §3.1：落库级 data/_idea/session.jsonl；data/ 不可达或租约拿不到一律报错退出，
@@ -2408,10 +2408,10 @@ def _run_agent_loop_body(
 
     # 聚焦子模式（如 creative scope 独立子循环）
     from pipeline.agent.assembly import SessionContextTracker, assemble_resident_prompt
-    from pipeline.agent.llm import load_llm_config, local_directive_message
+    from pipeline.agent.llm import last_llm_config_error, load_llm_config, local_directive_message
 
     if load_llm_config(root) is None:
-        print(local_directive_message(scope_mode, "缺少 config/agent.json 或环境变量密钥")["content"])
+        print(local_directive_message(scope_mode, last_llm_config_error() or "缺少 config/agent.json 或环境变量密钥")["content"])
         return 0
 
     tracker = SessionContextTracker()
@@ -2561,7 +2561,9 @@ def run_memory_digest(ep_dir: Path | None, *, root: Path | None = None) -> None:
     if not digest.included:
         return
     if load_llm_config(root) is None:
-        print(local_directive_message("creative", "缺少 config/agent.json 或环境变量密钥")["content"])
+        from pipeline.agent.llm import last_llm_config_error
+
+        print(local_directive_message("creative", last_llm_config_error() or "缺少 config/agent.json 或环境变量密钥")["content"])
         return
 
     # 独立子会话：自建 messages 与 tracker，结束即丢（主 REPL 的 messages 长度不变）
@@ -2610,7 +2612,7 @@ def run_model_command(line: str, scope: str, *, root: Path | None = None) -> Non
         return
     try:
         new, text = model_switch.run_command(
-            line, load_llm_config(root), host.model_override, purpose_for_scope(scope)
+            line, load_llm_config(root), host.model_override, purpose_for_scope(scope), root=root
         )
     except model_switch.ModelSwitchError as exc:
         print(f"[ERROR] {exc}")

@@ -3307,7 +3307,7 @@ def test_review_red_paths_endpoint_safety_env_guards_gateways_and_variants(
     oll_r = llm._resolve_config_for_purpose(oll_cfg, "reasoning", root=r_gw)
     assert oll_r.provider == "google" and oll_r.wire_model_for("reasoning") == "gemini-2.5-pro"
 
-    # NVIDIA 单层原生模型不误剥，双层前缀剥一层
+    # NVIDIA 单层原生模型（含非 default_models 的其他 NIM 模型）不误剥，双层前缀剥一层，且跨服务商分档仍畅通
     nv_single = llm.LLMConfig(
         base_url="https://integrate.api.nvidia.com/v1",
         model="nvidia/llama-3.3-nemotron-super-49b-v1",
@@ -3315,13 +3315,23 @@ def test_review_red_paths_endpoint_safety_env_guards_gateways_and_variants(
         provider="nvidia",
     )
     assert nv_single.wire_model_for(None) == "nvidia/llama-3.3-nemotron-super-49b-v1"
-    nv_double = llm.LLMConfig(
+    nv_other = llm.LLMConfig(
         base_url="https://integrate.api.nvidia.com/v1",
-        model="nvidia/nvidia/llama-3.3-nemotron-super-49b-v1",
+        model="nvidia/llama-3.1-nemotron-70b-instruct",
+        models={"light": "anthropic/claude-sonnet-4-6"},
         api_key="nv-k",
         provider="nvidia",
     )
-    assert nv_double.wire_model_for(None) == "nvidia/llama-3.3-nemotron-super-49b-v1"
+    assert nv_other.wire_model_for(None) == "nvidia/llama-3.1-nemotron-70b-instruct"
+    nv_light = llm._resolve_config_for_purpose(nv_other, "light", root=r_gw)
+    assert nv_light.provider == "anthropic" and nv_light.wire_model_for("light") == "claude-sonnet-4-6"
+    nv_double = llm.LLMConfig(
+        base_url="https://integrate.api.nvidia.com/v1",
+        model="nvidia/nvidia/llama-3.1-nemotron-70b-instruct",
+        api_key="nv-k",
+        provider="nvidia",
+    )
+    assert nv_double.wire_model_for(None) == "nvidia/llama-3.1-nemotron-70b-instruct"
 
     # ---- P0-4：env 模式 openai/xai 走默认 openai-completions + 非默认预览模型正常剥前缀且不改写协议 ----
     monkeypatch.setenv("OPENAI_API_KEY", "sk-oai-ENV")
@@ -3411,7 +3421,7 @@ def test_review_red_paths_endpoint_safety_env_guards_gateways_and_variants(
 
 
 def test_session_titles_root_oauth_errors_and_intraturn_refresh(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """回归覆盖 P1-4（session_titles 透传 root）、P1-5（OAuth 过期报错/已切换模型不锁死/长回合内续期）与 P2-1 真子进程冒烟。"""
     import subprocess
@@ -3513,12 +3523,39 @@ def test_session_titles_root_oauth_errors_and_intraturn_refresh(
         deg = sess._assemble([], SessionContextTracker(), None, "creative", "你好", root=r_oa)
         assert deg is not None and "/login anthropic" in str(deg.get("content", ""))
 
-        # 已 /model google/gemini-2.5-pro 切到可用服务商后，_assemble 不再锁死
-        host.set_model_override(model_switch.Override(model="google/gemini-2.5-pro"))
+        # R2-P1-1：默认 OAuth 过期导致 load_llm_config=None 时，run_command 与 protocol._apply_model_line 仍允许切向已登录服务商并调 /thinking
+        _, list_text = model_switch.run_command("/model", None, model_switch.Override(), "reasoning", root=r_oa)
+        assert "google/gemini-2.5-pro" in list_text
+        switched_ov, switched_msg = model_switch.run_command(
+            "/model google/gemini-2.5-pro", None, model_switch.Override(), "reasoning", root=r_oa
+        )
+        assert switched_ov.model == "google/gemini-2.5-pro" and "本会话已切换到" in switched_msg
+        thought_ov, _ = model_switch.run_command("/thinking high", None, switched_ov, "reasoning", root=r_oa)
+        assert thought_ov == model_switch.Override(model="google/gemini-2.5-pro", reasoning_effort="high")
+        with pytest.raises(model_switch.ModelSwitchError, match="LLM 不可用"):
+            model_switch.run_command("/model kimi-k3", None, model_switch.Override(), "reasoning", root=r_oa)
+        with pytest.raises(model_switch.ModelSwitchError, match="/login anthropic"):
+            model_switch.run_command("/model anthropic/claude-opus-4-8", None, model_switch.Override(), "reasoning", root=r_oa)
+        with pytest.raises(model_switch.ModelSwitchError, match="LLM 不可用"):
+            model_switch.run_command("/thinking high", None, model_switch.Override(), "reasoning", root=r_oa)
+
+        from pipeline import paths
+        from pipeline.agent import cli as cli_mod
+        from pipeline.agent import protocol as proto_mod
+
+        with monkeypatch.context() as mp:
+            mp.setattr(paths, "ROOT", r_oa)
+            ok_apply, apply_msg = proto_mod._apply_model_line(host, None, None, "/model google/gemini-2.5-pro")
+        assert ok_apply is True and "google/gemini-2.5-pro" in apply_msg and "没有 None" not in apply_msg
         eff_switched = host.effective_llm_config(r_oa)
         assert eff_switched is not None and eff_switched.provider == "google" and eff_switched.api_key == "AIza-alive"
         not_deg = sess._assemble([], SessionContextTracker(), None, "creative", "继续", root=r_oa)
         assert not_deg is None
+
+        # P2-2：CLI 子模式入口（idea）在默认 OAuth 过期时透出 /login anthropic 提示
+        capsys.readouterr()
+        assert cli_mod._run_agent_loop_body(None, "idea", root=r_oa) == 0
+        assert "/login anthropic" in capsys.readouterr().out
 
         # ---- P1-5c：长回合内复用同一 cfg 时，OAuth 令牌中途过期自动续期 ----
         r_intra = tmp_path / "oauth_intra"

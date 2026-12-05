@@ -853,38 +853,60 @@ def run_command(
     purpose: str | None,
     *,
     models_fetcher=None,
+    root: Path | None = None,
 ) -> tuple[Override, str]:
     """解析 `/model …` / `/thinking …`：返回 (新设置, 回显文字)。参数不合法抛 ModelSwitchError。
 
-    `cfg` 是**默认**配置（未叠本会话设置）。没有可用配置时只能看、不能换。
+    `cfg` 是**默认**配置（未叠本会话设置）。当默认配置不可用（如默认 OAuth 过期）但存在已认证服务商模型时，
+    仍允许列出并切向已登录的 `<provider>/<model>`，以及在已切换有效模型上调整 `/thinking`。
     """
     global last_warn
     last_warn = None   # D148：每条命令先把上一条的提醒清掉（模块级瞬时态）
     parts = line.strip().split(maxsplit=1)
     cmd = parts[0]
     arg = parts[1].strip() if len(parts) > 1 else ""
+    auth_sources: dict[str, dict[str, Any]] = {}
+    eff_cfg = cfg
     if cfg is None:
-        raise ModelSwitchError("LLM 不可用（缺配置或密钥），无法切换模型")
+        from pipeline.agent import auth
+        from pipeline.agent.llm import LLMError
+
+        try:
+            eff_cfg = effective_config(None, override, root=root)
+        except LLMError:
+            eff_cfg = None
+        if models_fetcher is None:
+            auth_sources = auth.list_authenticated_model_sources(root)
+        if not auth_sources and eff_cfg is None:
+            raise ModelSwitchError("LLM 不可用（缺配置或密钥），无法切换模型")
     if models_fetcher is None:
         models_fetcher = list_models   # 调用时取（测试可打桩模块属性）
-    info = describe(cfg, override, purpose)
+    info = describe(eff_cfg, override, purpose)
     if cmd == "/model":
         if not arg or arg.startswith("?"):
             query = arg[1:].strip().lower() if arg.startswith("?") else ""
-            if models_fetcher is _ORIGINAL_LIST_MODELS:
-                available, raw_sources = list_models_with_sources(cfg)
+            if cfg is None:
+                available = list(auth_sources.keys())
+                raw_sources = auth_sources
+            elif models_fetcher is _ORIGINAL_LIST_MODELS:
+                available, raw_sources = list_models_with_sources(cfg, root=root)
             else:
                 available = models_fetcher(cfg)
                 raw_sources = {}
-            sources = model_sources_for_items(available, base_url=cfg.base_url, known=raw_sources)
+            base_url_for_meta = cfg.base_url if cfg is not None else (eff_cfg.base_url if eff_cfg is not None else None)
+            sources = model_sources_for_items(available, base_url=base_url_for_meta, known=raw_sources, root=root)
             cur_meta = (
                 sources.get(info["model"]) if info["model"] else None
-            ) or describe_model_source(info["model"], base_url=cfg.base_url)
-            tag = "本会话设置" if info["model_source"] == "session" else "默认配置"
-            cur_src = f" · 来源：{cur_meta['source_name']}" if cur_meta else ""
+            ) or describe_model_source(info["model"], base_url=base_url_for_meta, root=root)
+            if info["model"]:
+                tag = "本会话设置" if info["model_source"] == "session" else "默认配置"
+                cur_src = f" · 来源：{cur_meta['source_name']}" if cur_meta else ""
+                cur_line = f"当前模型：{info['model']}（{tag}{cur_src}）"
+            else:
+                cur_line = "当前模型：未设置（默认配置不可用）"
             filtered = [m for m in available if not query or query in m.lower()] if query else available
             header = f"匹配「{arg[1:].strip()}」的模型（{len(filtered)} / {len(available)}）：" if query else "可用模型："
-            lines = [f"当前模型：{info['model']}（{tag}{cur_src}）", header]
+            lines = [cur_line, header]
             grouped: dict[str, tuple[str, list[str]]] = {}
             for m in filtered:
                 meta = sources.get(m, {})
@@ -905,8 +927,30 @@ def run_command(
             return override, "\n".join(lines)
         if arg == RESET_WORD:
             new = replace(override, model=None)
-            return new, f"已恢复默认模型：{describe(cfg, new, purpose)['model']}（本会话）"
-        name = check_model(arg, models_fetcher(cfg))
+            default_model = describe(cfg, new, purpose)["model"]
+            if default_model is None:
+                return new, "已恢复默认模型（当前默认配置不可用）"
+            return new, f"已恢复默认模型：{default_model}（本会话）"
+        if cfg is None:
+            from pipeline.agent import auth
+
+            if "/" not in arg:
+                raise ModelSwitchError("LLM 不可用（缺配置或密钥），无法切换到无前缀模型；请使用已登录服务商的 <provider>/<model>")
+            try:
+                resolved = auth.resolve_model_provider(arg, root=root)
+            except auth.AuthError as exc:
+                pid_hint = arg.split("/", 1)[0]
+                spec = auth.PROVIDER_MAP.get(pid_hint)
+                raise ModelSwitchError(
+                    f"认证凭据不可用或续期失败: {exc}（请执行 /login {spec.id if spec else pid_hint} 重新登录）"
+                ) from exc
+            if resolved is None:
+                raise ModelSwitchError(
+                    f"LLM 不可用（缺配置或密钥），且 {arg} 未命中已登录服务商；请先选择已登录的 <provider>/<model>"
+                )
+            name = check_model(arg, list(auth_sources))
+        else:
+            name = check_model(arg, models_fetcher(cfg))
         new = replace(override, model=name)
         text = f"本会话已切换到 {name}（下一轮起生效；新会话仍用默认模型）"
         if last_warn:
@@ -916,6 +960,8 @@ def run_command(
             text += f"\n注意：当前推理强度 {override.reasoning_effort} 不在 {name} 支持范围内，发送时将按最近支持档 {nearest} 处理（可用 /thinking 调整）"
         return new, text
     if cmd == "/thinking":
+        if eff_cfg is None:
+            raise ModelSwitchError("LLM 不可用（缺配置或密钥），无法切换模型")
         if not arg:
             cur_eff = info["reasoning_effort"]
             levels = " / ".join(
@@ -928,7 +974,7 @@ def run_command(
             )
         if arg == RESET_WORD:
             new = replace(override, reasoning_effort=None)
-            after = describe(cfg, new, purpose)
+            after = describe(eff_cfg, new, purpose)
             return new, f"已恢复默认推理强度：{_effort_text(after['reasoning_effort'], after['effort_source'])}"
         effort = check_effort(arg, model=info["model"])
         new = replace(override, reasoning_effort=effort)

@@ -120,6 +120,7 @@ class ProviderSpec:
     aliases: tuple[str, ...] = ()
     oauth_label: str = ""
     multi_vendor_gateway: bool = False
+    wire_models_have_org_prefix: bool = False
 
 
 _COPILOT_HEADERS: dict[str, str] = {
@@ -773,6 +774,7 @@ PROVIDERS: tuple[ProviderSpec, ...] = (
         default_models=("nvidia/llama-3.3-nemotron-super-49b-v1",),
         category="cloud",
         env_vars=("NVIDIA_API_KEY",),
+        wire_models_have_org_prefix=True,
     ),
     ProviderSpec(
         id="baseten",
