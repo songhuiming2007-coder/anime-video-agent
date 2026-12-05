@@ -268,6 +268,7 @@ html[data-theme-transition="1"] .session-head { transition: background-color var
 .strip:hover { background: var(--bg-hover); }
 .strip-close { flex: none; margin-right: var(--space-1); color: inherit; }
 .new-episode-actions { display: flex; align-items: center; gap: var(--space-1); }
+.new-episode-preview { font-size: var(--text-sm); color: var(--fg-muted); font-family: var(--font-mono); word-break: break-all; }
 .new-episode-check { display: inline-flex; align-items: center; gap: var(--space-1); font-size: var(--text-sm); color: var(--fg-muted); cursor: pointer; user-select: none; }
 .new-episode-check input { margin: 0; accent-color: var(--accent-strong); }
 .new-episode-pop { width: min(280px, 85vw); }

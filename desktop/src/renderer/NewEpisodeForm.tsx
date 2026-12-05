@@ -9,12 +9,29 @@ import { Disclosure } from "./motion";
 import type { RpcClient } from "./rpc";
 import { errText } from "./rpc";
 
-function todayPlaceholder(): string {
-  const d = new Date();
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `例如 ${y}-${m}-${day}-番名-…`;
+export function todayDatePrefix(now: Date = new Date()): string {
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, "0");
+  const day = String(now.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}-`;
+}
+
+const HAS_DATE_PREFIX_RE = /^\d{4}-\d{2}-\d{2}-/;
+
+/**
+ * 组合普通期目录名：开启今日日期前缀时，对未自带 YYYY-MM-DD- 的正常期名自动补齐；
+ * 已带日期、或明显含非法路径/前导符号（. / _ / - / 斜杠）时原样透传给 core 校验，不掩盖报错。
+ */
+export function composeEpisodeName(raw: string, withDatePrefix: boolean, datePrefix: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || !withDatePrefix) return trimmed;
+  if (HAS_DATE_PREFIX_RE.test(trimmed)) return trimmed;
+  if (/^[._-]/.test(trimmed) || /[\\/]/.test(trimmed)) return trimmed;
+  return `${datePrefix}${trimmed}`;
+}
+
+function todayPlaceholder(prefix: string): string {
+  return `例如 番名-标题（或 ${prefix}番名-…）`;
 }
 
 export function NewEpisodeForm({
@@ -32,16 +49,20 @@ export function NewEpisodeForm({
 }) {
   const [open, setOpen] = useState(false);
   const [name, setName] = useState("");
+  const [withDatePrefix, setWithDatePrefix] = useState(true);
   const [bringIdea, setBringIdea] = useState(defaultFromIdea);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const [errSeq, setErrSeq] = useState(0);
   const toggleRef = useRef<HTMLButtonElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const datePrefix = todayDatePrefix();
+  const finalName = composeEpisodeName(name, withDatePrefix, datePrefix);
 
   useEffect(() => {
     if (open) {
       setProblem(null);
+      setWithDatePrefix(true);
       setBringIdea(defaultFromIdea);
     } else {
       setProblem(null);
@@ -82,7 +103,7 @@ export function NewEpisodeForm({
             setProblem(null);
             rpc
               .call<CreatedEpisode>("episode.create", {
-                name: name.trim(),
+                name: composeEpisodeName(name, withDatePrefix, datePrefix),
                 fromIdea: hasIdeaSession && bringIdea ? "true" : "false",
               })
               .then(
@@ -99,8 +120,23 @@ export function NewEpisodeForm({
                 },
               );
           }}
-          placeholder={todayPlaceholder()}
+          placeholder={todayPlaceholder(datePrefix)}
         />
+      </label>
+      {name.trim() !== "" && finalName !== name.trim() && (
+        <div className="new-episode-preview" data-testid="episode-name-preview">
+          目录名：{finalName}
+        </div>
+      )}
+      <label className="new-episode-check">
+        <input
+          type="checkbox"
+          data-testid="episode-date-prefix"
+          checked={withDatePrefix}
+          disabled={busy}
+          onChange={(e) => setWithDatePrefix(e.target.checked)}
+        />
+        <span>自动加今日日期前缀（{datePrefix}）</span>
       </label>
       {hasIdeaSession && (
         <label className="new-episode-check">
@@ -126,7 +162,7 @@ export function NewEpisodeForm({
             setProblem(null);
             rpc
               .call<CreatedEpisode>("episode.create", {
-                name: name.trim(),
+                name: composeEpisodeName(name, withDatePrefix, datePrefix),
                 fromIdea: hasIdeaSession && bringIdea ? "true" : "false",
               })
               .then(

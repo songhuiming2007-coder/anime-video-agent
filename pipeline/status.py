@@ -544,7 +544,9 @@ def _inspect_episode_core(d: Path) -> EpisodeStatus:
         block_reason = "停机点 4（09 人工发布）：交付物已齐备，等人拍板发布。"
         next_action = (
             "人类核对 08-cover.jpg / 08-cover-vertical.jpg / 08-cover-4x3.jpg 与 07-titles.md 的标题、简介、标签，"
-            "在 09 卡填定稿封面与标题后手动上传发布各平台。" + card_hint
+            "在 09 卡填定稿封面与标题后手动上传发布各平台。"
+            + card_hint
+            + "（若已在平台手动上传而未在本地填 09 卡，状态仍会停在此处）"
         )
     return EpisodeStatus(
         episode_dir=str(d),

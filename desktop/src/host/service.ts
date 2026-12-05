@@ -508,6 +508,13 @@ export class HostService {
     }
   }
 
+  private validConvKeys(): Set<ConvKey> {
+    const keys = new Set<ConvKey>();
+    for (const epKey of this.episodes.keys()) keys.add(`ep:${epKey}` as ConvKey);
+    for (const projKey of this.projects.keys()) keys.add(`proj:${projKey}` as ConvKey);
+    return keys;
+  }
+
   refreshEpisodes(): void {
     if (!this.dataRoot || this.reach !== "ok") return;
     try {
@@ -517,6 +524,7 @@ export class HostService {
       this.episodes = new Map(visible.map((e) => [e.epKey, e]));
       this.projects = new Map(tree.projects.map((p) => [p.projKey, p]));
       this.hiddenUnderscore = tree.hiddenUnderscore;
+      this.sessions.reapOrphaned(this.validConvKeys(), (abs) => this.dirExists(abs));
     } catch (e) {
       this.diag(`期列表读取失败：${errnoOf(e) ?? String(e)}`);
     }
@@ -1461,6 +1469,8 @@ export class HostService {
 
   private async convResume(convKey: string): Promise<ConvSnapshot> {
     if (this.reach !== "ok") throw new RpcFail("E_UNREACHABLE", this.reachDetail);
+    this.refreshEpisodes();
+    await this.sessions.endOrphanedSidAndWait(undefined, this.validConvKeys(), (abs) => this.dirExists(abs));
     const target = this.convTarget(convKey, "continue");
     const snap = await this.sessions.resume(target.key, target);
     if (convKey.startsWith("ep:")) this.carried.delete(convKey.slice(3));
@@ -1618,6 +1628,8 @@ export class HostService {
   private async convEnter(convKey: string, sid: string): Promise<ConvSnapshot> {
     if (this.reach !== "ok") throw new RpcFail("E_UNREACHABLE", this.reachDetail);
     this.checkSid(sid);
+    this.refreshEpisodes();
+    await this.sessions.endOrphanedSidAndWait(sid, this.validConvKeys(), (abs) => this.dirExists(abs));
     const target = this.adminConv(convKey);
     // D157：进别段不再杀活进程——目标段有活进程就只切 focused（resume 内部就是这语义）；
     // 别的段在后台继续跑。

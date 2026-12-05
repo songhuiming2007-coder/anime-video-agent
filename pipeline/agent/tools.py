@@ -909,6 +909,8 @@ NOTE_SUFFIXES = {".md", ".txt"}
 # 字幕检索有专用 source="subs" 入口；跳过以下已知非笔记目录后保留 notes/、fetch-log/、timeline/、
 # incoming/、_backup/ 及用户自定义番剧目录）。
 _NOTE_SCAN_SKIP_DIRS = frozenset({"shots", "vindex", "index", "attic", "raw", "bgm", "downloads", "subs"})
+# 扫描顺序降权目录：仍可作为兜底命中，但不应排在 notes/ 之前抢占 limit
+_NOTE_SCAN_DEFER_DIRS = frozenset({"fetch-log", "incoming", "_backup"})
 
 
 @dataclass
@@ -1069,6 +1071,7 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
             "**校验通过即在本对话回路内真执行，大多不弹卡**（ADR-0030）：有副作用的命令先在对话里问人、人同意再调，"
             "人已明确说了要跑的直接调；只有云端计费/维护（cloud up/run/down 等）、写 config/ 的四条例外"
             "（corrections global、calibration set、bgm register、cloud connect/use）、越过人工关卡的选项、tickets open、assemble、facts promote 会弹审批卡。"
+            "tickets open 必填 --call/--blocked/--symptom/--expected/--repro/--why。"
             "实时输出与尾部日志（stdout_tail/stderr_tail）回喂给你做汇报；"
             "--force/--force-all/cloud exec 一律拒收。"
             "只读命令：check_script、status、corrections check、"
@@ -2300,17 +2303,34 @@ def _tool_search_notes(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
     hits: list[dict[str, str]] = []
     excluded: list[str] = []
     lib_str = str(library)
+    notes_str = os.path.join(lib_str, "notes")
     for dirpath, dirnames, filenames in os.walk(lib_str, followlinks=False):
         if len(hits) >= limit:
             break
         is_root = dirpath == lib_str
-        dirnames[:] = sorted(
+        is_notes = dirpath == notes_str
+        kept_dirs = [
             d for d in dirnames
             if not d.startswith(".")
             and not (is_root and d in _NOTE_SCAN_SKIP_DIRS)
             and not os.path.islink(os.path.join(dirpath, d))
+        ]
+        if is_root:
+            # 优先扫 notes/，其次自定义/时间线目录，最后才回落到 fetch-log/、incoming/、_backup/
+            dirnames[:] = sorted(
+                kept_dirs,
+                key=lambda d: (0 if d == "notes" else 2 if d in _NOTE_SCAN_DEFER_DIRS else 1, d),
+            )
+        elif is_notes:
+            dirnames[:] = sorted(kept_dirs, key=lambda d: (1 if d.startswith("_") else 0, d))
+        else:
+            dirnames[:] = sorted(kept_dirs)
+        ordered_files = (
+            sorted(filenames, key=lambda f: (1 if "对抗审查报告" in f else 0, f))
+            if is_notes
+            else sorted(filenames)
         )
-        for fname in sorted(filenames):
+        for fname in ordered_files:
             if len(hits) >= limit:
                 break
             _, ext = os.path.splitext(fname)
@@ -2824,7 +2844,8 @@ def _tool_bash(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
         command, ctx.episode_dir, scope=ctx.scope, env_drop=secret_env_names(ctx.root),
     )
     done = execute_job(job)
-    return {
+    message = scrub_secrets(done.message, ctx.root) if done.message else ""
+    out: dict[str, Any] = {
         "ok": done.returncode == 0,
         "cwd": str(done.cwd),
         "returncode": done.returncode,
@@ -2833,6 +2854,11 @@ def _tool_bash(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
         "stderr_tail": scrub_secrets(done.stderr_tail, ctx.root),
         "truncated": done.truncated,
     }
+    if message:
+        out["message"] = message
+    if done.returncode is None and message:
+        out["error"] = message
+    return out
 
 
 _TOOL_IMPLS: dict[str, Callable[[dict[str, Any], ToolContext], Any]] = {

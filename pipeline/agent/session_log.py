@@ -898,7 +898,9 @@ def claim_sid(log_dir: Path | str, sid: str) -> Path:
         raise SessionLogBroken(f"无法建立会话 presence 目录 {live_dir}: {exc}") from None
     path = live_dir / f"{sid}.pid"
     if path.exists() and _pid_alive(path):
-        raise SessionLocked(f"另一个选题会话进行中（会话 {sid[:8]}… 仍在另一个进程里运行）")
+        is_idea = Path(log_dir).resolve().name == IDEA_DIR
+        label = "另一个选题会话进行中" if is_idea else "另一个会话进程进行中"
+        raise SessionLocked(f"{label}（会话 {sid[:8]}… 仍在另一个进程里运行）")
     try:
         path.write_text(str(os.getpid()), encoding="utf-8")
     except OSError as exc:

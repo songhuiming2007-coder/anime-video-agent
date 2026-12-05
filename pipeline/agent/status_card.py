@@ -15,6 +15,7 @@ import datetime
 import difflib
 import json
 import re
+import shlex
 from pathlib import Path
 from typing import Any
 
@@ -365,6 +366,136 @@ _AGENT_TAG = "[拉起 coding agent]"
 # D99：事实库与抓取留档只许经 fact_add / 抓取工具写——事件起因正是 ava 用 bash heredoc 写事实文件
 _FACTS_PATH = re.compile(r"facts\.jsonl|fetch-log/")
 _FACTS_TAG = "[事实库] 绕过 fact_add / 抓取留档写入"
+# 活会话里移动/重命名期目录（或企划目录）会撕裂进程绑定的 episode_dir / cwd 与锁路径，强制弹卡且不开放 session_allow
+_EPISODE_MOVE_TAG = "[移动/重命名期目录]"
+_EPISODE_TOP_DIR = re.compile(r"(?:^|/)episodes/[^/]+$")
+_PY_RENAME_OP = re.compile(r"\b(?:os\.rename|os\.replace|shutil\.move)\s*\(|\.\s*rename\s*\(")
+_PY_EPISODE_TOP_LITERAL = re.compile(r"(?:^|[\s'\"=/])episodes/[^/\s'\"&;|)]+/?(?=$|[\s'\"&;|),])")
+_SHELL_SEP_TOKENS = frozenset({";", "&&", "||", "|", "&", "(", ")", "\n"})
+_SHELL_WRAPPER_CMDS = frozenset({"env", "command", "nohup", "exec", "time"})
+_MV_VALUE_OPTS = frozenset({"-t", "--target-directory", "-S", "--suffix"})
+
+
+def _episode_rel_tails(ep_dir: Path) -> set[str]:
+    tails: set[str] = set()
+    for p in (ep_dir, ep_dir.resolve()):
+        parts = p.parts
+        for idx, part in enumerate(parts):
+            if part == "episodes" and idx + 1 < len(parts):
+                tails.add("/".join(parts[idx:]))
+    return tails
+
+
+def _norm_move_path(token: str) -> str:
+    stripped = token.strip()
+    if stripped == "/":
+        return "/"
+    return stripped.rstrip("/")
+
+
+def _is_episode_dir_operand(token: str, episode_dir: Path | str | None) -> bool:
+    norm = _norm_move_path(token)
+    if not norm:
+        return False
+    if _EPISODE_TOP_DIR.search(norm):
+        return True
+    if episode_dir is None:
+        return False
+    ep = Path(episode_dir)
+    if norm in {".", "$PWD", "${PWD}", f"../{ep.name}"}:
+        return True
+    if norm in {str(ep).rstrip("/"), str(ep.resolve()).rstrip("/")}:
+        return True
+    for tail in _episode_rel_tails(ep):
+        if norm == tail or norm.endswith("/" + tail):
+            return True
+    return False
+
+
+def _split_shell_segments(command: str) -> list[list[str]]:
+    """按 shell 控制分隔符拆分子命令词列表；引号未闭合时保守回退空白切分。"""
+    try:
+        lex = shlex.shlex(command, posix=True, punctuation_chars=";&|()")
+        lex.whitespace_split = True
+        lex.commenters = ""
+        tokens = list(lex)
+    except ValueError:
+        tokens = command.split()
+    segments: list[list[str]] = []
+    cur: list[str] = []
+    for tok in tokens:
+        if tok in _SHELL_SEP_TOKENS or (tok and set(tok) <= {";", "&", "|", "(", ")"}):
+            if cur:
+                segments.append(cur)
+                cur = []
+            continue
+        cur.append(tok)
+    if cur:
+        segments.append(cur)
+    return segments
+
+
+def _mv_sources(args: list[str]) -> list[str]:
+    """提取 mv 命令的源操作数（忽略选项；-t/--target-directory 时全部位置参数皆为源，否则末项为目标）。"""
+    pos: list[str] = []
+    has_target_dir = False
+    after_ddash = False
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if after_ddash:
+            pos.append(a)
+            i += 1
+            continue
+        if a == "--":
+            after_ddash = True
+            i += 1
+            continue
+        if a in _MV_VALUE_OPTS:
+            if a in ("-t", "--target-directory"):
+                has_target_dir = True
+            i += 2
+            continue
+        if a.startswith("--target-directory="):
+            has_target_dir = True
+            i += 1
+            continue
+        if a.startswith("-") and a != "-":
+            i += 1
+            continue
+        pos.append(a)
+        i += 1
+    if has_target_dir:
+        return pos
+    return pos[:-1] if len(pos) >= 2 else pos
+
+
+def _episode_move_hit(command: str, episode_dir: Path | str | None = None) -> bool:
+    """判定命令是否试图移动/重命名顶层期/企划目录或当前活期目录（放行期目录内子文件改名及往期目录移入文件）。"""
+    for seg in _split_shell_segments(command):
+        idx = 0
+        while idx < len(seg):
+            w = seg[idx]
+            if w in _SHELL_WRAPPER_CMDS or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", w):
+                idx += 1
+                continue
+            break
+        if idx >= len(seg):
+            continue
+        head = seg[idx]
+        if head == "mv" or head.endswith("/mv"):
+            for src in _mv_sources(seg[idx + 1:]):
+                if _is_episode_dir_operand(src, episode_dir):
+                    return True
+    if _PY_RENAME_OP.search(command):
+        if _PY_EPISODE_TOP_LITERAL.search(command):
+            return True
+        if episode_dir is not None:
+            ep = Path(episode_dir)
+            for needle in {str(ep).rstrip("/"), str(ep.resolve()).rstrip("/"), *_episode_rel_tails(ep)}:
+                if needle and needle in command:
+                    return True
+    return False
 
 
 def _gated_pipeline_hit(command: str) -> bool:
@@ -382,7 +513,7 @@ def _gated_pipeline_hit(command: str) -> bool:
     return False
 
 
-def bash_danger_tags(command: str) -> list[str]:
+def bash_danger_tags(command: str, *, episode_dir: Path | str | None = None) -> list[str]:
     """bash 命令命中的硬危险标记（按规则表顺序，去重）。非空即弹卡（ADR-0030 决策 1）。"""
     tags = [tag for pat, tag in _BASH_DANGER_RULES if pat.search(command)]
     if _SECRET_ACCESS_PAT.search(command):
@@ -400,6 +531,8 @@ def bash_danger_tags(command: str) -> list[str]:
         tags.append(_AGENT_TAG)
     if _FACTS_PATH.search(stripped) and _WRITE_FORM.search(stripped):
         tags.append(_FACTS_TAG)
+    if _episode_move_hit(command, episode_dir=episode_dir):
+        tags.append(_EPISODE_MOVE_TAG)
     return tags
 
 
@@ -568,7 +701,7 @@ def render_approval_card(
     if name == "bash":
         command = str(args.get("command", ""))
         purpose = _sanitize_card_field(args.get("description")) or "（未说明）"
-        tags = bash_danger_tags(command)
+        tags = bash_danger_tags(command, episode_dir=episode_dir)
         lines = [
             "┌─ 命令审批 ──────────────────────────────────────",
             f"│ 工具: {name}",

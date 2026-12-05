@@ -125,6 +125,8 @@ interface SessionState {
   /** 复合键 `${convKey}#${sid ?? "pending:<n>"}`——同 convKey 下可有多段（D157 多会话后台并存） */
   stateKey: string;
   key: ConvKey;
+  /** 启动该进程时绑定的期/企划绝对路径（idea 为 null），用于识别目录改名/删除后的孤儿进程 */
+  abs: string | null;
   generation: string;
   phase: ConvPhase;
   turnId: string | null;
@@ -145,6 +147,10 @@ interface SessionState {
   applyDefaults: boolean;
   /** H9：回合进行期间若该服务商退出登录，延迟到 turn_finished 后立即复位模型 */
   pendingModelReset: boolean;
+  /** 期目录在进程运行期间消失/改名：待回合与待答卡结清后立即回收进程 */
+  pendingOrphanEnd: boolean;
+  /** ready 前收到无 rid 的 error 帧（如 E_SESSION_LOCKED），退出时优先透传其原文 */
+  startupError: SessionError | null;
   proc: SessionProc | null;
   pid: number | null;
   splitter: LineSplitter;
@@ -211,7 +217,7 @@ export function mapCoreError(code: string, message: string): SessionError {
 
 /** Spec 9 §3.6 退出码映射（ready 之前退出时用同一张表；TH-11b）。 */
 function mapExitCode(code: number | null, signal: string | null): SessionError {
-  if (code === 3) return new SessionError("E_SESSION_LOCKED", "该期已有活跃会话（可能是终端里的 ava）");
+  if (code === 3) return new SessionError("E_SESSION_LOCKED", "该会话正在另一个进程中运行（可能是终端里的 ava 或未结束的后台会话）");
   if (code === 4) return new SessionError("E_UNREACHABLE", "期目录或 data/ 不可达");
   return new SessionError("E_SESSION", `会话进程已退出（code=${code ?? "-"} signal=${signal ?? "-"}）`);
 }
@@ -794,6 +800,72 @@ export class SessionManager {
     this.pushSnapshot(key);
   }
 
+  /** 清理已退出的孤儿状态条目（期目录消失后不再占用 states / focused / pending）。 */
+  private pruneExitedOrphan(s: SessionState): void {
+    if (s.phase !== "exited") return;
+    if (this.states.get(s.stateKey) === s) this.states.delete(s.stateKey);
+    if (this.focused.get(s.key) === s.stateKey) this.focused.delete(s.key);
+    const hasRemaining = [...this.states.values()].some((x) => x.key === s.key);
+    if (!hasRemaining) {
+      this.pendingByKey.delete(s.key);
+      this.stopKeys.delete(s.key);
+    }
+  }
+
+  /**
+   * 回收已消失/改名期目录对应的孤儿会话进程：
+   * - 已退出 → 立即清槽；
+   * - 空闲无待答卡 → 立即走 §2.10 shutdown 优雅关闭并清槽；
+   * - 忙碌（running / starting / 有待答卡）→ 记 pendingOrphanEnd，待结清后立即回收。
+   */
+  reapOrphaned(validKeys: ReadonlySet<ConvKey>, dirExists: (abs: string) => boolean): void {
+    for (const s of [...this.states.values()]) {
+      if (s.key === "idea" || validKeys.has(s.key)) continue;
+      if (s.abs === null || dirExists(s.abs)) continue;
+      if (!s.proc || s.phase === "exited") {
+        this.pruneExitedOrphan(s);
+        continue;
+      }
+      if (s.phase === "ending") continue;
+      if (s.phase === "idle" && s.open.length === 0) {
+        s.pendingOrphanEnd = false;
+        this.deps.diag(`期目录已消失，自动回收空闲会话进程（${s.key} pid=${s.pid ?? "-"} sid=${s.sid ?? "-"}）`);
+        void this.endState(s).then(() => this.pruneExitedOrphan(s));
+      } else {
+        s.pendingOrphanEnd = true;
+      }
+    }
+  }
+
+  /**
+   * 恢复会话前等待匹配 sid（或未定 sid）的空闲/正在关闭的孤儿进程彻底退出，避免新进程撞旧 `.pid` 锁。
+   */
+  async endOrphanedSidAndWait(
+    sid: string | undefined,
+    validKeys: ReadonlySet<ConvKey>,
+    dirExists: (abs: string) => boolean,
+  ): Promise<void> {
+    const targets = [...this.states.values()].filter((s) => {
+      if (s.key === "idea" || validKeys.has(s.key)) return false;
+      if (s.abs === null || dirExists(s.abs)) return false;
+      if (sid !== undefined && s.sid !== null && s.sid !== sid) return false;
+      return s.phase !== "exited" && s.phase !== "none";
+    });
+    if (targets.length === 0) return;
+    await Promise.all(
+      targets.map(async (s) => {
+        if (s.phase === "ending") {
+          await this.waitEnd(s, this.timing.endWaitMs + this.timing.killGraceMs);
+        } else if (s.phase === "idle" && s.open.length === 0) {
+          s.pendingOrphanEnd = false;
+          await this.endState(s);
+          if ((s.phase as ConvPhase) !== "exited") await this.waitEnd(s, this.timing.killGraceMs);
+        }
+        this.pruneExitedOrphan(s);
+      }),
+    );
+  }
+
   /** §2.10 退出第 5 步：空闲 shutdown、忙 SIGTERM、宽限后 SIGKILL 整组；此后拒绝新请求。 */
   async stopAllForQuit(): Promise<void> {
     this.quitting = true;
@@ -860,6 +932,7 @@ export class SessionManager {
     const s: SessionState = {
       stateKey,
       key,
+      abs: target.abs,
       generation: `${this.deps.bootId}:${this.n}`,
       phase: "starting",
       turnId: null,
@@ -876,6 +949,8 @@ export class SessionManager {
       activeModel: null,
       applyDefaults: allowDefaults && (target.mode === "new" || (target.mode === "idea" && target.sid === undefined)),
       pendingModelReset: false,
+      pendingOrphanEnd: false,
+      startupError: null,
       proc: null,
       pid: null,
       splitter: new LineSplitter(SESSION_FRAME_MAX_BYTES),
@@ -1002,6 +1077,11 @@ export class SessionManager {
         if (s.phase === "starting") {
           s.phase = "idle";
           for (const w of s.readyWaiters.splice(0)) w.resolve();
+          if (s.pendingOrphanEnd && s.open.length === 0) {
+            s.pendingOrphanEnd = false;
+            this.deps.diag(`孤儿会话就绪后自动回收进程（${s.key} pid=${s.pid ?? "-"} sid=${s.sid ?? "-"}）`);
+            void this.endState(s).then(() => this.pruneExitedOrphan(s));
+          }
         }
         break;
       case "turn_started": {
@@ -1043,6 +1123,11 @@ export class SessionManager {
           this.sendDefaultModelReset(s);
         }
         this.deps.onTurnFinished?.(s.key);
+        if (s.pendingOrphanEnd && s.open.length === 0) {
+          s.pendingOrphanEnd = false;
+          this.deps.diag(`孤儿会话回合结束，自动回收进程（${s.key} pid=${s.pid ?? "-"} sid=${s.sid ?? "-"}）`);
+          void this.endState(s).then(() => this.pruneExitedOrphan(s));
+        }
         break;
       }
       case "stop_points": {
@@ -1076,6 +1161,11 @@ export class SessionManager {
           s.answerWaiters.delete(rid);
           this.append(s, { k: "answered_local", at: this.deps.now(), requestId: id, decision: String(f.decision ?? ""), feedback: s.answerFeedback.get(id) ?? null });
           w.resolve({ decision: String(f.decision ?? "") });
+        }
+        if (s.pendingOrphanEnd && s.phase === "idle" && s.open.length === 0) {
+          s.pendingOrphanEnd = false;
+          this.deps.diag(`孤儿会话待答卡结清，自动回收进程（${s.key} pid=${s.pid ?? "-"} sid=${s.sid ?? "-"}）`);
+          void this.endState(s).then(() => this.pruneExitedOrphan(s));
         }
         break;
       }
@@ -1118,6 +1208,8 @@ export class SessionManager {
           s.commandWaiters.delete(rid);
           s.answerWaiters.delete(rid);
           w?.reject(mapped);
+        } else if (!s.readySeen) {
+          s.startupError = mapCoreError(String(f.code), String(f.message));
         }
         break;
       }
@@ -1174,7 +1266,9 @@ export class SessionManager {
       this.append(s, { k: "voided_local", at: this.deps.now(), requestIds: ids, cause: "session_exited" });
     }
     this.append(s, { k: "exited", at: this.deps.now(), code, signal, stderrTail: s.stderrTail });
-    const err = s.readySeen ? new SessionError("E_SESSION", `会话进程已退出（code=${code ?? "-"} signal=${signal ?? "-"}）`) : mapExitCode(code, signal);
+    const err = s.readySeen
+      ? new SessionError("E_SESSION", `会话进程已退出（code=${code ?? "-"} signal=${signal ?? "-"}）`)
+      : (s.startupError ?? mapExitCode(code, signal));
     for (const w of s.sendWaiters.values()) w.reject(err);
     for (const w of s.commandWaiters.values()) w.reject(err);
     for (const w of s.answerWaiters.values()) w.reject(err);

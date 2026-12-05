@@ -378,7 +378,12 @@ MUTATIONS: list[dict] = [
      "old": '    if frame["request_id"] in slots.get("closed_requests", ()):\n',
      "new": '    if False:  # MUT-20\n'},
     {"id": "S9-MUT-21", "guard": "同 sid 第二个进程拿不到 presence（D157 由 claim_sid 挡）", "file": SESSION_LOG,
-     "old": '    if path.exists() and _pid_alive(path):\n        raise SessionLocked(f"另一个选题会话进行中（会话 {sid[:8]}… 仍在另一个进程里运行）")\n',
+     "old": (
+         '    if path.exists() and _pid_alive(path):\n'
+         '        is_idea = Path(log_dir).resolve().name == IDEA_DIR\n'
+         '        label = "另一个选题会话进行中" if is_idea else "另一个会话进程进行中"\n'
+         '        raise SessionLocked(f"{label}（会话 {sid[:8]}… 仍在另一个进程里运行）")\n'
+     ),
      "new": '    pass  # MUT-21\n'},
     {"id": "S9-MUT-30", "guard": "审批记录写 channel 字段", "file": SESSION,
      "old": '            "y" if approved else "n", latency_s=answer.latency_s, channel=answer.channel,\n',

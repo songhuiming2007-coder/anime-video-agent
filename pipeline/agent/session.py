@@ -509,11 +509,15 @@ def review_tool_call(
     if name == "bash":
         from pipeline.agent.status_card import bash_danger_tags
 
-        tags = bash_danger_tags(str(args.get("command", "")))
+        tags = bash_danger_tags(str(args.get("command", "")), episode_dir=ep_dir)
         if not tags:
             return ToolVerdict("allow", echo=_echo_line(name, args))
-        # 访问敏感凭据与网络外传/下载固定逐条审批，绝不开放「本会话都批准」
-        if "[访问敏感凭据]" not in tags and "[网络外传/下载]" not in tags:
+        # 访问敏感凭据、网络外传/下载、移动/重命名期目录固定逐条审批，绝不开放「本会话都批准」
+        if (
+            "[访问敏感凭据]" not in tags
+            and "[网络外传/下载]" not in tags
+            and "[移动/重命名期目录]" not in tags
+        ):
             allow_key = "bash:" + "".join(sorted(set(tags)))
     elif name == "chrome":
         from pipeline.agent.status_card import chrome_danger_tags

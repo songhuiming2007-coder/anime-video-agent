@@ -18,7 +18,7 @@
 
 ## 三、做片期代码只读（Code Freeze）
 
-做片期间 `pipeline/`、`config/`、`tests/` 只读。`bash` 没有卡不等于允许。例外四条，经 `run_pipeline` 发、弹卡由人批：读音表（`corrections global`）、标定值（`calibration set`）、曲库登记（`bgm register`）、云端连接与切换（`cloud connect / use`）。写错曲名改 `01-topic.md` 的 BGM 字段。确信是引擎缺陷时 `run_pipeline tickets open` 开单，不自己改代码。`--why` 必填。
+做片期间 `pipeline/`、`config/`、`tests/` 只读。`bash` 没有卡不等于允许。例外四条，经 `run_pipeline` 发、弹卡由人批：读音表（`corrections global`）、标定值（`calibration set`）、曲库登记（`bgm register`）、云端连接与切换（`cloud connect / use`）。写错曲名改 `01-topic.md` 的 BGM 字段。引擎缺陷用 `run_pipeline tickets open` 开单（必填 `--call/--blocked/--symptom/--expected/--repro/--why`），不改代码。
 
 ## 四、失败处理
 

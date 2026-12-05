@@ -834,10 +834,18 @@ def migrate_idea_session(target_dir: Path, sid: str | None = None) -> tuple[int,
                       f"请手动清空 data/{IDEA_DIR}/{LOG_NAME}（{exc}）", file=sys.stderr)
             return RC_CLEAR_FAILED, False
         # D80：这段的标题跟着进新期（尽力而为：失败只是新期里显示首条消息兜底名，不算迁移失败）
+        idea_dir = paths.ROOT / "data" / IDEA_DIR
         try:
             from pipeline.agent import session_titles
 
-            session_titles.copy_entry(paths.ROOT / "data" / IDEA_DIR, target_dir, target.sid)
+            session_titles.copy_entry(idea_dir, target_dir, target.sid)
+        except (OSError, ValueError, RuntimeError):
+            pass
+        # 会话模型 / 推理档设置一并迁入新期（尽力而为：失败只回落默认模型，不阻断建期）
+        try:
+            from pipeline.agent import model_switch
+
+            model_switch.copy_entry(idea_dir, target_dir, target.sid)
         except (OSError, ValueError, RuntimeError):
             pass
         _print_from_idea_marker(True, target.sid, target.messages)

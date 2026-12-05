@@ -1,5 +1,5 @@
 // TH-1~TH-19、TH-21：host 会话集成（Spec 10 §7.1）。节拍 = 驱动假会话进程写帧 → 断言，不 sleep 等轮询。
-import { rmSync } from "node:fs";
+import { renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import type { ConvSnapshot, Envelope, SnapshotStatus } from "../../src/shared/protocol";
@@ -2044,5 +2044,84 @@ describe("D149 运行中切换", () => {
     expect(allStdin).not.toContain("sk-secret-annot");
     expect(JSON.stringify(snapAfter)).not.toContain("sk-secret-top");
     expect(JSON.stringify(snapAfter)).not.toContain("sk-secret-annot");
+  });
+});
+
+describe("P0 孤儿进程回收与启动期错误透传（2026-12-05 事故回归）", () => {
+  it("ready 前收到无 rid 的 error 帧后退 3 → 优先透传 core 原文，不被 mapExitCode 覆盖", async () => {
+    const b = await boot();
+    const coreMsg = "另一个会话进程进行中（会话 5bfc206c… 仍在另一个进程里运行）";
+    sessionScript(b.repo, b.epKey, [
+      { op: "emit", frame: { t: "error", code: "E_SESSION_LOCKED", message: coreMsg } },
+      { op: "exit", code: 3 },
+    ]);
+    await expect(b.svc.dispatch("conv.send", { convKey: b.key, text: "hi" })).rejects.toMatchObject({
+      code: "E_SESSION_LOCKED",
+      message: coreMsg,
+    });
+  });
+
+  it("外部重命名期目录后 refreshEpisodes 自动回收空闲孤儿进程，且 conv.enter 同 sid 不撞锁", async () => {
+    const SID = "5bfc206c48c27502";
+    const b = await boot({ epKey: "春物-旧名" });
+    scriptWithSid(b.repo, "春物-旧名", SID);
+    await b.svc.dispatch("conv.send", { convKey: b.key, text: "先聊一句" });
+    await waitFor(async () => (await snapOf(b.svc, b.key)).phase === "idle");
+    expect(b.svc.sessions.liveSid(b.key)).toBe(SID);
+
+    // 模拟活会话期间外部把期目录重命名成带日期前缀的新名
+    const oldDir = join(b.repo.root, "data", "episodes", "春物-旧名");
+    const newDir = join(b.repo.root, "data", "episodes", "2026-12-05-春物-旧名");
+    renameSync(oldDir, newDir);
+
+    scriptWithSid(b.repo, "2026-12-05-春物-旧名", SID);
+
+    // 切入新期并进入同一 sid：应先等待旧孤儿进程 shutdown 退出，再干净拉起新期进程
+    const snap = (await b.svc.dispatch("conv.enter", { convKey: "ep:2026-12-05-春物-旧名", sid: SID })) as ConvSnapshot;
+    expect(snap.phase).toBe("idle");
+    expect(b.svc.sessions.liveSid(b.key)).toBeNull();
+    expect(b.svc.sessions.liveSid("ep:2026-12-05-春物-旧名")).toBe(SID);
+    // 确认旧孤儿确实收到 shutdown 并退出
+    const oldStdin = stdinLines(b.repo, "春物-旧名").map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(oldStdin.some((f) => f.t === "shutdown")).toBe(true);
+  });
+
+  it("期目录在回合进行中被外部改名 → 回合期间不强杀，turn_finished 后自动回收孤儿进程", async () => {
+    const SID = "deadbeef01234567";
+    const b = await boot({ epKey: "春物-忙期" });
+    const oldReady = { op: "emit", frame: { ...READY("春物-忙期").frame, sid: SID } };
+    sessionScript(b.repo, "春物-忙期", [
+      oldReady,
+      {
+        op: "serve",
+        on_turn: [
+          { ...TURN_STARTED, sid: SID },
+          { t: "request", sid: SID, request_id: "rq-orphan", kind: "tool_call", turn_id: "t1", title: "卡", card_text: "…", fields: {}, options: ["approve", "reject"], feedback_allowed: false },
+        ],
+        on_answer: [
+          { t: "request_closed", sid: SID, request_id: "$request_id", reason: "answered", decision: "$decision", rid: "$rid" },
+          { ...TURN_ENDED, sid: SID },
+          { ...STOP_POINTS, sid: SID },
+        ],
+        on_shutdown: "exit",
+      },
+    ]);
+    await b.svc.dispatch("conv.send", { convKey: b.key, text: "跑个命令" });
+    await waitFor(async () => (await snapOf(b.svc, b.key)).open.length === 1);
+
+    // 忙碌期间外部改名目录 + 触发 refreshEpisodes
+    renameSync(
+      join(b.repo.root, "data", "episodes", "春物-忙期"),
+      join(b.repo.root, "data", "episodes", "2026-12-05-春物-忙期"),
+    );
+    b.svc.refreshEpisodes();
+    // 仍在运行且有待答卡：不得中途强杀
+    expect(b.svc.sessions.liveSid(b.key)).toBe(SID);
+
+    // 答卡放行 → turn_finished → 自动回收孤儿进程
+    await b.svc.dispatch("conv.answer", { convKey: b.key, requestId: "rq-orphan", decision: "approve", feedback: null });
+    await waitFor(async () => b.svc.sessions.liveSid(b.key) === null, 8000);
+    const oldStdin = stdinLines(b.repo, "春物-忙期").map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(oldStdin.some((f) => f.t === "shutdown")).toBe(true);
   });
 });
