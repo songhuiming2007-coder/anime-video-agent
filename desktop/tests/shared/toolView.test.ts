@@ -252,6 +252,22 @@ describe("D173（3A）紧凑预览规则", () => {
       truncated: true,
       tone: "fail",
     });
+    // P1-9：无论短 Traceback 还是长 Traceback，紧凑态均应露出最末帧与真实异常根因行，而非只露 Traceback 首行
+    const shortTb = tool("run_pipeline", false, {
+      resultPreview: [
+        "Traceback (most recent call last):",
+        '  File "a.py", line 10, in main',
+        '  File "b.py", line 20, in run',
+        "    model.forward()",
+        "RuntimeError: CUDA out of memory",
+      ].join("\n"),
+      observation: "完整 traceback",
+    });
+    expect(compactPreview(shortTb, false)).toEqual({
+      text: "    model.forward()\nRuntimeError: CUDA out of memory",
+      truncated: true,
+      tone: "fail",
+    });
     expect(compactPreview(tool("bash", false), false)).toBeNull();
   });
   it("bash / run_pipeline 露末 4 行；write_* 露前 4 行；搜索露前 3 行；read_artifact 紧凑态不露正文；正常右括号不误标截断", () => {

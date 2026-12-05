@@ -1572,7 +1572,7 @@ def test_cloud_billing_or_destroy_asks_with_session_allow(episode: Path, root: P
     )
     assert verdict.action == "ask", verdict
     assert verdict.request.options == ("approve", session_mod.SESSION_ALLOW_DECISION, "reject")
-    assert verdict.allow_key == f"run_pipeline:{command}"
+    assert verdict.allow_key == f"run_pipeline:{command}:autodl:default"
 
 
 @pytest.mark.parametrize("command", [
@@ -2208,7 +2208,8 @@ def test_cloud_session_once_authorization_down_revocation_and_signal_preview(tmp
     sess = AgentSession(host, scope_mode="pipeline", persist=False)
     sess._scope = "pipeline"
 
-    # 1. cloud up --provider colab 弹卡一次（含 GPU 与授权范围说明），获批后记录 (colab, default)
+    # 1. cloud up --provider colab 弹卡一次（含 GPU 与授权范围说明）；
+    #    P0-5：审批通过后、命令真正执行完成前，绝不提前写入 cloud_session_authorized
     v_up = review_tool_call(
         "run_pipeline", {"command": "cloud up --provider colab --gpu T4"}, ep_dir=ep, scope="pipeline", root=repo
     )
@@ -2219,6 +2220,24 @@ def test_cloud_session_once_authorization_down_revocation_and_signal_preview(tmp
     d_up = sess._review("run_pipeline", {"command": "cloud up --provider colab"}, "t1", None, repo, None)
     assert d_up.ok is True and d_up.provenance == "human"
     assert len(asked) == 1
+    assert ("colab", "default") not in host.cloud_session_authorized, "up 尚未成功执行完成前不得抢先授予授权"
+
+    # 1b. 若 up 执行被中断或异常失败（无 ok=True / rc=0），不授予任何授权
+    sess._on_tool_committed("run_pipeline", {"command": "cloud up --provider colab"}, {"ok": False, "error": "interrupted"})
+    assert ("colab", "default") not in host.cloud_session_authorized
+    sess._on_tool_committed(
+        "run_pipeline",
+        {"command": "cloud up --provider colab"},
+        {"ok": True, "result": {"ok": False, "returncode": 1, "argv": ["py", "-m", "pipeline.cloud", "up", "--provider", "colab"]}},
+    )
+    assert ("colab", "default") not in host.cloud_session_authorized
+
+    # 1c. up 成功落史（含经过 _commit_tool / spill 裁剪前的原始 outcome）后才授予 (colab, default)
+    sess._on_tool_committed(
+        "run_pipeline",
+        {"command": "cloud up --provider colab"},
+        {"ok": True, "result": {"ok": True, "returncode": 0, "argv": ["py", "-m", "pipeline.cloud", "up", "--provider", "colab"]}},
+    )
     assert ("colab", "default") in host.cloud_session_authorized
 
     # 2. 同槽位常规 cloud run tts 自动放行，不再弹卡，且审批日志记 channel="cloud_session"
@@ -2237,10 +2256,30 @@ def test_cloud_session_once_authorization_down_revocation_and_signal_preview(tmp
         "run_pipeline", {"command": "cloud run tts --provider colab --slot captions"}, "t1", None, repo, None
     )
     assert d_other_slot.ok is True and len(asked) == 2
+    d_other_prov = sess._review(
+        "run_pipeline", {"command": "cloud run tts --provider autodl"}, "t1", None, repo, None
+    )
+    assert d_other_prov.ok is True and len(asked) == 3
+    d_lib_cap = sess._review(
+        "run_pipeline", {"command": "cloud lib-captions DemoPool SP01 --provider colab"}, "t1", None, repo, None
+    )
+    assert d_lib_cap.ok is True and len(asked) == 4
+    d_clean = sess._review(
+        "run_pipeline", {"command": "cloud clean-frames --provider colab"}, "t1", None, repo, None
+    )
+    assert d_clean.ok is True and len(asked) == 5
     d_down = sess._review("run_pipeline", {"command": "cloud down --provider colab"}, "t1", None, repo, None)
-    assert d_down.ok is True and len(asked) == 3
+    assert d_down.ok is True and len(asked) == 6
 
-    # 4. cloud down 执行成功后立即撤销 (colab, default) 授权
+    # 4a. cloud down 执行失败（returncode != 0）时保持现状不误撤销
+    sess._on_tool_committed(
+        "run_pipeline",
+        {"command": "cloud down --provider colab"},
+        {"ok": True, "result": {"ok": False, "returncode": 1, "argv": ["py", "-m", "pipeline.cloud", "down", "--provider", "colab"]}},
+    )
+    assert ("colab", "default") in host.cloud_session_authorized
+
+    # 4b. cloud down 执行成功后立即撤销 (colab, default) 授权
     sess._on_tool_committed(
         "run_pipeline",
         {"command": "cloud down --provider colab"},
@@ -2248,36 +2287,88 @@ def test_cloud_session_once_authorization_down_revocation_and_signal_preview(tmp
     )
     assert ("colab", "default") not in host.cloud_session_authorized
     d_run_after_down = sess._review("run_pipeline", {"command": "cloud run tts --provider colab"}, "t1", None, repo, None)
-    assert d_run_after_down.ok is True and len(asked) == 4, "cloud down 成功后下次 cloud run 必须重新弹卡"
+    assert d_run_after_down.ok is True and len(asked) == 7, "cloud down 成功后下次 cloud run 必须重新弹卡"
 
-    # 5. cloud up 获批但执行失败时，_on_tool_committed 必须撤销授权
-    sess._review("run_pipeline", {"command": "cloud up --provider colab"}, "t2", None, repo, None)
-    assert ("colab", "default") in host.cloud_session_authorized
+    # 5. P0-4 四条审批绕过全部封死：
+    # 5a. --slot " auto " 空白填充禁 allow_key 与 cloud_scope，不写授权
+    v_auto = review_tool_call(
+        "run_pipeline", {"command": 'cloud up --slot " auto "'}, ep_dir=ep, scope="pipeline", root=repo
+    )
+    assert v_auto.action == "ask" and v_auto.allow_key is None and v_auto.cloud_scope is None
+    assert "自动放行" not in v_auto.request.card_text
     sess._on_tool_committed(
         "run_pipeline",
-        {"command": "cloud up --provider colab"},
-        {"ok": False, "result": {"ok": False, "returncode": 1, "argv": ["py", "-m", "pipeline.cloud", "up", "--provider", "colab"]}},
+        {"command": 'cloud up --slot " auto "'},
+        {"ok": True, "result": {"ok": True, "returncode": 0, "argv": ["py", "-m", "pipeline.cloud", "up", "--slot", " auto "]}},
+    )
+    assert ("colab", "auto") not in host.cloud_session_authorized
+
+    # 5b. cloud up --help 绝不赋予 cloud_scope / allow_key，也不写入授权
+    v_help = review_tool_call(
+        "run_pipeline", {"command": "cloud up --help"}, ep_dir=ep, scope="pipeline", root=repo
+    )
+    assert v_help.action == "ask" and v_help.allow_key is None and v_help.cloud_scope is None
+    sess._on_tool_committed(
+        "run_pipeline",
+        {"command": "cloud up --help"},
+        {"ok": True, "result": {"ok": True, "returncode": 0, "argv": ["py", "-m", "pipeline.cloud", "up", "--help"]}},
     )
     assert ("colab", "default") not in host.cloud_session_authorized
 
-    # 6. bash ssh 仍保留防外泄硬危险且不开放本会话都批准
-    v_ssh = review_tool_call("bash", {"command": "ssh ava-colab tail -n 20 /content/logs/ava-tts.log"}, ep_dir=ep, scope="pipeline", root=repo)
-    assert v_ssh.action == "ask" and v_ssh.allow_key is None
+    # 5c. 跨后端 session_allow 隔离：active_provider=colab 时批准 cloud up，切到 autodl 后绝不命中旧 allow_key
+    (repo / "config" / "cloud.local.json").write_text('{"active_provider": "colab"}', encoding="utf-8")
+    v_colab_bare = review_tool_call("run_pipeline", {"command": "cloud up"}, ep_dir=ep, scope="pipeline", root=repo)
+    assert v_colab_bare.allow_key == "run_pipeline:cloud up:colab:default"
+    host.session_allow.add(v_colab_bare.allow_key)
+    (repo / "config" / "cloud.local.json").write_text('{"active_provider": "autodl"}', encoding="utf-8")
+    v_autodl_bare = review_tool_call("run_pipeline", {"command": "cloud up"}, ep_dir=ep, scope="pipeline", root=repo)
+    assert v_autodl_bare.allow_key == "run_pipeline:cloud up:autodl:default"
+    assert v_autodl_bare.allow_key not in host.session_allow
 
-    # 7. precheck 拦截产生中性 verdict 与预检摘要；成功时 stdout 优先不被 stderr 挤掉；失败时 FAIL 置顶
-    precheck_payload = json.dumps({"ok": False, "error": "cloud 参数语法错误：bad flag", "precheck": True})
+    # 5d. AVA_CLOUD_SLOT 环境变量对齐：审批与执行解析同一槽位
+    monkeypatch.setenv("AVA_CLOUD_SLOT", "gpu2")
+    v_env_slot = review_tool_call(
+        "run_pipeline", {"command": "cloud run tts --provider colab"}, ep_dir=ep, scope="pipeline", root=repo
+    )
+    assert v_env_slot.cloud_scope == ("run", "colab", "gpu2")
+    assert v_env_slot.allow_key == "run_pipeline:cloud run:colab:gpu2"
+    monkeypatch.delenv("AVA_CLOUD_SLOT", raising=False)
+
+    # 6. bash ssh 与 bash colab / colab_cli / google-colab-cli 均命中防外泄硬危险且不开放本会话都批准
+    for bad_bash in (
+        "ssh ava-colab tail -n 20 /content/logs/ava-tts.log",
+        "colab new --gpu H100 -s sneaky",
+        "python -m colab_cli.cli new --gpu H100",
+        "uv tool run google-colab-cli new --gpu A100",
+        "uvx google-colab-cli ssh -s ava-default",
+    ):
+        v_bad_bash = review_tool_call("bash", {"command": bad_bash}, ep_dir=ep, scope="pipeline", root=repo)
+        assert v_bad_bash.action == "ask" and v_bad_bash.allow_key is None, f"{bad_bash} 必须弹卡且禁 session_allow"
+
+    # 7. 端到端验证 llm._reject_outcome 生产 precheck=True -> tool_verdict / tool_result_preview 消费
+    from pipeline.agent import llm as llm_mod
+
+    precheck_out = llm_mod._reject_outcome(llm_mod.Decision(ok=False, reason="cloud 参数语法错误：bad flag", provenance="precheck"))
+    assert precheck_out.get("precheck") is True
+    precheck_payload = json.dumps(precheck_out, ensure_ascii=False)
     assert tool_verdict("run_pipeline", "", precheck_payload) == "预检拦截"
     p_meta, p_prev = tool_result_preview("run_pipeline", {}, precheck_payload)
     assert p_meta == "预检拦截" and "bad flag" in (p_prev or "")
+    human_reject_out = llm_mod._reject_outcome(llm_mod.Decision(ok=False, reason="人类拒绝", provenance="human"))
+    assert "precheck" not in human_reject_out
 
+    # 8. 成功同时有 stdout/stderr：末尾保留 stdout（紧凑态露 [OK]），前置保留 [stderr] 告警（展开/历史回放不丢 WARN）
     ok_meta, ok_prev = tool_result_preview(
         "run_pipeline",
         {},
         {"ok": True, "result": {"returncode": 0, "stdout_tail": "[OK] pull 完成。", "stderr_tail": "WARN minor\nWARN noise"}},
     )
     assert ok_meta is not None and "含提示" in ok_meta
-    assert ok_prev == "[OK] pull 完成。"
+    assert ok_prev is not None
+    assert ok_prev.splitlines()[-1] == "[OK] pull 完成。"
+    assert any("[stderr] WARN noise" in ln for ln in ok_prev.splitlines())
 
+    # 9. 失败时 FAIL 置顶；Python 长 Traceback 保尾部根因异常（不把底部 CUDA out of memory 裁掉）
     fail_meta, fail_prev = tool_result_preview(
         "run_pipeline",
         {},
@@ -2292,3 +2383,157 @@ def test_cloud_session_once_authorization_down_revocation_and_signal_preview(tmp
     )
     assert fail_meta is not None and "退出码 1" in fail_meta
     assert fail_prev is not None and fail_prev.splitlines()[0].startswith("FAIL 远端启动失败")
+
+    long_tb = "\n".join(
+        ["Traceback (most recent call last):"]
+        + [f'  File "m{i}.py", line {i}, in fn{i}\n    call_{i}()' for i in range(1, 12)]
+        + ["RuntimeError: CUDA out of memory"]
+    )
+    # R2-P1-1：stdout 有 15 行正常进度 + stderr 抛 Python Traceback 时，不得把 stdout 拼到尾部裁光 CUDA out of memory
+    stdout_15 = "\n".join(f"OK   段落 {i}  5.0s  CER 0%" for i in range(1, 16))
+    _, tb_prev = tool_result_preview(
+        "run_pipeline",
+        {},
+        {"ok": False, "result": {"returncode": 1, "stdout_tail": stdout_15, "stderr_tail": long_tb}},
+    )
+    assert tb_prev is not None and "RuntimeError: CUDA out of memory" in tb_prev
+    assert "OK   段落 15" not in tb_prev
+
+
+def test_cloud_session_authorization_survives_large_output_spill(monkeypatch, tmp_path: Path):
+    """P0-5 端到端回归：cloud up / cloud down 输出 >60KB 被 _maybe_spill_single_outcome 裁剪后，
+    _commit_tool 仍将未 spill 原结果交给 _on_tool_committed，正确授予与撤销会话授权。"""
+    from pipeline import paths as p_mod
+    from pipeline.agent import llm as llm_mod
+    from pipeline.agent.session import AgentSession, HumanAnswer, HumanChannel, SessionHost
+
+    repo = make_agent_root(tmp_path / "repo", "http://127.0.0.1:9/v1")
+    ep = repo / "data" / "episodes" / "ep1"
+    ep.mkdir(parents=True)
+    (repo / "config" / "cloud.json").write_text(
+        json.dumps({"provider": "colab", "providers": {"colab": {"ssh_host": "ava-colab", "billing_unit": "cu"}}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(p_mod, "ROOT", repo)
+    monkeypatch.setattr(p_mod, "DATA", repo / "data")
+    monkeypatch.setattr(p_mod, "CONFIG", repo / "config")
+
+    asked_count = {"n": 0}
+
+    class AutoApproveChannel(HumanChannel):
+        name = "test"
+
+        def show(self, kind: str, payload: dict) -> None:
+            pass
+
+        def ask(self, request) -> HumanAnswer:
+            asked_count["n"] += 1
+            return HumanAnswer(
+                request_id=request.request_id, decision="approve", feedback=None, latency_s=0.1, channel="test"
+            )
+
+    host = SessionHost(ep, root=repo, channel=AutoApproveChannel(), ephemeral=True)
+    sess = AgentSession(host, scope_mode="pipeline", persist=False)
+    sess._scope = "pipeline"
+    sess._root = repo
+
+    big_stdout = "x" * 70_000
+    step_idx = {"i": 0}
+
+    def fake_complete(*a, **k):
+        i = step_idx["i"]
+        step_idx["i"] += 1
+        if i == 0:
+            # 同批 [up, run]（total_calls_in_step == 2）触发 Layer 2 spill，验证 up 授予后同批 run 自动免卡
+            return {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "c1",
+                        "type": "function",
+                        "function": {"name": "run_pipeline", "arguments": json.dumps({"command": "cloud up --provider colab"})},
+                    },
+                    {
+                        "id": "c2",
+                        "type": "function",
+                        "function": {"name": "run_pipeline", "arguments": json.dumps({"command": "cloud run tts --provider colab"})},
+                    },
+                ],
+            }
+        if i == 1:
+            assert ("colab", "default") in host.cloud_session_authorized, "大输出 spill 后 up 仍须完成授权"
+            assert asked_count["n"] == 1, "同批 cloud run 必须吃上 up 刚授予的会话授权，不弹第二张卡"
+            # 同批 [down, status]（total_calls_in_step == 2）触发 Layer 2 spill，验证 down 仍正确撤销授权
+            return {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "c3",
+                        "type": "function",
+                        "function": {"name": "run_pipeline", "arguments": json.dumps({"command": "cloud down --provider colab"})},
+                    },
+                    {
+                        "id": "c4",
+                        "type": "function",
+                        "function": {"name": "run_pipeline", "arguments": json.dumps({"command": "cloud status --provider colab"})},
+                    },
+                ],
+            }
+        assert ("colab", "default") not in host.cloud_session_authorized, "大输出 spill 后 down 仍须完成撤销"
+        return {"role": "assistant", "content": "完成"}
+
+    def fake_exec(name, args, ctx):
+        cmd = args["command"]
+        if "up" in cmd:
+            argv = ["py", "-m", "pipeline.cloud", "up", "--provider", "colab"]
+        elif "down" in cmd:
+            argv = ["py", "-m", "pipeline.cloud", "down", "--provider", "colab"]
+        elif "run" in cmd:
+            argv = ["py", "-m", "pipeline.cloud", "run", "data/episodes/ep1", "tts", "--provider", "colab"]
+        else:
+            argv = ["py", "-m", "pipeline.cloud", "status", "--provider", "colab"]
+        return {
+            "ok": True,
+            "result": {
+                "ok": True,
+                "returncode": 0,
+                "argv": argv,
+                "stdout_tail": big_stdout,
+                "stderr_tail": "",
+            },
+        }
+
+    monkeypatch.setattr(llm_mod, "execute_tool", fake_exec)
+    monkeypatch.setattr(llm_mod, "chat_complete", fake_complete)
+    msgs: list[dict] = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
+    control = llm_mod.LoopControl(
+        interrupt=None,
+        review=lambda name, args: sess._review(name, args, "t1", None, repo, None),
+        commit=lambda msg, kind: msgs.append(msg),
+        on_tool_committed=sess._on_tool_committed,
+    )
+    from pipeline.agent.tools import ToolContext
+
+    llm_mod.run_tool_loop(
+        msgs,
+        ctx=ToolContext(scope="pipeline", episode_dir=ep, root=repo, confirmed=True),
+        scope="pipeline",
+        config=llm_mod.LLMConfig(
+            base_url="http://127.0.0.1:9/v1",
+            api_key="test",
+            model="test-model",
+        ),
+        root=repo,
+        control=control,
+    )
+    assert step_idx["i"] == 3
+    assert asked_count["n"] == 2  # up 1 次 + down 1 次；run 与 status 均免卡
+    # 确认落史的 up 与 down 确实被 spill 裁剪（剥离了 argv），从而实证 _commit_tool 透传未 spill 原结果生效
+    tool_msgs = [json.loads(m["content"]) for m in msgs if m.get("role") == "tool"]
+    assert len(tool_msgs) == 4
+    assert (tool_msgs[0].get("result") or {}).get("spilled") is True
+    assert "argv" not in (tool_msgs[0].get("result") or {})
+    assert (tool_msgs[2].get("result") or {}).get("spilled") is True
+    assert "argv" not in (tool_msgs[2].get("result") or {})

@@ -257,6 +257,7 @@ def test_cmd_up_colab_no_auto_boot_skips_browser(monkeypatch, tmp_path: Path):
         cloud.cmd_up(
             argparse.Namespace(
                 provider="colab",
+                boot_mode="browser",
                 mode=None,
                 rate=None,
                 timeout=0,

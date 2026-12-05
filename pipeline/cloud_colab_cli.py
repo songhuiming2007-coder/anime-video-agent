@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import argparse
+import codecs
 from collections.abc import Callable, Mapping, Sequence
 import importlib.util
 import json
@@ -46,6 +47,9 @@ _SSH_KEY_CANDIDATES: tuple[str, ...] = ("id_ed25519", "id_ecdsa")
 _SESSION_SLOT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
 
 # 匹配非交互调用中 `colab` 触发登录或 Drive 授权提示的特征文本
+# Google Colab usage API 在 `colab new` 刚分配 VM 后存在数秒最终一致性延迟：
+# 写入时间短于该宽限期的 `sessions.json` 绝不因 `active_assignments == 0` 触发删库。
+STALE_USAGE_GRACE_S = 60.0
 _AUTH_PROMPT_MARKERS: tuple[str, ...] = (
     "Go to the following link",
     "Enter verification code",
@@ -223,6 +227,34 @@ def session_exists_in_store(sessions_file: Path, session_name: str) -> bool:
     return bool(str(entry.get("endpoint") or "").strip() and str(entry.get("url") or "").strip())
 
 
+def remove_session_from_store(sessions_file: Path, session_name: str) -> bool:
+    """从 `colab_cli_sessions.json` 中原子剔除指定过期/已释放会话（存在并删除返 True）。"""
+    if not session_name or not sessions_file.is_file():
+        return False
+    try:
+        data = json.loads(sessions_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict) or session_name not in data:
+        return False
+    data.pop(session_name, None)
+    try:
+        paths.atomic_write(sessions_file, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    except OSError:
+        return False
+    return True
+
+
+def sessions_store_age_seconds(sessions_file: Path, *, now: float | None = None) -> float | None:
+    """返回 `colab_cli_sessions.json` 距上次写入经过的秒数；不存在或不可读返回 None。"""
+    try:
+        mtime = sessions_file.stat().st_mtime
+    except OSError:
+        return None
+    cur = time.time() if now is None else float(now)
+    return max(0.0, cur - mtime)
+
+
 def build_colab_cli_args(
     cli_cmd: Sequence[str],
     sessions_file: Path,
@@ -351,8 +383,7 @@ def build_colab_remote_bootstrap_script(
 
     return (
         "set -euo pipefail\n"
-        f"mkdir -p {q_root}/data/library {q_root}/data/episodes {q_root}/data/voice {q_root}/data/cloud "
-        f"{q_logs} {q_models}\n"
+        f"mkdir -p {q_logs} {q_models}\n"
         "if ! command -v tmux >/dev/null 2>&1 || ! command -v rsync >/dev/null 2>&1; then\n"
         "  DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 && "
         "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq tmux rsync >/dev/null 2>&1\n"
@@ -499,6 +530,11 @@ def interactive_cli_login(
     auth_provider: str | None = None,
 ) -> dict[str, str] | None:
     """在交互终端触发一次 `colab whoami` 完成 OAuth2 登录并存入系统钥匙串。"""
+    if not sys.stdin.isatty():
+        raise RuntimeError(
+            "当前为非交互终端（无 TTY），无法完成 Google OAuth 交互登录。\n"
+            "     请在系统终端手工执行一次: python -m pipeline.cloud connect --provider colab"
+        )
     sessions_file.parent.mkdir(parents=True, exist_ok=True)
     cmd = build_colab_cli_args(cli_cmd, sessions_file, ["whoami"], auth_provider=auth_provider)
     rc = subprocess.call(cmd)
@@ -568,9 +604,14 @@ def stop_colab_runtime(
     cli_cmd: Sequence[str],
     auth_provider: str | None = None,
     timeout_s: int = 60,
+    force_call: bool = False,
 ) -> tuple[bool, str]:
-    """调用 `colab stop -s <session>` 直接经官方 API 释放运行时并停止计费。"""
-    if not session_exists_in_store(sessions_file, session_name):
+    """调用 `colab stop -s <session>` 直接经官方 API 释放运行时并停止计费。
+
+    `force_call=True` 用于刚分配 VM 后的失败回滚路径：即使本地 `sessions.json` 因故缺失，
+    仍强制发出真实的 `colab stop`，避免跳过停机造成计费 VM 孤儿。
+    """
+    if not force_call and not session_exists_in_store(sessions_file, session_name):
         return True, f"本地会话表无 {session_name} 记录（可能已释放）"
     cmd = build_colab_cli_args(cli_cmd, sessions_file, ["stop", "-s", session_name], auth_provider=auth_provider)
     try:
@@ -586,6 +627,7 @@ def stop_colab_runtime(
         return False, f"colab stop 执行异常: {exc}"
     combined = f"{res.stdout}\n{res.stderr}".strip()
     if res.returncode == 0 or "not found" in combined.lower():
+        remove_session_from_store(sessions_file, session_name)
         return True, combined or "Session terminated."
     return False, combined or f"退出码 {res.returncode}"
 
@@ -608,57 +650,102 @@ def try_mount_drive_noninteractive(
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            text=True,
+            bufsize=0,
         )
     except OSError as exc:
         return False, f"启动 colab drivemount 失败: {exc}"
 
-    lines: list[str] = []
+    chunks: list[str] = []
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     deadline = time.monotonic() + max(5, int(timeout_s))
     auth_needed = False
+    timed_out = False
     sel = selectors.DefaultSelector()
     try:
         assert proc.stdout is not None
-        sel.register(proc.stdout, selectors.EVENT_READ)
-        while True:
+        fd = proc.stdout.fileno()
+        os.set_blocking(fd, False)
+        sel.register(fd, selectors.EVENT_READ)
+        eof = False
+        while not eof:
             rem = deadline - time.monotonic()
             if rem <= 0:
+                timed_out = True
                 proc.terminate()
                 try:
                     proc.wait(timeout=3)
                 except subprocess.TimeoutExpired:
                     proc.kill()
-                return False, f"drivemount 超时（>{timeout_s}s）"
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        pass
+                break
             events = sel.select(timeout=min(0.25, rem))
             if events:
-                line = proc.stdout.readline()
-                if line:
-                    lines.append(line)
-                    if output_requests_drive_auth(line):
+                try:
+                    raw = os.read(fd, 4096)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    eof = True
+                    break
+                if not raw:
+                    tail_txt = decoder.decode(b"", final=True)
+                    if tail_txt:
+                        chunks.append(tail_txt)
+                    eof = True
+                    break
+                piece = decoder.decode(raw)
+                if piece:
+                    chunks.append(piece)
+                    if output_requests_drive_auth("".join(chunks)):
                         auth_needed = True
                         proc.terminate()
                         try:
                             proc.wait(timeout=3)
                         except subprocess.TimeoutExpired:
                             proc.kill()
+                            try:
+                                proc.wait(timeout=3)
+                            except subprocess.TimeoutExpired:
+                                pass
                         break
-                elif proc.poll() is not None:
-                    break
             elif proc.poll() is not None:
-                # 排空缓冲尾部
-                rest = proc.stdout.read()
-                if rest:
-                    lines.append(rest)
+                # 排空非阻塞管道剩余字节
+                while True:
+                    try:
+                        raw = os.read(fd, 4096)
+                    except (BlockingIOError, OSError):
+                        break
+                    if not raw:
+                        break
+                    piece = decoder.decode(raw)
+                    if piece:
+                        chunks.append(piece)
+                tail_txt = decoder.decode(b"", final=True)
+                if tail_txt:
+                    chunks.append(tail_txt)
                 break
     finally:
         sel.close()
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
         if proc.poll() is None:
             proc.kill()
-            proc.wait(timeout=3)
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                pass
 
-    joined = "".join(lines).strip()
+    joined = "".join(chunks).strip()
     if auth_needed or output_requests_drive_auth(joined):
         return False, "drive_auth_required"
+    if timed_out:
+        return False, f"drivemount 超时（>{timeout_s}s）"
     if proc.returncode == 0 and ("Mounted at" in joined or "already mounted" in joined.lower()):
         return True, "mounted"
     tail = (joined.splitlines() or [f"退出码 {proc.returncode}"])[-1][:160]
@@ -673,6 +760,11 @@ def interactive_drive_mount(
     auth_provider: str | None = None,
 ) -> bool:
     """交互终端运行 `colab drivemount`（供 `cloud connect --provider colab --drive-auth` 一次性授权）。"""
+    if not sys.stdin.isatty():
+        raise RuntimeError(
+            "当前为非交互终端（无 TTY），无法完成 Google Drive 交互授权。\n"
+            "     请在系统终端手工执行: python -m pipeline.cloud connect --provider colab --drive-auth"
+        )
     cmd = build_colab_cli_args(
         cli_cmd, sessions_file, ["drivemount", "-s", session_name], auth_provider=auth_provider
     )
@@ -748,8 +840,14 @@ def run_proxy_guard(
     cli_bin: str | None = None,
     auth_provider: str | None = None,
     runner: Callable[[list[str]], int] | None = None,
+    check_live_usage: bool | None = None,
+    stale_grace_s: float = STALE_USAGE_GRACE_S,
 ) -> int:
-    """OpenSSH ProxyCommand 防误开机守卫：仅当本地 `sessions.json` 存在该会话时才桥接 WebSocket。"""
+    """OpenSSH ProxyCommand 防误开机守卫：仅当本地 `sessions.json` 存在且未过期时才桥接 WebSocket。
+
+    注：上游 `colab usage` 仅返回账号聚合 `active_assignments`；多槽位并发下若仅单一槽位在远端过期
+    而其他槽位仍活跃（`active_assignments >= 1`），此聚合检查不会误杀，需经 SSH 失败或显式 `cloud down` 清理。
+    """
     if not session_exists_in_store(sessions_file, session_name):
         print(
             f"[ava-colab] 会话 {session_name!r} 不存在于 {sessions_file}（可能未开机或已释放），"
@@ -762,6 +860,25 @@ def run_proxy_guard(
     except RuntimeError as exc:
         print(f"[ava-colab] {exc}", file=sys.stderr)
         return 2
+
+    should_check_usage = (runner is None) if check_live_usage is None else bool(check_live_usage)
+    age_s = sessions_store_age_seconds(sessions_file)
+    # 刚分配 < stale_grace_s 的会话跳过 usage==0 删库，吸收 Colab usage API 的最终一致性延迟
+    if should_check_usage and (stale_grace_s <= 0 or (age_s is not None and age_s >= stale_grace_s)):
+        usage = query_colab_usage(
+            sessions_file=sessions_file,
+            cli_cmd=cli_cmd,
+            auth_provider=auth_provider,
+            timeout_s=8,
+        )
+        if usage is not None and usage.get("active_assignments") == 0:
+            remove_session_from_store(sessions_file, session_name)
+            print(
+                f"[ava-colab] 账号当前 Active assignments=0，会话 {session_name!r} 已由远端释放，"
+                "已清理本地过期记录并拦截自动建机。",
+                file=sys.stderr,
+            )
+            return 2
 
     subargs = ["ssh", "--proxy-mode", "-s", session_name]
     if identity:

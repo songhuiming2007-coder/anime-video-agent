@@ -2911,7 +2911,7 @@ def _run_repl_body(
 
                 # 校验命令并自动补齐当前期目录参数（🔴 1 修复；/run 与 LLM 工具表共用
                 # run_pipeline 这一个入口，防止校验器两处实现分叉）
-                outcome = run_pipeline(cmd_part, episode_dir=ep_dir, scope=scope)
+                outcome = run_pipeline(cmd_part, episode_dir=ep_dir, scope=scope, root=root)
                 if not outcome["ok"]:
                     print(f"[REJECT] {outcome['message']}")
                     continue
@@ -2956,7 +2956,9 @@ def _run_repl_body(
                 check_code_freeze()
                 cmd_str = " ".join(outcome["argv"])
                 print(f"[*] 正在执行: {cmd_str} ...")
-                result = run_pipeline(cmd_part, episode_dir=ep_dir, scope=scope, confirmed=True, human_card=True)
+                result = run_pipeline(
+                    cmd_part, episode_dir=ep_dir, scope=scope, confirmed=True, human_card=True, root=root
+                )
                 if result["ok"]:
                     print(f"[OK] 执行完成（耗时: {result['duration_s']:.1f}s）")
                 else:

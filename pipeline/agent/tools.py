@@ -665,9 +665,16 @@ def _normalize_cloud_episode_args(
     valued = _CLOUD_SUB_VALUED_FLAGS[subcmd]
     booleans = _CLOUD_SUB_BOOL_FLAGS[subcmd]
     first_pos_idx: int | None = None
+    insert_pos_idx = sub_idx + 1
     j = sub_idx + 1
     while j < len(out):
         tok = out[j]
+        if tok == "--":
+            if j + 1 < len(out):
+                first_pos_idx = j + 1
+            else:
+                insert_pos_idx = j + 1
+            break
         if tok.startswith("-"):
             bare = tok.split("=", 1)[0]
             if bare in valued:
@@ -685,7 +692,7 @@ def _normalize_cloud_episode_args(
             if first_pos_idx is None:
                 if ep_dir is not None:
                     rel = _fold_cloud_episode_target(ep_dir, root=root)
-                    out.insert(sub_idx + 1, rel)
+                    out.insert(insert_pos_idx, rel)
             else:
                 out[first_pos_idx] = _fold_cloud_episode_target(out[first_pos_idx], root=root)
         elif subcmd == "run":

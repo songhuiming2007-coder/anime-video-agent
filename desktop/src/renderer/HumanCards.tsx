@@ -708,7 +708,7 @@ export function RequestCard({ convKey, req, rpc, disabled, focusApprove = false,
               }
               if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
                 const parent = e.currentTarget.parentElement;
-                const btns = parent ? Array.from(parent.querySelectorAll<HTMLButtonElement>("button[data-testid^='request-answer-']:not(:disabled)")) : [];
+                const btns = parent ? Array.from(parent.querySelectorAll<HTMLButtonElement>("button[data-request-option='1']:not(:disabled)")) : [];
                 const cur = btns.indexOf(e.currentTarget);
                 if (cur !== -1 && btns.length > 1) {
                   e.preventDefault();
@@ -718,12 +718,14 @@ export function RequestCard({ convKey, req, rpc, disabled, focusApprove = false,
               }
             }}
             className="ui-btn"
+            data-request-option="1"
             data-testid={`request-answer-${decision}`}
             title={DECISION_TITLE[decision] ?? (idx === 0 ? "焦点在此按钮时按回车即可确认" : undefined)}
             disabled={off}
             onClick={(e) => {
               if (!e.nativeEvent.isTrusted) return;
               const fb = feedbackAllowed && decision === "reject" && feedback.trim() !== "" ? feedback : null;
+              setFocusedDecision(null);
               setBusy(true);
               setError(null);
               void rpc
@@ -745,6 +747,7 @@ export function RequestCard({ convKey, req, rpc, disabled, focusApprove = false,
             disabled={off}
             onClick={(e) => {
               if (!e.nativeEvent.isTrusted) return;
+              setFocusedDecision(null);
               setBusy(true);
               setError(null);
               void rpc

@@ -3,7 +3,7 @@
 根据定稿脚本进行增量语音合成，确定各段真实物理时长。
 
 ## 执行
-agent 先问人，再经 `run_pipeline` 跑 `tts`（期目录自动补上）。云端无头 GPU 实例（ADR-0016）：agent 依次执行 `cloud up` → `cloud push` → `cloud run tts --wait`（或 `cloud run tts` 后接 `cloud wait ava-tts`）→ `cloud pull`，期目录参数均自动补齐为仓库相对路径 `data/episodes/<期>`。审批边界：`connect`、`use`、`up`、`down`、`clean-frames`、`relocate-data`、`lib-captions` 弹审批卡；`sync-code`、`push`、`pull`、`wait`、`logs`、`status`、`hold`、`release` 免卡；同一 `(provider, slot)` 在本会话已获批 `cloud up` 后，常规白名单 `cloud run`（`tts`/`captions`/`probe`，不含 `--force`）自动放行并记入 `_agent/approvals.jsonl`（`channel="cloud_session"`），直到 `cloud down` 成功撤销。`cloud run` 启动前会自动同步代码漂移、补齐远端 `data/` 骨架目录，并在拉起后做短时存活探针，启动即退时直接报出根因。查看进度与日志使用免卡的 `cloud wait`、`cloud logs`（默认过滤 ML 第三方库启动噪音，加 `--raw` 看全量）或 `cloud status --task tts`，不走 `bash` 调 `sleep && ssh` 轮询。`cloud push` 会自动把 `config/voice.json` / `config/voice.cloud.json` 里配置的顶层及 `voices` 表内全部 `ref_audio` 与 `icl_anchor_audio`（位于 `data/` 下）一并同步到远端，换新实例或更换锚点无需手工上传；`icl_anchor_audio` 与 `icl_anchor_text` 必须成对配置（或同为 `null`），改动已生效锚点会使复配指纹失效，`tts probe --ref <音频>` 会自动清空旧锚点。合成阈值已放宽至 `MAX_SYNTH_CHARS = 90` 整句直出（端云对齐，ADR-0006）。跑完不立刻提议 `cloud down`，见下一节「配完不关机」。
+agent 先问人，再经 `run_pipeline` 跑 `tts`（期目录自动补上）。云端无头 GPU 实例（ADR-0016）：agent 依次执行 `cloud up` → `cloud push` → `cloud run tts --wait`（或 `cloud run tts` 后接 `cloud wait ava-tts`）→ `cloud pull`，期目录参数均自动补齐为仓库相对路径 `data/episodes/<期>`。审批边界：`connect`、`use`、`up`、`run`、`down`、`clean-frames`、`relocate-data`、`lib-captions` 弹审批卡；`sync-code`、`push`、`pull`、`wait`、`logs`、`status`、`hold`、`release` 免卡；同一 `(provider, slot)` 在本会话已获批 `cloud up` 并开机成功后，常规白名单 `cloud run`（`tts`/`captions`/`probe`，不含 `--force`）自动放行并记入 `_agent/approvals.jsonl`（`channel="cloud_session"`），直到 `cloud down` 成功撤销。`cloud run` 启动前会自动同步代码漂移、补齐远端 `data/` 骨架目录，并在拉起后做短时存活探针，启动即退时直接报出根因。查看进度与日志使用免卡的 `cloud wait`、`cloud logs`（默认过滤 ML 第三方库启动噪音，加 `--raw` 看全量）或 `cloud status --task tts`，不走 `bash` 调 `sleep && ssh` 轮询。`cloud push` 会自动把 `config/voice.json` / `config/voice.cloud.json` 里配置的顶层及 `voices` 表内全部 `ref_audio` 与 `icl_anchor_audio`（位于 `data/` 下）一并同步到远端，换新实例或更换锚点无需手工上传；`icl_anchor_audio` 与 `icl_anchor_text` 必须成对配置（或同为 `null`），改动已生效锚点会使复配指纹失效，`tts probe --ref <音频>` 会自动清空旧锚点。合成阈值已放宽至 `MAX_SYNTH_CHARS = 90` 整句直出（端云对齐，ADR-0006）。跑完不立刻提议 `cloud down`，见下一节「配完不关机」。
 
 ## 分段多音色（对话 / 多角色期）
 - **配置方式**：在 `config/voice.json` 增加 `voices` 字典（模板见 `config/voice.example.json`），每项必填 `ref_audio`（相对仓库根），可选 `ref_text`、`icl_anchor_audio`/`icl_anchor_text`（须成对）、`lang_code`（默认继承顶层）、`cpm`（该音色实测语速字/分钟，避免慢腔音色沿用快语速全局 `script.cpm` 触发时长门禁误杀）。命名音色**不继承**顶层 `icl_anchor_*`，避免默认音色的声学锚点串入其他说话人。`voice.cloud.json` 经 `_extends` 继承并按名合并 `voices`。
@@ -14,7 +14,7 @@ agent 先问人，再经 `run_pipeline` 跑 `tts`（期目录自动补上）。�
 
 ## 配完不关机与主动释放（AutoDL / Colab 通用）
 
-云端配音跑完、`cloud pull` 拉回音频后，常规先把实例保留到 03.5 顺听纠错全部做完，避免重配时卡被租走、还要重新 connect 和 push。但只要出现以下任一情形，agent 应主动向人申请执行 `cloud down`（AutoDL 与 Colab 均适用，弹卡确认后 Colab 调用 `runtime.unassign()` 释放运行时，AutoDL 关闭实例；非默认槽位须带 `--slot <槽位>`）：
+云端配音跑完、`cloud pull` 拉回音频后，常规先把实例保留到 03.5 顺听纠错全部做完，避免重配时卡被租走、还要重新 connect 和 push。但只要出现以下任一情形，agent 应主动向人申请执行 `cloud down`（AutoDL 与 Colab 均适用，弹卡确认后 Colab 优先调用 `colab stop`（浏览器回退模式调用 `runtime.unassign()`）释放运行时，AutoDL 关闭实例；非默认槽位须带 `--slot <槽位>`）：
 - 人明确说「配音完全没有问题」；
 - 人明确说「这一部分的素材已经全部达标结束了」；
 - agent 判断接下来会有较长时间不会用到 GPU。

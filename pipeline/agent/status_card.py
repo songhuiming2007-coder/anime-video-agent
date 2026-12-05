@@ -300,7 +300,8 @@ _BASH_DANGER_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
         re.compile(
             r"(?:^|[;&|(`{\n])\s*(?:(?:then|do|else|elif|!)\s+)*(?:env\s+)?(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:(?:nohup|exec|xargs|command|time)\s+)*"
             r"(?:/[^\s;&|()'\"]+/)?"
-            r"(?:curl|wget|nc|ncat|netcat|socat|scp|sftp|ssh|ftp|telnet)(?=$|[\s;&|)`}])"
+            r"(?:curl|wget|nc|ncat|netcat|socat|scp|sftp|ssh|ftp|telnet|colab)(?=$|[\s;&|)`}])"
+            r"|\bcolab_cli(?:\.cli)?\b|\bgoogle-colab-cli\b"
             r"|\b(?:urllib\.request|from\s+urllib\s+import\s+request|http\.client|from\s+http\s+import\s+client"
             r"|socket\.create_connection|requests\.(?:get|post|put|patch|delete|request)"
             r"|httpx\.(?:get|post|put|request|Client)|aiohttp\.ClientSession)\b"
@@ -1135,15 +1136,24 @@ def render_approval_card(
             elif tokens[0] == "render":
                 is_render = True
 
-    if is_cloud and not cloud_provider:
+    if is_cloud:
         try:
             from pipeline import cloud
 
-            cloud_provider = cloud.resolve_effective_cloud_provider_for_agent(
-                None, cloud_slot, cloud_sub, root=root
-            )
+            try:
+                cloud_slot, _ = cloud.resolve_slot(
+                    cloud_slot, allow_auto=(cloud_sub in ("up", "connect", None))
+                )
+            except ValueError:
+                cloud_slot = (cloud_slot or "").strip() or cloud.DEFAULT_SLOT
+            if not cloud_provider:
+                cloud_provider = cloud.resolve_effective_cloud_provider_for_agent(
+                    None, cloud_slot, cloud_sub, root=root
+                )
         except Exception:
-            cloud_provider = "autodl"
+            cloud_slot = (cloud_slot or "").strip() or "default"
+            if not cloud_provider:
+                cloud_provider = "autodl"
 
     if "pipeline.render" in cmd_str:
         is_render = True
@@ -1268,7 +1278,19 @@ def render_approval_card(
                 gpu_val = tok.split("=", 1)[1]
                 break
         if cloud_provider == "colab":
-            lines.append(f"│ 目标显卡: {gpu_val.upper() if gpu_val else 'T4（默认）'}")
+            default_gpu = "T4"
+            try:
+                from pipeline import cloud, cloud_colab_cli
+
+                cfg_dir = (Path(root) / "config") if root is not None else None
+                cfg_g, _ = cloud.load_cloud_config(config_dir=cfg_dir) if cfg_dir is not None else cloud.load_cloud_config()
+                default_gpu = str(
+                    cloud.provider_settings(cfg_g, "colab").get("default_gpu")
+                    or cloud_colab_cli.DEFAULT_COLAB_GPU
+                ).upper()
+            except Exception:
+                default_gpu = "T4"
+            lines.append(f"│ 目标显卡: {gpu_val.upper() if gpu_val else f'{default_gpu}（默认）'}")
         if cloud_slot != "auto":
             lines.append("│ 授权范围: 批准本次开机后，本会话同一槽位的常规 cloud run 自动放行；down 与破坏性维护仍独立审批")
     lines += [f"│ {piece}" for raw in command_preview or [] for piece in str(raw).split("\n")]

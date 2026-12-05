@@ -3975,7 +3975,14 @@ def run_tool_loop(
         dedup_index_to_entry.clear()
         dedup_index_to_entry.update(remapped)
 
-    def _commit_tool(call: dict[str, Any], name: str, args: dict[str, Any], outcome: dict[str, Any]) -> None:
+    def _commit_tool(
+        call: dict[str, Any],
+        name: str,
+        args: dict[str, Any],
+        outcome: dict[str, Any],
+        *,
+        raw_outcome: dict[str, Any] | None = None,
+    ) -> None:
         msg = _tool_message(call, outcome)
         control.commit(msg, "tool")  # type: ignore[union-attr]
         if (
@@ -3998,7 +4005,10 @@ def run_tool_loop(
                     dedup_index_to_entry[idx] = (key, convo[idx])
                     dedup[key] = idx
         if control.on_tool_committed is not None:  # type: ignore[union-attr]
-            control.on_tool_committed(name, args, outcome)  # type: ignore[union-attr]
+            # 传递未 spill 前的原始 outcome，防止批溢出剥离 result.argv / result.ok 破坏云端会话授权与撤销
+            control.on_tool_committed(  # type: ignore[union-attr]
+                name, args, raw_outcome if raw_outcome is not None else outcome
+            )
 
     def _record_aged_indices(base: list[dict[str, Any]], cand: list[dict[str, Any]]) -> None:
         for idx, (old_m, new_m) in enumerate(zip(base, cand)):
@@ -5023,6 +5033,7 @@ def run_tool_loop(
             if kind is not None:
                 lookups[kind] += 1
             _trace(control, j, name, args, content=vision.split_outcome(outcome)[0])
+            raw_outcome = outcome
             outcome, tail_len = _maybe_spill_single_outcome(
                 outcome,
                 call_id=str(call.get("id") or f"h{j}"),
@@ -5034,7 +5045,7 @@ def run_tool_loop(
             _clear_dedup()
             with _deferring(control):
                 try:
-                    _commit_tool(call, name, args, outcome)
+                    _commit_tool(call, name, args, outcome, raw_outcome=raw_outcome)
                 finally:
                     live["call"] = None
                     live["rest_from"] = j + 1
@@ -5284,6 +5295,7 @@ def run_tool_loop(
                     live["stage"] = "tool"
                 # 人看的工具帧同样不带 view_image 的私有图片键，且在批溢出落盘前预览（与并行批同口径，避免渲染 0 B）
                 _trace(control, index, name, args, content=vision.split_outcome(outcome)[0])
+                raw_outcome = outcome
                 outcome, out_len = _maybe_spill_single_outcome(
                     outcome,
                     call_id=str(call.get("id") or f"s{index}"),
@@ -5297,7 +5309,7 @@ def run_tool_loop(
                     # 「改完再跑同一条 check_script」被判重复，模型换着写路径绕过去。只清写入后：只读检查免卡执行不清，
                     # 原地反复跑同一条检查仍判重
                     _clear_dedup()
-                _commit_tool(call, name, args, outcome)
+                _commit_tool(call, name, args, outcome, raw_outcome=raw_outcome)
                 index += 1
 
             # D79：这批工具结果已全部写史，下一次请求之前送达排队消息（Pi 的 steering 落点）

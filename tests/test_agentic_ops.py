@@ -665,8 +665,8 @@ def test_d102_cloud_connect逐条弹卡不给本会话批准(repo: Path):
     ep = _episode(repo)
     v = _review('cloud connect "ssh -p 34557 root@connect.weste.seetacloud.com"', ep)
     assert v.action == "ask" and v.allow_key is None
-    up = _review("cloud up --mode gpu", ep)
-    assert up.action == "ask" and up.allow_key == "run_pipeline:cloud up"
+    up = review_tool_call("run_pipeline", {"command": "cloud up --mode gpu"}, ep_dir=ep, scope="pipeline", root=repo)
+    assert up.action == "ask" and up.allow_key == "run_pipeline:cloud up:autodl:default"
 
 
 def test_forget_按文件撤截图条目_同一文件名不误伤候选(repo: Path):

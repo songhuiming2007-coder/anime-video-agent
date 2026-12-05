@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import subprocess
 
 import pytest
 
@@ -82,11 +83,19 @@ def test_resolve_ssh_identity_accepts_ed25519_and_rejects_rsa(tmp_path: Path):
     (tmp_path / "id_ed25519.pub").write_text("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest user@host\n", encoding="utf-8")
     assert cli.resolve_ssh_identity(str(ed)) == ed
 
-    rsa = tmp_path / "id_rsa"
-    rsa.write_text("PRIVATE\n", encoding="utf-8")
-    (tmp_path / "id_rsa.pub").write_text("ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQtest user@host\n", encoding="utf-8")
+    # 拆开验证 _is_rsa_key_file 的两个独立判定分支（单删任一分支本测试必红）：
+    # (a) 自定义文件名但 .pub 内容以 ssh-rsa 开头 -> 拒绝
+    rsa_pub_only = tmp_path / "custom_colab_key"
+    rsa_pub_only.write_text("PRIVATE\n", encoding="utf-8")
+    (tmp_path / "custom_colab_key.pub").write_text("ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQtest user@host\n", encoding="utf-8")
     with pytest.raises(ValueError, match="拒绝 RSA 密钥"):
-        cli.resolve_ssh_identity(str(rsa))
+        cli.resolve_ssh_identity(str(rsa_pub_only))
+
+    # (b) 文件名为 id_rsa 且无对应 .pub 文件 -> 同样拒绝
+    rsa_name_only = tmp_path / "id_rsa"
+    rsa_name_only.write_text("PRIVATE\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="拒绝 RSA 密钥"):
+        cli.resolve_ssh_identity(str(rsa_name_only))
 
     with pytest.raises(ValueError, match="指定的 SSH 私钥不存在"):
         cli.resolve_ssh_identity(str(tmp_path / "nonexistent_key"))
@@ -200,29 +209,62 @@ def test_parse_colab_usage_and_whoami_and_auth_detectors():
     assert cli.output_requests_drive_auth("Mounted at /content/drive") is False
 
 
-def test_bootstrap_script_and_kernel_watcher_contents():
+def test_bootstrap_script_and_kernel_watcher_contents(tmp_path: Path):
+    # P0-1 回归：真实 bash 执行冷启动 clone（目标目录尚不存在）与二次幂等更新，绝不能提前建 data/ 阻断 git clone
+    origin = tmp_path / "origin.git"
+    seed = tmp_path / "seed"
+    subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True)
+    subprocess.run(["git", "clone", str(origin), str(seed)], check=True, capture_output=True)
+    (seed / "README.md").write_text("hi\n", encoding="utf-8")
+    for cmd in (
+        ["config", "user.email", "t@t"],
+        ["config", "user.name", "t"],
+        ["checkout", "-b", "main"],
+        ["add", "."],
+        ["commit", "-m", "init"],
+        ["push", "origin", "main"],
+    ):
+        subprocess.run(["git", "-C", str(seed), *cmd], check=True, capture_output=True)
+
+    vm_root = tmp_path / "vm" / "anime-video-agent"
+    vm_models = tmp_path / "vm" / "models"
+    vm_logs = tmp_path / "vm" / "logs"
     script = cli.build_colab_remote_bootstrap_script(
-        remote_root="/content/anime-video-agent",
-        remote_models="/content/models",
-        remote_log_dir="/content/logs",
+        repo_url=str(origin),
+        remote_root=str(vm_root),
+        remote_models=str(vm_models),
+        remote_log_dir=str(vm_logs),
+        remote_python=str(tmp_path / "vm" / "venv" / "bin" / "python"),
         drive_cache_dir="/content/drive/MyDrive/ava_cache",
+        use_drive_cache=False,
     )
-    assert "data/library" in script and "data/episodes" in script and "data/voice" in script
     assert "restore_colab_venv_cache" in script and "publish_colab_venv_cache" in script
     assert "'uv', 'venv', '--system-site-packages'" in script
     assert "tmux" in script
+
+    sh_part = script.split("python3 - <<'AVA_PY_BOOT'")[0]
+    r_cold = subprocess.run(["bash", "-c", sh_part], capture_output=True, text=True)
+    assert r_cold.returncode == 0, f"冷启动 git clone 失败: {r_cold.stderr}"
+    for sub in ("library", "episodes", "voice", "cloud"):
+        assert (vm_root / "data" / sub).is_dir()
+    assert vm_models.is_dir() and vm_logs.is_dir() and (vm_root / "README.md").is_file()
+
+    # 二次执行幂等更新同样成功且保留 data/ 骨架
+    r_warm = subprocess.run(["bash", "-c", sh_part], capture_output=True, text=True)
+    assert r_warm.returncode == 0, f"二次幂等更新失败: {r_warm.stderr}"
 
     watcher = cli.build_kernel_unassign_watcher_code("/content/.ava_unassign")
     assert "/content/.ava_unassign" in watcher
     assert "runtime.unassign()" in watcher
 
 
-def test_try_mount_drive_noninteractive_aborts_immediately_on_auth_prompt(tmp_path: Path, monkeypatch):
+def test_try_mount_drive_noninteractive_aborts_immediately_on_unbuffered_prompt_and_closes_fd(tmp_path: Path, monkeypatch):
+    # P0-8 回归：不带换行符的交互提示绝不能在 readline() 上死锁，必须立即命中并关闭 stdout FD
     class FakeProc:
-        def __init__(self):
+        def __init__(self, payload: bytes):
             self.r_fd, self.w_fd = os.pipe()
-            os.write(self.w_fd, b"REQUIRED: Google Drive Authorization needed\n")
-            self.stdout = os.fdopen(self.r_fd, "r", encoding="utf-8")
+            os.write(self.w_fd, payload)
+            self.stdout = os.fdopen(self.r_fd, "rb", buffering=0)
             self.terminated = False
             self.returncode = None
 
@@ -243,9 +285,8 @@ def test_try_mount_drive_noninteractive_aborts_immediately_on_auth_prompt(tmp_pa
         def wait(self, timeout=None):
             return self.returncode
 
-    fake = FakeProc()
-    monkeypatch.setattr(cli.subprocess, "Popen", lambda *a, **k: fake)
-
+    fake_auth = FakeProc(b"Press Enter after you have granted access:")
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda *a, **k: fake_auth)
     mounted, reason = cli.try_mount_drive_noninteractive(
         "ava-default",
         sessions_file=tmp_path / "colab_cli_sessions.json",
@@ -254,4 +295,93 @@ def test_try_mount_drive_noninteractive_aborts_immediately_on_auth_prompt(tmp_pa
     )
     assert mounted is False
     assert reason == "drive_auth_required"
-    assert fake.terminated is True
+    assert fake_auth.terminated is True
+    assert fake_auth.stdout.closed is True
+
+    # 超时场景：输出无换行普通文本且子进程不退，必须在 deadline 准时中止（不能永久阻塞）
+    fake_hang = FakeProc(b"Mounting Google Drive...")
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda *a, **k: fake_hang)
+    ticks = iter([0.0, 0.1, 6.0, 6.1])
+    monkeypatch.setattr(cli.time, "monotonic", lambda: next(ticks, 10.0))
+    mounted2, reason2 = cli.try_mount_drive_noninteractive(
+        "ava-default",
+        sessions_file=tmp_path / "colab_cli_sessions.json",
+        cli_cmd=["/usr/bin/colab"],
+        timeout_s=5,
+    )
+    assert mounted2 is False
+    assert "超时" in reason2
+    assert fake_hang.terminated is True
+    assert fake_hang.stdout.closed is True
+
+
+def test_stop_not_found_and_proxy_guard_stale_zero_assignments_clean_store(tmp_path: Path, monkeypatch):
+    # P1-2 回归：colab stop 返回 not found 或 usage 显示 Active assignments=0 时清理脏记录并阻断建机
+    sf = tmp_path / "colab_cli_sessions.json"
+    sf.write_text(
+        json.dumps({"ava-default": {"endpoint": "m-s-stale", "url": "https://x.colab.google"}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        cli.subprocess,
+        "run",
+        lambda *a, **k: subprocess.CompletedProcess(a[0], 1, "", "Error: Session 'ava-default' not found"),
+    )
+    ok, _ = cli.stop_colab_runtime("ava-default", sessions_file=sf, cli_cmd=["/usr/bin/colab"])
+    assert ok is True
+    assert cli.session_exists_in_store(sf, "ava-default") is False
+
+    # 远端 watchdog 释放后 sessions.json 仍留脏条目，但 usage 报 Active assignments=0：
+    # (a) 刚写入 (< STALE_USAGE_GRACE_S) 的新会话受宽限期保护，不得被瞬态 usage==0 删库阻断
+    sf.write_text(
+        json.dumps({"ava-default": {"endpoint": "m-s-fresh", "url": "https://x.colab.google"}}),
+        encoding="utf-8",
+    )
+    called_fresh: list[list[str]] = []
+    monkeypatch.setattr(cli, "require_colab_cli_command", lambda explicit_bin=None: ["/usr/bin/colab"])
+    monkeypatch.setattr(cli, "query_colab_usage", lambda **kw: {"balance_cu": 50.0, "active_assignments": 0})
+    rc_fresh = cli.run_proxy_guard(
+        sf,
+        "ava-default",
+        runner=lambda cmd: called_fresh.append(cmd) or 0,
+        check_live_usage=True,
+    )
+    assert rc_fresh == 0 and len(called_fresh) == 1
+    assert cli.session_exists_in_store(sf, "ava-default") is True
+
+    # (b) 超过宽限期的过期记录 -> proxy guard 清理并返 2，不调用 runner
+    old_ts = os.path.getmtime(sf) - (cli.STALE_USAGE_GRACE_S + 30)
+    os.utime(sf, (old_ts, old_ts))
+    called: list[list[str]] = []
+    rc = cli.run_proxy_guard(
+        sf,
+        "ava-default",
+        runner=lambda cmd: called.append(cmd) or 0,
+        check_live_usage=True,
+    )
+    assert rc == 2
+    assert called == []
+    assert cli.session_exists_in_store(sf, "ava-default") is False
+
+    # (c) force_call=True：即使本地 sessions.json 已被清空，也必须真实调用 colab stop
+    stop_cmds: list[list[str]] = []
+    monkeypatch.setattr(
+        cli.subprocess,
+        "run",
+        lambda cmd, **k: stop_cmds.append(list(cmd)) or subprocess.CompletedProcess(cmd, 0, "stopped", ""),
+    )
+    ok_force, _ = cli.stop_colab_runtime(
+        "ava-default", sessions_file=sf, cli_cmd=["/usr/bin/colab"], force_call=True
+    )
+    assert ok_force is True and len(stop_cmds) == 1 and "stop" in stop_cmds[0]
+
+    # (d) 非 TTY 下调用交互登录/Drive 授权立即给出明确指引，不挂死
+    class FakeNonTTY:
+        def isatty(self):
+            return False
+
+    monkeypatch.setattr(cli.sys, "stdin", FakeNonTTY())
+    with pytest.raises(RuntimeError, match="非交互终端"):
+        cli.interactive_cli_login(sessions_file=sf, cli_cmd=["/usr/bin/colab"])
+    with pytest.raises(RuntimeError, match="非交互终端"):
+        cli.interactive_drive_mount("ava-default", sessions_file=sf, cli_cmd=["/usr/bin/colab"])

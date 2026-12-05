@@ -1455,23 +1455,31 @@ def build_sync_down_files(
     return pairs
 
 
+_REMOTE_EXISTS_MARK = "__AVA_EXISTS__:"
+
+
 def build_remote_exists_probe_cmd(remote_paths: Sequence[str]) -> str:
-    """单次 SSH 批量探测远端下行路径是否存在（纯函数），避免对未生成的可选产物刷 rsync 23 告警。"""
+    """单次 SSH 批量探测远端下行路径是否存在（纯函数，带哨兵前缀防 MOTD 纯数字干扰）。"""
     if not remote_paths:
         return "true"
-    checks = [f"[ -e {shlex.quote(p.rstrip('/'))} ] && echo {idx}" for idx, p in enumerate(remote_paths)]
+    checks = [
+        f"[ -e {shlex.quote(p.rstrip('/'))} ] && printf '%s%d\\n' {_REMOTE_EXISTS_MARK} {idx}"
+        for idx, p in enumerate(remote_paths)
+    ]
     return "; ".join(checks) + "; true"
 
 
 def parse_remote_exists_probe(stdout: str, remote_paths: Sequence[str]) -> set[str]:
-    """解析 `build_remote_exists_probe_cmd` 输出，返回远端确实存在的原路径集合（纯函数）。"""
+    """解析 `build_remote_exists_probe_cmd` 输出，仅认哨兵前缀行，返回远端确实存在的原路径集合（纯函数）。"""
     present: set[str] = set()
     for ln in (stdout or "").splitlines():
         tok = ln.strip()
-        if tok.isdigit():
-            idx = int(tok)
-            if 0 <= idx < len(remote_paths):
-                present.add(remote_paths[idx])
+        if tok.startswith(_REMOTE_EXISTS_MARK):
+            idx_s = tok[len(_REMOTE_EXISTS_MARK):].strip()
+            if idx_s.isdigit():
+                idx = int(idx_s)
+                if 0 <= idx < len(remote_paths):
+                    present.add(remote_paths[idx])
     return present
 
 
@@ -1523,8 +1531,10 @@ _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 # 绝不过滤的真实信号与错误行（守住诚实失败与进度可读性）
 _LOG_SIGNAL_KEEP_RE = re.compile(
     r"(?:^|\b)(?:FAIL|Traceback|Error:|Exception:|Killed|OutOfMemoryError|CUDA error|"
+    r"CUDA out of memory|Segmentation fault|"
     r"RuntimeError|ValueError|ImportError|ModuleNotFoundError|FileNotFoundError|SystemExit|"
     r"AssertionError|OSError|KeyError|TypeError|MemoryError)\b"
+    r"|(?i:\b(?:ERROR|FATAL|failed|Unauthorized|Forbidden|Timeout|Connection\w*Error)\b)"
     r"|^\s*(?:OK|skip|repad|WARN)\s"
     r"|段落\s+\d|第\s*\d+\s*次不过|总时长|载入\s|\[OK\]|\[FAIL\]|GPU Probe:"
 )
@@ -1549,7 +1559,10 @@ _LOG_NOISE_LINE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"^\[WARNING\]\s*Max value of input waveform signal is\s"),
     re.compile(r"^funasr version:\s"),
     re.compile(r"^WARNING:root:trust_remote_code:\s*False$"),
-    re.compile(r"^(?:Fetching \d+ files:|Downloading\b|rtf_avg:\s|\{'load_data':|\d+%\s*\|)"),
+    re.compile(
+        r"^(?:(?:Fetching \d+ files:|Downloading\b)[^\n]*(?:%\s*\||(?:[kMGT]?i?B|it)/s\])|"
+        r"rtf_avg:\s|\{'load_data':|\d+%\s*\|)"
+    ),
 )
 
 
@@ -1591,9 +1604,12 @@ _PROBE_EXIT_MARK = "___AVA_EXIT___"
 _PROBE_LOG_MARK = "___AVA_LOG___"
 _SEG_DONE_RE = re.compile(r"^\s*(?:OK|skip|repad)\s+段落\s+(\S+)", re.MULTILINE)
 _FATAL_LOG_RE = re.compile(
-    r"(?:^|\b)(?:FAIL\b|Traceback \(most recent call last\)|ImportError:|ModuleNotFoundError:|"
-    r"RuntimeError:|OutOfMemoryError:|CUDA error|Killed\b)"
+    r"(?:^|\b)(?:FAIL\b|ERROR:|Traceback \(most recent call last\)|"
+    r"ImportError:|ModuleNotFoundError:|RuntimeError:|OutOfMemoryError:|"
+    r"ValueError:|FileNotFoundError:|OSError:|KeyError:|TypeError:|MemoryError:|AssertionError:|"
+    r"CUDA error|CUDA out of memory|Segmentation fault|Killed\b)"
 )
+_TMUX_SESSION_NAME_RE = re.compile(r"^ava-[A-Za-z0-9_.-]+$")
 
 
 def build_remote_task_probe_cmd(
@@ -1663,7 +1679,7 @@ def parse_remote_task_snapshot(
         state = "failed"
     elif has_fatal:
         state = "failed"
-    elif any(kw in filtered_text for kw in ("总时长", "GPU Probe:", "[OK] ")):
+    elif any(kw in filtered_text for kw in ("总时长", "GPU Probe:")):
         state = "succeeded"
     else:
         state = "unknown"
@@ -1706,22 +1722,35 @@ def build_tmux_launch_command(
     base64 保证任意引号与变量原样落盘，再由 `bash -o pipefail` + `tee` 写到与 `cmd_logs` / `cmd_wait`
     完全同一份日志路径 `{log_dir}/{session_name}.log`，并把真实退出码落入 `{log_dir}/{session_name}.exit`。
     """
-    if not session_name or not session_name.startswith("ava-"):
-        raise ValueError(f"tmux 会话名必须以 ava- 开头（watchdog 靠这个前缀判活跃）: {session_name!r}")
-    target_log_dir = (log_dir or REMOTE_LOG_DIR).rstrip("/")
-    script_path = f"{remote_root.rstrip('/')}/.ava_task_{session_name}.sh"
+    if not session_name or not _TMUX_SESSION_NAME_RE.fullmatch(session_name):
+        raise ValueError(
+            f"tmux 会话名必须符合 ava-[A-Za-z0-9_.-]+（watchdog 靠 ava- 前缀判活跃，且拒绝特殊字符）: {session_name!r}"
+        )
+    target_root = remote_root.rstrip("/") or "/"
+    target_log_dir = (log_dir or REMOTE_LOG_DIR).rstrip("/") or "/"
+    script_path = f"{target_root}/.ava_task_{session_name}.sh"
+    wrap_path = f"{target_root}/.ava_wrap_{session_name}.sh"
     log_path = remote_task_log_path(session_name, target_log_dir)
     exit_path = remote_task_exit_path(session_name, target_log_dir)
     encoded = base64.b64encode(remote_cmd.encode("utf-8")).decode("ascii")
+    wrapper_body = (
+        "set -o pipefail\n"
+        f"bash {shlex.quote(script_path)} 2>&1 | tee {shlex.quote(log_path)}\n"
+        "rc=${PIPESTATUS[0]}\n"
+        f"printf '%s\\n' \"$rc\" > {shlex.quote(exit_path)}\n"
+        "exit \"$rc\"\n"
+    )
+    wrap_encoded = base64.b64encode(wrapper_body.encode("utf-8")).decode("ascii")
+    tmux_cmd_arg = f"bash {shlex.quote(wrap_path)}"
     return (
-        f"mkdir -p {shlex.quote(target_log_dir)} && "
+        f"mkdir -p {shlex.quote(target_root)} {shlex.quote(target_log_dir)} && "
         f"rm -f {shlex.quote(exit_path)} && "
         f"echo {encoded} | base64 -d > {shlex.quote(script_path)} && "
         f"chmod +x {shlex.quote(script_path)} && "
+        f"echo {wrap_encoded} | base64 -d > {shlex.quote(wrap_path)} && "
+        f"chmod +x {shlex.quote(wrap_path)} && "
         f"tmux kill-session -t {shlex.quote(session_name)} 2>/dev/null; "
-        f"tmux new-session -d -s {shlex.quote(session_name)} "
-        f"'bash -o pipefail -c \"bash {script_path} 2>&1 | tee {log_path}\"; "
-        f"printf \"%s\\n\" $? > {exit_path}'"
+        f"tmux new-session -d -s {shlex.quote(session_name)} {shlex.quote(tmux_cmd_arg)}"
     )
 
 
@@ -1845,26 +1874,37 @@ def build_remote_run_command(
             while i < len(tokens):
                 t = tokens[i]
                 if t.startswith("--"):
-                    if t in EXTRA_ARG_BOOLEAN:
-                        extra_flags.append(t)
+                    flag = t
+                    eq_val: str | None = None
+                    if "=" in t:
+                        flag, eq_val = t.split("=", 1)
+                    if flag in EXTRA_ARG_BOOLEAN:
+                        if eq_val is not None:
+                            raise ValueError(f"布尔参数 {flag} 不接受值: {t!r}")
+                        extra_flags.append(flag)
                         i += 1
-                    elif t in EXTRA_ARG_RULES:
-                        if i + 1 >= len(tokens):
-                            raise ValueError(f"参数 {t} 缺少值")
-                        val = tokens[i + 1]
-                        if not re.fullmatch(EXTRA_ARG_RULES[t], val):
-                            raise ValueError(f"参数 {t} 的值非法: {val!r}")
-                        if t == "--shots-dir":
+                    elif flag in EXTRA_ARG_RULES:
+                        if eq_val is not None:
+                            val = eq_val
+                            step = 1
+                        else:
+                            if i + 1 >= len(tokens):
+                                raise ValueError(f"参数 {flag} 缺少值")
+                            val = tokens[i + 1]
+                            step = 2
+                        if not re.fullmatch(EXTRA_ARG_RULES[flag], val):
+                            raise ValueError(f"参数 {flag} 的值非法: {val!r}")
+                        if flag == "--shots-dir":
                             shots_dir = val
-                        elif t == "--frames-dir":
+                        elif flag == "--frames-dir":
                             frames_dir = val
-                        elif t == "--out-dir":
+                        elif flag == "--out-dir":
                             out_dir = val
                         else:
-                            extra_flags.extend([t, val])
-                        i += 2
+                            extra_flags.extend([flag, val])
+                        i += step
                     else:
-                        raise ValueError(f"不支持或未授权的远端参数旗标: {t}")
+                        raise ValueError(f"不支持或未授权的远端参数旗标: {flag}")
                 else:
                     if not re.fullmatch(r'^[A-Za-z0-9_-]+$', t):
                         raise ValueError(f"非法池名或集键: {t!r}")
@@ -2314,7 +2354,7 @@ def resolve_effective_cloud_provider_for_agent(
     *,
     root: Path | None = None,
 ) -> str:
-    """为 Agent 审查与审批卡解析命令实际命中的云端后端（含跨后端既有命名槽位反查）。"""
+    """为 Agent 审查与审批卡解析命令实际命中的云端后端（含 `AVA_CLOUD_SLOT` 与跨后端既有命名槽位反查）。"""
     if prov_flag:
         return prov_flag
     try:
@@ -2322,15 +2362,19 @@ def resolve_effective_cloud_provider_for_agent(
         cdir = (Path(root) / "data" / "cloud") if root is not None else None
         cfg_g, cfg_l = load_cloud_config(config_dir=cfg_dir) if cfg_dir is not None else load_cloud_config()
         eff_prov = resolve_provider(cfg_g, cfg_l, None)
+        try:
+            eff_slot, _ = resolve_slot(slot_flag, allow_auto=True)
+        except ValueError:
+            eff_slot = (slot_flag or "").strip() or DEFAULT_SLOT
         if (
             not os.environ.get("AVA_CLOUD_PROVIDER", "").strip()
-            and slot_flag
-            and slot_flag not in (DEFAULT_SLOT, "auto")
+            and eff_slot
+            and eff_slot not in (DEFAULT_SLOT, "auto")
             and subcommand not in ("up", "connect", "use", None)
         ):
             try:
                 eff_prov = _resolve_provider_for_existing_slot(
-                    cfg_g, cfg_l, eff_prov, slot_flag, cloud_dir=cdir
+                    cfg_g, cfg_l, eff_prov, eff_slot, cloud_dir=cdir
                 )
             except SystemExit:
                 pass
@@ -2468,8 +2512,8 @@ def _ssh(
     return res
 
 
-def _colab_cli_proxy_target_for_host(host: str) -> tuple[Path, str] | None:
-    """从 `data/cloud/ssh_config` 解析该 Host 是否走 `cloud_colab_cli proxy`，返回 `(sessions_file, session_name)`。"""
+def _colab_cli_proxy_target_for_host(host: str) -> tuple[Path, str, str | None] | None:
+    """从 `data/cloud/ssh_config` 解析该 Host 是否走 `cloud_colab_cli proxy`，返回 `(sessions_file, session_name, cli_bin)`。"""
     cfg_path = ssh_config_file()
     try:
         if not cfg_path.is_file():
@@ -2500,6 +2544,7 @@ def _colab_cli_proxy_target_for_host(host: str) -> tuple[Path, str] | None:
                 return None
             cfg_val = None
             sess_val = None
+            cli_bin_val = None
             for i, tok in enumerate(toks):
                 if tok == "--config" and i + 1 < len(toks):
                     cfg_val = toks[i + 1]
@@ -2509,24 +2554,44 @@ def _colab_cli_proxy_target_for_host(host: str) -> tuple[Path, str] | None:
                     sess_val = toks[i + 1]
                 elif tok.startswith("--session="):
                     sess_val = tok.split("=", 1)[1]
+                elif tok == "--cli-bin" and i + 1 < len(toks):
+                    cli_bin_val = toks[i + 1]
+                elif tok.startswith("--cli-bin="):
+                    cli_bin_val = tok.split("=", 1)[1]
             if cfg_val and sess_val:
-                return Path(cfg_val), sess_val
+                return Path(cfg_val), sess_val, cli_bin_val
             return None
     return None
 
 
-def is_ssh_reachable(host: str = "autodl") -> bool:
+def is_ssh_reachable(host: str = "autodl", *, cleanup_stale: bool = True) -> bool:
     """探测 SSH 连通性（colab_cli 槽位先查本地 sessions.json，离线零网络秒返 False）。"""
     proxy_target = _colab_cli_proxy_target_for_host(host)
     if proxy_target is not None:
-        sessions_file, sess_name = proxy_target
+        sessions_file, sess_name, _cli_bin = proxy_target
         if not cloud_colab_cli.session_exists_in_store(sessions_file, sess_name):
             return False
     try:
         res = _ssh("true", host=host, check=False, timeout=8)
-        return res.returncode == 0
+        if res.returncode == 0:
+            return True
     except Exception:
-        return False
+        pass
+    if cleanup_stale and proxy_target is not None:
+        sessions_file, sess_name, cli_bin = proxy_target
+        age_s = cloud_colab_cli.sessions_store_age_seconds(sessions_file)
+        if age_s is not None and age_s >= cloud_colab_cli.STALE_USAGE_GRACE_S:
+            cli_cmd = cloud_colab_cli.resolve_colab_cli_command(explicit_bin=cli_bin)
+            if cli_cmd is not None:
+                usage = cloud_colab_cli.query_colab_usage(
+                    sessions_file=sessions_file, cli_cmd=cli_cmd, timeout_s=8
+                )
+                if usage is not None and usage.get("active_assignments") == 0:
+                    cloud_colab_cli.remove_session_from_store(sessions_file, sess_name)
+    return False
+
+
+_ORIGINAL_IS_SSH_REACHABLE = is_ssh_reachable
 
 
 def _probe_reachable_with_retry(host: str, *, should_retry: bool = False) -> bool:
@@ -3436,7 +3501,7 @@ def cmd_connect(args: argparse.Namespace) -> int:
                 raise SystemExit(f"FAIL {exc}") from exc
             if isinstance(saved_url, str) and saved_url.strip():
                 nb_url = saved_url.strip()
-            login_conn: dict[str, Any] = {"notebook_url": nb_url}
+            login_conn: dict[str, Any] = {"notebook_url": nb_url, "boot_mode": "browser"}
             if bp_arg:
                 login_conn["browser_profile"] = bp_arg
             with cloud_state_lock():
@@ -3445,7 +3510,7 @@ def cmd_connect(args: argparse.Namespace) -> int:
                 paths.atomic_write(f_local, json.dumps(merged, ensure_ascii=False, indent=2) + "\n")
             print(f"[OK] Google/Colab 登录态已保存到隔离浏览器目录: {prof_dir}")
             slot_flag = f" --slot {slot}" if slot != DEFAULT_SLOT else ""
-            print(f"[*] 之后执行 `python -m pipeline.cloud up --provider colab{slot_flag}` 可自动无头拉起 Colab 并接通 SSH。")
+            print(f"[*] 之后执行 `python -m pipeline.cloud up --provider colab --boot-mode browser{slot_flag}` 可自动无头拉起 Colab 并接通 SSH。")
             return 0
 
         login_text = (getattr(args, "login", None) or "").strip()
@@ -3457,6 +3522,41 @@ def cmd_connect(args: argparse.Namespace) -> int:
                 identity_path = cloud_colab_cli.resolve_ssh_identity(id_arg)
             except (RuntimeError, ValueError) as exc:
                 raise SystemExit(f"FAIL {exc}") from exc
+
+            sess_name = cloud_colab_cli.colab_session_name_for_slot(slot)
+            new_cli_target = f"colab-cli:{sess_name}"
+            local = json.loads(f_local.read_text(encoding="utf-8")) if f_local.exists() else local
+            existing_target = connection_target(local, provider=provider, slot=slot)
+            existing_sfile = session_file_for(provider, slot, migrate=False)
+            if existing_target and existing_target != new_cli_target and (existing_sfile.exists() or ssh_config_file().is_file()):
+                existing_alias = provider_ssh_host(cfg_global, local, provider, slot=slot)
+                reachable_old = _probe_reachable_with_retry(existing_alias, should_retry=existing_sfile.exists())
+                if reachable_old:
+                    rpaths_old = provider_remote_paths(cfg_global, provider)
+                    active_tasks = remote_active_tasks(host=existing_alias)
+                    hold_res = _ssh(f"cat {rpaths_old['hold_path']} 2>/dev/null; date +%s", host=existing_alias, check=False)
+                    hold = parse_hold(hold_res.stdout) if hold_res.returncode == 0 else None
+                    guard_err = evaluate_slot_busy_guard(
+                        provider=provider,
+                        slot=slot,
+                        host=existing_alias,
+                        slot_explicit=slot_explicit,
+                        action="connect",
+                        active_tasks=active_tasks,
+                        hold=hold,
+                        online=True,
+                    )
+                    if guard_err:
+                        raise SystemExit(guard_err)
+                elif existing_sfile.exists():
+                    _settle_replaced_session(
+                        existing_sfile,
+                        cfg_global,
+                        provider=provider,
+                        slot=slot,
+                        reachable=False,
+                        reason="connect 切至 colab_cli 前自动补结算离线旧会话",
+                    )
 
             sessions_file = cloud_colab_cli.colab_cli_sessions_file()
             auth_ok, auth_msg, auth_info = cloud_colab_cli.check_auth_status(
@@ -3474,7 +3574,6 @@ def cmd_connect(args: argparse.Namespace) -> int:
                     raise SystemExit(f"FAIL {exc}") from exc
                 auth_msg = (auth_info or {}).get("email") or "已登录"
 
-            sess_name = cloud_colab_cli.colab_session_name_for_slot(slot)
             conn_cli: dict[str, Any] = {
                 "server": cloud_colab_cli.COLAB_CLI_HOST,
                 "user": cloud_colab_cli.COLAB_CLI_USER,
@@ -3493,6 +3592,7 @@ def cmd_connect(args: argparse.Namespace) -> int:
             print(f"[OK] Google Colab CLI 认证就绪（账号: {auth_msg}，SSH 密钥: {identity_path}）")
             print(f"[OK] colab 连接配置已写入：{endpoint}（别名 {alias}{slot_desc}）")
 
+            drive_cleanup_failed = False
             if getattr(args, "drive_auth", False):
                 created_tmp = False
                 if not cloud_colab_cli.session_exists_in_store(sessions_file, sess_name):
@@ -3515,17 +3615,27 @@ def cmd_connect(args: argparse.Namespace) -> int:
                         print("[OK] Google Drive 授权与挂载完成，后续 cloud up 可静默恢复 venv 缓存。")
                     else:
                         print("[WARN] Google Drive 授权未完成（不影响后续 cloud up 在线构建 venv）。", file=sys.stderr)
+                except RuntimeError as exc:
+                    raise SystemExit(f"FAIL {exc}") from exc
                 finally:
                     if created_tmp:
-                        cloud_colab_cli.stop_colab_runtime(
-                            sess_name, sessions_file=sessions_file, cli_cmd=cli_cmd
+                        ok_stop, stop_msg = cloud_colab_cli.stop_colab_runtime(
+                            sess_name, sessions_file=sessions_file, cli_cmd=cli_cmd, force_call=True
                         )
-                        print(f"[*] 已释放临时 Drive 授权运行时 {sess_name}。")
+                        if ok_stop:
+                            print(f"[*] 已释放临时 Drive 授权运行时 {sess_name}。")
+                        else:
+                            drive_cleanup_failed = True
+                            print(
+                                f"FAIL 释放临时 Drive 授权运行时 {sess_name} 失败: {stop_msg}\n"
+                                f"     请立即执行 `python -m pipeline.cloud down --provider colab{slot_flag}` 停止计费！",
+                                file=sys.stderr,
+                            )
 
             print(f"[*] 之后执行 `python -m pipeline.cloud up --provider colab{slot_flag}` 即可自动选卡开机。")
             if merged.get("active_provider", cfg_global.get("provider", "autodl")) != "colab":
                 print("[*] 提示: 如需默认走 Colab，请执行: python -m pipeline.cloud use colab")
-            return 0
+            return 1 if drive_cleanup_failed else 0
 
         if not login_text:
             raise SystemExit(f"FAIL {provider} 需要提供控制台登录指令或隧道主机，如: cloud connect \"ssh -p ...\" --provider {provider}")
@@ -3614,7 +3724,7 @@ def cmd_connect(args: argparse.Namespace) -> int:
             alloc_lock.unlink(missing_ok=True)
 
 
-def _doctor_colab_drive(ctx: dict[str, Any]) -> int:
+def _doctor_colab_drive(ctx: dict[str, Any], *, task: str | None = None) -> int:
     """colab-drive 后端诊断：本地 Drive 目录、Worker 心跳、代码一致性、GPU 与模型报告。"""
     cfg_global = ctx["cfg_global"]
     drive_root = ctx.get("drive_root")
@@ -3658,7 +3768,9 @@ def _doctor_colab_drive(ctx: dict[str, Any]) -> int:
         gpu_str = str(hb.get("gpu") or "")
         vram_mib = hb.get("gpu_mem_mib")
         raw_gpu = f"{gpu_str}, {int(vram_mib)}" if (gpu_str and vram_mib) else ""
-        g_tag, g_desc, g_ok = evaluate_doctor_gpu(raw_gpu, 0 if raw_gpu else 1, provider="colab-drive")
+        g_tag, g_desc, g_ok = evaluate_doctor_gpu(
+            raw_gpu, 0 if raw_gpu else 1, provider="colab-drive", task=task
+        )
         print(f"{g_tag:<5} [GPU] {g_desc}")
         if not g_ok:
             all_passed = False
@@ -3694,7 +3806,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     provider = ctx["provider"]
     slot = ctx["slot"]
     if provider == "colab-drive":
-        return _doctor_colab_drive(ctx)
+        return _doctor_colab_drive(ctx, task=getattr(args, "task", None))
 
     cfg_global = ctx["cfg_global"]
     rpaths = ctx["rpaths"]
@@ -4014,8 +4126,16 @@ def cmd_up(args: argparse.Namespace) -> int:
                 print(f"[OK] 会话已开启: {session_data['session']} (后端: colab-drive, 槽位: {slot}, 计费单位: CU)")
             return 0
 
+        prof_boot_mode = str(ctx["profile"].get("boot_mode") or "").strip().lower()
+        legacy_cloudflared = (
+            provider == "colab"
+            and ctx["profile"].get("proxy_type") == "cloudflared"
+            and bool(ctx["profile"].get("server"))
+        )
         boot_mode = str(
             getattr(args, "boot_mode", None)
+            or prof_boot_mode
+            or ("browser" if legacy_cloudflared else None)
             or st.get("boot_mode")
             or "cli"
         ).strip().lower()
@@ -4041,16 +4161,32 @@ def cmd_up(args: argparse.Namespace) -> int:
 
         cur_target = connection_target(ctx["cfg_local"], provider=provider, slot=slot)
         has_active_session = has_valid_active_session_for_target(prev, cur_target)
-        # 若从旧 cloudflared 迁到 cli 模式，不把旧隧道当作活跃 cli 会话复用
-        if provider == "colab" and boot_mode == "cli" and ctx["profile"].get("proxy_type") != "colab_cli":
+        switching_legacy_to_cli = (
+            provider == "colab"
+            and boot_mode == "cli"
+            and ctx["profile"].get("proxy_type") != "colab_cli"
+        )
+        # 已配置目标的 AutoDL 或已有有效活跃会话做一次 2s 短重试，吸收单次公网/隧道瞬断；
+        # 尚未配置目标的槽位、或 colab_cli 本地会话表无记录的全新槽位直接判离线，免无谓 SSH 探测。
+        colab_cli_absent = (
+            provider == "colab"
+            and boot_mode == "cli"
+            and ctx["profile"].get("proxy_type") == "colab_cli"
+            and not cloud_colab_cli.session_exists_in_store(
+                cloud_colab_cli.colab_cli_sessions_file(),
+                str(
+                    ctx["profile"].get("colab_session")
+                    or cloud_colab_cli.colab_session_name_for_slot(slot)
+                ),
+            )
+        )
+        if (switching_legacy_to_cli and not cur_target) or colab_cli_absent:
             reachable = False
         else:
-            # 已配置目标的 AutoDL 或已有有效活跃会话做一次 2s 短重试，吸收单次公网/隧道瞬断；
-            # 尚未配置目标的 AutoDL 不做额外退避，避免无谓等待。
             should_retry_probe = has_active_session or (provider == "autodl" and bool(cur_target))
             reachable = _probe_reachable_with_retry(host, should_retry=should_retry_probe)
 
-        if reachable and (not slot_explicit or recreate):
+        if reachable and (not slot_explicit or recreate or switching_legacy_to_cli):
             active_tasks = remote_active_tasks(host=host)
             hold_res = _ssh(f"cat {rpaths['hold_path']} 2>/dev/null; date +%s", host=host, check=False)
             hold = parse_hold(hold_res.stdout) if hold_res.returncode == 0 else None
@@ -4066,6 +4202,13 @@ def cmd_up(args: argparse.Namespace) -> int:
             )
             if guard_err:
                 raise SystemExit(guard_err)
+            if switching_legacy_to_cli and not recreate:
+                raise SystemExit(
+                    f"FAIL 槽位 {slot!r} 已有在线的 cloudflared/browser 运行时 ({cur_target})，"
+                    "直接切到 --boot-mode cli 会同时开出两台计费 VM。\n"
+                    "     如需释放旧运行时并迁到 CLI，请加 --recreate；"
+                    "如需沿用现有运行时，请加 --boot-mode browser。"
+                )
 
         if provider == "colab" and recreate:
             if sfile.exists() and prev is not None:
@@ -4179,17 +4322,37 @@ def cmd_up(args: argparse.Namespace) -> int:
                 ctx["profile"] = provider_profile(merged, "colab", slot=slot)
                 print(f"[OK] Colab 运行时已分配并刷新 SSH 配置：{endpoint}（别名 {host}, 槽位 {slot}）")
 
-                # 等待 WebSocket SSH 就绪（通常 2–5 秒）
+                def _rollback_allocated_colab(reason: str) -> str:
+                    _close_ssh_control_master(host)
+                    ok_rb, rb_msg = cloud_colab_cli.stop_colab_runtime(
+                        sess_name, sessions_file=sessions_file, cli_cmd=cli_cmd, force_call=True
+                    )
+                    if ok_rb:
+                        return f"{reason}\n     已自动释放刚分配的运行时 {sess_name} 以停止计费。"
+                    return (
+                        f"{reason}\n"
+                        f"     [WARN] 自动释放 {sess_name} 失败 ({rb_msg})，"
+                        f"请立即执行 `cloud down --provider colab` 停止计费！"
+                    )
+
+                # 等待 WebSocket SSH 就绪（通常 2–5 秒）；新开机握手轮询绝不触发 stale 删库
                 ssh_ready = False
                 for _ in range(10):
-                    if is_ssh_reachable(host):
+                    ok_reach = (
+                        is_ssh_reachable(host, cleanup_stale=False)
+                        if is_ssh_reachable is _ORIGINAL_IS_SSH_REACHABLE
+                        else is_ssh_reachable(host)
+                    )
+                    if ok_reach:
                         ssh_ready = True
                         break
                     time.sleep(2)
                 if not ssh_ready:
                     raise SystemExit(
-                        f"FAIL Colab 运行时已分配 ({sess_name})，但 WebSocket SSH 握手未就绪。\n"
-                        f"     请检查 `~/.ssh/id_ed25519` 或运行 `cloud down --provider colab` 释放后重试。"
+                        _rollback_allocated_colab(
+                            f"FAIL Colab 运行时已分配 ({sess_name})，但 WebSocket SSH 握手未就绪。\n"
+                            "     请检查 `~/.ssh/id_ed25519` 或稍后重试。"
+                        )
                     )
 
                 # 尝试非交互静默挂载 Drive 以复用 venv 缓存；未授权时零阻塞降级走 uv 在线建 venv
@@ -4234,7 +4397,9 @@ def cmd_up(args: argparse.Namespace) -> int:
                         (f"{boot_res.stdout}\n{boot_res.stderr}".strip()).splitlines()[-15:]
                     )
                     raise SystemExit(
-                        f"FAIL Colab 远端环境初始化失败（退出码 {boot_res.returncode}）:\n{err_tail}"
+                        _rollback_allocated_colab(
+                            f"FAIL Colab 远端环境初始化失败（退出码 {boot_res.returncode}）:\n{err_tail}"
+                        )
                     )
                 for ln in (boot_res.stdout or "").splitlines():
                     if ln.strip().startswith(("[OK]", "[*]")):
@@ -4866,27 +5031,37 @@ def cmd_down(args: argparse.Namespace) -> int:
         print("[!] 60 秒内 Worker 仍在心跳（Drive 同步可能有延迟），请到 Colab 界面确认断开连接。")
         return 0
 
-    if reachable:
-        if provider == "colab":
-            prof_down = provider_profile(ctx["cfg_local"], provider, slot=slot)
-            if prof_down.get("proxy_type") == "colab_cli":
-                sess_name = str(
-                    prof_down.get("colab_session")
-                    or cloud_colab_cli.colab_session_name_for_slot(slot)
-                )
-                sessions_file = cloud_colab_cli.colab_cli_sessions_file()
+    if provider == "colab":
+        prof_down = provider_profile(ctx["cfg_local"], provider, slot=slot)
+        if prof_down.get("proxy_type") == "colab_cli":
+            sess_name = str(
+                prof_down.get("colab_session")
+                or cloud_colab_cli.colab_session_name_for_slot(slot)
+            )
+            sessions_file = cloud_colab_cli.colab_cli_sessions_file()
+            has_cli_session = cloud_colab_cli.session_exists_in_store(sessions_file, sess_name)
+            if reachable or has_cli_session:
                 cli_cmd = cloud_colab_cli.resolve_colab_cli_command(explicit_bin=prof_down.get("cli_bin"))
                 _close_ssh_control_master(host)
-                if cli_cmd is not None:
-                    print(f"[*] 正在经 google-colab-cli 释放运行时 ({sess_name})...")
-                    ok_stop, stop_msg = cloud_colab_cli.stop_colab_runtime(
-                        sess_name, sessions_file=sessions_file, cli_cmd=cli_cmd
+                if cli_cmd is None:
+                    print(
+                        f"FAIL 未检测到 google-colab-cli，无法释放运行时 {sess_name}；"
+                        f"请手动执行 `colab stop -s {sess_name}` 或在 Colab 网页端释放！",
+                        file=sys.stderr,
                     )
-                    if ok_stop:
-                        print(f"[OK] 已验证：Colab 运行时 {sess_name} 已停止并释放（CU 计费已停止）。")
-                        return 0
-                    print(f"FAIL colab stop 释放 {sess_name} 失败: {stop_msg}", file=sys.stderr)
                     return 1
+                print(f"[*] 正在经 google-colab-cli 释放运行时 ({sess_name})...")
+                ok_stop, stop_msg = cloud_colab_cli.stop_colab_runtime(
+                    sess_name, sessions_file=sessions_file, cli_cmd=cli_cmd
+                )
+                if ok_stop:
+                    print(f"[OK] 已验证：Colab 运行时 {sess_name} 已停止并释放（CU 计费已停止）。")
+                    return 0
+                print(f"FAIL colab stop 释放 {sess_name} 失败: {stop_msg}", file=sys.stderr)
+                return 1
+
+    if reachable:
+        if provider == "colab":
             print("[*] 正在通知 Colab 运行时释放（runtime.unassign）...")
             unassign = rpaths["unassign_path"]
             _ssh(
@@ -5154,23 +5329,7 @@ def _probe_slot_summary(
 
 
 def cmd_status(args: argparse.Namespace) -> int:
-    """工况与账簿查询命令（支持 AutoDL / Colab SSH / Colab Drive、多槽位汇总、双单位账簿与 --task 单次任务状态）。"""
-    task_query = getattr(args, "task", None)
-    if task_query is not None:
-        sess = (task_query or "ava-tts").strip() or "ava-tts"
-        if not sess.startswith("ava-") and sess in ALLOWED_TASKS:
-            sess = f"ava-{sess}"
-        wait_ns = argparse.Namespace(
-            provider=getattr(args, "provider", None),
-            slot=getattr(args, "slot", None),
-            session=sess,
-            session_opt=None,
-            interval=1,
-            timeout=0,
-            raw=False,
-        )
-        return cmd_wait(wait_ns)
-
+    """工况与账簿查询命令（支持 AutoDL / Colab SSH / Colab Drive、多槽位汇总、双单位账簿与 --task 任务快照）。"""
     ctx = _cloud_context(args)
     cfg_global, provider, slot, slot_explicit, host, rpaths, st, unit = (
         ctx["cfg_global"],
@@ -5224,6 +5383,31 @@ def cmd_status(args: argparse.Namespace) -> int:
             primary_probe_cache = (online, hb.get("gpu"), active_jobs, hold)
         else:
             primary_probe_cache = (online, None, (), None)
+        task_opt = getattr(args, "task", None)
+        if task_opt and reachable_fs and drive_root:
+            q_str = str(task_opt).strip()
+            jobs = cloud_drive.list_drive_jobs(drive_root)
+            match = next((j for j in jobs if j["job_id"] == q_str), None)
+            if match is None:
+                task_hint = q_str.removeprefix("ava-")
+                match = cloud_drive.latest_job_for(drive_root, task=task_hint)
+            if match is None:
+                print(f"任务快照     : 未找到与 {q_str} 匹配的 Drive 队列任务")
+            else:
+                jid = match["job_id"]
+                st_dict = match.get("status") or {}
+                st_name = str(st_dict.get("state") or "queued")
+                raw_log = cloud_drive.read_drive_job_logs(drive_root, jid, lines=40) or ""
+                filtered, _ = filter_remote_task_log(raw_log)
+                non_empty = [ln.strip() for ln in filtered.splitlines() if ln.strip()]
+                completed = len(set(_SEG_DONE_RE.findall(filtered)))
+                print(f"任务快照     : {jid} | state={st_name} | 已完成 {completed} 段")
+                if non_empty:
+                    print(f"最新有效进度 : {non_empty[-1][:120]}")
+                if st_name == "failed" and non_empty:
+                    print("最近错误尾部 :")
+                    for eln in non_empty[-6:]:
+                        print(f"               {eln[:140]}")
     else:
         _require_local_cloudflared(ctx["profile"])
         reachable = is_ssh_reachable(host)
@@ -5949,12 +6133,28 @@ def cmd_lib_captions(args: argparse.Namespace) -> int:
     print(f"    远端执行: {remote_cmd}")
     _ssh(build_tmux_launch_command(LIB_CAPTIONS_SESSION, remote_cmd, remote_root, log_dir=log_dir), host=host)
     snap = _verify_launched_task_alive(host, LIB_CAPTIONS_SESSION, log_dir, remote_root)
-    if snap is not None and snap["state"] == "failed":
+    if snap is None:
+        print(
+            f"WARN 已发送远端番池打标启动命令，但启动后存活探针 SSH 未返回，无法确认任务是否存活。\n"
+            f"     请立即复核: python -m pipeline.cloud logs {LIB_CAPTIONS_SESSION}{slot_flag}",
+            file=sys.stderr,
+        )
+        return 1
+    if snap["state"] == "failed":
         print(f"FAIL 远端番池打标启动后立即退出（exit={snap['exit_code']}）：", file=sys.stderr)
         for ln in (snap["error_tail"] or snap["filtered_log"].splitlines()[-15:]):
             print(f"     {ln}", file=sys.stderr)
         return 1
-    if snap is not None and snap["state"] == "succeeded":
+    if snap["state"] == "unknown":
+        print(
+            f"FAIL 远端番池打标启动后未在 tmux 存活且无退出码（state=unknown），疑似秒挂：",
+            file=sys.stderr,
+        )
+        for ln in (snap["error_tail"] or snap["filtered_log"].splitlines()[-15:]):
+            print(f"     {ln}", file=sys.stderr)
+        print(f"     排查命令: python -m pipeline.cloud logs {LIB_CAPTIONS_SESSION}{slot_flag}", file=sys.stderr)
+        return 1
+    if snap["state"] == "succeeded":
         print("[OK] 远端番池打标已完成。")
     else:
         print("[OK] 已在远端后台运行。")
@@ -6020,8 +6220,8 @@ def resolve_episode_rel_path(target: Any, *, root: Path | None = None) -> tuple[
     """把本期目录参数解析为 (仓库内绝对路径, 相对仓库根的路径)。纯函数。
 
     支持两种合法输入：
-    1. 仓库内路径（如 `data/episodes/<期>` 或 `<ROOT>/data/episodes/<企划>/<卷>`）：直接按字面相对 `ROOT`，
-       绝不穿透 `data/` 符号链接；
+    1. 仓库内路径（如 `data/episodes/<期>` 或 `<ROOT>/data/episodes/<企划>/<卷>`）：按字面相对 `ROOT`，
+       允许 `data/` 整体软链指向外置盘，但严格校验真实解析路径未通过内部软链逃逸目录边界；
     2. 穿透 `data/` 软链后的外置盘绝对路径（如 `/Volumes/Samsung T7/.../episodes/<企划>/<卷>`）：
        仅当其真实路径严格位于 `(ROOT / 'data').resolve()` 之下时，按真实子路径完整折回 `data/...`
        （保留全部企划/卷中间层级，绝不静默丢层）；其余仓库外路径一律显式报 `ValueError`。
@@ -6030,13 +6230,43 @@ def resolve_episode_rel_path(target: Any, *, root: Path | None = None) -> tuple[
     raw = Path(target)
     ep_dir = raw if raw.is_absolute() else (repo_root / raw)
     ep_dir = Path(os.path.normpath(ep_dir))
+    data_link = repo_root / "data"
     try:
         rel = ep_dir.relative_to(repo_root)
-        return ep_dir, rel.as_posix()
     except ValueError:
-        pass
+        rel = None
 
-    data_link = repo_root / "data"
+    if rel is not None:
+        try:
+            cand_real = ep_dir.resolve()
+        except OSError as exc:
+            raise ValueError(f"无法解析本期目录路径 {ep_dir}: {exc}") from exc
+        if rel.parts[:2] == ("data", "episodes") and (data_link / "episodes").exists():
+            ep_root_real = (data_link / "episodes").resolve()
+            try:
+                cand_real.relative_to(ep_root_real)
+            except ValueError as exc:
+                raise ValueError(
+                    f"本期目录存在越界符号链接逃逸：{ep_dir} -> {cand_real}（必须位于 {ep_root_real} 内）"
+                ) from exc
+        elif rel.parts[:1] == ("data",) and data_link.exists():
+            data_real = data_link.resolve()
+            try:
+                cand_real.relative_to(data_real)
+            except ValueError as exc:
+                raise ValueError(
+                    f"路径存在越界符号链接逃逸：{ep_dir} -> {cand_real}（必须位于 {data_real} 内）"
+                ) from exc
+        else:
+            repo_real = repo_root.resolve()
+            try:
+                cand_real.relative_to(repo_real)
+            except ValueError as exc:
+                raise ValueError(
+                    f"路径存在越界符号链接逃逸：{ep_dir} -> {cand_real}（必须位于 {repo_real} 内）"
+                ) from exc
+        return ep_dir, rel.as_posix()
+
     try:
         if data_link.exists():
             data_real = data_link.resolve()
@@ -6058,6 +6288,7 @@ def _verify_pulled_outputs(
     *,
     provider: str = "autodl",
     slot: str = DEFAULT_SLOT,
+    rsync_failed: bool = False,
 ) -> int:
     """统一校验从云端拉回的本期产物（SSH 与 Drive 后端共用）。"""
     session_tasks: list[str] = []
@@ -6070,18 +6301,57 @@ def _verify_pulled_outputs(
 
     probe_log = ep_dir / "03-audio" / "probe.log"
     mf = ep_dir / "03-audio" / "manifest.json"
+    cap_dir = ep_dir / "04-patch" / "vindex"
+    cap_files = list(cap_dir.glob("*.captions.json")) if cap_dir.is_dir() else []
     verified_any = False
-    has_failure = False
+    has_failure = bool(rsync_failed)
 
-    if "probe" in session_tasks or not session_tasks:
+    if session_tasks:
+        if "probe" in session_tasks:
+            if probe_log.exists():
+                print(f"[OK] 03-audio/probe.log 已拉回: {probe_log.read_text(encoding='utf-8').strip()[:80]}")
+                verified_any = True
+            else:
+                print("FAIL 本次 probe 任务未拉回 03-audio/probe.log", file=sys.stderr)
+                has_failure = True
+
+        if "tts" in session_tasks:
+            if mf.exists():
+                try:
+                    json.loads(mf.read_text(encoding="utf-8"))
+                    print("[OK] 03-audio/manifest.json 结构校验通过。")
+                    verified_any = True
+                except Exception as e:
+                    print(f"FAIL 拉回的 manifest.json 损坏: {e}", file=sys.stderr)
+                    has_failure = True
+            else:
+                print("FAIL 本次 tts 任务未拉回 03-audio/manifest.json", file=sys.stderr)
+                has_failure = True
+
+        if "captions" in session_tasks:
+            if cap_files:
+                total_pending = 0
+                for cf in cap_files:
+                    try:
+                        cdata = json.loads(cf.read_text(encoding="utf-8"))
+                        rows = cdata.get("captions", [])
+                        total_pending += sum(1 for r in rows if r.get("status") not in ("ok", "failed"))
+                    except Exception:
+                        total_pending += 1
+                if total_pending > 0:
+                    print(f"FAIL 拉回的 captions 尚有 {total_pending} 个镜头未完成（pending）", file=sys.stderr)
+                    has_failure = True
+                else:
+                    print("[OK] 04-patch/vindex/ captions 校验通过（无 pending 行）。")
+                    verified_any = True
+            else:
+                print("FAIL 本次 captions 任务未拉回 04-patch/vindex/*.captions.json", file=sys.stderr)
+                has_failure = True
+    else:
+        # 无活跃会话任务记录（如 down 后补拉或会话文件损坏）：按实际已存在的产物做结构核验，不强求 probe.log
         if probe_log.exists():
-            print(f"[OK] 03-audio/probe.log 已拉回: {probe_log.read_text(encoding='utf-8').strip()[:80]}")
+            print(f"[OK] 03-audio/probe.log 存在: {probe_log.read_text(encoding='utf-8').strip()[:80]}")
             verified_any = True
-        else:
-            print("FAIL 本次 probe 任务未拉回 03-audio/probe.log", file=sys.stderr)
-            has_failure = True
-
-    if "tts" in session_tasks:
         if mf.exists():
             try:
                 json.loads(mf.read_text(encoding="utf-8"))
@@ -6090,13 +6360,6 @@ def _verify_pulled_outputs(
             except Exception as e:
                 print(f"FAIL 拉回的 manifest.json 损坏: {e}", file=sys.stderr)
                 has_failure = True
-        else:
-            print("FAIL 本次 tts 任务未拉回 03-audio/manifest.json", file=sys.stderr)
-            has_failure = True
-
-    if "captions" in session_tasks:
-        cap_dir = ep_dir / "04-patch" / "vindex"
-        cap_files = list(cap_dir.glob("*.captions.json")) if cap_dir.is_dir() else []
         if cap_files:
             total_pending = 0
             for cf in cap_files:
@@ -6112,14 +6375,13 @@ def _verify_pulled_outputs(
             else:
                 print("[OK] 04-patch/vindex/ captions 校验通过（无 pending 行）。")
                 verified_any = True
-        else:
-            print("FAIL 本次 captions 任务未拉回 04-patch/vindex/*.captions.json", file=sys.stderr)
-            has_failure = True
 
-    if not verified_any:
+    if not verified_any and not rsync_failed:
         print(f"WARN 未验证到任何本次任务产物（本次任务: {session_tasks or '未知'}）", file=sys.stderr)
 
     if has_failure:
+        if rsync_failed:
+            print("FAIL pull 存在 rsync 传输失败，拒绝标为完成。", file=sys.stderr)
         return 1
     if verified_any:
         print("[OK] pull 完成。")
@@ -6255,12 +6517,38 @@ def cmd_run(args: argparse.Namespace) -> int:
     _ssh(tmux_launch, host=host)
 
     snap = _verify_launched_task_alive(host, session_name, log_dir, remote_root)
-    if snap is not None and snap["state"] == "failed":
+    if snap is None:
+        print(
+            f"WARN 已发送启动命令，但启动后存活探针 SSH 未返回，无法确认任务 {session_name} 是否存活。",
+            file=sys.stderr,
+        )
+        print(f"     排查命令: python -m pipeline.cloud logs {session_name}{slot_flag}", file=sys.stderr)
+        if do_wait:
+            return cmd_wait(argparse.Namespace(
+                provider=provider,
+                slot=slot,
+                session=session_name,
+                session_opt=None,
+                interval=wait_interval if wait_interval is not None else 15,
+                timeout=wait_timeout if wait_timeout is not None else 1800,
+                raw=False,
+            ))
+        return 1
+    if snap["state"] == "failed":
         print(f"FAIL 远端任务 {session_name} 启动后立即退出（exit={snap['exit_code']}）：", file=sys.stderr)
         for ln in (snap["error_tail"] or snap["filtered_log"].splitlines()[-15:]):
             print(f"     {ln}", file=sys.stderr)
         return 1
-    if snap is not None and snap["state"] == "succeeded":
+    if snap["state"] == "unknown":
+        print(
+            f"FAIL 远端任务 {session_name} 启动后未在 tmux 存活且无退出码（state=unknown），疑似秒挂：",
+            file=sys.stderr,
+        )
+        for ln in (snap["error_tail"] or snap["filtered_log"].splitlines()[-15:]):
+            print(f"     {ln}", file=sys.stderr)
+        print(f"     排查命令: python -m pipeline.cloud logs {session_name}{slot_flag}", file=sys.stderr)
+        return 1
+    if snap["state"] == "succeeded":
         print(f"[OK] 远端任务 {session_name} 已完成。")
         if snap["latest_progress"]:
             print(f"     {snap['latest_progress']}")
@@ -6341,6 +6629,7 @@ def cmd_pull(args: argparse.Namespace) -> int:
     print(f"[*] 从远端拉取执行产物（后端: {provider}, Host: {host}）...")
 
     skipped_optional = 0
+    rsync_failed = False
     for src, dst in sync_pairs:
         if present_srcs is not None and src not in present_srcs:
             skipped_optional += 1
@@ -6349,13 +6638,14 @@ def cmd_pull(args: argparse.Namespace) -> int:
         if res.returncode == 0:
             print(f"  ✓ 已拉取: {src} -> {dst}")
         else:
+            rsync_failed = True
             tail = (res.stderr.strip().splitlines() or [""])[-1][:120]
             print(f"  ! 拉取失败: {src}（rsync 退出码 {res.returncode}：{tail}）")
 
     if skipped_optional > 0 and present_srcs:
         print(f"  （已跳过 {skipped_optional} 项远端尚未生成的可选产物）")
 
-    return _verify_pulled_outputs(ep_dir, provider=provider, slot=slot)
+    return _verify_pulled_outputs(ep_dir, provider=provider, slot=slot, rsync_failed=rsync_failed)
 
 
 def cmd_attach(args: argparse.Namespace) -> int:
@@ -6395,6 +6685,9 @@ class _ParserHelpExit(Exception):
 
 class _SilentArgumentParser(argparse.ArgumentParser):
     """静默 argparse（不写 stderr/stdout、不调 sys.exit），供审批前参数预检线程安全复用。"""
+
+    def _print_message(self, message: str, file: Any = None) -> None:
+        return
 
     def error(self, message: str):
         raise ValueError(message)
@@ -6489,7 +6782,7 @@ def build_parser(parser_cls: type[argparse.ArgumentParser] = argparse.ArgumentPa
     p_up.add_argument("--mode", choices=["cardless", "gpu"], default=None,
                       help="声明开机模式 (cardless=无卡节能模式, gpu=带卡模式)；不填按 nvidia-smi 探测记")
     p_up.add_argument("--gpu", type=str, default=None,
-                      help="Colab CLI 选卡型号（T4 / L4 / A100 / H100 / V5E1 等，缺省读取 config/cloud.json default_gpu）")
+                      help=f"Colab CLI 选卡型号（{' / '.join(cloud_colab_cli.VALID_COLAB_GPUS)}，缺省读取 config/cloud.json default_gpu）")
     p_up.add_argument("--high-mem", action="store_true", help="Colab CLI 申请高内存运行时")
     p_up.add_argument("--no-drive", action="store_true", help="Colab CLI 开机时跳过 Google Drive 缓存挂载")
     p_up.add_argument("--boot-mode", choices=["cli", "browser"], default=None,

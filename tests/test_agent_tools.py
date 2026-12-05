@@ -1913,3 +1913,27 @@ def test_cloud_episode_autofill_symlink_fold_and_pre_approval_validation(tmp_pat
     # 4. 新增免卡子命令 wait 与 logs --session --raw 通过预检
     assert validate_pipeline_command("cloud wait ava-tts --interval 10 --timeout 600", ep_dir=ep_real, root=repo)[0]
     assert validate_pipeline_command("cloud logs --session ava-tts --raw", ep_dir=ep_real, root=repo)[0]
+
+    # 5. P2-1：-- 分隔符后位置参数不误插双目标，且支持 cloud run -- tts 补齐期目录
+    ok_dd_push, msg_dd_push, argv_dd_push = validate_pipeline_command(
+        "cloud push -- data/episodes/2026-12-05-春物", ep_dir=ep_real, root=repo
+    )
+    assert ok_dd_push, msg_dd_push
+    assert argv_dd_push[3:] == ["push", "--", "data/episodes/2026-12-05-春物"]
+
+    ok_dd_run, msg_dd_run, argv_dd_run = validate_pipeline_command(
+        "cloud run -- tts", ep_dir=ep_real, root=repo
+    )
+    assert ok_dd_run, msg_dd_run
+    assert argv_dd_run[3:] == ["run", "--", "data/episodes/2026-12-05-春物", "tts"]
+
+    # 6. P0-3：data/episodes/ 内部符号链接逃逸到仓库 config/ 或外部目录必须在审批前被拦截
+    secret_dir = repo / "config_secret"
+    secret_dir.mkdir()
+    evil_link = ext_data / "episodes" / "evil_escape"
+    evil_link.symlink_to(secret_dir)
+    ok_evil, msg_evil, _ = validate_pipeline_command(
+        "cloud push data/episodes/evil_escape", ep_dir=ep_real, root=repo
+    )
+    assert not ok_evil, "data/episodes/ 内指向外部目录的软链逃逸必须被拦截"
+    assert "符号链接逃逸" in msg_evil or "期目录参数非法" in msg_evil

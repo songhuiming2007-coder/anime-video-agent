@@ -69,8 +69,10 @@ APPROVALS = "pipeline/approvals.py"
 MEMORY = "pipeline/agent/memory.py"
 WEB = "pipeline/agent/web.py"
 CLOUD = "pipeline/cloud.py"
+COLAB_CLI = "pipeline/cloud_colab_cli.py"
 COLAB_BOOT = "pipeline/cloud_colab_boot.py"
 COLAB_WORKER = "tools/colab_worker.py"
+TTS = "pipeline/tts.py"
 
 CLEAN = "    t_out.join()\n    t_err.join()"
 
@@ -1190,6 +1192,64 @@ MUTATIONS: list[dict] = [
      "also": [{"file": COLAB_WORKER,
                "old": '        if not tar_path.is_file() or tar_path.stat().st_size != exp_size:\n',
                "new": '        if not tar_path.is_file():  # MUT-CL4\n'}]},
+    {"id": "MUT-CL5", "guard": "run_proxy_guard 校验本地 sessions.json 存在再桥接 WebSocket 防静默建机", "file": COLAB_CLI,
+     "old": ('    if not session_exists_in_store(sessions_file, session_name):\n'
+             '        print(\n'
+             '            f"[ava-colab] 会话 {session_name!r} 不存在于 {sessions_file}（可能未开机或已释放），"\n'),
+     "new": ('    if False and not session_exists_in_store(sessions_file, session_name):  # MUT-CL5\n'
+             '        print(\n'
+             '            f"[ava-colab] 会话 {session_name!r} 不存在于 {sessions_file}（可能未开机或已释放），"\n')},
+    {"id": "MUT-CL6", "guard": "is_ssh_reachable 对离线 colab_cli 槽位零网络短路", "file": CLOUD,
+     "old": ('    if proxy_target is not None:\n'
+             '        sessions_file, sess_name, _cli_bin = proxy_target\n'
+             '        if not cloud_colab_cli.session_exists_in_store(sessions_file, sess_name):\n'
+             '            return False\n'),
+     "new": '    pass  # MUT-CL6\n'},
+    {"id": "MUT-CL7", "guard": "Colab CLI SSH 密钥解析拒绝 RSA 密钥", "file": COLAB_CLI,
+     "old": ('        if _is_rsa_key_file(priv) or _is_rsa_key_file(raw):\n'
+             '            raise ValueError(\n'),
+     "new": ('        if False and (_is_rsa_key_file(priv) or _is_rsa_key_file(raw)):  # MUT-CL7\n'
+             '            raise ValueError(\n')},
+    {"id": "MUT-CL8", "guard": "run_pipeline 审批前调用 validate_cloud_cli_args 拦截语法错", "file": TOOLS,
+     "old": ('            ok_cli, cli_err = validate_cloud_cli_args(args, root=root_path)\n'
+             '            if not ok_cli:\n'
+             '                return False, cli_err, []\n'),
+     "new": ('            ok_cli, cli_err = True, ""  # MUT-CL8\n'
+             '            if not ok_cli:\n'
+             '                return False, cli_err, []\n')},
+    {"id": "MUT-CL9", "guard": "cloud down 成功后 _on_tool_committed 立即撤销云端槽位会话授权", "file": SESSION,
+     "old": ('                    elif sub_done == "down" and cmd_ok:\n'
+             '                        self.host.cloud_session_authorized.discard((eff_prov, norm_slot))\n'),
+     "new": ('                    elif False and sub_done == "down" and cmd_ok:  # MUT-CL9\n'
+             '                        pass\n')},
+    {"id": "MUT-CL10", "guard": "cloud up --slot auto 与 --help 禁用 cloud_scope 防套取授权", "file": SESSION,
+     "old": ('            if not is_help and not (sub == "up" and norm_slot == "auto"):\n'
+             '                cloud_scope = (sub, eff_prov, norm_slot)\n'),
+     "new": '            cloud_scope = (sub, eff_prov, norm_slot)  # MUT-CL10\n'},
+    {"id": "MUT-CL11", "guard": "llm._reject_outcome 对 precheck 拒收写 precheck=True", "file": LLM,
+     "old": ('    if decision.provenance == "precheck":\n'
+             '        out["precheck"] = True\n'),
+     "new": ('    if False and decision.provenance == "precheck":  # MUT-CL11\n'
+             '        out["precheck"] = True\n')},
+    {"id": "MUT-CL12", "guard": "cmd_run 启动后存活探针拦截 state=unknown 秒挂不假报 OK", "file": CLOUD,
+     "old": ('    if snap["state"] == "unknown":\n'
+             '        print(\n'
+             '            f"FAIL 远端任务 {session_name} 启动后未在 tmux 存活且无退出码（state=unknown），疑似秒挂：",\n'),
+     "new": ('    if False and snap["state"] == "unknown":  # MUT-CL12\n'
+             '        print(\n'
+             '            f"FAIL 远端任务 {session_name} 启动后未在 tmux 存活且无退出码（state=unknown），疑似秒挂：",\n')},
+    {"id": "MUT-CL13", "guard": "resolve_episode_rel_path 拦截 data/episodes/ 内部符号链接逃逸", "file": CLOUD,
+     "old": ('        if rel.parts[:2] == ("data", "episodes") and (data_link / "episodes").exists():\n'
+             '            ep_root_real = (data_link / "episodes").resolve()\n'
+             '            try:\n'
+             '                cand_real.relative_to(ep_root_real)\n'),
+     "new": ('        if False and rel.parts[:2] == ("data", "episodes") and (data_link / "episodes").exists():  # MUT-CL13\n'
+             '            ep_root_real = (data_link / "episodes").resolve()\n'
+             '            try:\n'
+             '                cand_real.relative_to(ep_root_real)\n')},
+    {"id": "MUT-CL14", "guard": "tts 载入日志打印解析后的云端模型路径 _display_model_ref", "file": TTS,
+     "old": '                    print(f"载入 {_display_model_ref(cfg)} …")\n',
+     "new": '                    print(f"载入 {cfg[\'model\']} …")  # MUT-CL14\n'},
 ]
 
 

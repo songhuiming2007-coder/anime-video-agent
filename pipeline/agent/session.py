@@ -305,6 +305,28 @@ CONFIG_WRITE_COMMANDS = frozenset({("corrections", "global"), ("calibration", "s
                                    ("cloud", "connect"), ("cloud", "use")})
 
 
+def _has_help_flag(tokens: Sequence[str]) -> bool:
+    """检查命令行参数（`--` 之前）是否包含 `-h` / `--help`，防止帮助退出套取会话授权。"""
+    for tok in tokens:
+        s = str(tok)
+        if s == "--":
+            break
+        if s in ("-h", "--help"):
+            return True
+    return False
+
+
+def _resolve_cloud_norm_slot(slot_flag: str | None, *, sub: str | None = None) -> str:
+    """与 `pipeline.cloud._cloud_context` 同口径解析有效槽位（涵盖 strip 与 `AVA_CLOUD_SLOT`）。"""
+    from pipeline import cloud
+
+    try:
+        resolved, _ = cloud.resolve_slot(slot_flag, allow_auto=(sub in ("up", "connect", None)))
+        return resolved
+    except ValueError:
+        return (slot_flag or "").strip() or cloud.DEFAULT_SLOT
+
+
 def _cloud_scope_from_argv(
     argv: Sequence[str], *, root: Path | None = None
 ) -> tuple[str, str, str, list[str], str | None, str | None] | None:
@@ -320,8 +342,8 @@ def _cloud_scope_from_argv(
     if not rest:
         return None
     sub = rest[0]
-    eff_prov = cloud.resolve_effective_cloud_provider_for_agent(prov_flag, slot_flag, sub, root=root)
-    norm_slot = (slot_flag or "").strip() or "default"
+    norm_slot = _resolve_cloud_norm_slot(slot_flag, sub=sub)
+    eff_prov = cloud.resolve_effective_cloud_provider_for_agent(prov_flag, norm_slot, sub, root=root)
     return sub, eff_prov, norm_slot, rest, prov_flag, slot_flag
 
 
@@ -628,24 +650,24 @@ def review_tool_call(
             from pipeline import cloud
 
             sub = rest[0]
+            norm_slot = _resolve_cloud_norm_slot(slot_flag, sub=sub)
             eff_prov = cloud.resolve_effective_cloud_provider_for_agent(
-                prov_flag, slot_flag, sub, root=root
+                prov_flag, norm_slot, sub, root=root
             )
-            norm_slot = (slot_flag or "").strip() or "default"
+            is_help = _has_help_flag(raw_rest)
             recreate_or_auto = sub == "up" and (
-                slot_flag == "auto"
+                norm_slot == "auto"
                 or any(t == "--recreate" or t.startswith("--recreate=") for t in rest[1:])
             )
-            if not (sub == "up" and slot_flag == "auto"):
+            if not is_help and not (sub == "up" and norm_slot == "auto"):
                 cloud_scope = (sub, eff_prov, norm_slot)
-            if sub == "run":
+            if sub == "run" and not is_help:
                 cloud_run_auto_eligible = _is_auto_allowable_cloud_run(raw_rest)
-            if recreate_or_auto:
+            if recreate_or_auto or is_help:
                 allow_key = None
-            elif prov_flag is not None or (slot_flag is not None and slot_flag != "default"):
-                allow_key = f"run_pipeline:cloud {sub}:{eff_prov}:{norm_slot}"
             else:
-                allow_key = f"run_pipeline:cloud {sub}"
+                # 始终绑定实际生效的 (provider, slot)，防止 cloud use 切换后端后跨后端越权放行
+                allow_key = f"run_pipeline:cloud {sub}:{eff_prov}:{norm_slot}"
         elif _human_gated(module, rest):
             # D82 §4.4：逐条人审的模块命令（Code Freeze 四条例外写 config/ + tickets open）：每次弹卡，不开放「本会话都批准」
             pass
@@ -1060,15 +1082,32 @@ def tool_result_preview(
             parts.append("已截断")
         meta = " · ".join(parts)
         if rc == 0 and stdout.strip():
-            # 信号分层：命令成功时优先展示 stdout（避免非致命 stderr 提示把 [OK] 挤出紧凑预览）
-            preview = _clip_preview(stdout, keep="end")
+            # 信号分层：命令成功时优先展示 stdout 结尾（紧凑态露出 [OK]），
+            # 若同时有 stderr 提示则在前置紧凑区块保留告警摘要，展开态与历史回放不丢 WARN。
+            if stderr.strip():
+                stderr_lines = [ln for ln in stderr.splitlines() if ln.strip()]
+                stderr_tail = "\n".join(f"[stderr] {ln}" for ln in stderr_lines[-3:])
+                stdout_tail = "\n".join(stdout.splitlines()[-9:])
+                preview = _clip_preview(f"{stderr_tail}\n{stdout_tail}", keep="end")
+            else:
+                preview = _clip_preview(stdout, keep="end")
         elif isinstance(rc, int) and not isinstance(rc, bool) and rc != 0 and combined.strip():
-            # 失败时置顶高信号错误行（FAIL / Error / Traceback / usage），便于一眼定位根因
-            search_lines = [ln for ln in (stderr.splitlines() + stdout.splitlines()) if ln.strip()]
-            first_sig = next((i for i, ln in enumerate(search_lines) if _ERROR_SIGNAL_LINE_RE.search(ln)), None)
-            if first_sig is not None:
-                focused = "\n".join(search_lines[first_sig:])
-                preview = _clip_preview(focused, keep="start")
+            # 失败时先在 stderr 定位高信号错误行（不把 stdout 拼到 stderr Traceback 尾部，
+            # 避免 keep="end" 被正常进度行淹没）；仅当 stderr 无高信号行时再查 stdout。
+            stderr_lines = [ln for ln in stderr.splitlines() if ln.strip()]
+            stdout_lines = [ln for ln in stdout.splitlines() if ln.strip()]
+            sig_stream: list[str] | None = None
+            first_sig: int | None = None
+            for stream in (stderr_lines, stdout_lines):
+                idx = next((i for i, ln in enumerate(stream) if _ERROR_SIGNAL_LINE_RE.search(ln)), None)
+                if idx is not None:
+                    sig_stream = stream
+                    first_sig = idx
+                    break
+            if sig_stream is not None and first_sig is not None:
+                focused = "\n".join(sig_stream[first_sig:])
+                is_tb = bool(re.match(r"^\s*Traceback\b", sig_stream[first_sig]))
+                preview = _clip_preview(focused, keep="end" if is_tb else "start")
             else:
                 preview = _clip_preview(combined, keep="end")
         elif combined.strip():
@@ -2352,14 +2391,20 @@ class AgentSession:
             res = outcome.get("result") if isinstance(outcome, dict) else None
             if isinstance(res, dict):
                 argv_done = [str(a) for a in (res.get("argv") or [])]
-                scope_info = _cloud_scope_from_argv(argv_done, root=self.host.root)
+                raw_rest_done = argv_done[argv_done.index("-m") + 2:] if "-m" in argv_done else []
+                eff_root = self._root or self.host.root
+                scope_info = _cloud_scope_from_argv(argv_done, root=eff_root)
                 if scope_info is not None:
                     sub_done, eff_prov, norm_slot, _, _, _ = scope_info
                     rc_done = res.get("returncode")
-                    if sub_done == "down" and res.get("ok") is True and rc_done == 0:
-                        self.host.cloud_session_authorized.discard((eff_prov, norm_slot))
-                    elif sub_done == "up" and (res.get("ok") is not True or rc_done != 0):
-                        # 开机未成功则立即撤销本次槽位授权，不留失效授权
+                    cmd_ok = outcome.get("ok") is True and res.get("ok") is True and rc_done == 0
+                    if sub_done == "up":
+                        if cmd_ok and norm_slot != "auto" and not _has_help_flag(raw_rest_done):
+                            self.host.cloud_session_authorized.add((eff_prov, norm_slot))
+                        elif not cmd_ok:
+                            # 开机未成功（或重建失败）立即撤销本次槽位授权，不留失效授权
+                            self.host.cloud_session_authorized.discard((eff_prov, norm_slot))
+                    elif sub_done == "down" and cmd_ok:
                         self.host.cloud_session_authorized.discard((eff_prov, norm_slot))
             return
 
@@ -3052,8 +3097,6 @@ class AgentSession:
             return Decision(ok=True, provenance="session_allow", allow_key=f"cloud_session:{eff_prov}:{norm_slot}")
         if verdict.allow_key is not None and verdict.allow_key in self.host.session_allow:
             # ADR-0030 决策 5：本会话已「都批准」过同类：不出卡，审批日志照记一行（可追溯谁放的行）
-            if verdict.cloud_scope is not None and verdict.cloud_scope[0] == "up":
-                self.host.cloud_session_authorized.add((verdict.cloud_scope[1], verdict.cloud_scope[2]))
             log_approval_decision(
                 self.host.ep_dir, name, str(request.fields.get("target", "")), "y",
                 latency_s=None, channel="session_allow",
@@ -3080,8 +3123,6 @@ class AgentSession:
         self._close_request(request, reason="answered", decision=answer.decision,
                             latency_s=answer.latency_s, cause=None)
         if approved:
-            if verdict.cloud_scope is not None and verdict.cloud_scope[0] == "up":
-                self.host.cloud_session_authorized.add((verdict.cloud_scope[1], verdict.cloud_scope[2]))
             if is_draft_write:
                 self._draft_writes = 0  # 人看过超限卡并放行：再给一个免卡额度
             # D81 §4.4：卡上绑定只走人在卡上批准的这一支（session_allow / card_free / approve_cb 一律不带）
