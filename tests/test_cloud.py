@@ -1365,8 +1365,12 @@ def test_up_autodl_存在活跃会话离线时保留轮询且中途连通可恢�
         now[0] += sec
 
     monkeypatch.setattr(cloud.time, "sleep", fake_sleep)
+    # 故意不传 CLI --timeout（保持 _timeout_explicit=False），确保轮询只能由 has_active_session=True 触发
+    args_a = cloud.build_parser().parse_args(["up", "--provider", "autodl"])
+    assert not getattr(args_a, "_timeout_explicit", False)
+    args_a.timeout = 10
     with pytest.raises(SystemExit) as ei:
-        cloud.cmd_up(cloud.build_parser().parse_args(["up", "--provider", "autodl", "--timeout", "10"]))
+        cloud.cmd_up(args_a)
     out = capsys.readouterr().out
     assert "轮询等待 SSH 可达中" in out
     assert sleeps == [2, 5, 5]
@@ -1388,7 +1392,10 @@ def test_up_autodl_存在活跃会话离线时保留轮询且中途连通可恢�
         return _sp.CompletedProcess(["ssh"], 0, "54321\n", "")
 
     monkeypatch.setattr(cloud, "_ssh", fake_ssh)
-    rc = cloud.cmd_up(cloud.build_parser().parse_args(["up", "--provider", "autodl", "--timeout", "15"]))
+    args_b = cloud.build_parser().parse_args(["up", "--provider", "autodl"])
+    assert not getattr(args_b, "_timeout_explicit", False)
+    args_b.timeout = 15
+    rc = cloud.cmd_up(args_b)
     assert rc == 0
     assert sleeps == [2, 5]
     saved = json.loads(sfile.read_text(encoding="utf-8"))
@@ -1417,18 +1424,23 @@ def test_up_autodl_active_colab与非默认槽位报错带作用域参数及auto
     assert "--provider autodl --slot gpu2" in str(ei_auto.value)
     assert list((cloud.paths.DATA / "cloud").glob(".alloc_*.lock")) == []
 
-    # 3. --slot auto 拿到锁后 load_cloud_config 异常时，finally 仍必须清理 .alloc_*.lock（P2-2）
+    # 3. --slot auto 拿到锁后（第 3 次 load_cloud_config）抛异常时，finally 仍必须清理 .alloc_*.lock（P2-2）
     calls = [0]
+    locks_at_failure: list[Path] = []
 
-    def fail_on_second_load(*a, **k):
+    def fail_after_lock_acquired(*a, **k):
         calls[0] += 1
-        if calls[0] == 1:
+        # 第 1 次在 _cloud_context，第 2 次在 _reserve_auto_slot 内部，第 3 次在拿到 alloc_lock 后的重读
+        if calls[0] <= 2:
             return (cfg, local_colab)
+        locks_at_failure.extend((cloud.paths.DATA / "cloud").glob(".alloc_*.lock"))
         raise RuntimeError("boom during reload")
 
-    monkeypatch.setattr(cloud, "load_cloud_config", fail_on_second_load)
+    monkeypatch.setattr(cloud, "load_cloud_config", fail_after_lock_acquired)
     with pytest.raises(RuntimeError, match="boom during reload"):
         cloud.cmd_up(cloud.build_parser().parse_args(["up", "--provider", "autodl", "--slot", "auto"]))
+    assert calls[0] == 3
+    assert len(locks_at_failure) == 1, "抛错瞬间必须已存在真实的 .alloc_*.lock 文件"
     assert list((cloud.paths.DATA / "cloud").glob(".alloc_*.lock")) == []
 
 
