@@ -16,7 +16,7 @@ export function todayDatePrefix(now: Date = new Date()): string {
   return `${y}-${m}-${day}-`;
 }
 
-const HAS_DATE_PREFIX_RE = /^\d{4}-\d{2}-\d{2}-/;
+const HAS_DATE_PREFIX_RE = /^\d{4}-\d{1,2}-\d{1,2}-/;
 
 /**
  * 组合普通期目录名：开启今日日期前缀时，对未自带 YYYY-MM-DD- 的正常期名自动补齐；
@@ -63,10 +63,13 @@ export function NewEpisodeForm({
     if (open) {
       setProblem(null);
       setWithDatePrefix(true);
-      setBringIdea(defaultFromIdea);
     } else {
       setProblem(null);
     }
+  }, [open]);
+
+  useEffect(() => {
+    if (open) setBringIdea(defaultFromIdea);
   }, [open, defaultFromIdea]);
 
   const closeForm = (returnFocus = false) => {

@@ -967,15 +967,27 @@ def tool_result_preview(
         stdout = _clean_preview(res.get("stdout_tail") or "").strip("\n")
         stderr = _clean_preview(res.get("stderr_tail") or "").strip("\n")
         combined = f"{stdout}\n{stderr}" if (stdout and stderr) else (stdout or stderr)
+        err_msg = _clean_preview(str(res.get("error") or res.get("message") or "")).strip("\n")
         out_lines = len(combined.splitlines()) if combined.strip() else 0
         parts: list[str] = []
         if isinstance(rc, int) and not isinstance(rc, bool):
             parts.append(f"退出码 {rc}")
-        parts.append(f"{out_lines} 行输出" if out_lines else "无输出")
+            parts.append(f"{out_lines} 行输出" if out_lines else "无输出")
+        elif combined.strip():
+            parts.append(f"{out_lines} 行输出")
+        elif err_msg:
+            parts.append("未执行" if "需人类确认" in err_msg else "执行失败")
+        else:
+            parts.append("无输出")
         if res.get("truncated"):
             parts.append("已截断")
         meta = " · ".join(parts)
-        preview = _clip_preview(combined, keep="end") if combined.strip() else None
+        if combined.strip():
+            preview = _clip_preview(combined, keep="end")
+        elif err_msg and (rc is None or res.get("ok") is False):
+            preview = _clip_preview(err_msg, keep="start")
+        else:
+            preview = None
     elif name == "read_status":
         step = str(res.get("current_step") or "").strip()
         blocked = bool(res.get("is_blocked"))

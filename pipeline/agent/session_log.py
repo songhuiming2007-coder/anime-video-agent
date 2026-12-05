@@ -394,7 +394,7 @@ def restore_trash_file(lease: "EpisodeLease", name: str) -> tuple[str, int, Path
                 except OSError:
                     pass
 
-        # 若 sid 因冲突换了新号，顺带把标题复制过去，界面里名字不断档
+        # 若 sid 因冲突换了新号，顺带把标题与会话模型设置复制过去，界面与模型不断档
         for orig_sid, new_sid in sid_map.items():
             if orig_sid != new_sid:
                 try:
@@ -407,6 +407,12 @@ def restore_trash_file(lease: "EpisodeLease", name: str) -> tuple[str, int, Path
                         if src not in ("generated", "custom"):
                             src = "custom"
                         session_titles.write(lease.ep_dir, new_sid, str(entry["title"]), src)
+                except Exception:
+                    pass
+                try:
+                    from pipeline.agent import model_switch
+
+                    model_switch.copy_entry(lease.ep_dir, lease.ep_dir, orig_sid, dst_sid=new_sid)
                 except Exception:
                     pass
 
@@ -885,6 +891,19 @@ def _pid_alive(path: Path) -> bool:
         return True  # 拿不到进程名时保守按「活」：宁可挡一次删除，不误删活会话
 
 
+def _is_idea_log_dir(log_dir: Path | str) -> bool:
+    """判定日志目录是否为库级选题目录 `data/_idea`（兼容软链 `_idea`，不误判 `episodes/_idea`）。"""
+    p = Path(log_dir)
+    try:
+        from pipeline import paths
+
+        if p.resolve() == (paths.ROOT / "data" / IDEA_DIR).resolve():
+            return True
+    except Exception:
+        pass
+    return p.name == IDEA_DIR and p.absolute().parent.name != "episodes"
+
+
 def claim_sid(log_dir: Path | str, sid: str) -> Path:
     """登记 sid 的活进程 presence：`_agent/live/<sid>.pid` 写本进程 pid；已有活 presence → `SessionLocked`。
 
@@ -898,8 +917,7 @@ def claim_sid(log_dir: Path | str, sid: str) -> Path:
         raise SessionLogBroken(f"无法建立会话 presence 目录 {live_dir}: {exc}") from None
     path = live_dir / f"{sid}.pid"
     if path.exists() and _pid_alive(path):
-        is_idea = Path(log_dir).resolve().name == IDEA_DIR
-        label = "另一个选题会话进行中" if is_idea else "另一个会话进程进行中"
+        label = "另一个选题会话进行中" if _is_idea_log_dir(log_dir) else "另一个会话进程进行中"
         raise SessionLocked(f"{label}（会话 {sid[:8]}… 仍在另一个进程里运行）")
     try:
         path.write_text(str(os.getpid()), encoding="utf-8")

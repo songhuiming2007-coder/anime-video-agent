@@ -803,15 +803,25 @@ def save(log_dir: Path, sid: str, override: Override) -> None:
         atomic_write(path, json.dumps(data, ensure_ascii=False, indent=1) + "\n")
 
 
-def copy_entry(src_dir: Path, dst_dir: Path, sid: str) -> None:
-    """建期迁会话（--from-idea）时把这段的模型与推理档设置带进新期；空设置或源不可读时跳过。
+def copy_entry(
+    src_dir: Path,
+    dst_dir: Path,
+    sid: str,
+    *,
+    dst_sid: str | None = None,
+) -> str | None:
+    """建期迁会话（--from-idea）或还原重映射 sid 时把模型与推理档设置复制到目标目录；空设置跳过。
 
     源条目不删（与 session_titles.copy_entry 同口径：sid 不复用，残留无害）。
+    返回 `None` 表示完成或无需复制；源损坏不可读时返回告警文案（不抛异常、不污染目标）。
     """
     override, warn = load(src_dir, sid)
-    if warn is not None or override.empty:
-        return
-    save(dst_dir, sid, override)
+    if warn is not None:
+        return warn
+    if override.empty:
+        return None
+    save(dst_dir, dst_sid or sid, override)
+    return None
 
 
 # ---------------------------------------------------------------------------

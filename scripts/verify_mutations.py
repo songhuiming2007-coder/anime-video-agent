@@ -380,8 +380,7 @@ MUTATIONS: list[dict] = [
     {"id": "S9-MUT-21", "guard": "同 sid 第二个进程拿不到 presence（D157 由 claim_sid 挡）", "file": SESSION_LOG,
      "old": (
          '    if path.exists() and _pid_alive(path):\n'
-         '        is_idea = Path(log_dir).resolve().name == IDEA_DIR\n'
-         '        label = "另一个选题会话进行中" if is_idea else "另一个会话进程进行中"\n'
+         '        label = "另一个选题会话进行中" if _is_idea_log_dir(log_dir) else "另一个会话进程进行中"\n'
          '        raise SessionLocked(f"{label}（会话 {sid[:8]}… 仍在另一个进程里运行）")\n'
      ),
      "new": '    pass  # MUT-21\n'},

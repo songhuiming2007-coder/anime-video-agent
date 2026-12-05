@@ -67,8 +67,18 @@ SCRIPT = os.path.join(BASE, NAME + ".script.jsonl")
 RECORD = os.path.join(BASE, NAME + ".record.jsonl")
 CHILDLOCK = RECORD + ".child"
 ignore_term = [False]
+held_locks = []
 seq = [0]
 sid = "s1"
+
+
+def release_locks():
+    while held_locks:
+        lp = held_locks.pop()
+        try:
+            os.unlink(lp)
+        except OSError:
+            pass
 
 
 def rec(obj):
@@ -87,6 +97,7 @@ def emit(frame):
 def on_term(signum, _frame):
     rec({"kind": "signal", "signal": "SIGTERM"})
     if not ignore_term[0]:
+        release_locks()
         os._exit(143)
 
 
@@ -129,6 +140,9 @@ def serve(op):
                 return
         elif t == "shutdown":
             if op.get("on_shutdown") == "exit":
+                if op.get("on_shutdown_delay"):
+                    time.sleep(op["on_shutdown_delay"])
+                release_locks()
                 return
 
 
@@ -137,82 +151,97 @@ def main():
     rec({"kind": "env_keys", "keys": sorted(os.environ.keys())})
     ops = [json.loads(l) for l in open(SCRIPT, encoding="utf-8") if l.strip()]
     last = [None]
-    for op in ops:
-        k = op.get("op")
-        if k == "emit":
-            emit(op["frame"])
-        elif k == "raw":
-            sys.stdout.write(op["text"]); sys.stdout.flush()
-        elif k == "stderr":
-            sys.stderr.write(op["text"]); sys.stderr.flush()
-        elif k == "sleep":
-            time.sleep(op["seconds"])
-        elif k == "wait":
-            for _ in range(op.get("lines", 1)):
-                line = sys.stdin.readline()
-                if line == "":
-                    rec({"kind": "eof"}); return
-                rec({"kind": "stdin", "line": line.rstrip("\\n")})
-                last[0] = json.loads(line)
-        elif k == "reply":
-            for tmpl in op["frames"]:
-                emit(subst(tmpl, last[0] or {}, 1))
-        elif k == "bigline":
-            seq[0] += 1
-            sys.stdout.write(json.dumps({"v": 1, "t": "assistant", "seq": seq[0], "sid": sid, "turn_id": "t1", "kind": "answer", "text": "x" * op["bytes"]}, separators=(",", ":")) + "\\n")
-            if op.get("then"):
-                emit(op["then"])
-            sys.stdout.flush()
-        elif k == "partial_big":
-            sys.stdout.write("y" * op["bytes"]); sys.stdout.flush()
-            time.sleep(op.get("sleep", 0.1))
-            sys.stdout.write("\\n"); emit(op["then"]); sys.stdout.flush()
-        elif k == "partial":
-            text = op["text"]
-            cut = op["cut"]
-            sys.stdout.write(text[:cut]); sys.stdout.flush()
-            time.sleep(op.get("sleep", 0.05))
-            sys.stdout.write(text[cut:]); sys.stdout.flush()
-        elif k == "grandchild":
-            code = (
-                "import json,signal,sys\\n"
-                "def h(s,f):\\n"
-                "    open(sys.argv[1],'a').write(json.dumps({'kind':'child_signal','signal':'SIGTERM'})+'\\\\n')\\n"
-                "signal.signal(signal.SIGTERM,h)\\n"
-                # python -c code PATH 下 sys.argv == ['-c', PATH]：路径在 argv[1]。M9 实测此前写的是
-                # argv[2]——处理器抛 IndexError、永远写不出 child_signal，TH-9 ②「孙进程未收到 SIGTERM」
-                # 恒真（MUT-11 因此存活）。另：处理器装好后才报就绪，测试等到它再发信号，否则
-                # 「没收到」可能只是处理器还没装、按默认动作悄悄死了。
-                "open(sys.argv[1],'a').write(json.dumps({'kind':'child_ready'})+'\\\\n')\\n"
-                "import time\\n"
-                "while True: time.sleep(0.2)\\n"
-            )
-            p = subprocess.Popen([sys.executable, "-c", code, CHILDLOCK])
-            rec({"kind": "grandchild", "pid": p.pid})
-        elif k == "ignore_sigterm":
-            ignore_term[0] = True
-        elif k == "dump_env":
-            rec({"kind": "env", "env": dict(os.environ)})
-        elif k == "event":
-            ev = {
-                "event_id": op.get("event_id", "evt_test_0001"),
-                "timestamp": op.get("timestamp", "2026-09-25T10:00:00.000000Z"),
-                "episode": NAME,
-                "type": op["type"],
-                "payload": op.get("payload", {}),
-            }
-            with open(os.path.join(EP, "events.jsonl"), "a", encoding="utf-8") as f:
-                f.write(json.dumps(ev, ensure_ascii=False) + "\\n")
-        elif k == "serve":
-            serve(op)
-        elif k == "loop":
-            while True:
-                line = sys.stdin.readline()
-                if line == "":
-                    rec({"kind": "eof"}); return
-                rec({"kind": "stdin", "line": line.rstrip("\\n")})
-        elif k == "exit":
-            sys.exit(op.get("code", 0))
+    try:
+        for op in ops:
+            k = op.get("op")
+            if k == "acquire_lock":
+                lp = os.path.join(BASE, op["name"])
+                try:
+                    fd = os.open(lp, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                    os.write(fd, str(os.getpid()).encode("utf-8"))
+                    os.close(fd)
+                    held_locks.append(lp)
+                except FileExistsError:
+                    emit({"t": "error", "code": "E_SESSION_LOCKED", "message": "锁文件被另一进程占用（" + op["name"] + "）"})
+                    emit({"t": "bye", "reason": "error"})
+                    sys.exit(3)
+            elif k == "emit":
+                emit(op["frame"])
+            elif k == "raw":
+                sys.stdout.write(op["text"]); sys.stdout.flush()
+            elif k == "stderr":
+                sys.stderr.write(op["text"]); sys.stderr.flush()
+            elif k == "sleep":
+                time.sleep(op["seconds"])
+            elif k == "wait":
+                for _ in range(op.get("lines", 1)):
+                    line = sys.stdin.readline()
+                    if line == "":
+                        rec({"kind": "eof"}); return
+                    rec({"kind": "stdin", "line": line.rstrip("\\n")})
+                    last[0] = json.loads(line)
+            elif k == "reply":
+                for tmpl in op["frames"]:
+                    emit(subst(tmpl, last[0] or {}, 1))
+            elif k == "bigline":
+                seq[0] += 1
+                sys.stdout.write(json.dumps({"v": 1, "t": "assistant", "seq": seq[0], "sid": sid, "turn_id": "t1", "kind": "answer", "text": "x" * op["bytes"]}, separators=(",", ":")) + "\\n")
+                if op.get("then"):
+                    emit(op["then"])
+                sys.stdout.flush()
+            elif k == "partial_big":
+                sys.stdout.write("y" * op["bytes"]); sys.stdout.flush()
+                time.sleep(op.get("sleep", 0.1))
+                sys.stdout.write("\\n"); emit(op["then"]); sys.stdout.flush()
+            elif k == "partial":
+                text = op["text"]
+                cut = op["cut"]
+                sys.stdout.write(text[:cut]); sys.stdout.flush()
+                time.sleep(op.get("sleep", 0.05))
+                sys.stdout.write(text[cut:]); sys.stdout.flush()
+            elif k == "grandchild":
+                code = (
+                    "import json,signal,sys\\n"
+                    "def h(s,f):\\n"
+                    "    open(sys.argv[1],'a').write(json.dumps({'kind':'child_signal','signal':'SIGTERM'})+'\\\\n')\\n"
+                    "signal.signal(signal.SIGTERM,h)\\n"
+                    # python -c code PATH 下 sys.argv == ['-c', PATH]：路径在 argv[1]。M9 实测此前写的是
+                    # argv[2]——处理器抛 IndexError、永远写不出 child_signal，TH-9 ②「孙进程未收到 SIGTERM」
+                    # 恒真（MUT-11 因此存活）。另：处理器装好后才报就绪，测试等到它再发信号，否则
+                    # 「没收到」可能只是处理器还没装、按默认动作悄悄死了。
+                    "open(sys.argv[1],'a').write(json.dumps({'kind':'child_ready'})+'\\\\n')\\n"
+                    "import time\\n"
+                    "while True: time.sleep(0.2)\\n"
+                )
+                p = subprocess.Popen([sys.executable, "-c", code, CHILDLOCK])
+                rec({"kind": "grandchild", "pid": p.pid})
+            elif k == "ignore_sigterm":
+                ignore_term[0] = True
+            elif k == "dump_env":
+                rec({"kind": "env", "env": dict(os.environ)})
+            elif k == "event":
+                ev = {
+                    "event_id": op.get("event_id", "evt_test_0001"),
+                    "timestamp": op.get("timestamp", "2026-09-25T10:00:00.000000Z"),
+                    "episode": NAME,
+                    "type": op["type"],
+                    "payload": op.get("payload", {}),
+                }
+                with open(os.path.join(EP, "events.jsonl"), "a", encoding="utf-8") as f:
+                    f.write(json.dumps(ev, ensure_ascii=False) + "\\n")
+            elif k == "serve":
+                serve(op)
+            elif k == "loop":
+                while True:
+                    line = sys.stdin.readline()
+                    if line == "":
+                        rec({"kind": "eof"}); return
+                    rec({"kind": "stdin", "line": line.rstrip("\\n")})
+            elif k == "exit":
+                release_locks()
+                sys.exit(op.get("code", 0))
+    finally:
+        release_locks()
     sys.exit(0)
 
 

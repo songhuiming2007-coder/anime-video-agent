@@ -515,10 +515,36 @@ export class HostService {
     return keys;
   }
 
+  private safeRealpath(p: string): string | null {
+    try {
+      return this.deps.fs.realpath(p);
+    } catch {
+      return null;
+    }
+  }
+
+  private orphanOpts(targetKey?: ConvKey, targetAbs?: string | null, forceBusy = false) {
+    return {
+      ...(targetKey !== undefined ? { targetKey } : {}),
+      ...(targetAbs !== undefined ? { targetAbs } : {}),
+      validKeys: this.validConvKeys(),
+      dirExists: (abs: string) => this.dirExists(abs),
+      realpath: (abs: string) => this.safeRealpath(abs),
+      forceBusy,
+    };
+  }
+
   refreshEpisodes(): void {
     if (!this.dataRoot || this.reach !== "ok") return;
     try {
       const root = join(this.dataRoot, "episodes");
+      if (!this.dirExists(root)) {
+        // N37：episodes 根不存在时先重判数据根可达性；脱盘窗口绝不清空期列表、绝不误杀活会话
+        this.pollReach();
+        if (this.reach !== "ok") return;
+        this.diag(`期目录根不存在，跳过本次刷新与孤儿回收：${root}`);
+        return;
+      }
       const tree = listEpisodeTree(root, this.deps.fs);
       const visible = [...tree.plain, ...tree.projects.flatMap((p) => p.members)].sort((a, b) => b.mtimeMs - a.mtimeMs);
       this.episodes = new Map(visible.map((e) => [e.epKey, e]));
@@ -1460,7 +1486,15 @@ export class HostService {
       annotations = checked.value;
     }
     const carried = convKey.startsWith("ep:") && this.carried.has(convKey.slice(3));
-    const target = this.convTarget(convKey, carried ? "continue" : "new");
+    let target = this.convTarget(convKey, carried ? "continue" : "new");
+    if (target.abs !== null && !this.dirExists(target.abs)) {
+      this.refreshEpisodes();
+      if (this.reach !== "ok") throw new RpcFail("E_UNREACHABLE", this.reachDetail);
+      target = this.convTarget(convKey, carried ? "continue" : "new");
+    }
+    if (carried && target.key !== "idea") {
+      await this.sessions.endOrphanedSidAndWait(undefined, this.orphanOpts(target.key, target.abs));
+    }
     const r = await this.sessions.send(target.key, target, text, annotations);
     if (carried) this.carried.delete(convKey.slice(3)); // 失败不消费：下一次发送仍接着迁入段起
     if (convKey === "idea") this.ideaFresh = false; // D58：新段已拉起；失败不消费，下一次仍开新段
@@ -1470,8 +1504,11 @@ export class HostService {
   private async convResume(convKey: string): Promise<ConvSnapshot> {
     if (this.reach !== "ok") throw new RpcFail("E_UNREACHABLE", this.reachDetail);
     this.refreshEpisodes();
-    await this.sessions.endOrphanedSidAndWait(undefined, this.validConvKeys(), (abs) => this.dirExists(abs));
+    if (this.reach !== "ok") throw new RpcFail("E_UNREACHABLE", this.reachDetail);
     const target = this.convTarget(convKey, "continue");
+    if (target.key !== "idea") {
+      await this.sessions.endOrphanedSidAndWait(undefined, this.orphanOpts(target.key, target.abs));
+    }
     const snap = await this.sessions.resume(target.key, target);
     if (convKey.startsWith("ep:")) this.carried.delete(convKey.slice(3));
     return snap;
@@ -1629,8 +1666,11 @@ export class HostService {
     if (this.reach !== "ok") throw new RpcFail("E_UNREACHABLE", this.reachDetail);
     this.checkSid(sid);
     this.refreshEpisodes();
-    await this.sessions.endOrphanedSidAndWait(sid, this.validConvKeys(), (abs) => this.dirExists(abs));
+    if (this.reach !== "ok") throw new RpcFail("E_UNREACHABLE", this.reachDetail);
     const target = this.adminConv(convKey);
+    if (target.key !== "idea") {
+      await this.sessions.endOrphanedSidAndWait(sid, this.orphanOpts(target.key, target.abs));
+    }
     // D157：进别段不再杀活进程——目标段有活进程就只切 focused（resume 内部就是这语义）；
     // 别的段在后台继续跑。
     if (target.key === "idea") this.ideaFresh = false;
@@ -1653,12 +1693,19 @@ export class HostService {
    * D157：只结束被删那段（若它有活进程，不管是不是 focused）；其余段照旧在后台跑。 */
   private async convDelete(convKey: string, sid: string): Promise<{ deleted: boolean; moved: number; file?: string }> {
     this.checkSid(sid);
+    if (convKey !== "idea") {
+      this.refreshEpisodes();
+      if (this.reach !== "ok") throw new RpcFail("E_UNREACHABLE", this.reachDetail);
+    }
     const target = this.adminConv(convKey);
     const idea = target.key === "idea";
     const row = (await this.convSessions(convKey)).find((r) => r.sid === sid);
     if (!row) throw new RpcFail("E_STALE", "该会话已不存在");
     const st = this.sessions.sidStatus(target.key, sid);
-    const needsConfirm = st.running || st.openCards > 0;
+    const orphanSt = idea
+      ? { live: false, running: false, openCards: 0 }
+      : this.sessions.orphanOrAliasStatus(sid, this.orphanOpts(target.key, target.abs));
+    const needsConfirm = st.running || st.openCards > 0 || orphanSt.running || orphanSt.openCards > 0;
     if (needsConfirm) {
       const when = relTimeOfIso(row.lastActivity, this.deps.now());
       const detail = [
@@ -1674,6 +1721,9 @@ export class HostService {
     if (st.live) {
       if (!(await this.sessions.endSidAndWait(target.key, sid))) throw new RpcFail("E_SESSION", "该会话未能在宽限内退出");
       this.sessions.dropSid(target.key, sid);
+    }
+    if (!idea && orphanSt.live) {
+      await this.sessions.endOrphanedSidAndWait(sid, this.orphanOpts(target.key, target.abs, true));
     }
     const r = idea ? await this.core("DELETE_IDEA_SESSION", { sid }) : await this.core("DELETE_SESSION", { ep: target.abs as string, sid });
     const tails = { stdoutTail: r.stdoutTail, stderrTail: r.stderrTail };

@@ -841,13 +841,15 @@ def migrate_idea_session(target_dir: Path, sid: str | None = None) -> tuple[int,
             session_titles.copy_entry(idea_dir, target_dir, target.sid)
         except (OSError, ValueError, RuntimeError):
             pass
-        # 会话模型 / 推理档设置一并迁入新期（尽力而为：失败只回落默认模型，不阻断建期）
+        # 会话模型 / 推理档设置一并迁入新期（尽力而为：失败只回落默认模型并告警，不阻断建期）
         try:
             from pipeline.agent import model_switch
 
-            model_switch.copy_entry(idea_dir, target_dir, target.sid)
-        except (OSError, ValueError, RuntimeError):
-            pass
+            warn = model_switch.copy_entry(idea_dir, target_dir, target.sid)
+            if warn:
+                print(f"[WARN] 会话模型设置未迁入（将回落默认模型）：{warn}", file=sys.stderr)
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(f"[WARN] 会话模型设置迁移失败（将回落默认模型）：{exc}", file=sys.stderr)
         _print_from_idea_marker(True, target.sid, target.messages)
         return 0, True
     finally:

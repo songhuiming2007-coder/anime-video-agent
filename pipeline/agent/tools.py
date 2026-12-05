@@ -17,7 +17,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Iterator, Sequence
 
 from pipeline import paths
 from pipeline.cloud import validate_extra_args
@@ -2280,6 +2280,123 @@ def _tool_run_pipeline(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
     return outcome
 
 
+def _walk_note_subtree(root_dir: str) -> Iterator[Path]:
+    """按文件名序遍历子树里的普通候选笔记文件（跳过隐藏项与符号链接；FIFO 等非普通文件不读）。"""
+    import stat
+
+    for dirpath, dirnames, filenames in os.walk(root_dir, followlinks=False):
+        dirnames[:] = sorted(
+            d for d in dirnames
+            if not d.startswith(".") and not os.path.islink(os.path.join(dirpath, d))
+        )
+        for fname in sorted(filenames):
+            if fname.startswith("."):
+                continue
+            _, ext = os.path.splitext(fname)
+            if ext.lower() not in NOTE_SUFFIXES:
+                continue
+            full_str = os.path.join(dirpath, fname)
+            try:
+                st = os.lstat(full_str)
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                continue
+            yield Path(full_str)
+
+
+def _iter_library_note_files(library: Path) -> Iterator[Path]:
+    """按内容价值分层枚举 `data/library/` 下的笔记候选文件：
+
+    1. `notes/` 顶层主笔记（非审查报告）→ `notes/` 顶层审查报告；
+    2. `notes/` 非 `_history` 子目录（常规子目录先于 `_research` 等下划线子目录）；
+    3. `library/` 其他非降权目录（如 `timeline/`、自定义参考目录）；
+    4. `library/` 根散文件；
+    5. 降权兜底目录（`_NOTE_SCAN_DEFER_DIRS`：`fetch-log/`、`incoming/`、`_backup/`）→ 最后才是 `notes/_history/` 覆盖留底。
+    """
+    import stat
+
+    lib_str = str(library)
+    try:
+        top_entries = sorted(os.listdir(lib_str))
+    except OSError:
+        return
+
+    root_files: list[Path] = []
+    mid_dirs: list[str] = []
+    defer_dirs: list[str] = []
+    notes_dir: str | None = None
+
+    for name in top_entries:
+        if name.startswith("."):
+            continue
+        full = os.path.join(lib_str, name)
+        try:
+            st = os.lstat(full)
+        except OSError:
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            continue
+        if stat.S_ISDIR(st.st_mode):
+            if name in _NOTE_SCAN_SKIP_DIRS:
+                continue
+            if name == "notes":
+                notes_dir = full
+            elif name in _NOTE_SCAN_DEFER_DIRS:
+                defer_dirs.append(full)
+            else:
+                mid_dirs.append(full)
+        elif stat.S_ISREG(st.st_mode):
+            _, ext = os.path.splitext(name)
+            if ext.lower() in NOTE_SUFFIXES:
+                root_files.append(Path(full))
+
+    notes_history_dir: str | None = None
+    if notes_dir is not None:
+        try:
+            notes_entries = sorted(os.listdir(notes_dir))
+        except OSError:
+            notes_entries = []
+        main_notes: list[Path] = []
+        review_notes: list[Path] = []
+        notes_subdirs: list[str] = []
+        for name in notes_entries:
+            if name.startswith("."):
+                continue
+            full = os.path.join(notes_dir, name)
+            try:
+                st = os.lstat(full)
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                if name == NOTES_HISTORY_DIR:
+                    notes_history_dir = full
+                else:
+                    notes_subdirs.append(name)
+            elif stat.S_ISREG(st.st_mode):
+                _, ext = os.path.splitext(name)
+                if ext.lower() not in NOTE_SUFFIXES:
+                    continue
+                if "对抗审查报告" in name:
+                    review_notes.append(Path(full))
+                else:
+                    main_notes.append(Path(full))
+        yield from main_notes
+        yield from review_notes
+        for sub in sorted(notes_subdirs, key=lambda d: (1 if d.startswith("_") else 0, d)):
+            yield from _walk_note_subtree(os.path.join(notes_dir, sub))
+
+    for d in mid_dirs:
+        yield from _walk_note_subtree(d)
+    yield from root_files
+    for d in defer_dirs:
+        yield from _walk_note_subtree(d)
+    if notes_history_dir is not None:
+        yield from _walk_note_subtree(notes_history_dir)
+
+
 def _tool_search_notes(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     source = str(args.get("source", "notes") or "notes")
     if source == "subs":
@@ -2302,60 +2419,27 @@ def _tool_search_notes(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
     needle = query.lower()
     hits: list[dict[str, str]] = []
     excluded: list[str] = []
-    lib_str = str(library)
-    notes_str = os.path.join(lib_str, "notes")
-    for dirpath, dirnames, filenames in os.walk(lib_str, followlinks=False):
+    truncated = False
+    for path in _iter_library_note_files(library):
+        if _is_memory_file(path, ctx):
+            excluded.append(path.name)      # 跳过要显式说明，不静默
+            continue
+        try:
+            if path.stat().st_size > MAX_NOTE_BYTES:
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        idx = text.lower().find(needle)
+        if idx < 0:
+            continue
         if len(hits) >= limit:
+            truncated = True
             break
-        is_root = dirpath == lib_str
-        is_notes = dirpath == notes_str
-        kept_dirs = [
-            d for d in dirnames
-            if not d.startswith(".")
-            and not (is_root and d in _NOTE_SCAN_SKIP_DIRS)
-            and not os.path.islink(os.path.join(dirpath, d))
-        ]
-        if is_root:
-            # 优先扫 notes/，其次自定义/时间线目录，最后才回落到 fetch-log/、incoming/、_backup/
-            dirnames[:] = sorted(
-                kept_dirs,
-                key=lambda d: (0 if d == "notes" else 2 if d in _NOTE_SCAN_DEFER_DIRS else 1, d),
-            )
-        elif is_notes:
-            dirnames[:] = sorted(kept_dirs, key=lambda d: (1 if d.startswith("_") else 0, d))
-        else:
-            dirnames[:] = sorted(kept_dirs)
-        ordered_files = (
-            sorted(filenames, key=lambda f: (1 if "对抗审查报告" in f else 0, f))
-            if is_notes
-            else sorted(filenames)
-        )
-        for fname in ordered_files:
-            if len(hits) >= limit:
-                break
-            _, ext = os.path.splitext(fname)
-            if ext.lower() not in NOTE_SUFFIXES:
-                continue
-            full_str = os.path.join(dirpath, fname)
-            if os.path.islink(full_str) or not os.path.isfile(full_str):
-                continue
-            path = Path(full_str)
-            if _is_memory_file(path, ctx):
-                excluded.append(fname)      # 跳过要显式说明，不静默
-                continue
-            try:
-                if os.path.getsize(full_str) > MAX_NOTE_BYTES:
-                    continue
-                text = path.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
-            idx = text.lower().find(needle)
-            if idx < 0:
-                continue
-            snippet = text[max(0, idx - 80): idx + len(query) + 160].replace("\n", " ").strip()
-            hits.append({"path": str(path.relative_to(library)), "snippet": snippet})
+        snippet = text[max(0, idx - 80): idx + len(query) + 160].replace("\n", " ").strip()
+        hits.append({"path": str(path.relative_to(library)), "snippet": snippet})
 
-    result: dict[str, Any] = {"query": query, "hits": hits, "truncated": len(hits) >= limit}
+    result: dict[str, Any] = {"query": query, "hits": hits, "truncated": truncated}
     if excluded:
         result["excluded"] = sorted(set(excluded))
     return result

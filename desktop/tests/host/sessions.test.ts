@@ -1,9 +1,10 @@
 // TH-1~TH-19、TH-21：host 会话集成（Spec 10 §7.1）。节拍 = 驱动假会话进程写帧 → 断言，不 sleep 等轮询。
-import { renameSync, rmSync } from "node:fs";
+import { existsSync, renameSync, rmSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import type { ConvSnapshot, Envelope, SnapshotStatus } from "../../src/shared/protocol";
 import { formatQuotedMessage } from "../../src/shared/quoteFormat";
+import { realFs, type FsRead } from "../../src/host/fsio";
 import { HostService, type HostDeps } from "../../src/host/service";
 import { childEnv, runCore, spawnLog } from "../../src/host/spawner";
 import { cleanup, mkEpisode, treeManifest } from "../helpers";
@@ -2048,42 +2049,312 @@ describe("D149 运行中切换", () => {
 });
 
 describe("P0 孤儿进程回收与启动期错误透传（2026-12-05 事故回归）", () => {
-  it("ready 前收到无 rid 的 error 帧后退 3 → 优先透传 core 原文，不被 mapExitCode 覆盖", async () => {
+  function lockedScript(repo: SessionRepo, name: string, sid: string, lockName: string, shutdownDelay = 0.25): void {
+    sessionScript(repo, name, [
+      { op: "acquire_lock", name: lockName },
+      { op: "emit", frame: { ...READY(name).frame, sid } },
+      {
+        op: "serve",
+        on_turn: [{ ...TURN_STARTED, sid }, { ...TURN_ENDED, sid }, { ...STOP_POINTS, sid }],
+        on_shutdown: "exit",
+        on_shutdown_delay: shutdownDelay,
+      },
+    ]);
+  }
+
+  it("ready 前收到无 rid 的 error 帧后退 3/4 → 优先透传 core 原文且保留 E_UNREACHABLE 契约；多条 error 保留首条根因", async () => {
     const b = await boot();
     const coreMsg = "另一个会话进程进行中（会话 5bfc206c… 仍在另一个进程里运行）";
     sessionScript(b.repo, b.epKey, [
       { op: "emit", frame: { t: "error", code: "E_SESSION_LOCKED", message: coreMsg } },
+      { op: "emit", frame: { t: "error", code: "E_BAD_REQUEST", message: "次生报错不应覆盖首因" } },
       { op: "exit", code: 3 },
     ]);
     await expect(b.svc.dispatch("conv.send", { convKey: b.key, text: "hi" })).rejects.toMatchObject({
       code: "E_SESSION_LOCKED",
       message: coreMsg,
     });
+
+    // Spec 9 §3.6：E_DATA_UNREACHABLE / E_NO_EPISODE 退 4 必须映射为 E_UNREACHABLE 并保留原文
+    for (const [code, msg] of [
+      ["E_DATA_UNREACHABLE", "data/ 不可达：外置盘未挂载"],
+      ["E_NO_EPISODE", "期目录不存在：missing-ep"],
+    ] as const) {
+      const b4 = await boot();
+      sessionScript(b4.repo, b4.epKey, [
+        { op: "emit", frame: { t: "error", code, message: msg } },
+        { op: "exit", code: 4 },
+      ]);
+      await expect(b4.svc.dispatch("conv.send", { convKey: b4.key, text: "hi" })).rejects.toMatchObject({
+        code: "E_UNREACHABLE",
+        message: msg,
+      });
+    }
   });
 
-  it("外部重命名期目录后 refreshEpisodes 自动回收空闲孤儿进程，且 conv.enter 同 sid 不撞锁", async () => {
+  it("外部重命名期目录后 conv.enter 与 conv.resume 必须真实等旧孤儿释放互斥锁退出后才 spawn 新进程", async () => {
     const SID = "5bfc206c48c27502";
-    const b = await boot({ epKey: "春物-旧名" });
-    scriptWithSid(b.repo, "春物-旧名", SID);
+    const LOCK = `lock-${SID}`;
+    const b = await boot({ epKey: "春物-旧名", timing: { endWaitMs: 1500, killGraceMs: 500 } });
+    lockedScript(b.repo, "春物-旧名", SID, LOCK, 0.25);
     await b.svc.dispatch("conv.send", { convKey: b.key, text: "先聊一句" });
     await waitFor(async () => (await snapOf(b.svc, b.key)).phase === "idle");
     expect(b.svc.sessions.liveSid(b.key)).toBe(SID);
+    expect(existsSync(join(b.repo.baseDir, LOCK))).toBe(true);
 
-    // 模拟活会话期间外部把期目录重命名成带日期前缀的新名
+    // 外部重命名期目录；新进程同样争抢同一把 O_EXCL 锁，若未等旧进程释放必撞 E_SESSION_LOCKED
     const oldDir = join(b.repo.root, "data", "episodes", "春物-旧名");
     const newDir = join(b.repo.root, "data", "episodes", "2026-12-05-春物-旧名");
     renameSync(oldDir, newDir);
+    lockedScript(b.repo, "2026-12-05-春物-旧名", SID, LOCK, 0.2);
 
-    scriptWithSid(b.repo, "2026-12-05-春物-旧名", SID);
-
-    // 切入新期并进入同一 sid：应先等待旧孤儿进程 shutdown 退出，再干净拉起新期进程
     const snap = (await b.svc.dispatch("conv.enter", { convKey: "ep:2026-12-05-春物-旧名", sid: SID })) as ConvSnapshot;
     expect(snap.phase).toBe("idle");
     expect(b.svc.sessions.liveSid(b.key)).toBeNull();
     expect(b.svc.sessions.liveSid("ep:2026-12-05-春物-旧名")).toBe(SID);
-    // 确认旧孤儿确实收到 shutdown 并退出
     const oldStdin = stdinLines(b.repo, "春物-旧名").map((l) => JSON.parse(l) as Record<string, unknown>);
     expect(oldStdin.some((f) => f.t === "shutdown")).toBe(true);
+
+    // 再改名一次并走 conv.resume 路径，同样验证真实互斥锁移交
+    const newDir2 = join(b.repo.root, "data", "episodes", "2026-12-06-春物-旧名");
+    renameSync(newDir, newDir2);
+    lockedScript(b.repo, "2026-12-06-春物-旧名", SID, LOCK, 0.1);
+    const snap2 = (await b.svc.dispatch("conv.resume", { convKey: "ep:2026-12-06-春物-旧名" })) as ConvSnapshot;
+    expect(snap2.phase).toBe("idle");
+    expect(b.svc.sessions.liveSid("ep:2026-12-05-春物-旧名")).toBeNull();
+    expect(b.svc.sessions.liveSid("ep:2026-12-06-春物-旧名")).toBe(SID);
+  });
+
+  it("原事故形态 mv old new && ln -s new old：软链保留时不误杀，但新期 conv.enter 识别同 realpath 别名并先收旧进程", async () => {
+    const SID = "5bfc206c48c27503";
+    const LOCK = `lock-${SID}`;
+    const b = await boot({ epKey: "春物-软链旧名", timing: { endWaitMs: 1500, killGraceMs: 500 } });
+    lockedScript(b.repo, "春物-软链旧名", SID, LOCK, 0.2);
+    await b.svc.dispatch("conv.send", { convKey: b.key, text: "先聊" });
+    await waitFor(async () => (await snapOf(b.svc, b.key)).phase === "idle");
+
+    const oldDir = join(b.repo.root, "data", "episodes", "春物-软链旧名");
+    const newDir = join(b.repo.root, "data", "episodes", "2026-12-05-春物-软链旧名");
+    renameSync(oldDir, newDir);
+    symlinkSync(newDir, oldDir);
+
+    // 刷新列表不会误杀合法软链会话
+    b.svc.refreshEpisodes();
+    expect(b.svc.sessions.liveSid(b.key)).toBe(SID);
+
+    // 切到新期进入同 sid：应识别 realpath 相同、优雅关闭旧别名进程并等待释放锁后干净拉起新期
+    lockedScript(b.repo, "2026-12-05-春物-软链旧名", SID, LOCK, 0.05);
+    const snap = (await b.svc.dispatch("conv.enter", { convKey: "ep:2026-12-05-春物-软链旧名", sid: SID })) as ConvSnapshot;
+    expect(snap.phase).toBe("idle");
+    expect(b.svc.sessions.liveSid(b.key)).toBeNull();
+    expect(b.svc.sessions.liveSid("ep:2026-12-05-春物-软链旧名")).toBe(SID);
+  });
+
+  it("脱盘窗口（pollReach 未轮询前）调 refreshEpisodes 不得清空期列表或误杀活会话", async () => {
+    let unmounted = false;
+    const dataGone = (): never => {
+      const e = Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      throw e;
+    };
+    const wrappedFs: FsRead = {
+      stat: (p) => (unmounted && p.includes("/data") ? dataGone() : realFs.stat(p)),
+      lstat: (p) => (unmounted && p.includes("/data") ? dataGone() : realFs.lstat(p)),
+      statBig: (p) => (unmounted && p.includes("/data") ? dataGone() : realFs.statBig(p)),
+      readlink: (p) => (unmounted && p.includes("/data") ? dataGone() : realFs.readlink(p)),
+      readdir: (p) => (unmounted && p.includes("/data") ? dataGone() : realFs.readdir(p)),
+      realpath: (p) => (unmounted && p.includes("/data") ? dataGone() : realFs.realpath(p)),
+      readFile: (p) => (unmounted && p.includes("/data") ? dataGone() : realFs.readFile(p)),
+      readRange: (p, s, l) => (unmounted && p.includes("/data") ? dataGone() : realFs.readRange(p, s, l)),
+    };
+    const SID = "1234567890abcdef";
+    const b = await boot({ epKey: "春物-脱盘护盾", overrides: { fs: wrappedFs } });
+    scriptWithSid(b.repo, "春物-脱盘护盾", SID);
+    await b.svc.dispatch("conv.send", { convKey: b.key, text: "先起进程" });
+    await waitFor(async () => (await snapOf(b.svc, b.key)).phase === "idle");
+
+    // 模拟外置盘突然断开，且 pollReach 尚未执行（reach 仍为 ok）
+    unmounted = true;
+    b.svc.refreshEpisodes();
+
+    expect(b.svc.health().reach).not.toBe("ok");
+    expect(b.svc.sessions.liveSid(b.key)).toBe(SID);
+    expect((await snapOf(b.svc, b.key)).phase).toBe("idle");
+    const oldStdin = stdinLines(b.repo, "春物-脱盘护盾").map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(oldStdin.some((f) => f.t === "shutdown")).toBe(false);
+  });
+
+  it("同 sid 忙孤儿存在时 conv.enter 直接报 E_SESSION_LOCKED 且不盲目 spawn 或留废槽", async () => {
+    const SID = "abcdef0123456789";
+    const b = await boot({ epKey: "春物-忙防撞" });
+    sessionScript(b.repo, "春物-忙防撞", [
+      { op: "emit", frame: { ...READY("春物-忙防撞").frame, sid: SID } },
+      { op: "serve", on_turn: [{ ...TURN_STARTED, sid: SID }], on_shutdown: "exit" },
+    ]);
+    await b.svc.dispatch("conv.send", { convKey: b.key, text: "长回合" });
+    await waitFor(async () => (await snapOf(b.svc, b.key)).phase === "running");
+
+    renameSync(
+      join(b.repo.root, "data", "episodes", "春物-忙防撞"),
+      join(b.repo.root, "data", "episodes", "2026-12-05-春物-忙防撞"),
+    );
+    const spawnsBefore = sessionSpawns().length;
+    await expect(
+      b.svc.dispatch("conv.enter", { convKey: "ep:2026-12-05-春物-忙防撞", sid: SID }),
+    ).rejects.toMatchObject({ code: "E_SESSION_LOCKED" });
+    expect(sessionSpawns().length).toBe(spawnsBefore);
+    expect(b.svc.sessions.liveSid(b.key)).toBe(SID);
+    expect((await snapOf(b.svc, "ep:2026-12-05-春物-忙防撞")).phase).toBe("none");
+  });
+
+  it("外部改名后在新期 conv.delete 同 sid 会先等旧孤儿释放锁再执行 DELETE_SESSION", async () => {
+    const SID = "feedface01234567";
+    const LOCK = `lock-${SID}`;
+    let deleteSawLock = true;
+    const runCoreSpy: HostDeps["runCore"] = (async (t: string) => {
+      if (t === "LIST_SESSIONS") {
+        return {
+          code: 0,
+          signal: null,
+          stdoutTail: "",
+          stdoutFull: JSON.stringify([
+            { sid: SID, messages: 2, assistants: 1, last_activity: "2026-12-05T08:00:00Z", first_user: "聊", resumable: true },
+          ]),
+          stderrTail: "",
+          timedOut: false,
+          stdoutOverflow: false,
+        };
+      }
+      if (t === "DELETE_SESSION") {
+        deleteSawLock = existsSync(join(b.repo.baseDir, LOCK));
+        if (deleteSawLock) {
+          return { code: 3, signal: null, stdoutTail: "", stdoutFull: "", stderrTail: "锁仍在", timedOut: false, stdoutOverflow: false };
+        }
+        return {
+          code: 0,
+          signal: null,
+          stdoutTail: JSON.stringify({ moved: 2, trash: "t.jsonl" }),
+          stdoutFull: JSON.stringify({ moved: 2, trash: "t.jsonl" }),
+          stderrTail: "",
+          timedOut: false,
+          stdoutOverflow: false,
+        };
+      }
+      return { code: t === "GIT_HEAD" ? 128 : 0, signal: null, stdoutTail: "", stderrTail: "", timedOut: false, stdoutOverflow: false };
+    }) as unknown as HostDeps["runCore"];
+
+    const b = await boot({ epKey: "春物-删孤儿", realCore: true, timing: { endWaitMs: 1500, killGraceMs: 500 }, overrides: { runCore: runCoreSpy } });
+    lockedScript(b.repo, "春物-删孤儿", SID, LOCK, 0.2);
+    await b.svc.dispatch("conv.send", { convKey: b.key, text: "先聊" });
+    await waitFor(async () => (await snapOf(b.svc, b.key)).phase === "idle");
+
+    renameSync(
+      join(b.repo.root, "data", "episodes", "春物-删孤儿"),
+      join(b.repo.root, "data", "episodes", "2026-12-05-春物-删孤儿"),
+    );
+    const res = (await b.svc.dispatch("conv.delete", { convKey: "ep:2026-12-05-春物-删孤儿", sid: SID })) as { deleted: boolean; moved: number };
+    expect(deleteSawLock).toBe(false);
+    expect(res).toMatchObject({ deleted: true, moved: 2 });
+    expect(b.svc.sessions.liveSid(b.key)).toBeNull();
+  });
+
+  it("预启动 await resolveKey 窗口内目录消失 → 取消 spawn 并清槽不泄漏；SIGKILL 强杀孤儿同样清槽", async () => {
+    let releaseKey!: () => void;
+    const keyGate = new Promise<void>((r) => {
+      releaseKey = r;
+    });
+    const b1 = await boot({
+      epKey: "春物-预启动窗",
+      realKey: true,
+      overrides: {
+        resolveSessionKey: async () => {
+          await keyGate;
+          return { name: "AVA_TEST_KEY", value: "SK-TEST" };
+        },
+      },
+    });
+    const sendPromise = b1.svc.dispatch("conv.send", { convKey: b1.key, text: "hi" });
+    await waitFor(async () => (await snapOf(b1.svc, b1.key)).phase === "starting");
+    renameSync(
+      join(b1.repo.root, "data", "episodes", "春物-预启动窗"),
+      join(b1.repo.root, "data", "episodes", "2026-12-05-春物-预启动窗"),
+    );
+    b1.svc.refreshEpisodes();
+    releaseKey();
+    await expect(sendPromise).rejects.toMatchObject({ code: "E_UNREACHABLE" });
+    expect(sessionSpawns()).toEqual([]);
+    expect((await snapOf(b1.svc, b1.key)).phase).toBe("none");
+
+    // SIGKILL 孤儿回收：忽略 shutdown 与 SIGTERM，被整组强杀后 finishExit 必须清槽（phase=none）
+    const SID = "9999888877776666";
+    const b2 = await boot({ epKey: "春物-强杀清槽", timing: { endWaitMs: 120, killGraceMs: 120 } });
+    sessionScript(b2.repo, "春物-强杀清槽", [
+      { op: "ignore_sigterm" },
+      { op: "emit", frame: { ...READY("春物-强杀清槽").frame, sid: SID } },
+      { op: "serve", on_turn: [{ ...TURN_STARTED, sid: SID }, { ...TURN_ENDED, sid: SID }, { ...STOP_POINTS, sid: SID }] },
+    ]);
+    await b2.svc.dispatch("conv.send", { convKey: b2.key, text: "卡死进程" });
+    await waitFor(async () => (await snapOf(b2.svc, b2.key)).phase === "idle");
+    renameSync(
+      join(b2.repo.root, "data", "episodes", "春物-强杀清槽"),
+      join(b2.repo.root, "data", "episodes", "2026-12-05-春物-强杀清槽"),
+    );
+    b2.svc.refreshEpisodes();
+    await waitFor(async () => (await snapOf(b2.svc, b2.key)).phase === "none", 6000);
+    expect(b2.svc.sessions.liveSid(b2.key)).toBeNull();
+  });
+
+  it("期目录在启动期（ready 前）与 idle+待答卡期间改名 → 分别在 ready 后和 request_closed 后自动回收", async () => {
+    // 分支 A：starting（已 spawn、ready 尚未到）期间改名 → ready 后自动回收
+    const SID_A = "aaaa1111bbbb2222";
+    const bA = await boot({ epKey: "春物-就绪回收" });
+    sessionScript(bA.repo, "春物-就绪回收", [
+      { op: "sleep", seconds: 0.35 },
+      { op: "emit", frame: { ...READY("春物-就绪回收").frame, sid: SID_A } },
+      { op: "serve", on_turn: [{ ...TURN_STARTED, sid: SID_A }, { ...TURN_ENDED, sid: SID_A }, { ...STOP_POINTS, sid: SID_A }], on_shutdown: "exit" },
+    ]);
+    const resumeP = bA.svc.dispatch("conv.resume", { convKey: bA.key }).catch(() => undefined);
+    await waitFor(async () => (await snapOf(bA.svc, bA.key)).phase === "starting");
+    await new Promise((r) => setTimeout(r, 80));
+    renameSync(
+      join(bA.repo.root, "data", "episodes", "春物-就绪回收"),
+      join(bA.repo.root, "data", "episodes", "2026-12-05-春物-就绪回收"),
+    );
+    bA.svc.refreshEpisodes();
+    await resumeP;
+    await waitFor(async () => (await snapOf(bA.svc, bA.key)).phase === "none", 6000);
+    expect(stdinLines(bA.repo, "春物-就绪回收").some((l) => (JSON.parse(l) as Record<string, unknown>).t === "shutdown")).toBe(true);
+
+    // 分支 B：idle 态但仍有未答卡期间改名 → request_closed 结清后立即回收
+    const SID_B = "cccc3333dddd4444";
+    const bB = await boot({ epKey: "春物-空闲卡回收" });
+    sessionScript(bB.repo, "春物-空闲卡回收", [
+      { op: "emit", frame: { ...READY("春物-空闲卡回收").frame, sid: SID_B } },
+      {
+        op: "serve",
+        on_turn: [
+          { ...TURN_STARTED, sid: SID_B },
+          { t: "request", sid: SID_B, request_id: "rq-idle", kind: "tool_call", turn_id: "t1", title: "卡", card_text: "…", fields: {}, options: ["approve", "reject"], feedback_allowed: false },
+          { ...TURN_ENDED, sid: SID_B },
+          { ...STOP_POINTS, sid: SID_B },
+        ],
+        on_answer: [{ t: "request_closed", sid: SID_B, request_id: "$request_id", reason: "answered", decision: "$decision", rid: "$rid" }],
+        on_shutdown: "exit",
+      },
+    ]);
+    await bB.svc.dispatch("conv.send", { convKey: bB.key, text: "留卡回合" });
+    await waitFor(async () => {
+      const sp = await snapOf(bB.svc, bB.key);
+      return sp.phase === "idle" && sp.open.length === 1;
+    });
+    renameSync(
+      join(bB.repo.root, "data", "episodes", "春物-空闲卡回收"),
+      join(bB.repo.root, "data", "episodes", "2026-12-05-春物-空闲卡回收"),
+    );
+    bB.svc.refreshEpisodes();
+    expect(bB.svc.sessions.liveSid(bB.key)).toBe(SID_B);
+    await bB.svc.dispatch("conv.answer", { convKey: bB.key, requestId: "rq-idle", decision: "approve", feedback: null });
+    await waitFor(async () => (await snapOf(bB.svc, bB.key)).phase === "none", 6000);
+    expect(stdinLines(bB.repo, "春物-空闲卡回收").some((l) => (JSON.parse(l) as Record<string, unknown>).t === "shutdown")).toBe(true);
   });
 
   it("期目录在回合进行中被外部改名 → 回合期间不强杀，turn_finished 后自动回收孤儿进程", async () => {
