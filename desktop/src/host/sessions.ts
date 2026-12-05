@@ -1265,6 +1265,9 @@ export class SessionManager {
         s.legacyOpenTools.clear();
         if (!s.hasCoreActivity) {
           this.setActivity(s, { turnId: s.turnId, phase: "thinking", step: 0, sinceMs: this.deps.now(), hasStream: false });
+        } else if (s.activity !== null && s.activity.turnId !== s.turnId) {
+          // 清理上一命令/上一回合遗留的过期 activity（例如回合间 command{compact} 残留），避免新回合首帧闪现旧态
+          this.setActivity(s, null);
         }
         const rid = ridOf(f);
         const w = rid ? s.sendWaiters.get(rid) : undefined;
@@ -1384,6 +1387,9 @@ export class SessionManager {
         break;
       }
       case "command_result": {
+        if (String(f.name ?? "") === "compact" && s.activity?.phase === "compacting") {
+          this.setActivity(s, null);
+        }
         const rid = ridOf(f);
         const w = rid ? s.commandWaiters.get(rid) : undefined;
         if (rid && w) {
@@ -1417,10 +1423,14 @@ export class SessionManager {
         const rid = ridOf(f);
         if (rid) {
           const mapped = mapCoreError(String(f.code), String(f.message));
+          const hadCmd = s.commandWaiters.has(rid);
           const w = s.sendWaiters.get(rid) ?? s.commandWaiters.get(rid) ?? s.answerWaiters.get(rid);
           s.sendWaiters.delete(rid);
           s.commandWaiters.delete(rid);
           s.answerWaiters.delete(rid);
+          if (hadCmd && s.phase === "idle" && s.activity?.phase === "compacting") {
+            this.setActivity(s, null);
+          }
           w?.reject(mapped);
         } else if (!s.readySeen && s.startupError === null) {
           s.startupError = mapCoreError(String(f.code), String(f.message));

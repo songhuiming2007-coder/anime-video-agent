@@ -10,6 +10,7 @@ import importlib.util
 import json
 import os
 import re
+import secrets
 import shlex
 import subprocess
 import sys
@@ -1819,6 +1820,21 @@ def _truncated_file_outline(target: Path, size: int) -> tuple[int | None, list[s
     return len(lines), outline
 
 
+_SPILL_MAX_LINE_CHARS = 1_000
+
+
+def _wrap_spill_lines(text: str, max_line_chars: int = _SPILL_MAX_LINE_CHARS) -> str:
+    """将无换行超长单行安全折行，确保 >64 KB 落盘文件的任意行都可被 read_artifact(start_line/query) 命中而不被 ±2 行上下文截断。"""
+    out: list[str] = []
+    for line in text.replace("\r\n", "\n").split("\n"):
+        if len(line) <= max_line_chars:
+            out.append(line)
+        else:
+            for start in range(0, len(line), max_line_chars):
+                out.append(line[start : start + max_line_chars])
+    return "\n".join(out)
+
+
 def spill_tool_outcome(
     outcome: dict[str, Any],
     *,
@@ -1834,39 +1850,11 @@ def spill_tool_outcome(
     if orig_chars <= max_inline_chars:
         return outcome
 
-    spill_rel: str | None = None
-    if spill_dir is not None:
-        try:
-            base = Path(spill_dir)
-            if base.is_dir():
-                out_dir = base.joinpath(*TOOL_OUTPUTS_DIR)
-                out_dir.mkdir(parents=True, exist_ok=True)
-                t_part = _SAFE_SPILL_RE.sub("_", turn_id or "turn")[:24].strip("_") or "turn"
-                c_part = _SAFE_SPILL_RE.sub("_", call_id or "call")[:32].strip("_") or "call"
-                fname = f"{t_part}-{c_part}.txt"
-                target = out_dir / fname
-                # 优先落可读正文 + 元数据 JSON，便于 read_artifact(start_line/query) 检索
-                paths.atomic_write(target, raw_json)
-                spill_rel = f"{TOOL_OUTPUTS_DIR[0]}/{TOOL_OUTPUTS_DIR[1]}/{fname}"
-        except OSError:
-            spill_rel = None
-
-    preview_budget = max(600, max_inline_chars - 900)
-    head_n = int(preview_budget * 0.75)
-    tail_n = max(150, preview_budget - head_n)
-
-    if outcome.get("ok") is not True:
-        err_text = str(outcome.get("error") or raw_json)
-        slim_err = err_text[:head_n] + (f"\n…[已截断，原 {len(err_text)} 字符]" if len(err_text) > head_n else "")
-        out: dict[str, Any] = {"ok": False, "error": slim_err, "spilled": True, "orig_chars": orig_chars}
-        if spill_rel:
-            out["spill_path"] = spill_rel
-        return out
-
-    res = outcome.get("result")
+    ok_flag = outcome.get("ok") is True
+    res = outcome.get("result") if ok_flag else None
     meta: dict[str, Any] = {}
     body_text = ""
-    if isinstance(res, dict):
+    if ok_flag and isinstance(res, dict):
         for k in (
             "url",
             "final_url",
@@ -1889,6 +1877,48 @@ def spill_tool_outcome(
             if isinstance(res.get(body_key), str) and res[body_key]:
                 body_text = res[body_key]
                 break
+    elif not ok_flag:
+        body_text = str(outcome.get("error") or "")
+
+    spill_rel: str | None = None
+    if spill_dir is not None:
+        try:
+            base = Path(spill_dir)
+            if base.is_dir():
+                out_dir = base.joinpath(*TOOL_OUTPUTS_DIR)
+                out_dir.mkdir(parents=True, exist_ok=True)
+                t_part = _SAFE_SPILL_RE.sub("_", turn_id or "turn")[:16].strip("_") or "turn"
+                c_part = _SAFE_SPILL_RE.sub("_", call_id or "call")[:24].strip("_") or "call"
+                # 附短随机后缀，杜绝跨回合 / 同 call_id / 截断 turn_id 静默覆盖历史落盘文件
+                uniq = secrets.token_hex(4)
+                fname = f"{t_part}-{c_part}-{uniq}.txt"
+                target = out_dir / fname
+                # 落盘真实多行可读文本（带单行元数据头 + 超长单行折行），确保 >64 KB 尾部可被 read_artifact(start_line/query) 检索
+                if body_text:
+                    header_meta = {"tool": tool_name, "ok": ok_flag, **meta}
+                    disk_text = (
+                        f"# spill_meta: {json.dumps(header_meta, ensure_ascii=False)}\n\n"
+                        f"{_wrap_spill_lines(body_text)}\n"
+                    )
+                else:
+                    disk_text = _wrap_spill_lines(json.dumps(outcome, ensure_ascii=False, indent=2)) + "\n"
+                paths.atomic_write(target, disk_text)
+                spill_rel = f"{TOOL_OUTPUTS_DIR[0]}/{TOOL_OUTPUTS_DIR[1]}/{fname}"
+        except OSError:
+            spill_rel = None
+
+    preview_budget = max(600, max_inline_chars - 900)
+    head_n = int(preview_budget * 0.75)
+    tail_n = max(150, preview_budget - head_n)
+
+    if not ok_flag:
+        err_text = body_text or raw_json
+        slim_err = err_text[:head_n] + (f"\n…[已截断，原 {len(err_text)} 字符]" if len(err_text) > head_n else "")
+        out: dict[str, Any] = {"ok": False, "error": slim_err, "spilled": True, "orig_chars": orig_chars}
+        if spill_rel:
+            out["spill_path"] = spill_rel
+        return out
+
     if not body_text:
         body_text = raw_json
 

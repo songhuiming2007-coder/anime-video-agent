@@ -470,7 +470,11 @@ function finish(rows: readonly ConvRow[], t: { user: number; body: number[]; foo
 /** 请求首包超过此秒数后柔和提示超时上限与可随时停止（避免 60s+ 静默焦虑） */
 export const REQUESTING_SLOW_HINT_SECS = 60;
 
-/** 与 Python compact.py Layer 1 工作预算软线对齐（180k / 65% 窗口取 min） */
+/**
+ * 桌面端非阻塞 `/compact` 建议门槛：
+ * - 绝对上限 180k 与 Python `compact.py` Layer 1 工作预算软线对齐；
+ * - 窗口比例取 65%（略早于 Python 75% 自动微老化线，给人留出主动压缩的缓冲窗口）。
+ */
 export const COMPACT_SUGGEST_TOKENS_CAP = 180_000;
 export const COMPACT_SUGGEST_WINDOW_RATIO = 0.65;
 
@@ -635,20 +639,28 @@ const OVERFLOW_HINT_RE = /(context|上下文|溢出|overflow|超时|timeout|过�
  * - 最近一次真实测得的上下文占用达到工作预算软线 `min(ctxWindow * 0.65, 180k)` → `high`。
  */
 export function compactSuggestion(reading: ContextReading | null, rows: readonly ConvRow[]): CompactSuggestion | null {
-  // 先查末尾回合是否刚因溢出/超时异常中止
+  // 先查末尾回合是否刚因溢出/超时异常中止，并提取稳定回合锚点（不依赖 rows.length，避免空闲期插入 notice 导致已关闭建议条复活）
+  let turnAnchorAt = 0;
   for (let i = rows.length - 1; i >= 0; i -= 1) {
     const r = rows[i];
-    if (r.k === "user") break;
+    if (r.k === "user") {
+      if (turnAnchorAt === 0) turnAnchorAt = r.at;
+      break;
+    }
     if (r.k === "footer") {
+      turnAnchorAt = r.at;
       if (r.stopped === "compacted") return null;
       if (r.stopped === "error") {
         for (let j = i - 1; j >= 0; j -= 1) {
           const prev = rows[j];
           if (prev.k === "user" || prev.k === "footer") break;
-          if (prev.k === "notice" && (prev.code === "context_guard" || prev.code === "turn_failed" || OVERFLOW_HINT_RE.test(prev.text))) {
+          if (
+            prev.k === "notice" &&
+            (prev.code === "context_guard" || (prev.code === "turn_failed" && OVERFLOW_HINT_RE.test(prev.text)))
+          ) {
             return {
               kind: "overflow",
-              key: `overflow:${String(r.at)}:${String(i)}`,
+              key: `overflow:${String(r.at)}`,
               text: "上一回合因上下文过大或请求超时中断，建议先执行 /compact 压缩早期对话后再继续。",
             };
           }
@@ -666,7 +678,7 @@ export function compactSuggestion(reading: ContextReading | null, rows: readonly
       const label = contextText(reading) ?? tokensText(reading.tokens);
       return {
         kind: "high",
-        key: `high:${String(reading.tokens)}:${String(rows.length)}`,
+        key: `high:${String(reading.tokens)}:${String(turnAnchorAt)}`,
         text: `${label}，已达到推荐工作上限，建议执行 /compact 压缩以保持响应速度。`,
       };
     }
@@ -674,7 +686,7 @@ export function compactSuggestion(reading: ContextReading | null, rows: readonly
     const label = contextText(reading) ?? "";
     return {
       kind: "high",
-      key: `high-chars:${String(reading.chars)}:${String(rows.length)}`,
+      key: `high-chars:${String(reading.chars)}:${String(turnAnchorAt)}`,
       text: `${label}，上下文偏长，建议执行 /compact 压缩以保持响应速度。`,
     };
   }

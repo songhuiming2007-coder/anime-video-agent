@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 from pathlib import Path
 import queue
@@ -404,7 +405,7 @@ def _build_activity_frame(payload: dict[str, Any], default_turn_id: str) -> dict
         t_s = payload.get("timeout_s")
         timeout_val = (
             float(t_s)
-            if isinstance(t_s, (int, float)) and not isinstance(t_s, bool)
+            if isinstance(t_s, (int, float)) and not isinstance(t_s, bool) and math.isfinite(float(t_s))
             else None
         )
         eff = payload.get("effort")
@@ -438,7 +439,13 @@ def _build_activity_frame(payload: dict[str, Any], default_turn_id: str) -> dict
         return frame
     if phase == "retrying":
         delay_raw = payload.get("delay_s", 0)
-        delay_val = float(delay_raw) if isinstance(delay_raw, (int, float)) and not isinstance(delay_raw, bool) else 0.0
+        delay_val = (
+            float(delay_raw)
+            if isinstance(delay_raw, (int, float))
+            and not isinstance(delay_raw, bool)
+            and math.isfinite(float(delay_raw))
+            else 0.0
+        )
         frame.update({
             "attempt": int(payload.get("attempt") or 1),
             "max_attempts": int(payload.get("max_attempts") or 1),
@@ -1720,7 +1727,7 @@ def _run_turn(host, writer, slots, messages, tracker, ep_dir, frame, rid) -> int
 
     final = outcome.get("final") or {}
     text = str(final.get("content") or "")
-    final_step = int(outcome.get("llm_calls") or 1)
+    final_step = int(outcome.get("final_step") or outcome.get("llm_calls") or 1)
     if text:
         kind = "wrapup" if outcome.get("stopped") not in (None, "done") and outcome.get("wrapup") == "ok" else "answer"
         writer.send({"t": "assistant", "turn_id": turn_id, "kind": kind, "text": text, "step": final_step})
@@ -1730,7 +1737,7 @@ def _run_turn(host, writer, slots, messages, tracker, ep_dir, frame, rid) -> int
             "turn_id": turn_id,
             "kind": "local_note",
             "text": str(outcome["local_note"]),
-            "step": int(outcome.get("llm_calls") or 0) + 1,
+            "step": final_step + 1,
         })
     if outcome.get("stopped") == "blocked":
         # N52/D52：桌面端原先只收到 turn_finished{blocked}，看不到原因。只给模式名，不给请求体

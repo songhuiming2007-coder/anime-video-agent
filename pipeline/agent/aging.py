@@ -107,7 +107,7 @@ def _read_artifact_full_path(content: str, args: dict[str, Any]) -> str | None:
     result = obj.get("result")
     if not isinstance(result, dict):
         return None
-    if result.get("sliced") or result.get("truncated"):
+    if result.get("sliced") or result.get("truncated") or result.get("spilled"):
         return None
     path = result.get("path")
     return path if isinstance(path, str) and path else None
@@ -421,7 +421,10 @@ def age_current_turn_tool_results(
             aged[i] = {**msg, "content": placeholder}
             total_chars -= len(content) - len(placeholder)
             if target_bytes is not None:
-                total_bytes -= len(content.encode("utf-8")) - len(placeholder.encode("utf-8"))
+                total_bytes -= (
+                    len(json.dumps(content, ensure_ascii=False).encode("utf-8"))
+                    - len(json.dumps(placeholder, ensure_ascii=False).encode("utf-8"))
+                )
             aged_count += 1
             if _reached_targets():
                 return aged, aged_count

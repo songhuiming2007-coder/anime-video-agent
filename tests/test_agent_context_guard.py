@@ -519,11 +519,11 @@ def test_large_irreducible_payload_ttfb_timeout_fails_immediately_with_zero_retr
 
 
 # ---------------------------------------------------------------------------
-# 端到端回归：模拟 sid=24b71032d3604473（10 步 48 工具重度调研），峰值须 < 350 KB
+# 端到端回归：模拟 sid=24b71032d3604473（10 步 48 工具重度调研），峰值须 < 420 KB（远低于 1.12 MB 事故线）
 # ---------------------------------------------------------------------------
 
 
-def test_incident_scale_10_step_48_tool_research_stays_under_350kb(
+def test_incident_scale_10_step_48_tool_research_stays_under_420kb(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = make_agent_root(tmp_path / "repo", ROOT_URL)
@@ -617,3 +617,228 @@ def test_incident_scale_10_step_48_tool_research_stays_under_350kb(
         if sent_snapshots[i][: len(sent_snapshots[i - 1])] != sent_snapshots[i - 1]
     )
     assert busts <= 5, f"迟滞微老化下前缀击穿次数过多: {busts}/9"
+
+
+# ---------------------------------------------------------------------------
+# Code Review P0-2 / P0-3 / P1-4 / P1-6 / P2-1 / P2-4 / P2-6 回归
+# ---------------------------------------------------------------------------
+
+
+def test_spill_over_64kb_tail_queryable_and_cross_turn_unique(tmp_path: Path) -> None:
+    """P0-2 & P0-3：>64 KB 单条（含超长无换行行）溢出落盘后尾部可被 query/start_line 检索，且跨回合同名调用不覆写。"""
+    ep = tmp_path / "data" / "episodes" / "01-ep"
+    ep.mkdir(parents=True)
+    big = "开头说明\n" + ("中" * 30_000) + "\nTAIL_NEEDLE_999\n"
+    o1 = tools_mod.spill_tool_outcome(
+        {"ok": True, "result": {"path": "a.md", "text": big, "truncated": False}},
+        call_id="call_gemini_1",
+        tool_name="read_artifact",
+        spill_dir=ep,
+        max_inline_chars=10_000,
+        turn_id="24b71032d3604473-s1",
+    )
+    p1 = o1["result"]["spill_path"]
+    r_q = tools_mod.execute_tool(
+        "read_artifact",
+        {"path": p1, "query": "TAIL_NEEDLE_999"},
+        ToolContext(scope="creative", episode_dir=ep, root=tmp_path),
+    )
+    assert r_q["ok"] and "TAIL_NEEDLE_999" in r_q["result"]["text"]
+
+    # 尾部行号也可分页到达
+    r_lines = tools_mod.execute_tool(
+        "read_artifact",
+        {"path": p1, "start_line": 20, "end_line": 60},
+        ToolContext(scope="creative", episode_dir=ep, root=tmp_path),
+    )
+    assert r_lines["ok"] and "TAIL_NEEDLE_999" in r_lines["result"]["text"]
+
+    # 跨回合相同 turn_id / call_id 绝不覆盖旧落盘文件
+    o2 = tools_mod.spill_tool_outcome(
+        {"ok": True, "result": {"text": "TURN2_DATA_" * 3000}},
+        call_id="call_gemini_1",
+        tool_name="web_fetch",
+        spill_dir=ep,
+        max_inline_chars=4_000,
+        turn_id="24b71032d3604473-s1",
+    )
+    assert o2["result"]["spill_path"] != p1
+    assert "TAIL_NEEDLE_999" in (ep / p1).read_text(encoding="utf-8")
+
+
+def test_spilled_preview_not_pinned_dedup_released_and_interleaved_batch_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-4 & P2-4：spilled 预览不被 D172 钉住、无盘溢出释放 dedup、交错并行子批共享 60k 预算、串行 trace 不报 0 B。"""
+    from pipeline.agent import aging as aging_mod
+    from pipeline.agent import session as session_mod
+
+    # 1) D172 不把 spilled 预览当全量读本钉住
+    spilled_json = json.dumps(
+        {"ok": True, "result": {"path": "/ep/02-script.md", "truncated": False, "spilled": True, "preview_head": "X" * 5000}},
+        ensure_ascii=False,
+    )
+    assert aging_mod._read_artifact_full_path(spilled_json, {"path": "02-script.md"}) is None
+
+    # 2) tool_result_preview 对 spilled 预览不渲染 0 B · 0 行
+    meta, preview = session_mod.tool_result_preview("read_artifact", {"path": "02-script.md"}, spilled_json)
+    assert meta is not None and "0 B" not in meta and preview is not None and preview.startswith("X")
+
+    # 3) idea 无盘落盘溢出后释放 dedup，且交错并行子批共享 60k 单步预算
+    root = make_agent_root(tmp_path / "repo", ROOT_URL)
+    _write_compact(root, {"models": {"gemini-4-neon": {"window": 1048576, "reliable_ratio": 1.0}}})
+    exec_calls: list[tuple[str, str]] = []
+    trace_ends: list[tuple[str, dict[str, Any]]] = []
+
+    def fake_exec(name: str, args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+        exec_calls.append((name, str(args.get("url") or args.get("command") or "")))
+        if name == "bash":
+            return {"ok": True, "result": {"returncode": 0, "stdout_tail": "B" * 20_000}}
+        return {"ok": True, "result": {"url": args["url"], "text": f"HEAD-{args['url']}-" + ("正" * 22_000)}}
+
+    patch_execute(monkeypatch, fake_exec)
+    step = 0
+
+    def fake_chat(msgs, tools=None, **kw):
+        nonlocal step
+        step += 1
+        if step == 1:
+            # 交错调用：[web_fetch×2, bash, web_fetch×2]，总量 > 100k
+            return {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "c0", "type": "function", "function": {"name": "web_fetch", "arguments": '{"url":"https://e.org/1"}'}},
+                    {"id": "c1", "type": "function", "function": {"name": "web_fetch", "arguments": '{"url":"https://e.org/2"}'}},
+                    {"id": "c2", "type": "function", "function": {"name": "bash", "arguments": '{"command":"echo hi"}'}},
+                    {"id": "c3", "type": "function", "function": {"name": "web_fetch", "arguments": '{"url":"https://e.org/3"}'}},
+                    {"id": "c4", "type": "function", "function": {"name": "web_fetch", "arguments": '{"url":"https://e.org/4"}'}},
+                ],
+            }
+        if step == 2:
+            # 单独重调之前被无盘裁剪的 url/4：不得撞 dedup 死锁
+            return {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "c5", "type": "function", "function": {"name": "web_fetch", "arguments": '{"url":"https://e.org/4"}'}},
+                ],
+            }
+        return {"role": "assistant", "content": "完成"}
+
+    monkeypatch.setattr(llm_mod, "chat_complete", fake_chat)
+    convo: list[dict[str, Any]] = [{"role": "user", "content": "idea 调研"}]
+    ctrl = build_control(convo)
+    ctrl.on_trace = lambda ev: trace_ends.append((ev["name"], ev["content"])) if ev.get("phase") == "end" else None
+    out = llm_mod.run_tool_loop(
+        convo,
+        ctx=ToolContext(scope="idea", episode_dir=None, project_dir=None, root=root, session_id="idea1"),
+        config=CFG_1M,
+        control=ctrl,
+    )
+    assert out["stopped"] == "done"
+    assert out["duplicates_rejected"] == 0, "无盘溢出后的只读工具重调不应撞 dedup 死锁"
+    # 第 1 步 5 条工具（总原始 ~108k）：交错的第 2 子批（c3/c4）因继承 prior_batch_chars 必须触发 spill，不再各自独立拿满 60k
+    step1_tools = [m for m in convo if m.get("role") == "tool" and m.get("tool_call_id") in {"c0", "c1", "c2", "c3", "c4"}]
+    by_cid = {m["tool_call_id"]: json.loads(m["content"]) for m in step1_tools}
+    assert by_cid["c3"]["result"].get("spilled") is True
+    assert by_cid["c4"]["result"].get("spilled") is True
+    assert sum(len(str(m["content"])) for m in step1_tools) < 82_000
+    # 串行 bash 的 _trace 应拿到未溢出前的真实 stdout_tail
+    bash_trace = [c for n, c in trace_ends if n == "bash"][0]
+    assert len(bash_trace["result"].get("stdout_tail", "")) == 20_000
+
+
+def test_layer4_uses_wire_bytes_and_emits_single_notice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-6 & P2-1：Layer 4 按真实出线 wire bytes 判定（含附图/tools 开销），且单次超时减重只发单条 notice。"""
+    root = make_agent_root(tmp_path / "repo", ROOT_URL)
+    _write_compact(root, {"models": {"gemini-4-neon": {"window": 1048576, "reliable_ratio": 1.0}}})
+    monkeypatch.setattr(llm_mod, "_sleep", lambda _s: None)
+
+    # 场景 A：文本消息仅 30 KB，但真实出线载荷（例如多张 base64 图）达 600 KB → 无法靠文本减重 ≥20% → 立即快失败，绝不盲重发 3 次
+    attempts_a = 0
+
+    def fake_chat_img(msgs, tools=None, **kw):
+        nonlocal attempts_a
+        attempts_a += 1
+        hook = llm_mod._ON_REQUEST_SENT.get()
+        if hook is not None:
+            hook({"payload_bytes": 620_000, "model": "gemini-4-neon", "effort": "high", "timeout_s": 300.0})
+        raise llm_mod.LLMError("LLM 请求失败（等待首包超时）", retryable=True, error_kind="ttfb_timeout")
+
+    monkeypatch.setattr(llm_mod, "chat_complete", fake_chat_img)
+    convo_a: list[dict[str, Any]] = [
+        {"role": "user", "content": "看图"},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "read_artifact", "arguments": '{"path":"a.md"}'}}]},
+        {"role": "tool", "tool_call_id": "t1", "content": "文" * 10_000},
+    ]
+    out_a = llm_mod.run_tool_loop(
+        convo_a, ctx=ToolContext(scope="creative", root=root), config=CFG_1M, control=build_control(convo_a)
+    )
+    assert out_a["stopped"] == "error"
+    assert attempts_a == 1
+    assert "605 KB" in (out_a["error"] or "")
+
+    # 场景 B：可减重 ≥20% 时触发 1 次减重重试，且只发 on_context_guard（不同时发 on_llm_retry）
+    attempts_b = 0
+
+    def fake_chat_slim(msgs, tools=None, **kw):
+        nonlocal attempts_b
+        attempts_b += 1
+        hook = llm_mod._ON_REQUEST_SENT.get()
+        if hook is not None:
+            hook({
+                "payload_bytes": compact_mod.messages_utf8_bytes(msgs) + 25_000,
+                "model": "gemini-4-neon",
+                "effort": "high",
+                "timeout_s": 300.0,
+            })
+        if attempts_b == 1:
+            raise llm_mod.LLMError("LLM 请求失败（等待首包超时）", retryable=True, error_kind="ttfb_timeout")
+        return {"role": "assistant", "content": "减重后成功"}
+
+    monkeypatch.setattr(llm_mod, "chat_complete", fake_chat_slim)
+    convo_b: list[dict[str, Any]] = [
+        {"role": "user", "content": "分析"},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "web_fetch", "arguments": '{"url":"https://a"}'}}]},
+        {"role": "tool", "tool_call_id": "t1", "content": json.dumps({"ok": True, "result": {"text": "A" * 110_000}})},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "t2", "type": "function", "function": {"name": "web_fetch", "arguments": '{"url":"https://b"}'}}]},
+        {"role": "tool", "tool_call_id": "t2", "content": json.dumps({"ok": True, "result": {"text": "B" * 110_000}})},
+    ]
+    guard_notices: list[str] = []
+    retry_notices: list[tuple[Any, ...]] = []
+    ctrl_b = build_control(convo_b)
+    ctrl_b.on_context_guard = guard_notices.append
+    ctrl_b.on_llm_retry = lambda *a: retry_notices.append(a)
+    out_b = llm_mod.run_tool_loop(
+        convo_b, ctx=ToolContext(scope="creative", root=root), config=CFG_1M, control=ctrl_b
+    )
+    assert out_b["stopped"] == "done" and attempts_b == 2
+    timeout_notices = [m for m in guard_notices if "首包超时" in m]
+    assert len(timeout_notices) == 1
+    assert retry_notices == [], "单次超时减重重试不应同时触发 on_context_guard 和 on_llm_retry 双告警"
+
+
+def test_aging_target_bytes_accounts_for_json_escaping() -> None:
+    """P2-6：含大量引号/换行的 JSON 工具结果按序列化字节差精准扣减，不因估算偏小而多老化下一批。"""
+    from pipeline.agent import aging as aging_mod
+
+    # 每条含大量 \n 和 "（JSON 序列化后比原始字节多 ~6000 B）
+    escaped_body = ('"line"\n' * 1500)
+    msgs = [
+        {"role": "user", "content": "u"},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read_artifact", "arguments": '{"path":"1.md"}'}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": escaped_body},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "read_artifact", "arguments": '{"path":"2.md"}'}}]},
+        {"role": "tool", "tool_call_id": "c2", "content": escaped_body},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "c3", "type": "function", "function": {"name": "read_artifact", "arguments": '{"path":"3.md"}'}}]},
+        {"role": "tool", "tool_call_id": "c3", "content": "short"},
+    ]
+    # 目标字节刚好设在老化 1 条（c1）后的真实 JSON 字节略上方：老化 c1 后即应停下，绝不误老化 c2
+    one_aged = aging_mod.age_tool_results_at_indices(msgs, {2})
+    target_b = len(json.dumps(one_aged, ensure_ascii=False).encode("utf-8")) + 100
+    projected, n_aged = aging_mod.age_current_turn_tool_results(msgs, keep_recent_batches=1, target_bytes=target_b)
+    assert n_aged == 1
+    assert projected[4]["content"] == escaped_body

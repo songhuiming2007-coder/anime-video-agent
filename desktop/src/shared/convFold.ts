@@ -431,11 +431,10 @@ export function bashSummary(command: string | null): string {
 }
 
 /**
- * 丢弃当前未定型流式块的通知码：重试、超时减重重试、思维流降级重试、上下文保护、回合失败或出站拦截。
+ * 丢弃当前未定型流式块的通知码：重试、思维流降级重试、上下文保护、回合失败或出站拦截。
  */
 export const STREAM_DROP_NOTICE_CODES: ReadonlySet<string> = new Set([
   "llm_retry",
-  "timeout_aged_retry",
   "thoughts_degraded",
   "context_guard",
   "turn_failed",
@@ -602,12 +601,40 @@ function dropLiveBlocks(rows: ConvRow[], live: FoldLiveState): void {
   live.liveAssistant.clear();
 }
 
+/** 丢弃与当前 blockId 不同的遗留未定型块（例如上一步流式到一半失败/中断直接转入 _wrapup 新 step）。 */
+function dropOtherStepLiveBlocks(rows: ConvRow[], live: FoldLiveState, keepBlockId: string): void {
+  const staleIndices: number[] = [];
+  for (const [bid, idx] of [...live.liveThinking.entries()]) {
+    if (bid !== keepBlockId) {
+      staleIndices.push(idx);
+      live.liveThinking.delete(bid);
+    }
+  }
+  for (const [bid, idx] of [...live.liveAssistant.entries()]) {
+    if (bid !== keepBlockId) {
+      staleIndices.push(idx);
+      live.liveAssistant.delete(bid);
+    }
+  }
+  if (staleIndices.length === 0) return;
+  const unique = [...new Set(staleIndices)].sort((a, b) => b - a);
+  for (const idx of unique) {
+    if (idx >= 0 && idx < rows.length) {
+      rows.splice(idx, 1);
+      shiftIndicesAtOrAbove(live.liveThinking, idx + 1, -1);
+      shiftIndicesAtOrAbove(live.liveAssistant, idx + 1, -1);
+      shiftIndicesAtOrAbove(live.openTools, idx + 1, -1);
+    }
+  }
+}
+
 function foldFrame(rows: ConvRow[], f: OutFrame, at: number, live: FoldLiveState): void {
   switch (f.t) {
     case "thinking_delta": {
       const chunk = String(f.text ?? "");
       if (!chunk) break;
       const blockId = frameBlockId(f);
+      dropOtherStepLiveBlocks(rows, live, blockId);
       const existingIdx = live.liveThinking.get(blockId);
       const existing = existingIdx !== undefined ? rows[existingIdx] : undefined;
       if (existing && existing.k === "thinking") {
@@ -661,6 +688,7 @@ function foldFrame(rows: ConvRow[], f: OutFrame, at: number, live: FoldLiveState
       const chunk = String(f.text ?? "");
       if (!chunk) break;
       const blockId = frameBlockId(f);
+      dropOtherStepLiveBlocks(rows, live, blockId);
       // 4A：正文增量一到，正在流式的思考块立即转为定型收起态（仍留在 liveThinking 中等定型 thinking 帧原位替换）
       for (const idx of live.liveThinking.values()) {
         const r = rows[idx];
@@ -691,6 +719,7 @@ function foldFrame(rows: ConvRow[], f: OutFrame, at: number, live: FoldLiveState
         dropLiveBlocks(rows, live);
         rows.push(nextRow);
       } else {
+        dropOtherStepLiveBlocks(rows, live, blockId);
         for (const idx of live.liveThinking.values()) {
           const r = rows[idx];
           if (r && r.k === "thinking") r.state = "final";

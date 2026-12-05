@@ -96,6 +96,7 @@ def test_google_thinking_config_level_vs_budget_and_include_thoughts(tmp_path: P
             "gemini-4-neon": {
                 "window": 1048576,
                 "reliable_ratio": 1.0,
+                "efforts": ["low", "medium", "high", "xhigh"],
                 "google_thinking_mode": "level",
                 "google_include_thoughts": True,
             },
@@ -152,7 +153,13 @@ def test_google_thinking_config_level_vs_budget_and_include_thoughts(tmp_path: P
         )
         assert p_argon["generationConfig"] == {"thinkingConfig": {"thinkingLevel": "HIGH"}}
 
-        # Gemini 4 Hydrogen effort="none"：仍发 thinkingBudget=0 且绝不带 includeThoughts
+        # Gemini 4 Hydrogen 未声明 efforts：按 S7 不猜 xhigh，安全钳制到 HIGH；effort="none" 发 thinkingBudget=0 且绝不带 includeThoughts
+        p_h_xhigh, _ = llm_mod._google_request(
+            _google_cfg("gemini-4-hydrogen", "xhigh"), [{"role": "user", "content": "hi"}], None, None, None
+        )
+        assert p_h_xhigh["generationConfig"] == {
+            "thinkingConfig": {"thinkingLevel": "HIGH", "includeThoughts": True}
+        }
         p_h_none, _ = llm_mod._google_request(
             _google_cfg("gemini-4-hydrogen", "none"), [{"role": "user", "content": "hi"}], None, None, None
         )
@@ -247,12 +254,14 @@ def test_google_stream_coalesces_thought_chunks_and_retains_text_signature() -> 
     assert "id" not in g25_fc
     assert "id" not in g25_payload["contents"][2]["parts"][0]["functionResponse"]
 
-    # 切到 OpenAI Completions 时剥离 text_thought_signature / _ava_text_sig_model
+    # 切到 OpenAI Completions 时剥离 text_thought_signature / _ava_text_sig_model / _ava_text_sig_protocol
     oai_cfg = llm_mod.LLMConfig(base_url=ROOT_URL, model="gpt-4o", api_key="sk-test")
     oai_payload, _ = llm_mod._completions_request(oai_cfg, convo, None, None, None)
     oai_asst = oai_payload["messages"][1]
     assert "text_thought_signature" not in oai_asst
     assert "_ava_text_sig_model" not in oai_asst
+    assert "_ava_text_sig_protocol" not in oai_asst
+    assert "_ava_sig_protocol" not in oai_asst["tool_calls"][0]
 
 
 # ---------------------------------------------------------------------------
@@ -392,3 +401,218 @@ def test_google_include_thoughts_runtime_degrade_and_latch(
     )
     assert out2["stopped"] == "done"
     assert seen_include == [False]
+
+
+# ---------------------------------------------------------------------------
+# 6. P0-1 / P1-3 / P1-7 / P2-5 回归：跨协议签名隔离、effort_map、0 重试与探针安全写盘
+# ---------------------------------------------------------------------------
+
+
+def test_cross_protocol_thinking_signature_isolation() -> None:
+    """Google ↔ Anthropic / Bedrock 双向切换绝不互传异源思考签名。"""
+    g_cfg = _google_cfg("gemini-4-neon", "high")
+    anth_cfg = llm_mod.LLMConfig(
+        base_url="https://api.anthropic.com",
+        model="claude-sonnet-4-6",
+        api_key="sk-ant-test",
+        api_protocol="anthropic-messages",
+    )
+    bed_cfg = llm_mod.LLMConfig(
+        base_url="https://bedrock.example",
+        model="anthropic.claude-opus-4-6-v1:0",
+        api_key="bk",
+        api_protocol="bedrock-converse-stream",
+    )
+
+    g_msg = llm_mod._stamp_sig_provenance(
+        {
+            "role": "assistant",
+            "content": "hi",
+            "thinking_blocks": [{"type": "thinking", "thinking": "g-think", "signature": "GOOGLE_SIG"}],
+        },
+        g_cfg,
+        None,
+    )
+    assert g_msg["thinking_blocks"][0]["_ava_sig_protocol"] == "google-generative-ai"
+
+    # Google → Anthropic：剥离 Google 签名与异源 thinking 块
+    anth_p, _ = llm_mod._anthropic_request(
+        anth_cfg, [{"role": "user", "content": "u"}, g_msg, {"role": "user", "content": "n"}], None, None, None
+    )
+    assert not any(b.get("signature") == "GOOGLE_SIG" for b in anth_p["messages"][1]["content"])
+
+    # Google → Bedrock Claude：剥离 Google 签名（降级为无签名文本，不发 signature）
+    bed_p, _ = llm_mod._bedrock_request(
+        bed_cfg, [{"role": "user", "content": "u"}, g_msg, {"role": "user", "content": "n"}], None, None, None
+    )
+    bed_asst = bed_p["messages"][1]["content"]
+    assert not any(
+        ((b.get("reasoningContent") or {}).get("reasoningText") or {}).get("signature") == "GOOGLE_SIG"
+        for b in bed_asst
+    )
+
+    # Anthropic（带戳与历史无戳两种）→ Google：绝不当成 thoughtSignature 发往 Gemini
+    anth_stamped = llm_mod._stamp_sig_provenance(
+        {
+            "role": "assistant",
+            "content": "ok",
+            "thinking_blocks": [{"type": "thinking", "thinking": "c-think", "signature": "ANTH_SIG_STAMPED"}],
+        },
+        anth_cfg,
+        None,
+    )
+    anth_legacy = {
+        "role": "assistant",
+        "content": "ok2",
+        "thinking_blocks": [{"type": "thinking", "thinking": "c-legacy", "signature": "ANTH_SIG_LEGACY"}],
+    }
+    for bad_msg in (anth_stamped, anth_legacy):
+        g_p, _ = llm_mod._google_request(
+            g_cfg, [{"role": "user", "content": "u"}, bad_msg, {"role": "user", "content": "n"}], None, None, None
+        )
+        for part in g_p["contents"][1]["parts"]:
+            assert "thoughtSignature" not in part
+
+    # Anthropic 同协议回放：保留 Anthropic 签名
+    anth_same, _ = llm_mod._anthropic_request(
+        anth_cfg, [{"role": "user", "content": "u"}, anth_stamped, {"role": "user", "content": "n"}], None, None, None
+    )
+    assert anth_same["messages"][1]["content"][0]["signature"] == "ANTH_SIG_STAMPED"
+
+
+def test_google_thinking_config_effort_map_fallback_and_none(tmp_path: Path) -> None:
+    """P1-3：effort_map 为非 Google 参数时回退 Google 路由；显式 None 时直接返回 None 不误开 includeThoughts。"""
+    _write_compact(
+        tmp_path,
+        {
+            "gemini-4-neon": {
+                "window": 1048576,
+                "reliable_ratio": 1.0,
+                "google_include_thoughts": True,
+                "effort_map": {
+                    "low": {"param": "reasoning_effort", "value": "low"},
+                    "auto": None,
+                },
+            }
+        },
+    )
+    assert llm_mod._google_thinking_config("gemini-4-neon", "low", root=tmp_path) == {
+        "thinkingLevel": "LOW",
+        "includeThoughts": True,
+    }
+    assert llm_mod._google_thinking_config("gemini-4-neon", "auto", root=tmp_path) is None
+
+
+def test_google_thoughts_degrade_respects_zero_retry_wrapup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-7：slim wrapup（max_retries=0）遇 MALFORMED_RESPONSE 仅记录熔断不重发二次请求。"""
+    root = make_agent_root(tmp_path / "repo", ROOT_URL)
+    _write_compact(
+        root,
+        {
+            "gemini-4-neon": {
+                "window": 1048576,
+                "reliable_ratio": 1.0,
+                "google_include_thoughts": True,
+            }
+        },
+    )
+    monkeypatch.setattr(llm_mod, "_sleep", lambda _s: None)
+    monkeypatch.setattr(
+        llm_mod,
+        "execute_tool",
+        lambda n, a, c: {"ok": True, "result": {"text": "ok"}},
+    )
+    calls = 0
+
+    def fake_chat(messages, tools=None, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "read_artifact", "arguments": '{"path":"a.md"}'}}
+                ],
+            }
+        if calls == 2:
+            # 触发 slim wrapup（ttfb_timeout）
+            raise llm_mod.LLMError("LLM 请求失败（等待首包超时）", retryable=False, error_kind="ttfb_timeout")
+        # 第 3 次是 slim wrapup（max_retries=0）：抛 MALFORMED_RESPONSE 时不得再发起第 4 次请求
+        raise llm_mod.LLMError("MALFORMED_RESPONSE", retryable=False, error_kind="malformed")
+
+    monkeypatch.setattr(llm_mod, "chat_complete", fake_chat)
+    disabled: set[str] = set()
+    convo: list[dict[str, Any]] = [{"role": "user", "content": "hi"}]
+    ctrl = build_control(convo)
+    ctrl.google_thoughts_disabled_models = disabled
+    out = llm_mod.run_tool_loop(
+        convo,
+        ctx=ToolContext(scope="creative", root=root),
+        config=_google_cfg("gemini-4-neon", "high"),
+        control=ctrl,
+    )
+    assert out["stopped"] == "error"
+    assert out["wrapup"] == "failed"
+    assert calls == 3
+    assert "gemini-4-neon" in disabled
+
+
+def test_probe_google_thoughts_write_safety(tmp_path: Path) -> None:
+    """P2-5：--write 不为未登记模型猜窗口、不无限拼接 _source、瞬时故障不把已准入模型覆写成 false。"""
+    from pipeline.agent import probe_google_thoughts as pgt
+
+    _write_compact(
+        tmp_path,
+        {
+            "gemini-4-neon": {
+                "window": 1048576,
+                "reliable_ratio": 1.0,
+                "google_include_thoughts": True,
+                "_source": "原始来源。probe_google_thoughts 2026-12-01: 旧记录。",
+            },
+            "gemini-4-argon": {
+                "window": 1048576,
+                "reliable_ratio": 1.0,
+                "google_include_thoughts": True,
+                "_source": "原始来源。",
+            },
+        },
+    )
+    results = [
+        {
+            "model": "gemini-4-neon",
+            "thinking_mode": "level",
+            "passed": True,
+            "inconclusive": False,
+            "cases": {
+                "case1_short_stream": {"ok": True, "first_think_s": 1.0, "think_chars": 200},
+                "case2_tool_signature_replay": {"ok": True},
+                "case3_long_context_100k": {"ok": True, "first_think_s": 2.0, "total_s": 10.0},
+            },
+        },
+        {
+            "model": "gemini-4-argon",
+            "thinking_mode": "level",
+            "passed": False,
+            "inconclusive": True,
+            "cases": {"case1_short_stream": {"ok": False, "error": "429", "transient": True}},
+        },
+        {
+            "model": "gemini-unregistered-x",
+            "thinking_mode": "level",
+            "passed": True,
+            "inconclusive": False,
+            "cases": {},
+        },
+    ]
+    pgt._apply_to_compact_json(results, tmp_path)
+    pgt._apply_to_compact_json(results, tmp_path)
+    data = json.loads((tmp_path / "config" / "agent" / "compact.json").read_text(encoding="utf-8"))
+    assert "gemini-unregistered-x" not in data["models"]
+    assert data["models"]["gemini-4-argon"]["google_include_thoughts"] is True
+    neon_src = data["models"]["gemini-4-neon"]["_source"]
+    assert neon_src.count("probe_google_thoughts") == 1
+    assert "旧记录" not in neon_src

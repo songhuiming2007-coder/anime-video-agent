@@ -513,7 +513,7 @@ describe("D173 思考块流式与定型、结果摘要、0 工具页脚透明度
     expect(finalized.rows[2]).toMatchObject({ k: "assistant", text: "好的，已看。", state: "final" });
   });
 
-  it("按 (turn_id, step) 精确对齐多步骤内容块；thoughts_degraded / timeout_aged_retry 只丢弃当前未定型块", () => {
+  it("按 (turn_id, step) 精确对齐多步骤内容块；thoughts_degraded / context_guard 只丢弃当前未定型块", () => {
     const folded = foldConv([
       { k: "user", at: 1, text: "多步查证" },
       { k: "frame", at: 2, frame: F("thinking_delta", { turn_id: "t1", step: 1, text: "步骤1思考" }, 1) },
@@ -522,12 +522,27 @@ describe("D173 思考块流式与定型、结果摘要、0 工具页脚透明度
       { k: "frame", at: 5, frame: toolEnd("read_status", 0, true, 4) },
       { k: "frame", at: 6, frame: F("thinking_delta", { turn_id: "t1", step: 2, text: "半截坏思考" }, 5) },
       { k: "frame", at: 7, frame: F("notice", { level: "warn", code: "thoughts_degraded", text: "已关闭思维流重试" }, 6) },
-      { k: "frame", at: 8, frame: F("assistant_delta", { turn_id: "t1", step: 2, text: "最终答复" }, 7) },
-      { k: "frame", at: 9, frame: F("assistant", { turn_id: "t1", step: 2, kind: "answer", text: "最终答复完毕。" }, 8) },
+      { k: "frame", at: 8, frame: F("assistant_delta", { turn_id: "t1", step: 2, text: "半截待减重" }, 7) },
+      { k: "frame", at: 9, frame: F("notice", { level: "warn", code: "context_guard", text: "已减重重试" }, 8) },
+      { k: "frame", at: 10, frame: F("assistant_delta", { turn_id: "t1", step: 2, text: "最终答复" }, 9) },
+      { k: "frame", at: 11, frame: F("assistant", { turn_id: "t1", step: 2, kind: "answer", text: "最终答复完毕。" }, 10) },
     ]);
-    expect(folded.rows.map((r) => r.k)).toEqual(["user", "thinking", "tool", "notice", "assistant"]);
+    expect(folded.rows.map((r) => r.k)).toEqual(["user", "thinking", "tool", "notice", "notice", "assistant"]);
     expect(folded.rows[1]).toMatchObject({ k: "thinking", blockId: "t1:1", text: "步骤1完整思考", state: "final" });
-    expect(folded.rows[4]).toMatchObject({ k: "assistant", blockId: "t1:2", text: "最终答复完毕。", state: "final" });
+    expect(folded.rows[5]).toMatchObject({ k: "assistant", blockId: "t1:2", text: "最终答复完毕。", state: "final" });
+  });
+
+  it("P1-1：失败步未定型流式块直接切入 _wrapup 新 step 时自动丢弃残废旧块，不串台污染", () => {
+    const folded = foldConv([
+      { k: "user", at: 1, text: "重度调研" },
+      { k: "frame", at: 2, frame: F("thinking_delta", { turn_id: "t1", step: 2, text: "死掉的半截思考" }, 1) },
+      { k: "frame", at: 3, frame: F("assistant_delta", { turn_id: "t1", step: 2, text: "死掉的半截正文" }, 2) },
+      // 无 notice 中断直奔 _wrapup（step 推进为 3）
+      { k: "frame", at: 4, frame: F("assistant_delta", { turn_id: "t1", step: 3, text: "收尾总结" }, 3) },
+      { k: "frame", at: 5, frame: F("assistant", { turn_id: "t1", step: 3, kind: "wrapup", text: "收尾总结完毕。" }, 4) },
+    ]);
+    expect(folded.rows.map((r) => r.k)).toEqual(["user", "assistant"]);
+    expect(folded.rows[1]).toMatchObject({ k: "assistant", kind: "wrapup", blockId: "t1:3", text: "收尾总结完毕。", state: "final" });
   });
 
   it("thinking_delta 在 llm_retry / error 场景下丢弃，避免残留残缺思考块", () => {

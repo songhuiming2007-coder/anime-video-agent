@@ -2645,4 +2645,64 @@ describe("单一权威运行态 activity 瞬态槽（不进 entries[]、空条�
     // 纯 activity 帧推送时 entries 为空仍触发 conv.delta
     expect(convDeltas.some((d) => d.entries.length === 0 && d.activity?.phase === "tools")).toBe(true);
   });
+
+  it("P1-5：空闲态收到 activity{compacting} + command_result{compact} 立即清零，且跨回合过期 activity 在 turn_started 清除", async () => {
+    const b = await boot();
+    sessionScript(b.repo, b.epKey, [
+      READY(b.epKey),
+      // 第 1 轮：启活会话并回 idle，随后在空闲态收到 command{compact} 的 activity + command_result（无 turn_finished）
+      { op: "wait", lines: 1 },
+      { op: "reply", frames: [TURN_STARTED, TURN_ENDED, STOP_POINTS] },
+      { op: "sleep", seconds: 0.1 },
+      {
+        op: "reply",
+        frames: [
+          { t: "activity", turn_id: "", phase: "compacting", step: 0, since_ms: 900, reason: "manual" },
+        ],
+      },
+      { op: "sleep", seconds: 0.15 },
+      {
+        op: "reply",
+        frames: [
+          { t: "command_result", name: "compact", ok: true, text: "已压缩 8 条" },
+        ],
+      },
+      // 第 2 轮：先注入一条未归零的跨回合过期 activity，验证 turn_started 立即清理不闪现旧态
+      { op: "wait", lines: 1 },
+      {
+        op: "reply",
+        frames: [
+          { t: "activity", turn_id: "stale_turn", phase: "compacting", step: 0, since_ms: 950, reason: "manual" },
+        ],
+      },
+      { op: "sleep", seconds: 0.1 },
+      { op: "reply", frames: [TURN_STARTED] },
+      { op: "sleep", seconds: 0.15 },
+      { op: "reply", frames: [TURN_ENDED, STOP_POINTS] },
+      { op: "loop" },
+    ]);
+
+    await b.svc.dispatch("conv.send", { convKey: b.key, text: "首轮" });
+    await waitFor(async () => {
+      const deltas = b.pushes
+        .filter((p): p is Extract<Envelope, { kind: "push" }> => p.kind === "push" && p.topic === "conv.delta" && p.convKey === b.key)
+        .map((p) => p.data as { activity?: { phase: string } | null });
+      const idx = deltas.findIndex((d) => d.activity?.phase === "compacting");
+      return idx >= 0 && deltas.slice(idx + 1).some((d) => d.activity === null);
+    });
+    // command_result{compact} 收到后 activity 必须已清零
+    expect((await snapOf(b.svc, b.key)).activity).toBeNull();
+
+    // 第 2 轮开始时，stale_turn 残留的 activity 在 turn_started 到来时立即清除
+    await b.svc.dispatch("conv.send", { convKey: b.key, text: "下一轮" });
+    await waitFor(async () => (await snapOf(b.svc, b.key)).phase === "idle");
+    const allDeltas = b.pushes
+      .filter((p): p is Extract<Envelope, { kind: "push" }> => p.kind === "push" && p.topic === "conv.delta" && p.convKey === b.key)
+      .map((p) => p.data as { entries: Array<{ k: string; frame?: { t?: string } }>; activity?: { phase: string } | null });
+    const secondTurnStart = allDeltas.find((d) =>
+      d.entries.some((e) => e.k === "frame" && e.frame?.t === "turn_started") && d.activity === null,
+    );
+    expect(secondTurnStart).toBeDefined();
+    expect((await snapOf(b.svc, b.key)).activity).toBeNull();
+  });
 });

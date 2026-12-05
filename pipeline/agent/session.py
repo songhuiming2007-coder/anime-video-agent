@@ -923,6 +923,15 @@ def tool_result_preview(
     meta: str | None = None
     preview: str | None = None
 
+    if res.get("spilled") is True:
+        orig_c = res.get("orig_chars")
+        size_part = f"原 {orig_c} 字" if isinstance(orig_c, int) and not isinstance(orig_c, bool) else "已超限"
+        suffix = "已落盘" if res.get("spill_path") else "已精简"
+        meta = f"{size_part} · {suffix}"
+        head = str(res.get("preview_head") or "")
+        preview = _clip_preview(head, keep="start") if head.strip() else None
+        return meta[:RESULT_META_MAX_CHARS], preview
+
     if name == "read_artifact":
         txt = str(res.get("text") or "")
         n_bytes = len(txt.encode("utf-8"))
@@ -2282,7 +2291,7 @@ class AgentSession:
             res = outcome.get("result")
             if not isinstance(res, dict) or res.get("path") != target_str:
                 return
-            if not res.get("sliced") and not res.get("truncated"):
+            if not res.get("sliced") and not res.get("truncated") and not res.get("spilled"):
                 text = res.get("text")
                 if not isinstance(text, str):
                     return
@@ -2724,9 +2733,10 @@ class AgentSession:
             self._current_step = step
         phase = str(payload.get("phase") or "")
         out = {"turn_id": self._turn_id, **payload}
-        if phase == "retrying":
+        if phase in ("retrying", "wrapup"):
             self._discard_thinking_delta()
             self._discard_text_delta()
+        if phase == "retrying":
             from pipeline.agent.tools import turn_error_text
 
             out["reason"] = turn_error_text(str(payload.get("reason") or ""), self._root)
@@ -2793,13 +2803,15 @@ class AgentSession:
         """回合内防爆仓老化或超限重试生效时的前端提示。"""
         self._discard_thinking_delta()
         self._discard_text_delta()
-        self.channel.show("notice", {"level": "warn", "code": "context_guard", "text": text})
+        if self.channel is not None:
+            self.channel.show("notice", {"level": "warn", "code": "context_guard", "text": text})
 
     def _on_thoughts_degraded(self, text: str) -> None:
         """Google 思维流运行期熔断降级重试时的一次性前端提示。"""
         self._discard_thinking_delta()
         self._discard_text_delta()
-        self.channel.show("notice", {"level": "warn", "code": "thoughts_degraded", "text": text})
+        if self.channel is not None:
+            self.channel.show("notice", {"level": "warn", "code": "thoughts_degraded", "text": text})
 
     def _on_llm_retry(self, attempt: int, limit: int, delay: float, error: str) -> None:
         """D93：模型请求遇可重试错误、即将自动重发——上屏一行，人看得到「在重试」而不是干等。"""
@@ -2807,11 +2819,12 @@ class AgentSession:
 
         self._discard_thinking_delta()
         self._discard_text_delta()
-        self.channel.show("notice", {
-            "level": "warn", "code": "llm_retry",
-            "text": f"模型请求失败（{turn_error_text(error, self._root)}），{delay:g} 秒后自动重试"
-                    f"（{attempt}/{limit}），点停止可放弃",
-        })
+        if self.channel is not None:
+            self.channel.show("notice", {
+                "level": "warn", "code": "llm_retry",
+                "text": f"模型请求失败（{turn_error_text(error, self._root)}），{delay:g} 秒后自动重试"
+                        f"（{attempt}/{limit}），点停止可放弃",
+            })
 
     def _on_steer(self, ids: list[str], answered: str | None) -> None:
         """D79：排队消息已送达。被续上的答复先上屏，再报送达（协议下发 steer_delivered）。"""

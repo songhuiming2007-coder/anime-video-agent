@@ -561,7 +561,11 @@ export function ConversationPane({
       return true;
     };
     const segments = turnSegments(rows, running);
-    const showActivity = running && !awaiting && activity !== null && activity.phase !== "awaiting_human";
+    const showActivity =
+      !awaiting &&
+      activity !== null &&
+      activity.phase !== "awaiting_human" &&
+      (running || activity.phase === "compacting");
     const activityPlaced = segments.some((s) => s.k === "turn" && s.running);
     return (
       <>
@@ -744,7 +748,8 @@ function ElapsedSecs({ since, slowHintTimeoutS }: { since: number; slowHintTimeo
 /** 对齐 Pi `RetryStatusIndicator`：退避等待期间每秒倒计时，归零后提示正在重发 */
 function RetryCountdown({ since, delayS }: { since: number; delayS: number }) {
   const now = useNow(true);
-  const remain = Math.max(0, Math.ceil(delayS - (now - since) / 1000));
+  const elapsed = Math.max(0, (now - since) / 1000);
+  const remain = Math.max(0, Math.ceil(delayS - elapsed));
   return <span className="conv-activity-secs">{remain > 0 ? `，${String(remain)} 秒后重发…` : "，正在重发…"}</span>;
 }
 

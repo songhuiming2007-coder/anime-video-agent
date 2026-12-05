@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import re
 import sys
 import time
 from pathlib import Path
@@ -108,7 +109,7 @@ def _call_with_metrics(
             first_text_s = round(time.monotonic() - t0, 2)
         text_chunks.append(s)
 
-    llm._LAST_USAGE.set(None)
+    t_usage = llm._LAST_USAGE.set(None)
     t_inc = llm._GOOGLE_THOUGHTS_OVERRIDE.set(True)
     t_thk = llm._ON_THINKING_DELTA.set(_on_think)
     t_txt = llm._ON_TEXT_DELTA.set(_on_text)
@@ -120,12 +121,13 @@ def _call_with_metrics(
             timeout=timeout,
             tool_choice=tool_choice,
         )
+        usage = llm._LAST_USAGE.get() or {}
     finally:
         llm._ON_TEXT_DELTA.reset(t_txt)
         llm._ON_THINKING_DELTA.reset(t_thk)
         llm._GOOGLE_THOUGHTS_OVERRIDE.reset(t_inc)
+        llm._LAST_USAGE.reset(t_usage)
 
-    usage = llm._LAST_USAGE.get() or {}
     metrics = {
         "total_s": round(time.monotonic() - t0, 2),
         "first_think_s": first_think_s,
@@ -164,7 +166,7 @@ def probe_model(cred: dict[str, Any], model: str, *, timeout: float = 180.0) -> 
         "passed": False,
     }
 
-    # Case 1: 短推理流式（使用需要多步排除法的逻辑题，触发真实思考摘要）
+    # Case 1: 短推理流式（唯一合法排列：1丁 2甲 3乙 4丙，触发真实思考摘要并校验答案）
     try:
         cfg1 = _make_google_cfg(cred, model, "high")
         msg1, m1 = _call_with_metrics(
@@ -172,23 +174,28 @@ def probe_model(cred: dict[str, Any], model: str, *, timeout: float = 180.0) -> 
             [{
                 "role": "user",
                 "content": (
-                    "五人排成一排（1到5号）：甲不在两端；乙紧挨着丙的左边；丁在戊右边且两人中间恰隔1人；"
-                    "甲和戊不相邻；丙不在5号位。请列出唯一合法排列（1到5号）并简述关键排除步骤。"
+                    "四人排成一排（1到4号）：甲不在1号位且不在4号位；乙紧挨着丙的左边；"
+                    "丁不在4号位；甲和丁相邻。请列出唯一合法排列（1到4号）并简述关键排除步骤。"
                 ),
             }],
             timeout=timeout,
         )
-        ok1 = bool((msg1.get("content") or "").strip())
+        reply1 = str(msg1.get("content") or "")
+        solved1 = bool(re.search(r"丁.*甲.*乙.*丙", reply1, re.S))
+        has_think1 = (m1.get("think_chars") or 0) > 0 or (m1.get("thoughts_tokens") or 0) > 0
+        ok1 = bool(reply1.strip() and solved1 and has_think1)
         out["cases"]["case1_short_stream"] = {
             "ok": ok1,
+            "solved": solved1,
             **m1,
-            "reply_head": str(msg1.get("content") or "")[:80],
+            "reply_head": reply1[:80],
         }
     except Exception as exc:  # noqa: BLE001 - 探针必须如实记录单用例失败
         out["cases"]["case1_short_stream"] = {
             "ok": False,
             "error": str(exc),
             "error_kind": getattr(exc, "error_kind", None),
+            "transient": _is_transient_probe_error(exc),
         }
 
     # Case 2: 多轮并发工具调用 + thoughtSignature 回放
@@ -224,11 +231,17 @@ def probe_model(cred: dict[str, Any], model: str, *, timeout: float = 180.0) -> 
         msg2b, m2b = _call_with_metrics(
             cfg2, convo2, tools=_PROBE_TOOLS, tool_choice="none", timeout=timeout
         )
-        ok2 = bool((msg2b.get("content") or "").strip())
+        call_sigs = sum(1 for c in calls if c.get("thoughtSignature"))
+        needs_sig = llm._uses_google_thinking_level(model)
+        ok2 = bool(
+            (msg2b.get("content") or "").strip()
+            and len(calls) >= 2
+            and (call_sigs > 0 or not needs_sig)
+        )
         out["cases"]["case2_tool_signature_replay"] = {
             "ok": ok2,
             "turn1_calls": len(calls),
-            "turn1_call_sigs": sum(1 for c in calls if c.get("thoughtSignature")),
+            "turn1_call_sigs": call_sigs,
             "turn1": m2a,
             "turn2": m2b,
             "reply_head": str(msg2b.get("content") or "")[:80],
@@ -238,6 +251,7 @@ def probe_model(cred: dict[str, Any], model: str, *, timeout: float = 180.0) -> 
             "ok": False,
             "error": str(exc),
             "error_kind": getattr(exc, "error_kind", None),
+            "transient": _is_transient_probe_error(exc),
         }
 
     # Case 3: ~100k 字符长上下文压测（high effort）
@@ -272,6 +286,7 @@ def probe_model(cred: dict[str, Any], model: str, *, timeout: float = 180.0) -> 
             "ok": False,
             "error": str(exc),
             "error_kind": getattr(exc, "error_kind", None),
+            "transient": _is_transient_probe_error(exc),
         }
 
     # 准入硬门：三项用例全部零异常完成，且至少在一项用例实测收到流式 thinking_delta（证明该模型开启 includeThoughts 确有思维流产出）
@@ -281,9 +296,30 @@ def probe_model(cred: dict[str, Any], model: str, *, timeout: float = 180.0) -> 
         or ((c.get("turn2") or {}).get("think_chars") or 0) > 0
         for c in out["cases"].values()
     )
+    all_ok = all(bool(c.get("ok")) for c in out["cases"].values())
+    failed_cases = [c for c in out["cases"].values() if not c.get("ok")]
+    # 若失败用例全部是瞬时 429/网络/5xx，标为 inconclusive，避免把已准入模型误降级写死为 false
+    out["inconclusive"] = bool(failed_cases) and all(bool(c.get("transient")) for c in failed_cases)
     out["saw_thought_stream"] = any_thought_stream
-    out["passed"] = any_thought_stream and all(bool(c.get("ok")) for c in out["cases"].values())
+    out["passed"] = any_thought_stream and all_ok
     return out
+
+
+_PROBE_SOURCE_TAG_RE = re.compile(r"probe_google_thoughts \d{4}-\d{2}-\d{2}:.*$")
+
+
+def _is_transient_probe_error(exc: Exception) -> bool:
+    if isinstance(exc, llm.LLMError):
+        if exc.error_kind in ("network", "ttfb_timeout", "stream_idle_timeout", "timeout"):
+            return True
+        if exc.status_code is not None and (exc.status_code == 429 or exc.status_code >= 500):
+            return True
+    return False
+
+
+def _replace_probe_note(existing: str, note: str) -> str:
+    base = _PROBE_SOURCE_TAG_RE.sub("", existing).rstrip(" 。")
+    return f"{base}。{note}" if base else note
 
 
 def _apply_to_compact_json(results: list[dict[str, Any]], root: Path) -> None:
@@ -293,7 +329,20 @@ def _apply_to_compact_json(results: list[dict[str, Any]], root: Path) -> None:
     today = datetime.date.today().isoformat()
     for res in results:
         model = res["model"]
-        entry = models_map.setdefault(model, {"window": 1048576, "reliable_ratio": 1.0})
+        # S7 / compact.json 约定：绝不为未登记模型猜测 window，跳过并提醒人工先补窗口记录
+        if model not in models_map or not isinstance(models_map[model], dict):
+            print(
+                f"probe_google_thoughts: 跳过写入 {model}（compact.json 未登记其窗口，按 S7 不猜测 window）",
+                file=sys.stderr,
+            )
+            continue
+        if res.get("inconclusive"):
+            print(
+                f"probe_google_thoughts: 跳过写入 {model}（本次仅遇瞬时网络/限流故障，保留原有准入状态）",
+                file=sys.stderr,
+            )
+            continue
+        entry = models_map[model]
         entry["google_thinking_mode"] = res["thinking_mode"]
         entry["google_include_thoughts"] = bool(res["passed"])
         c1 = res["cases"].get("case1_short_stream", {})
@@ -313,7 +362,7 @@ def _apply_to_compact_json(results: list[dict[str, Any]], root: Path) -> None:
                 f"c3={c3.get('error') or c3.get('ok')}）→ 保持 includeThoughts=false。"
             )
         src = str(entry.get("_source") or "")
-        entry["_source"] = (src.rstrip("。") + "。" if src else "") + note
+        entry["_source"] = _replace_probe_note(src, note)
     cfg_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
@@ -334,14 +383,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"=== Probing {model} ===", file=sys.stderr, flush=True)
         res = probe_model(cred, model, timeout=args.timeout)
         results.append(res)
-        status = "PASS" if res["passed"] else "FAIL"
+        status = "PASS" if res["passed"] else ("INCONCLUSIVE" if res.get("inconclusive") else "FAIL")
         print(f"  -> {model}: {status} ({json.dumps(res['cases'], ensure_ascii=False)})", file=sys.stderr, flush=True)
 
     print(json.dumps(results, ensure_ascii=False, indent=2))
     if args.write:
         _apply_to_compact_json(results, paths.ROOT)
         print("probe_google_thoughts: 已写入 config/agent/compact.json", file=sys.stderr)
-    return 0
+    return 0 if all(bool(r.get("passed")) for r in results) else 1
 
 
 if __name__ == "__main__":

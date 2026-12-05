@@ -185,7 +185,9 @@ def test_activity_transitions_for_thinking_streaming_retry_and_wrapup(
     assert ("streaming", 1) in phases
     assert ("tools", 1) in phases
     assert ("requesting", 2) in phases
-    assert ("wrapup", 2) in phases
+    # P1-1：失败步进入 wrapup 必须推进独立 step（3），不与失败的第 2 步撞块
+    assert ("wrapup", 3) in phases
+    assert out["final_step"] == 3
 
     # thinking / streaming 每个 step 只在状态切换时发一次，不按 chunk 刷屏
     assert phases.count(("thinking", 1)) == 1
@@ -196,3 +198,60 @@ def test_activity_transitions_for_thinking_streaming_retry_and_wrapup(
     assert think_ev["has_stream"] is True
     wrapup_ev = next(e for e in activities if e["phase"] == "wrapup")
     assert wrapup_ev["reason"] == "error"
+
+
+def test_failed_step_wrapup_discards_stale_buffer_and_advances_step() -> None:
+    """P1-1：失败步进入 wrapup 时，AgentSession 必须清空未刷出缓冲并切换到独立 step。"""
+    from pipeline.agent import session as session_mod
+
+    shown: list[tuple[str, dict[str, Any]]] = []
+
+    class DummyChannel:
+        def show(self, kind: str, payload: dict[str, Any]) -> None:
+            shown.append((kind, dict(payload)))
+
+    s = session_mod.AgentSession.__new__(session_mod.AgentSession)
+    s.channel = DummyChannel()
+    s._turn_id = "t1"
+    s._current_step = 2
+    s._root = None
+    s._think_buf, s._think_buf_chars, s._think_last_flush = [], 0, 0.0
+    s._stream_buf, s._stream_buf_chars, s._stream_last_flush = [], 0, 0.0
+
+    s._on_thinking_delta("t-part1")
+    s._on_thinking_delta("t-STALE")
+    s._on_text_delta("s-part1")
+    s._on_text_delta("s-STALE")
+    s._on_activity({"phase": "wrapup", "step": 3, "since_ms": 1, "reason": "interrupted"})
+    assert s._current_step == 3
+    s._on_text_delta("Wrapup\n")
+
+    deltas = [p for k, p in shown if k == "assistant_delta"]
+    assert not any("s-STALE" in d["text"] for d in deltas)
+    assert deltas[-1]["step"] == 3 and deltas[-1]["text"] == "Wrapup\n"
+
+
+def test_activity_frame_filters_non_finite_floats_and_none_channel_safe() -> None:
+    """P1-7：_build_activity_frame 拦截 NaN/Inf 防写出非法 JSON；channel=None 下熔断/护栏/重试回调零崩溃。"""
+    from pipeline.agent import protocol as proto_mod
+    from pipeline.agent import session as session_mod
+
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        f_req = proto_mod._build_activity_frame({"phase": "requesting", "timeout_s": bad}, "t1")
+        assert f_req is not None and f_req["timeout_s"] is None
+        assert "NaN" not in proto_mod._dump(f_req).decode("utf-8")
+        assert "Infinity" not in proto_mod._dump(f_req).decode("utf-8")
+
+        f_ret = proto_mod._build_activity_frame({"phase": "retrying", "delay_s": bad}, "t1")
+        assert f_ret is not None and f_ret["delay_s"] == 0.0
+        assert "NaN" not in proto_mod._dump(f_ret).decode("utf-8")
+
+    s = session_mod.AgentSession.__new__(session_mod.AgentSession)
+    s.channel = None
+    s._root = None
+    s._think_buf, s._think_buf_chars, s._think_last_flush = ["a"], 1, 1.0
+    s._stream_buf, s._stream_buf_chars, s._stream_last_flush = ["b"], 1, 1.0
+    s._on_thoughts_degraded("降级")
+    s._on_context_guard("护栏")
+    s._on_llm_retry(1, 3, 2.0, "timeout")
+    assert s._think_buf == [] and s._stream_buf == []

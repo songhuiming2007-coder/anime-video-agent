@@ -77,7 +77,7 @@ def record(*, url: str, final_url: str | None, kind: str, text: str, sid: str | 
     }
     if images is not None or links is not None:
         refs_file = base / key / f"{ts}-{kind}.refs.json"
-        refs_text = json.dumps({"images": list(images or []), "links": list(links or [])}, ensure_ascii=False)
+        refs_text = json.dumps({"images": list(images or []), "links": list(links or [])}, ensure_ascii=False, indent=2)
         paths.atomic_write(refs_file, refs_text)
         entry["refs_file"] = str(refs_file.relative_to(base))
         entry["refs_sha256"] = hashlib.sha256(refs_text.encode("utf-8")).hexdigest()

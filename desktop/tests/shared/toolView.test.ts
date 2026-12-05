@@ -646,5 +646,21 @@ describe("单一权威运行态 formatActivity 与高上下文 /compact 建议",
 
     const compactedRows: ConvRow[] = [user("/compact"), answer("已压缩"), footer("compacted", 3)];
     expect(compactSuggestion({ tokens: 190_000, chars: 200_000, previous: false, ctxWindow: 1_048_576 }, compactedRows)).toBeNull();
+
+    // P1-2：401 鉴权 / 429 限流等非溢出 turn_failed 绝不误弹 overflow 压缩建议
+    const authFailRows: ConvRow[] = [
+      user("hi"),
+      { k: "notice", at: 10, level: "error", code: "turn_failed", text: "本轮已回滚。报错：LLM HTTP 401: invalid api key" },
+      footer("error", 11),
+    ];
+    expect(compactSuggestion({ tokens: 50, chars: 100, previous: false, ctxWindow: 1_048_576 }, authFailRows)).toBeNull();
+
+    // P2-2：空闲期追加无关 notice（/model 切换等）不得改变已关闭建议条的稳定 key
+    const r1: ConvRow[] = [user("q"), answer("a"), footer("done", 20)];
+    const r2: ConvRow[] = [...r1, { k: "notice", at: 21, level: "info", code: "model_switched", text: "已切换模型" }];
+    const s1 = compactSuggestion({ tokens: 190_000, chars: 200_000, previous: false, ctxWindow: 1_048_576 }, r1);
+    const s2 = compactSuggestion({ tokens: 190_000, chars: 200_000, previous: false, ctxWindow: 1_048_576 }, r2);
+    expect(s1?.key).toBeDefined();
+    expect(s1?.key).toBe(s2?.key);
   });
 });
