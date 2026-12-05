@@ -23,7 +23,9 @@ import {
   type Segment,
   type TimelineItem,
 } from "../shared/toolView";
+import { normalizeQuoteText, parseQuotedMessage } from "../shared/quoteFormat";
 import { CopyButton } from "./copy";
+import { FloatingAnchor, type VirtualRect } from "./floating";
 import { Icon, type IconName } from "./icons";
 import { Collapsible, Disclosure, prefersReducedMotion, usePresence } from "./motion";
 import { ChatMarkdown } from "./PreviewPane";
@@ -148,6 +150,57 @@ export function HandoffStrip({ rows }: { rows: ConvRow[] }) {
  */
 const EMPTY_OPENED: Readonly<Record<string, boolean>> = {};
 
+/** 读取当前位于单条可引用助手回复内、且在对话流视口可见的文本选区。 */
+function readAssistantSelection(streamEl: HTMLElement): { text: string; rect: VirtualRect } | null {
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed || sel.rangeCount === 0) return null;
+  const range = sel.getRangeAt(0);
+  const startEl = range.startContainer.nodeType === Node.ELEMENT_NODE ? (range.startContainer as Element) : range.startContainer.parentElement;
+  const endEl = range.endContainer.nodeType === Node.ELEMENT_NODE ? (range.endContainer as Element) : range.endContainer.parentElement;
+  if (!startEl || !endEl) return null;
+
+  const startBox = startEl.closest('[data-quotable-assistant="1"]');
+  const endBox = endEl.closest('[data-quotable-assistant="1"]');
+  if (!startBox || startBox !== endBox || !streamEl.contains(startBox)) return null;
+
+  const startBtn = startEl.closest("button");
+  if (startBtn && startBtn === endEl.closest("button")) return null;
+
+  const text = normalizeQuoteText(sel.toString());
+  if (text === "") return null;
+
+  let rawRect = range.getBoundingClientRect();
+  if (rawRect.width === 0 && rawRect.height === 0) {
+    const rects = range.getClientRects();
+    let found: DOMRect | null = null;
+    for (let i = 0; i < rects.length; i += 1) {
+      const r = rects[i];
+      if (r.width > 0 || r.height > 0) {
+        found = r;
+        break;
+      }
+    }
+    if (!found) return null;
+    rawRect = found;
+  }
+
+  const streamRect = streamEl.getBoundingClientRect();
+  // 选区完全滚出对话流可见视口时隐藏浮动操作条，避免飘出容器
+  if (rawRect.bottom <= streamRect.top + 4 || rawRect.top >= streamRect.bottom - 4) return null;
+  if (rawRect.right <= streamRect.left + 4 || rawRect.left >= streamRect.right - 4) return null;
+
+  const top = Math.max(rawRect.top, streamRect.top);
+  const bottom = Math.min(rawRect.bottom, streamRect.bottom);
+  const left = Math.max(rawRect.left, streamRect.left);
+  const right = Math.min(rawRect.right, streamRect.right);
+  if (bottom <= top || right <= left) return null;
+
+  return {
+    text,
+    rect: { top, left, right, bottom, width: right - left, height: bottom - top },
+  };
+}
+
 export function ConversationPane({
   rows,
   lead,
@@ -157,6 +210,7 @@ export function ConversationPane({
   toolsExpanded = false,
   thinkingExpanded = false,
   sessionGen = "",
+  onQuote,
 }: {
   rows: ConvRow[];
   lead?: ReactNode;
@@ -166,6 +220,8 @@ export function ConversationPane({
   toolsExpanded?: boolean;
   thinkingExpanded?: boolean;
   sessionGen?: string;
+  /** 用户在助手回复中选中文本并点击「引用」时回调（只更新输入框引用草稿，不直接发送） */
+  onQuote?: (text: string) => void;
 }) {
   const ref = useRef<HTMLDivElement | null>(null);
   const stick = useRef(true);
@@ -174,6 +230,11 @@ export function ConversationPane({
   const prevSigRef = useRef(tailSignature(rows));
   const [showJump, setShowJump] = useState(false);
   const [hasUnread, setHasUnread] = useState(false);
+  const [quoteSel, setQuoteSel] = useState<{ text: string; rect: VirtualRect } | null>(null);
+  const quoteSelRef = useRef(quoteSel);
+  quoteSelRef.current = quoteSel;
+  const selectingRef = useRef(false);
+  const quoteRafRef = useRef<number | null>(null);
   // D80（R3 ④）：只有本次挂载之后才到达的行播入场；历史恢复、切会话重挂时已在的行不播（App 以 convKey 为 key 重挂）
   const mountedAt = useRef(Date.now());
   // 已完成首帧播入场的可折叠子行不再在重新展开 Disclosure 时重复播放滑入动画
@@ -201,6 +262,77 @@ export function ConversationPane({
     }
   }
   const jump = usePresence(showJump, 140);
+
+  const syncSelection = useCallback(() => {
+    if (!onQuote) {
+      setQuoteSel(null);
+      return;
+    }
+    const el = ref.current;
+    if (!el) {
+      setQuoteSel(null);
+      return;
+    }
+    const next = readAssistantSelection(el);
+    setQuoteSel((prev) => {
+      if (next === null) return prev === null ? prev : null;
+      if (
+        prev !== null &&
+        prev.text === next.text &&
+        Math.abs(prev.rect.top - next.rect.top) < 0.5 &&
+        Math.abs(prev.rect.left - next.rect.left) < 0.5 &&
+        Math.abs(prev.rect.width - next.rect.width) < 0.5 &&
+        Math.abs(prev.rect.height - next.rect.height) < 0.5
+      ) {
+        return prev;
+      }
+      return next;
+    });
+  }, [onQuote]);
+
+  const scheduleSyncSelection = useCallback(() => {
+    if (quoteRafRef.current !== null) window.cancelAnimationFrame(quoteRafRef.current);
+    quoteRafRef.current = window.requestAnimationFrame(() => {
+      quoteRafRef.current = null;
+      syncSelection();
+    });
+  }, [syncSelection]);
+
+  useEffect(() => {
+    setQuoteSel(null);
+  }, [sessionGen]);
+
+  useEffect(() => {
+    if (!onQuote) {
+      setQuoteSel(null);
+      return;
+    }
+    const onSelectionChange = () => {
+      if (!selectingRef.current) scheduleSyncSelection();
+    };
+    const onPointerUp = () => {
+      if (!selectingRef.current) return;
+      selectingRef.current = false;
+      scheduleSyncSelection();
+    };
+    const onResize = () => {
+      if (quoteSelRef.current !== null) scheduleSyncSelection();
+    };
+    document.addEventListener("selectionchange", onSelectionChange);
+    window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointercancel", onPointerUp);
+    window.addEventListener("resize", onResize);
+    return () => {
+      document.removeEventListener("selectionchange", onSelectionChange);
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onPointerUp);
+      window.removeEventListener("resize", onResize);
+      if (quoteRafRef.current !== null) {
+        window.cancelAnimationFrame(quoteRafRef.current);
+        quoteRafRef.current = null;
+      }
+    };
+  }, [onQuote, scheduleSyncSelection]);
 
   // D173（对齐 Pi setToolsExpanded / setHideThinkingBlock）：全局快捷键切换时清掉对应单项覆盖，确保一键全展开/全收起
   const prevToolsExpanded = useRef(toolsExpanded);
@@ -348,10 +480,19 @@ export function ConversationPane({
         data-thinking-expanded={thinkingExpanded ? "1" : "0"}
         ref={ref}
         onWheel={() => cancelJump(true)}
-        onPointerDown={() => cancelJump(true)}
+        onPointerDown={() => {
+          cancelJump(true);
+          if (onQuote) {
+            selectingRef.current = true;
+            if (quoteSelRef.current !== null) setQuoteSel(null);
+          }
+        }}
         onTouchStart={() => cancelJump(true)}
         onKeyDown={(e) => {
           if (e.key === "ArrowUp" || e.key === "PageUp" || e.key === "Home") cancelJump(true);
+        }}
+        onKeyUp={() => {
+          if (onQuote) scheduleSyncSelection();
         }}
         onScroll={(e) => {
           const el = e.currentTarget;
@@ -366,6 +507,7 @@ export function ConversationPane({
             stick.current = false;
             setShowJump(gap > JUMP_PX);
           }
+          if (onQuote && quoteSelRef.current !== null) scheduleSyncSelection();
         }}
       >
         {lead}
@@ -400,6 +542,39 @@ export function ConversationPane({
             {hasUnread ? "有新消息 · 回到底部" : "回到底部"}
           </button>
         </div>
+      )}
+      {onQuote && (
+        <FloatingAnchor
+          open={quoteSel !== null}
+          anchorRect={quoteSel?.rect ?? null}
+          onOpenChange={(next) => {
+            if (!next) setQuoteSel(null);
+          }}
+          placement="top"
+          offsetPx={8}
+          role="dialog"
+          manageFocus={false}
+          className="conv-quote-bar"
+          testId="conv-quote-bar"
+          ariaLabel="引用选中内容"
+        >
+          <button
+            type="button"
+            className="ui-btn ui-btn--ghost ui-btn--sm conv-quote-btn"
+            data-testid="conv-quote-action"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => {
+              const picked = quoteSelRef.current;
+              if (!picked) return;
+              onQuote(picked.text);
+              window.getSelection()?.removeAllRanges();
+              setQuoteSel(null);
+            }}
+          >
+            <Icon name="quote" size="sm" />
+            引用
+          </button>
+        </FloatingAnchor>
       )}
     </div>
   );
@@ -939,14 +1114,33 @@ const Row = memo(function Row({
   }, [fresh, animKey, markPlayed]);
   const enter = fresh ? " conv-enter" : "";
   switch (row.k) {
-    case "user":
+    case "user": {
+      const parsed = parseQuotedMessage(row.text);
       return (
         <div className={`conv-user${enter}`} data-testid="conv-row" data-kind="user" data-enter={fresh ? "1" : undefined}>
-          {row.text}
+          {parsed.quotes.length > 0 ? (
+            <div className="conv-user-quoted" data-testid="user-quoted-msg">
+              <div className="conv-user-quotes">
+                {parsed.quotes.map((q, i) => (
+                  <div key={i} className="conv-user-quote" data-testid="user-quote-block">
+                    <span className="conv-user-quote-icon" aria-hidden="true">
+                      <Icon name="quote" size="sm" />
+                    </span>
+                    <div className="conv-user-quote-text">{q}</div>
+                  </div>
+                ))}
+              </div>
+              {parsed.body !== "" && <div className="conv-user-reply">{parsed.body}</div>}
+            </div>
+          ) : (
+            row.text
+          )}
         </div>
       );
+    }
     case "assistant": {
       const label = row.label ?? (row.kind === "wrapup" ? "收尾总结" : row.kind === "local_note" ? "本地说明（未进入会话历史）" : null);
+      const quotable = row.kind === "answer" || row.kind === "wrapup";
       return (
         <div
           className={`${row.kind === "answer" ? "conv-assistant conv-md" : row.kind === "wrapup" ? "conv-note conv-md" : "conv-note"}${enter}`}
@@ -955,7 +1149,13 @@ const Row = memo(function Row({
           data-enter={fresh ? "1" : undefined}
         >
           {label && <span className="conv-label" data-testid="conv-label">{label}</span>}
-          {row.kind === "local_note" ? row.text : <ChatMarkdown text={row.text} />}
+          {row.kind === "local_note" ? (
+            row.text
+          ) : (
+            <div className="conv-quotable-body" data-quotable-assistant={quotable ? "1" : undefined}>
+              <ChatMarkdown text={row.text} />
+            </div>
+          )}
         </div>
       );
     }

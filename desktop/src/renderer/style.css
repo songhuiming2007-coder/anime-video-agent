@@ -384,7 +384,7 @@ html[data-theme-transition="1"] .session-head { transition: background-color var
 /* D76（人选方案 C）：长命令折行显示（整条可见），右上角常驻「复制」；复制出来仍是原文一行 */
 .conv-md .markdown pre { position: relative; margin: 0 0 var(--space-3); padding: var(--space-2) 84px var(--space-2) var(--space-3); border-radius: var(--radius-md); background: var(--bg-subtle); font-size: var(--text-sm); white-space: pre-wrap; overflow-wrap: anywhere; }
 .conv-md .markdown pre code { padding: 0; background: none; white-space: inherit; }
-.conv-md .markdown pre > .code-copy { position: absolute; top: 6px; right: 6px; margin: 0; background: var(--bg-card); border-color: var(--border); }
+.conv-md .markdown pre > .code-copy { position: absolute; top: 6px; right: 6px; margin: 0; background: var(--bg-card); border-color: var(--border); user-select: none; }
 .copy-btn--done { color: var(--ok); border-color: var(--ok); }
 .copy-btn--failed { color: var(--danger); border-color: var(--danger); animation: ui-error-shake var(--dur-slow) var(--ease-out); }
 .request-card-copy { display: flex; justify-content: flex-end; margin-top: var(--space-2); }
@@ -747,3 +747,19 @@ html[data-theme-transition="1"] .session-head { transition: background-color var
 .login-feedback--warn { background: var(--warn-surface); color: var(--warn); }
 .login-feedback--err { background: var(--danger-surface); color: var(--danger); }
 @media (max-width: 720px) { .login-modal-body { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); } .login-provider-pane { border-right: 0; border-bottom: 1px solid var(--border); max-height: 200px; } }
+
+/* ---- 助手回复选区引用（浮动操作条 + 输入框引用卡 + 用户消息引用块） ---- */
+.conv-quote-bar { z-index: 70; display: inline-flex; align-items: center; gap: 2px; padding: 3px; background: var(--bg-popover); border: 1px solid var(--border-strong); border-radius: var(--radius-lg); box-shadow: var(--shadow-overlay); }
+.conv-quote-btn { color: var(--fg); font-weight: var(--weight-medium); }
+.conv-user-quoted { display: flex; flex-direction: column; gap: var(--space-2); }
+.conv-user-quotes { display: flex; flex-direction: column; gap: var(--space-1); }
+.conv-user-quote { display: flex; align-items: flex-start; gap: var(--space-2); padding: var(--space-1) var(--space-2); border-left: 2px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--bg-subtle); color: var(--fg-muted); font-size: var(--text-sm); line-height: var(--leading-normal); }
+.conv-user-quote-icon { flex: none; margin-top: 2px; color: var(--fg-subtle); }
+.conv-user-quote-text { flex: 1; min-width: 0; max-height: 7.5em; overflow-y: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.conv-user-reply { white-space: pre-wrap; overflow-wrap: anywhere; }
+.composer-quotes { display: flex; flex-direction: column; gap: var(--space-1); }
+.composer-quotes-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); padding: 0 var(--space-1); font-size: var(--text-sm); }
+.composer-quote-card { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-1) var(--space-2); background: var(--bg-subtle); border: 1px solid var(--border); border-left: 2px solid var(--accent-border); border-radius: var(--radius-md); font-size: var(--text-sm); }
+.composer-quote-icon { flex: none; color: var(--fg-subtle); }
+.composer-quote-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg-muted); }
+.composer-quote-del { flex: none; }

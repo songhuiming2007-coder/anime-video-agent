@@ -31,6 +31,7 @@ import {
   Pencil,
   Play,
   Plus,
+  Quote,
   RefreshCw,
   RotateCcw,
   Search,
@@ -81,6 +82,7 @@ const ICONS = {
   "arrow-up": ArrowUp,
   "arrow-down": ArrowDown,
   plus: Plus,
+  quote: Quote,
   sparkles: Sparkles,
 } satisfies Record<string, LucideIcon>;
 

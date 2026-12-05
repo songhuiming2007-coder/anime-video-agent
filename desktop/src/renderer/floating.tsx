@@ -207,6 +207,127 @@ export function FloatingTooltip({ label, placement = "bottom", disabled, renderT
   );
 }
 
+export interface VirtualRect {
+  top: number;
+  left: number;
+  right: number;
+  bottom: number;
+  width: number;
+  height: number;
+}
+
+const ZERO_RECT: VirtualRect = { top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 };
+
+export interface FloatingAnchorProps {
+  open: boolean;
+  anchorRect: VirtualRect | null;
+  onOpenChange?: (open: boolean) => void;
+  placement?: Placement;
+  offsetPx?: number;
+  role?: "dialog" | "menu" | "listbox";
+  /** true 时把焦点交给浮层内控件（例如批注输入框）；false（默认）不抢焦点（例如选区引用条，保证 ⌘C 正常复制）。 */
+  manageFocus?: boolean;
+  initialFocus?: number | RefObject<HTMLElement | null>;
+  dismissOnOutsidePress?: boolean;
+  className?: string;
+  testId?: string;
+  ariaLabel?: string;
+  children: ReactNode;
+}
+
+/** 锚定到任意虚拟矩形（选区边界、图片框选区等）的浮层；通过 floatingStyles 定位，满足 VS-7 与 CSP。 */
+export function FloatingAnchor({
+  open,
+  anchorRect,
+  onOpenChange,
+  placement = "top",
+  offsetPx = 8,
+  role = "dialog",
+  manageFocus = false,
+  initialFocus = 0,
+  dismissOnOutsidePress = true,
+  className,
+  testId,
+  ariaLabel,
+  children,
+}: FloatingAnchorProps) {
+  const lastRectRef = useRef<VirtualRect>(anchorRect ?? ZERO_RECT);
+  if (anchorRect !== null) lastRectRef.current = anchorRect;
+
+  const { refs, floatingStyles, context, placement: resolvedPlacement, update } = useFloating({
+    open,
+    onOpenChange,
+    placement,
+    strategy: "fixed",
+    middleware: [offset(offsetPx), flip({ padding: 8 }), shift({ padding: 8 })],
+  });
+
+  useLayoutEffect(() => {
+    if (!open || anchorRect === null) return;
+    refs.setPositionReference({
+      getBoundingClientRect: () => {
+        const r = lastRectRef.current;
+        return { ...r, x: r.left, y: r.top };
+      },
+    });
+    update();
+  }, [
+    open,
+    anchorRect?.left,
+    anchorRect?.top,
+    anchorRect?.width,
+    anchorRect?.height,
+    refs,
+    update,
+  ]);
+
+  const reduced = isReducedMotion();
+  const { isMounted, status } = useTransitionStatus(context, {
+    duration: reduced ? 0 : { open: 160, close: 90 },
+  });
+
+  const dismiss = useDismiss(context, {
+    enabled: open,
+    outsidePress: dismissOnOutsidePress,
+    outsidePressEvent: "mousedown",
+    escapeKey: true,
+  });
+  const ariaRole = useRole(context, { role });
+  const { getFloatingProps } = useInteractions([dismiss, ariaRole]);
+  const { side, align } = splitPlacement(resolvedPlacement);
+
+  if (!isMounted) return null;
+
+  const content = (
+    <div
+      ref={refs.setFloating}
+      className={["ui-pop-anim", className].filter(Boolean).join(" ")}
+      data-testid={open ? testId : undefined}
+      data-status={status}
+      data-side={side}
+      data-align={align}
+      aria-label={ariaLabel}
+      inert={!open}
+      style={floatingStyles}
+      {...getFloatingProps()}
+    >
+      {children}
+    </div>
+  );
+
+  return (
+    <FloatingPortal>
+      {manageFocus ? (
+        <FloatingFocusManager context={context} modal={false} disabled={!open} initialFocus={initialFocus} returnFocus={false}>
+          {content}
+        </FloatingFocusManager>
+      ) : (
+        content
+      )}
+    </FloatingPortal>
+  );
+}
+
 export interface FloatingModalProps {
   open: boolean;
   onClose: () => void;

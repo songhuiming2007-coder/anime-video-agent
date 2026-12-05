@@ -1,0 +1,113 @@
+// 助手回复局部引用的拼装、无损解析、排队预览与失败恢复单测。
+import { describe, expect, it } from "vitest";
+import {
+  formatQuotedMessage,
+  MAX_QUOTES_PER_MESSAGE,
+  normalizeQuoteText,
+  parseQuotedMessage,
+  queuedTextPreview,
+  quotePreview,
+  restoreQuoteDrafts,
+} from "../../src/shared/quoteFormat";
+
+describe("quoteFormat", () => {
+  it("normalizeQuoteText 统一换行、去首尾空白并压缩 3+ 连续空行", () => {
+    expect(normalizeQuoteText("  \r\n第一行\r\n\r\n\r\n\r\n第二行\r第三行 \n  ")).toBe(
+      "第一行\n\n第二行\n第三行",
+    );
+    expect(normalizeQuoteText("   \n\t  ")).toBe("");
+  });
+
+  it("quotePreview 折叠空白并在超长时以省略号截断", () => {
+    expect(quotePreview("第一行\n   第二行\t第三行", 72)).toBe("第一行 第二行 第三行");
+    expect(quotePreview("abcdefghij", 6)).toBe("abcde…");
+    expect(quotePreview("abcdef", 6)).toBe("abcdef");
+  });
+
+  it("无有效引用时 formatQuotedMessage 原样返回 body", () => {
+    expect(formatQuotedMessage([], "普通回复")).toBe("普通回复");
+    expect(formatQuotedMessage([{ text: "  \n  " }], "普通回复")).toBe("普通回复");
+  });
+
+  it("单段引用的组织格式清晰无歧义且可无损还原", () => {
+    const formatted = formatQuotedMessage(
+      [{ text: "建议第 3 集 05:12 切入这里。" }],
+      "第 3 集这里其实是回忆画面，换第 5 集。",
+    );
+    expect(formatted).toBe(
+      "[引用助手原文]\n> 建议第 3 集 05:12 切入这里。\n\n[回复]\n第 3 集这里其实是回忆画面，换第 5 集。",
+    );
+    expect(parseQuotedMessage(formatted)).toEqual({
+      quotes: ["建议第 3 集 05:12 切入这里。"],
+      body: "第 3 集这里其实是回忆画面，换第 5 集。",
+    });
+  });
+
+  it("多段引用带顺序编号，即使原文含空行、嵌套引用符、代码块与伪造信封头也能无损往返", () => {
+    const q1 = "第一段\n\n> 嵌套引用\n[回复]\n[引用助手原文 2]";
+    const q2 = "```python\ndef f():\n    return 1\n```";
+    const body = "这两段前后矛盾\n请以第二段为准";
+    const formatted = formatQuotedMessage([{ text: q1 }, { text: q2 }], body);
+    expect(formatted).toContain("[引用助手原文 1]");
+    expect(formatted).toContain("[引用助手原文 2]");
+    expect(formatted).toContain("> > 嵌套引用");
+    expect(formatted).toContain("> [回复]");
+    expect(parseQuotedMessage(formatted)).toEqual({
+      quotes: [q1, q2],
+      body,
+    });
+  });
+
+  it("仅引文无正文也能合法往返解析", () => {
+    const formatted = formatQuotedMessage([{ text: "这一句有问题" }], "");
+    expect(formatted).toBe("[引用助手原文]\n> 这一句有问题");
+    expect(parseQuotedMessage(formatted)).toEqual({
+      quotes: ["这一句有问题"],
+      body: "",
+    });
+  });
+
+  it("旧历史消息与非标准格式原样退回纯正文，不误拆用户手写内容", () => {
+    const legacyCases = [
+      "普通用户消息",
+      "> 这是用户手写的 markdown 引用\n正文",
+      "前面有字\n[引用助手原文]\n> 片段\n\n[回复]\n内容",
+      "[引用助手原文]\n缺少尖括号前缀\n\n[回复]\n内容",
+      "[引用助手原文 1]\n> 第一段\n\n[引用助手原文 3]\n> 跳号\n\n[回复]\n内容",
+      "[引用助手原文]\n> 第一段\n[回复]\n缺少空行分隔",
+      "[引用助手原文]\n> 第一段\n\n[未知段落]\n内容",
+      "[引用助手原文 1]\n> 第一段\n\n[引用助手原文]\n> 混用单段头",
+    ];
+    for (const raw of legacyCases) {
+      expect(parseQuotedMessage(raw), raw).toEqual({ quotes: [], body: raw });
+    }
+  });
+
+  it("queuedTextPreview 对引用消息给出紧凑摘要，普通消息不变", () => {
+    expect(queuedTextPreview("直接改一下第 2 段")).toBe("直接改一下第 2 段");
+    const msg = formatQuotedMessage([{ text: "原话 A" }, { text: "原话 B" }], "请把这两处都改掉");
+    expect(queuedTextPreview(msg)).toBe("[引用 2 段] 请把这两处都改掉");
+  });
+
+  it("restoreQuoteDrafts 将失败消息的引用插回队首、按 id 去重并遵守上限", () => {
+    const sent = [
+      { id: "q-1", text: "旧引用 1" },
+      { id: "q-2", text: "旧引用 2" },
+    ];
+    const existing = [
+      { id: "q-2", text: "重复 id" },
+      { id: "q-3", text: "新引用 3" },
+    ];
+    expect(restoreQuoteDrafts(existing, sent)).toEqual([
+      { id: "q-1", text: "旧引用 1" },
+      { id: "q-2", text: "旧引用 2" },
+      { id: "q-3", text: "新引用 3" },
+    ]);
+
+    const many = Array.from({ length: MAX_QUOTES_PER_MESSAGE + 5 }, (_, i) => ({
+      id: `id-${i}`,
+      text: `片段 ${i}`,
+    }));
+    expect(restoreQuoteDrafts([], many)).toHaveLength(MAX_QUOTES_PER_MESSAGE);
+  });
+});

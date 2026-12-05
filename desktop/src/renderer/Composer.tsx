@@ -8,6 +8,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { QueuedMsg } from "../shared/convFold";
 import type { ConvKey } from "../shared/protocol";
+import { formatQuotedMessage, parseQuotedMessage, queuedTextPreview, quotePreview, type QuoteDraft } from "../shared/quoteFormat";
 import { FloatingTooltip } from "./floating";
 import { Icon } from "./icons";
 import { Disclosure, IconSwap } from "./motion";
@@ -28,6 +29,11 @@ export function Composer({
   queued = [],
   returned = null,
   prefillReq = null,
+  quotes = [],
+  onRemoveQuote,
+  onClearQuotes,
+  onRestoreQuotes,
+  focusNonce = 0,
   toolbar = null,
   onSlash,
 }: {
@@ -41,6 +47,13 @@ export function Composer({
   returned?: { key: string; text: string } | null;
   /** 外部请求预填输入框（例如上下文弹层里的「压缩上下文（/compact）」） */
   prefillReq?: { text: string; n: number } | null;
+  /** 从助手回复选区挂载的待引用片段 */
+  quotes?: readonly QuoteDraft[];
+  onRemoveQuote?: (id: string) => void;
+  onClearQuotes?: (targetKey: ConvKey) => void;
+  onRestoreQuotes?: (targetKey: ConvKey, items: readonly QuoteDraft[]) => void;
+  /** 递增时自动聚焦输入框（例如点击「引用」按钮后） */
+  focusNonce?: number;
   /** D91：输入框下一行的左侧控件（模型 / 推理强度按钮，照 ZCode 工具栏）；由 App 传入 */
   toolbar?: ReactNode;
   /** D91/D170：裸 `/model`、`/thinking`、`/login` 先交给它（展开工具栏下拉/登录弹窗）；返回 true = 已接手、不发送。 */
@@ -78,17 +91,27 @@ export function Composer({
     if (!running) setStopping(false);
   }, [running]);
 
-  // 退回只回填一次：挂载或切会话时已存在的退回不再回填
+  // 退回只回填一次：挂载或切会话时已存在的退回不再回填；含引用信封时拆回引用卡与正文
   useEffect(() => {
     if (!returned) return;
     if (seenReturns.get(convKey) === returned.key) return;
     seenReturns.set(convKey, returned.key);
-    setValue((v) => {
-      const next = v.trim() === "" ? returned.text : `${v}\n${returned.text}`;
-      drafts.set(convKey, next);
-      return next;
-    });
-  }, [convKey, returned]);
+    const parsed = parseQuotedMessage(returned.text);
+    if (parsed.quotes.length > 0 && onRestoreQuotes) {
+      onRestoreQuotes(
+        convKey,
+        parsed.quotes.map((text, idx) => ({ id: `ret:${returned.key}:${idx}`, text })),
+      );
+    }
+    const bodyText = parsed.quotes.length > 0 ? parsed.body : returned.text;
+    if (bodyText !== "") {
+      setValue((v) => {
+        const next = v.trim() === "" ? bodyText : `${v}\n${bodyText}`;
+        drafts.set(convKey, next);
+        return next;
+      });
+    }
+  }, [convKey, onRestoreQuotes, returned]);
 
   // 外部预填（例如 /compact）：写入输入框并聚焦
   useEffect(() => {
@@ -103,6 +126,18 @@ export function Composer({
       el.setSelectionRange(prefillReq.text.length, prefillReq.text.length);
     });
   }, [prefillReq?.n]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // 外部聚焦请求（例如选中助手文字点「引用」后直接续写回复）
+  useEffect(() => {
+    if (focusNonce <= 0) return;
+    requestAnimationFrame(() => {
+      const el = inputRef.current;
+      if (!el || el.disabled) return;
+      el.focus();
+      const end = el.value.length;
+      el.setSelectionRange(end, end);
+    });
+  }, [focusNonce]);
 
   const updateValue = (next: string) => {
     setValue(next);
@@ -135,7 +170,43 @@ export function Composer({
             {queued.map((q) => (
               <div key={q.id} className="composer-queued ui-card-enter" data-testid="composer-queued" title="排队中：这批工具跑完后送达">
                 <span className="muted">排队中</span>
-                <span className="composer-queued-text">{q.text}</span>
+                <span className="composer-queued-text">{queuedTextPreview(q.text)}</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </Disclosure>
+      <Disclosure key={`quotes:${convKey}`} open={quotes.length > 0} keepLastContent>
+        {quotes.length > 0 && (
+          <div className="composer-quotes" data-testid="composer-quotes">
+            {quotes.length > 1 && (
+              <div className="composer-quotes-head">
+                <span className="muted">已引用 {quotes.length} 段助手原文</span>
+                <button
+                  type="button"
+                  className="ui-btn ui-btn--ghost ui-btn--sm"
+                  data-testid="composer-quotes-clear"
+                  onClick={() => onClearQuotes?.(convKey)}
+                >
+                  清空
+                </button>
+              </div>
+            )}
+            {quotes.map((q) => (
+              <div key={q.id} className="composer-quote-card ui-card-enter" data-testid="composer-quote-card">
+                <Icon name="quote" size="sm" className="composer-quote-icon" />
+                <span className="composer-quote-text" title={q.text}>
+                  {quotePreview(q.text)}
+                </span>
+                <button
+                  type="button"
+                  className="ui-btn ui-btn--ghost ui-btn--sm ui-btn--icon composer-quote-del"
+                  aria-label="移除该条引用"
+                  data-testid="composer-quote-remove"
+                  onClick={() => onRemoveQuote?.(q.id)}
+                >
+                  <Icon name="close" size="sm" />
+                </button>
               </div>
             ))}
           </div>
@@ -151,9 +222,11 @@ export function Composer({
         placeholder={
           disabled
             ? "数据目录暂不可达，恢复后可继续对话"
-            : running
-              ? "回合进行中：消息会排队，这批工具跑完后送达（Enter 发送，⌘. 停止）"
-              : placeholder
+            : quotes.length > 0
+              ? "写下针对引用内容的追问或纠正（Enter 发送，Shift+Enter 换行）"
+              : running
+                ? "回合进行中：消息会排队，这批工具跑完后送达（Enter 发送，⌘. 停止）"
+                : placeholder
         }
         onChange={(e) => updateValue(e.target.value)}
         onKeyDown={(e) => {
@@ -165,20 +238,24 @@ export function Composer({
           if (disabled || value.trim() === "") return;
           const bare = value.trim();
           const bareLower = bare.toLowerCase();
-          if ((bareLower === "/model" || bareLower === "/thinking" || bareLower === "/login") && onSlash?.(bareLower)) {
+          const hasQuotes = quotes.length > 0;
+          if (!hasQuotes && (bareLower === "/model" || bareLower === "/thinking" || bareLower === "/login") && onSlash?.(bareLower)) {
             updateValue("");
             setError(null);
             return;
           }
-          if (/^\/login\s+\S/i.test(bare)) {
+          if (!hasQuotes && /^\/login\s+\S/i.test(bare)) {
             updateValue("");
             onSlash?.("/login");
             showError("为防止密钥留在聊天记录中，请直接在登录弹窗内填写凭据");
             return;
           }
-          const text = value;
+          const rawText = value;
+          const sentQuotes = quotes;
+          const text = formatQuotedMessage(sentQuotes, rawText);
           const targetKey = convKey;
           updateValue("");
+          if (hasQuotes) onClearQuotes?.(targetKey);
           setError(null);
           setInFlight((n) => n + 1);
           void rpc
@@ -188,10 +265,11 @@ export function Composer({
                 if (convKeyRef.current === targetKey) setInFlight((n) => Math.max(0, n - 1));
               },
               (err) => {
-                // 被拒收：无损合并回输入框（不覆盖用户中途新输入的内容）
+                // 被拒收：无损合并回输入框并恢复引用草稿（不覆盖用户中途新输入的内容）
                 const existing = drafts.get(targetKey) ?? "";
-                const restored = existing.trim() === "" ? text : `${text}\n${existing}`;
+                const restored = existing.trim() === "" ? rawText : `${rawText}\n${existing}`;
                 drafts.set(targetKey, restored);
+                if (hasQuotes) onRestoreQuotes?.(targetKey, sentQuotes);
                 if (convKeyRef.current === targetKey) {
                   setInFlight((n) => Math.max(0, n - 1));
                   setValue(restored);
@@ -255,23 +333,27 @@ export function Composer({
           disabled={!canSend}
           onClick={(e) => {
             if (!e.nativeEvent.isTrusted) return;
-            const text = value;
-            const bare = text.trim();
+            const rawText = value;
+            const bare = rawText.trim();
             const bareLower = bare.toLowerCase();
             if (disabled || bare === "") return;
-            if ((bareLower === "/model" || bareLower === "/thinking" || bareLower === "/login") && onSlash?.(bareLower)) {
+            const hasQuotes = quotes.length > 0;
+            if (!hasQuotes && (bareLower === "/model" || bareLower === "/thinking" || bareLower === "/login") && onSlash?.(bareLower)) {
               updateValue("");
               setError(null);
               return;
             }
-            if (/^\/login\s+\S/i.test(bare)) {
+            if (!hasQuotes && /^\/login\s+\S/i.test(bare)) {
               updateValue("");
               onSlash?.("/login");
               showError("为防止密钥留在聊天记录中，请直接在登录弹窗内填写凭据");
               return;
             }
+            const sentQuotes = quotes;
+            const text = formatQuotedMessage(sentQuotes, rawText);
             const targetKey = convKey;
             updateValue("");
+            if (hasQuotes) onClearQuotes?.(targetKey);
             setError(null);
             setInFlight((n) => n + 1);
             void rpc
@@ -282,8 +364,9 @@ export function Composer({
                 },
                 (err) => {
                   const existing = drafts.get(targetKey) ?? "";
-                  const restored = existing.trim() === "" ? text : `${text}\n${existing}`;
+                  const restored = existing.trim() === "" ? rawText : `${rawText}\n${existing}`;
                   drafts.set(targetKey, restored);
+                  if (hasQuotes) onRestoreQuotes?.(targetKey, sentQuotes);
                   if (convKeyRef.current === targetKey) {
                     setInFlight((n) => Math.max(0, n - 1));
                     setValue(restored);

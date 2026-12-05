@@ -7,6 +7,7 @@ import { isStopType } from "../shared/contracts";
 import { foldOf, emptyConvStore, reduceConvs, type ConvAction, type ConvStore } from "./convStore";
 import { eventLabel } from "../shared/fold";
 import { lastContextReading } from "../shared/convFold";
+import { MAX_QUOTES_PER_MESSAGE, normalizeQuoteText, restoreQuoteDrafts, type QuoteDraft } from "../shared/quoteFormat";
 import type { ConvDelta, ConvKey, ConvSnapshot, CreatedEpisode, EpisodeDelta, EpisodeSnapshot, EpisodesList, EpisodeSummary, Health, ProjectSummary, Provenance, SessionRow, TreeEntry } from "../shared/protocol";
 import type { ConvEntry } from "../shared/protocol";
 import { STOP_PREVIEW } from "../shared/stopPreview";
@@ -58,6 +59,7 @@ import { activeJobs, isCheckNotPassed, jobStateLabel } from "../shared/jobBar";
 import { Badge, StatusDot } from "./ui";
 
 const rpc = new RpcClient(window);
+const EMPTY_QUOTES: readonly QuoteDraft[] = [];
 
 /** 熔断后 main 把 renderer 换成致命面板（§2.9）：内容随 URL 查询参数带来，不再连接任何 host */
 const FATAL = new URLSearchParams(window.location.search).get("fatal");
@@ -121,6 +123,10 @@ function Main() {
   const [justCreated, setJustCreated] = useState<CreatedEpisode | null>(null);
   const [modelOpenReq, setModelOpenReq] = useState<ModelOpenReq | null>(null); // D91：输入框裸 /model、/thinking → 展开工具栏下拉
   const [prefillReq, setPrefillReq] = useState<{ text: string; n: number } | null>(null);
+  /** 按会话保存选区引用草稿，切会话不丢失；切仓库时清空 */
+  const [quotesByConv, setQuotesByConv] = useState<Readonly<Record<string, readonly QuoteDraft[]>>>({});
+  const [composerFocusNonce, setComposerFocusNonce] = useState(0);
+  const quoteSeqRef = useRef(0);
   /** Spec 18 §3.3 ④：选题讨论刚被带进哪一期（选题视图在新会话起来之前显示「已带入 <期名>」） */
   const [ideaCarriedTo, setIdeaCarriedTo] = useState<string | null>(null);
   const [ideaSavedCount, setIdeaSavedCount] = useState(0);
@@ -224,6 +230,52 @@ function Main() {
   const convKey: ConvKey = showIdea ? "idea" : activeProject !== null ? `proj:${activeProject}` : active ? `ep:${active}` : "idea";
   const convKeyRef = useRef<ConvKey>(convKey);
   convKeyRef.current = convKey;
+
+  const addQuote = useCallback((rawText: string) => {
+    const text = normalizeQuoteText(rawText);
+    if (text === "") return;
+    const key = convKeyRef.current;
+    setQuotesByConv((prev) => {
+      const cur = prev[key] ?? EMPTY_QUOTES;
+      if (cur.length >= MAX_QUOTES_PER_MESSAGE) return prev;
+      const id = `q-${(quoteSeqRef.current += 1)}`;
+      return { ...prev, [key]: [...cur, { id, text }] };
+    });
+    setComposerFocusNonce((n) => n + 1);
+  }, []);
+
+  const removeQuote = useCallback((id: string) => {
+    const key = convKeyRef.current;
+    setQuotesByConv((prev) => {
+      const cur = prev[key];
+      if (!cur) return prev;
+      const next = cur.filter((q) => q.id !== id);
+      if (next.length === cur.length) return prev;
+      if (next.length === 0) {
+        const copy = { ...prev };
+        delete copy[key];
+        return copy;
+      }
+      return { ...prev, [key]: next };
+    });
+  }, []);
+
+  const clearQuotes = useCallback((targetKey: ConvKey) => {
+    setQuotesByConv((prev) => {
+      if (!(targetKey in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[targetKey];
+      return copy;
+    });
+  }, []);
+
+  const restoreQuotes = useCallback((targetKey: ConvKey, items: readonly QuoteDraft[]) => {
+    if (items.length === 0) return;
+    setQuotesByConv((prev) => ({
+      ...prev,
+      [targetKey]: restoreQuoteDrafts(prev[targetKey] ?? EMPTY_QUOTES, items),
+    }));
+  }, []);
   /** autoOpen 的 reset 事件只接受 none/idle/running/exited；starting/ending 视为 idle */
   const phaseForAuto = (p: ConvSnapshot["phase"]): "none" | "idle" | "running" | "exited" => (p === "starting" || p === "ending" ? "idle" : p);
 
@@ -381,6 +433,7 @@ function Main() {
       setPreview(null);
       setIdeaSavedCount(0);
       setIdeaFreshFlag(false);
+      setQuotesByConv({});
       dispatch({ type: "reset" });
       dispatchConv({ type: "reset-convs" });
       autoRef.current = initialAutoOpen;
@@ -829,6 +882,7 @@ function Main() {
               toolsExpanded={toolsExpanded}
               thinkingExpanded={thinkingExpanded}
               sessionGen={conv?.generation ?? ""}
+              onQuote={addQuote}
               lead={<SessionNotes info={readyInfo(conv?.entries ?? [])} keyProblem={conv?.keyProblem ?? null} onOpenLogin={openLogin} />}
               cards={
                 <RequestCards
@@ -855,6 +909,11 @@ function Main() {
               queued={folded.queued}
               returned={folded.returned}
               prefillReq={prefillReq}
+              quotes={quotesByConv[convKey] ?? EMPTY_QUOTES}
+              onRemoveQuote={removeQuote}
+              onClearQuotes={clearQuotes}
+              onRestoreQuotes={restoreQuotes}
+              focusNonce={composerFocusNonce}
               toolbar={<ModelControls rpc={rpc} convKey={convKey} phase={conv?.phase ?? "none"} info={modelInfo(conv?.entries ?? [])} openReq={modelOpenReq} pending={conv?.pending ?? null} />}
               onSlash={(cmd) => {
                 if (cmd === "/login") {
