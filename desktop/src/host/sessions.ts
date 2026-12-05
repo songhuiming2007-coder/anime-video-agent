@@ -23,7 +23,7 @@ import { LineSplitter } from "../shared/jsonl";
 import { stringifyLossless } from "../shared/losslessJson";
 import { parseModelSourceInfo, parseModelSources, type ConvEntry, type ConvKey, type ConvPhase, type ConvSnapshot, type Envelope, type ErrCode, type ModelSourceInfo } from "../shared/protocol";
 import type { ImageAnnotation } from "../shared/regionComments";
-import { redactLoginSecret } from "../shared/quoteFormat";
+import { hasWrappedOrAnnotatedLogin, redactLoginSecret } from "../shared/quoteFormat";
 import type { SessionProc, SessionTemplate } from "./spawner";
 
 export class SessionError extends Error {
@@ -376,6 +376,9 @@ export class SessionManager {
     if (this.deps.blocked()) this.fail("E_BUSY", "正在切换仓库");
     const hasAnnots = Boolean(annotations && annotations.length > 0);
     if (text === "" && !hasAnnots) this.fail("E_BAD_REQUEST", "消息为空");
+    if (hasWrappedOrAnnotatedLogin(text, hasAnnots)) {
+      this.fail("E_BAD_REQUEST", "为防止密钥留在聊天记录与远端模型请求中，请直接在登录弹窗内填写凭据，不要在带引用或图片批注的消息中发送 /login 参数");
+    }
     const prev = this.sendChains.get(key) ?? Promise.resolve();
     let release!: () => void;
     const gate = new Promise<void>((r) => {
@@ -971,7 +974,11 @@ export class SessionManager {
   }
 
   private onFrame(s: SessionState, f: OutFrame): void {
-    this.append(s, { k: "frame", at: this.deps.now(), frame: f });
+    const safeFrame: OutFrame =
+      f.t === "queued" && typeof f.text === "string"
+        ? { ...f, text: redactLoginSecret(f.text) }
+        : f;
+    this.append(s, { k: "frame", at: this.deps.now(), frame: safeFrame });
     if (typeof f.sid === "string" && f.sid !== s.sid) {
       // D157：pending 段的 stateKey 用占位符，拿到真实 sid（session_start 帧）后重键；focused 一并迁
       const oldKey = s.stateKey;

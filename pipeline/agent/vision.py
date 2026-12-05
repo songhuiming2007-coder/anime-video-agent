@@ -299,8 +299,9 @@ def resolve_annotations(
 
     读域策略（与 view_image / D81 企划同口径）：
     - `episodes` 根：要求会话绑定具体期或企划（`ep_dir is not None`；`--idea` 拒读期目录，防软链逃逸与跨期越权）。
-      普通期与单卷只允许解析后留在 `ep_dir.resolve()` 内；企划会话额外允许直接一级非隐藏子目录的软链成员卷
-      （D81），但不允许成员卷内部再通过软链逃逸出该卷。
+      普通期与单卷只允许解析后留在 `ep_dir.resolve()` 内；企划会话与 `tools._project_read_roots` 同一口径，
+      仅额外允许 `project_members(ep_dir)` 判定的正式成员卷（须含 `01-topic.md`）软链，严拒非卷软链目录外泄，
+      也不允许成员卷内部再通过软链逃逸出该卷。
     - `shots` 根：严格要求解析后留在 `data/library/shots/` 内（`--idea`/期/企划会话均可用）。
     - 只返回轻量结构化元数据（绝不含 base64 图片字节）；文件不存在/越界/损坏直接抛异常 fail-closed。
     """
@@ -310,7 +311,7 @@ def resolve_annotations(
         READ_DENY_PARTS,
         deny_dir_hit,
     )
-    from pipeline.project import classify_dir, episode_key, name_key
+    from pipeline.project import classify_dir, episode_key, name_key, project_members
 
     items = validate_annotations_payload(raw)
     base_root = Path(repo_root)
@@ -323,6 +324,13 @@ def resolve_annotations(
 
     ep_key = episode_key(ep_dir, base_root) if ep_dir is not None else None
     is_project = bool(ep_dir is not None and classify_dir(ep_dir, base_root) == "project")
+    project_member_roots: list[Path] = []
+    if is_project and ep_dir is not None:
+        for member in project_members(Path(ep_dir)):
+            try:
+                project_member_roots.append(member.resolve())
+            except (OSError, RuntimeError):
+                continue
 
     file_cache: dict[Path, tuple[str, int, int]] = {}
     resolved: list[dict[str, Any]] = []
@@ -335,7 +343,7 @@ def resolve_annotations(
         if root == "episodes":
             if ep_dir is None or ep_resolved is None:
                 raise PermissionError(NO_EPISODE_MESSAGE)
-            allowed_roots: list[Path] = [ep_resolved]
+            allowed_roots: list[Path] = [ep_resolved, *project_member_roots]
             if ep_key is not None:
                 if (
                     len(rel_path.parts) <= len(ep_key)
@@ -345,15 +353,6 @@ def resolve_annotations(
                     raise PermissionError(f"越界被拒（批注图片不在当前期/企划目录内）: {rel}")
                 sub_parts = rel_path.parts[len(ep_key) :]
                 sub_rel_for_display = Path(*sub_parts).as_posix()
-                if is_project and len(sub_parts) >= 2:
-                    vol_name = sub_parts[0]
-                    if not vol_name.startswith((".", "_")) and deny_dir_hit(Path(vol_name)) is None:
-                        vol_dir = Path(ep_dir) / vol_name
-                        try:
-                            if vol_dir.is_dir():
-                                allowed_roots.append(vol_dir.resolve())
-                        except (OSError, RuntimeError) as exc:
-                            raise ValueError(f"批注目录不可访问或存在循环软链: {rel}（{exc}）") from exc
                 candidate = Path(ep_dir).joinpath(*sub_parts)
             else:
                 candidate = episodes_dir / rel_path

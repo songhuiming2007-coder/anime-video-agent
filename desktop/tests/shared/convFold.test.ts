@@ -786,9 +786,32 @@ describe("图片区域批注折叠：实时、历史回放、排队送达与退�
       },
     ]);
     expect(ret.returned?.annotations).toHaveLength(14);
+    // 必须真正合成为标准单一信封，绝非简单 "\n" 拼接（防回退成 .join("\n") 变异逃逸）
+    expect(ret.returned!.text).toContain("[引用助手原文 1]");
+    expect(ret.returned!.text).toContain("[引用助手原文 2]");
+    expect(ret.returned!.text).not.toContain("[引用助手原文]\n");
     expect(parseQuotedMessage(ret.returned!.text)).toEqual({
       quotes: ["助手原话 A", "助手原话 B"],
       body: "追问 A\n追问 B",
+    });
+
+    // 混排退回：[普通排队, 带引用排队] 合并后也必须是合法单信封
+    const retMix = foldConv([
+      { k: "frame", at: 1, frame: F("turn_started", { turn_id: "t1" }, 1) },
+      {
+        k: "frame",
+        at: 2,
+        frame: F("steer_returned", {
+          items: [
+            { id: "q1", text: "普通排队" },
+            { id: "q2", text: q2Text },
+          ],
+        }, 2),
+      },
+    ]);
+    expect(parseQuotedMessage(retMix.returned!.text)).toEqual({
+      quotes: ["助手原话 B"],
+      body: "普通排队\n追问 B",
     });
 
     const exited = foldConv([

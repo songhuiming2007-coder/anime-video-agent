@@ -36,6 +36,7 @@ MAX_INBOUND_LINE_BYTES = 1_048_576
 FRAME_DRAIN_TIMEOUT_S = 2
 
 _RID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_LOGIN_ARGS_RE = re.compile(r"^\s*/login\s+\S", re.IGNORECASE)
 
 # 入站帧的必需键（S9-R2：`rid` 是可选键，exact-keys 放宽为「必需键 + 可选 rid」）
 _INBOUND_KEYS: dict[str, frozenset[str]] = {
@@ -214,14 +215,22 @@ class FrameReader(threading.Thread):
             return value
 
         if kind == "user_message":
-            need_str("text")
-            if "annotations" in frame:
+            text = need_str("text")
+            has_annots = "annotations" in frame
+            if has_annots:
                 from pipeline.agent import vision
 
                 try:
                     vision.validate_annotations_payload(frame["annotations"])
                 except ValueError as exc:
                     raise ProtocolError("E_BAD_REQUEST", str(exc)) from exc
+            # P0-3 防线：带引用信封或带图片批注的 `/login <参数>` 不会被 _is_model_command 消费，
+            # 若放行会落盘进 session.jsonl 并发给远端 LLM，必须在入站层直接拒收。
+            if has_annots and _LOGIN_ARGS_RE.match(text):
+                raise ProtocolError("E_BAD_REQUEST", "请不要在带图片批注的消息中携带 /login 凭据参数，请使用登录弹窗")
+            quotes, body = _parse_quoted_envelope(text)
+            if quotes and _LOGIN_ARGS_RE.match(body):
+                raise ProtocolError("E_BAD_REQUEST", "请不要在带引用回复中携带 /login 凭据参数，请使用登录弹窗")
         elif kind == "interrupt":
             need_str("turn_id")
         elif kind == "answer":
@@ -1331,7 +1340,19 @@ def _resolve_steer_items(
             lines.append(extra)
         entry: dict[str, Any] = {**item, "formatted_text": "\n".join(lines)}
         if ok_resolved:
-            entry["annotations_meta"] = vision.make_annotations_meta(ok_resolved, user_text)
+            # P1-5：--continue 历史恢复时 _send_history 用 annot_meta["user_text"] 还原用户气泡文字；
+            # 把失效条目的批注正文与失败说明一并记入 history_user_text，避免历史回放丢失失效项意见。
+            failed_notes: list[str] = []
+            for idx, raw_a, reason in bad_entries:
+                rel = raw_a.get("rel", "") if isinstance(raw_a, dict) else ""
+                comment = str(raw_a.get("comment") or "").strip() if isinstance(raw_a, dict) else ""
+                rel_part = f" {rel}" if rel else ""
+                comment_part = f"：{comment}" if comment else ""
+                failed_notes.append(f"[批注 #{idx}{rel_part} 校验失败未附图（{reason}）{comment_part}]")
+            hist_parts = [*failed_notes]
+            if extra:
+                hist_parts.append(extra)
+            entry["annotations_meta"] = vision.make_annotations_meta(ok_resolved, "\n".join(hist_parts))
         out.append(entry)
 
     if warn_reasons and writer is not None:
@@ -1370,9 +1391,19 @@ def _dispatch_carry_items(
     host: Any | None = None,
     ep_dir: Path | None = None,
 ) -> None:
-    """在发送 `steer_delivered` 之前预校验并按 12 处上限分批，绝不静默截断，也不在失效后蒸发整批消息。"""
+    """在发送 `steer_delivered` 之前预校验并按 12 处上限分批，绝不静默截断，也不在失效/退出窗口丢失消息。"""
     if not carry:
         return
+
+    def _return_all_on_exit() -> None:
+        with slots.get("steer_lock") or contextlib.nullcontext():
+            slots["in_flight"] = False
+        writer.send({"t": "steer_returned", "items": carry})
+
+    if slots.get("shutdown") or slots.get("eof"):
+        _return_all_on_exit()
+        return
+
     from pipeline.agent import vision
 
     limit = vision.MAX_REGION_COMMENTS_PER_MESSAGE
@@ -1396,21 +1427,40 @@ def _dispatch_carry_items(
     fail_reasons: list[str] = []
     pre_resolved: list[dict[str, Any]] = []
 
-    for item in deliver_candidates:
-        raw = item.get("annotations")
-        if not raw or host is None:
+    try:
+        for item in deliver_candidates:
+            if slots.get("shutdown") or slots.get("eof"):
+                _return_all_on_exit()
+                return
+            raw = item.get("annotations")
+            if not raw or host is None:
+                ready_items.append(item)
+                continue
+            try:
+                resolved = vision.resolve_annotations(raw, repo_root=host.root, ep_dir=ep_dir)
+            except (ValueError, PermissionError, FileNotFoundError, OSError, RuntimeError) as exc:
+                failed_items.append(item)
+                fail_reasons.append(str(exc))
+                continue
+            for entry in resolved:
+                entry["index"] = len(pre_resolved) + 1
+                pre_resolved.append(entry)
             ready_items.append(item)
-            continue
-        try:
-            resolved = vision.resolve_annotations(raw, repo_root=host.root, ep_dir=ep_dir)
-        except (ValueError, PermissionError, FileNotFoundError, OSError, RuntimeError) as exc:
-            failed_items.append(item)
-            fail_reasons.append(str(exc))
-            continue
-        for entry in resolved:
-            entry["index"] = len(pre_resolved) + 1
-            pre_resolved.append(entry)
-        ready_items.append(item)
+    except KeyboardInterrupt:
+        # P1-1：同步解码期间收到 shutdown/EOF/SIGTERM 的 SIGINT，绝不带 traceback 崩进程，原样退回排队消息
+        _return_all_on_exit()
+        return
+
+    # P1-2：锁内再次复查 shutdown/eof，防止在解码窗口内关停后发出虚假 steer_delivered 导致消息永久消失
+    with slots.get("steer_lock") or contextlib.nullcontext():
+        if slots.get("shutdown") or slots.get("eof"):
+            slots["in_flight"] = False
+            closing = True
+        else:
+            closing = False
+    if closing:
+        writer.send({"t": "steer_returned", "items": carry})
+        return
 
     if failed_items:
         detail = "；".join(fail_reasons[:2])
@@ -1438,6 +1488,8 @@ def _dispatch_carry_items(
     if ready_items:
         writer.send({"t": "steer_delivered", "turn_id": turn_id, "ids": [i["id"] for i in ready_items]})
         next_frame = _merge_carry_frame(ready_items)
+        if next_frame.get("annotations"):
+            next_frame["_from_carry"] = True
         if pre_resolved:
             next_frame["_pre_resolved"] = pre_resolved
         slots["out"].put(("user_message", next_frame, None))
@@ -1463,16 +1515,29 @@ def _run_turn(host, writer, slots, messages, tracker, ep_dir, frame, rid) -> int
             resolved_annotations = vision.resolve_annotations(
                 frame["annotations"], repo_root=host.root, ep_dir=ep_dir,
             )
+        except KeyboardInterrupt:
+            # P1-1：解码期间收到 shutdown/EOF/SIGTERM，优雅释放 in_flight 交回主循环发 bye
+            if not (slots.get("shutdown") or slots.get("eof")) and not frame.get("_from_carry"):
+                err_frame: dict[str, Any] = {"t": "error", "code": "E_BAD_REQUEST", "message": "批注图片读取被中断"}
+                if rid:
+                    err_frame["rid"] = rid
+                writer.send(err_frame)
+            _release_in_flight(slots, writer, host=host, ep_dir=ep_dir)
+            return 0
         except (ValueError, PermissionError, FileNotFoundError, OSError, RuntimeError) as exc:
-            if rid:
-                writer.send({"t": "error", "code": "E_BAD_REQUEST", "message": str(exc), "rid": rid})
-            else:
+            # P1-4：仅内部 carry 帧发 notice；省略可选 rid 的外部 user_message 仍遵守协议发 E_BAD_REQUEST
+            if frame.get("_from_carry"):
                 writer.send({
                     "t": "notice",
                     "level": "warn",
                     "code": "annotations_error",
                     "text": f"图片区域批注校验失败：{exc}",
                 })
+            else:
+                err_frame = {"t": "error", "code": "E_BAD_REQUEST", "message": str(exc)}
+                if rid:
+                    err_frame["rid"] = rid
+                writer.send(err_frame)
             _release_in_flight(slots, writer, host=host, ep_dir=ep_dir)
             return 0
 

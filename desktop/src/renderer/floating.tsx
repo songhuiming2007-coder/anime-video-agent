@@ -269,6 +269,11 @@ export function FloatingAnchor({
   contextElRef.current = contextElement;
   const ignoreOutsideRef = useRef(ignoreOutsidePress);
   ignoreOutsideRef.current = ignoreOutsidePress;
+  const onOpenChangeRef = useRef(onOpenChange);
+  onOpenChangeRef.current = onOpenChange;
+  const effectiveOpenRef = useRef(effectiveOpen);
+  effectiveOpenRef.current = effectiveOpen;
+  const closingForLostAnchorRef = useRef(false);
 
   const { refs, floatingStyles, context, placement: resolvedPlacement, update } = useFloating({
     open: effectiveOpen,
@@ -280,26 +285,43 @@ export function FloatingAnchor({
     middleware: [offset(offsetPx), flip({ padding: 8 }), shift({ padding: 8 })],
   });
 
+  // 稳定设置虚拟 reference（不随 anchorRect 坐标变化重建对象，避免平移/缩放期间每帧拆建 autoUpdate）
   useLayoutEffect(() => {
-    if (!effectiveOpen) return;
+    if (!effectiveOpen) {
+      closingForLostAnchorRef.current = false;
+      return;
+    }
+    closingForLostAnchorRef.current = false;
     refs.setPositionReference({
       getBoundingClientRect: () => {
-        const live = getAnchorRectRef.current?.() ?? null;
-        if (live !== null) lastRectRef.current = live;
+        const getter = getAnchorRectRef.current;
+        if (getter) {
+          const live = getter();
+          if (live !== null) {
+            lastRectRef.current = live;
+          } else if (effectiveOpenRef.current && !closingForLostAnchorRef.current) {
+            // 锚点滚出视口或容器隐藏时自动收起浮层，不再沿用旧坐标悬空滞留
+            closingForLostAnchorRef.current = true;
+            queueMicrotask(() => onOpenChangeRef.current?.(false));
+          }
+        }
         const r = lastRectRef.current;
         return { ...r, x: r.left, y: r.top };
       },
       contextElement: contextElRef.current ?? undefined,
     });
     update();
+  }, [effectiveOpen, contextElement, refs, update]);
+
+  useLayoutEffect(() => {
+    if (!effectiveOpen) return;
+    update();
   }, [
     effectiveOpen,
-    contextElement,
     anchorRect?.left,
     anchorRect?.top,
     anchorRect?.width,
     anchorRect?.height,
-    refs,
     update,
   ]);
 

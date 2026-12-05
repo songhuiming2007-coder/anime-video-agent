@@ -1,7 +1,9 @@
 // 助手回复局部引用的拼装、无损解析、排队预览与失败恢复单测。
 import { describe, expect, it } from "vitest";
 import {
+  containsLoginSecret,
   formatQuotedMessage,
+  hasWrappedOrAnnotatedLogin,
   MAX_QUOTES_PER_MESSAGE,
   mergeQuotedMessages,
   normalizeQuoteText,
@@ -79,10 +81,21 @@ describe("quoteFormat", () => {
       "[引用助手原文]\n> 第一段\n[回复]\n缺少空行分隔",
       "[引用助手原文]\n> 第一段\n\n[未知段落]\n内容",
       "[引用助手原文 1]\n> 第一段\n\n[引用助手原文]\n> 混用单段头",
+      "[引用助手原文 1]\n> 仅一段多段头",
+      "[引用助手原文 1]\n> 仅一段多段头\n\n[回复]\n正文",
     ];
     for (const raw of legacyCases) {
       expect(parseQuotedMessage(raw), raw).toEqual({ quotes: [], body: raw });
     }
+  });
+
+  it("回复正文包含伪造信封头时仍保持 100% 无损往返，不误拆正文", () => {
+    const body = "请检查这段模板：\n[引用助手原文]\n> 示例";
+    const formatted = formatQuotedMessage([{ text: "原话 A" }], body);
+    expect(parseQuotedMessage(formatted)).toEqual({
+      quotes: ["原话 A"],
+      body,
+    });
   });
 
   it("queuedTextPreview 对引用消息给出紧凑摘要，普通消息不变", () => {
@@ -91,17 +104,19 @@ describe("quoteFormat", () => {
     expect(queuedTextPreview(msg)).toBe("[引用 2 段] 请把这两处都改掉");
   });
 
-  it("多条引用消息拼接与 mergeQuotedMessages 无损合并，绝不泄漏原始信封头", () => {
+  it("mergeQuotedMessages 无损合并多条排队消息并忽略纯空白项（与 Python 侧口径一致）", () => {
     const q1 = formatQuotedMessage([{ text: "原话 A" }], "回复 1");
     const q2 = formatQuotedMessage([{ text: "原话 B" }], "回复 2");
-    expect(parseQuotedMessage([q1, q2].join("\n"))).toEqual({
+    const mergedBoth = mergeQuotedMessages([q1, q2]);
+    expect(mergedBoth).toContain("[引用助手原文 1]");
+    expect(mergedBoth).toContain("[引用助手原文 2]");
+    expect(mergedBoth).not.toContain("[引用助手原文]\n");
+    expect(parseQuotedMessage(mergedBoth)).toEqual({
       quotes: ["原话 A", "原话 B"],
       body: "回复 1\n回复 2",
     });
-    expect(parseQuotedMessage([q1, q2].join("\n\n"))).toEqual({
-      quotes: ["原话 A", "原话 B"],
-      body: "回复 1\n回复 2",
-    });
+    // 纯空白项必须被忽略，不注入空白正文行
+    expect(mergeQuotedMessages(["   ", "\t\n", q2])).toBe(q2);
     // [普通消息, 引用2] 与 [仅引文, 补充] 经 mergeQuotedMessages 合并后均可无损拆回
     const mix1 = mergeQuotedMessages(["先看普通消息", q2]);
     expect(parseQuotedMessage(mix1)).toEqual({
@@ -116,15 +131,21 @@ describe("quoteFormat", () => {
     });
   });
 
-  it("redactLoginSecret 对纯文本与带引用信封的 /login <凭据> 均脱敏，不影响普通文本", () => {
-    expect(redactLoginSecret("/login sk-secret-123")).toBe("/login [凭据参数已脱敏]");
+  it("containsLoginSecret / hasWrappedOrAnnotatedLogin / redactLoginSecret 严防密钥透传", () => {
+    expect(containsLoginSecret("/login sk-secret-123")).toBe(true);
+    expect(hasWrappedOrAnnotatedLogin("/login sk-secret-123", false)).toBe(false);
+    expect(hasWrappedOrAnnotatedLogin("/login sk-secret-123", true)).toBe(true);
     const wrapped = formatQuotedMessage([{ text: "助手原话" }], "/login sk-secret-456");
+    expect(containsLoginSecret(wrapped)).toBe(true);
+    expect(hasWrappedOrAnnotatedLogin(wrapped, false)).toBe(true);
+    expect(redactLoginSecret("/login sk-secret-123")).toBe("/login [凭据参数已脱敏]");
     const redacted = redactLoginSecret(wrapped);
     expect(redacted).not.toContain("sk-secret-456");
     expect(parseQuotedMessage(redacted)).toEqual({
       quotes: ["助手原话"],
       body: "/login [凭据参数已脱敏]",
     });
+    expect(containsLoginSecret("普通提问 /login 只是提到命令")).toBe(false);
     expect(redactLoginSecret("普通提问 /login 只是提到命令")).toBe("普通提问 /login 只是提到命令");
   });
 

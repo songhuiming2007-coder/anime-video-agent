@@ -2008,7 +2008,7 @@ describe("D149 运行中切换", () => {
     expect(b.svc.humanTimers.closed()).toBe(1);
   });
 
-  it("conv.send 仅发合法图片区域批注（text 为空）写进 stdin user_message 且 turn_started 后条目保留 annotations；带引用 /login 凭据脱敏", async () => {
+  it("conv.send 仅发合法图片区域批注（text 为空）写进 stdin user_message 且 turn_started 后条目保留 annotations；带引用/批注的 /login 在写 stdin 前即被拒收", async () => {
     const b = await boot();
     sessionScript(b.repo, b.epKey, [
       READY(b.epKey),
@@ -2028,13 +2028,21 @@ describe("D149 运行中切换", () => {
     expect(userEntries1).toHaveLength(1);
     expect(userEntries1[0]).toMatchObject({ k: "user", text: "", annotations });
 
-    // 第二轮发送带引用封装的 /login sk-secret：时间线条目必须完成脱敏
+    // P0-3 真防线：带引用信封或带图片批注的 /login <密钥> 在写 core stdin 前即被 E_BAD_REQUEST 拒收，绝不落盘或入队
     const wrappedLogin = formatQuotedMessage([{ text: "请先登录" }], "/login sk-secret-top");
-    await b.svc.dispatch("conv.send", { convKey: b.key, text: wrappedLogin });
-    await waitFor(async () => (await snapOf(b.svc, b.key)).phase === "idle");
-    const snap2 = await snapOf(b.svc, b.key);
-    const lastUser = snap2.entries.filter((e) => e.k === "user").at(-1);
-    expect(lastUser?.k === "user" ? lastUser.text : "").not.toContain("sk-secret-top");
-    expect(lastUser?.k === "user" ? lastUser.text : "").toContain("[凭据参数已脱敏]");
+    await expect(
+      b.svc.dispatch("conv.send", { convKey: b.key, text: wrappedLogin }),
+    ).rejects.toMatchObject({ code: "E_BAD_REQUEST" });
+    await expect(
+      b.svc.dispatch("conv.send", { convKey: b.key, text: "/login sk-secret-annot", annotations }),
+    ).rejects.toMatchObject({ code: "E_BAD_REQUEST" });
+
+    // 确认 core stdin 与会话快照中均绝对不含密钥明文
+    const allStdin = stdinLines(b.repo, b.epKey).join("\n");
+    const snapAfter = await snapOf(b.svc, b.key);
+    expect(allStdin).not.toContain("sk-secret-top");
+    expect(allStdin).not.toContain("sk-secret-annot");
+    expect(JSON.stringify(snapAfter)).not.toContain("sk-secret-top");
+    expect(JSON.stringify(snapAfter)).not.toContain("sk-secret-annot");
   });
 });

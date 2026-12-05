@@ -9,7 +9,14 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { QueuedMsg } from "../shared/convFold";
 import type { MediaRoot } from "../shared/mediaUrl";
 import type { ConvKey } from "../shared/protocol";
-import { formatQuotedMessage, parseQuotedMessage, queuedTextPreview, quotePreview, type QuoteDraft } from "../shared/quoteFormat";
+import {
+  containsLoginSecret,
+  formatQuotedMessage,
+  parseQuotedMessage,
+  queuedTextPreview,
+  quotePreview,
+  type QuoteDraft,
+} from "../shared/quoteFormat";
 import {
   countUniqueImages,
   draftsFromAnnotations,
@@ -29,11 +36,19 @@ import { errText, type RpcClient } from "./rpc";
 const drafts = new Map<ConvKey, string>();
 /** 按会话记录已回填过的退回消息键，切回时不再重复回填 */
 const seenReturns = new Map<ConvKey, string>();
+/** 模块级同步仓库代次：在 clearComposerState() 时同步递增，不依赖 React render 周期，堵死切仓微任务窗口的跨仓回灌 */
+let repoEpoch = 0;
 
-/** 切换仓库时清空跨仓库草稿与退回游标，避免旧仓库状态污染新仓库同名会话（如 idea） */
+/** 切换仓库时同步递增代次并清空跨仓库草稿与退回游标，避免旧仓库在途拒收回灌污染新仓库同名会话（如 idea） */
 export function clearComposerState(): void {
+  repoEpoch += 1;
   drafts.clear();
   seenReturns.clear();
+}
+
+/** 读取当前同步仓库代次（供测试验证切仓微任务守卫） */
+export function currentRepoEpoch(): number {
+  return repoEpoch;
 }
 
 export function Composer({
@@ -97,8 +112,6 @@ export function Composer({
   const [stopping, setStopping] = useState(false);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const convKeyRef = useRef(convKey);
-  const repoGenRef = useRef(repoGen);
-  repoGenRef.current = repoGen;
   const annotsOverCap = regionComments.length > MAX_REGION_COMMENTS_PER_MESSAGE;
   const canSend = !disabled && !annotsOverCap && (value.trim() !== "" || regionComments.length > 0);
   const target = convKey === "idea" ? "选题会话" : convKey.startsWith("proj:") ? `企划会话 · ${convKey.slice(5)}` : convKey.slice(3);
@@ -288,7 +301,7 @@ export function Composer({
                     return;
                   }
                   const rawText = value;
-                  if (/^\/login\s+\S/i.test(rawText.trim())) {
+                  if (containsLoginSecret(rawText)) {
                     updateValue("");
                     onSlash?.("/login");
                     showError("为防止密钥留在聊天记录中，请直接在登录弹窗内填写凭据");
@@ -300,7 +313,7 @@ export function Composer({
                   const text = formatQuotedMessage(sentQuotes, rawText);
                   const annotations = stripDraftAnnotations(sentAnnots);
                   const targetKey = convKey;
-                  const sendRepoGen = repoGenRef.current;
+                  const sendRepoEpoch = repoEpoch;
                   updateValue("");
                   if (hasQuotes) onClearQuotes?.(targetKey);
                   onClearRegionComments?.(targetKey);
@@ -310,11 +323,11 @@ export function Composer({
                     .call("conv.send", { convKey: targetKey, text, annotations })
                     .then(
                       () => {
-                        if (repoGenRef.current !== sendRepoGen) return;
+                        if (repoEpoch !== sendRepoEpoch) return;
                         if (convKeyRef.current === targetKey) setInFlight((n) => Math.max(0, n - 1));
                       },
                       (err) => {
-                        if (repoGenRef.current !== sendRepoGen) return;
+                        if (repoEpoch !== sendRepoEpoch) return;
                         const existing = drafts.get(targetKey) ?? "";
                         const restored = rawText === "" ? existing : existing.trim() === "" ? rawText : `${rawText}\n${existing}`;
                         if (restored !== "") drafts.set(targetKey, restored);
@@ -398,7 +411,7 @@ export function Composer({
             setError(null);
             return;
           }
-          if (/^\/login\s+\S/i.test(bare)) {
+          if (containsLoginSecret(value)) {
             updateValue("");
             onSlash?.("/login");
             showError("为防止密钥留在聊天记录中，请直接在登录弹窗内填写凭据");
@@ -416,7 +429,7 @@ export function Composer({
             ? { convKey, text, annotations: stripDraftAnnotations(sentAnnots) }
             : { convKey, text };
           const targetKey = convKey;
-          const sendRepoGen = repoGenRef.current;
+          const sendRepoEpoch = repoEpoch;
           updateValue("");
           if (hasQuotes) onClearQuotes?.(targetKey);
           if (hasAnnots) onClearRegionComments?.(targetKey);
@@ -426,11 +439,11 @@ export function Composer({
             .call("conv.send", payload)
             .then(
               () => {
-                if (repoGenRef.current !== sendRepoGen) return;
+                if (repoEpoch !== sendRepoEpoch) return;
                 if (convKeyRef.current === targetKey) setInFlight((n) => Math.max(0, n - 1));
               },
               (err) => {
-                if (repoGenRef.current !== sendRepoGen) return;
+                if (repoEpoch !== sendRepoEpoch) return;
                 // 被拒收：无损合并回输入框并恢复引用与批注草稿（不覆盖用户中途新输入的内容）
                 const existing = drafts.get(targetKey) ?? "";
                 const restored = rawText === "" ? existing : existing.trim() === "" ? rawText : `${rawText}\n${existing}`;
@@ -511,7 +524,7 @@ export function Composer({
               setError(null);
               return;
             }
-            if (/^\/login\s+\S/i.test(bare)) {
+            if (containsLoginSecret(rawText)) {
               updateValue("");
               onSlash?.("/login");
               showError("为防止密钥留在聊天记录中，请直接在登录弹窗内填写凭据");
@@ -525,7 +538,7 @@ export function Composer({
             const sentAnnots = regionComments;
             const text = formatQuotedMessage(sentQuotes, rawText);
             const targetKey = convKey;
-            const sendRepoGen = repoGenRef.current;
+            const sendRepoEpoch = repoEpoch;
             const payload = hasAnnots
               ? { convKey: targetKey, text, annotations: stripDraftAnnotations(sentAnnots) }
               : { convKey: targetKey, text };
@@ -538,11 +551,11 @@ export function Composer({
               .call("conv.send", payload)
               .then(
                 () => {
-                  if (repoGenRef.current !== sendRepoGen) return;
+                  if (repoEpoch !== sendRepoEpoch) return;
                   if (convKeyRef.current === targetKey) setInFlight((n) => Math.max(0, n - 1));
                 },
                 (err) => {
-                  if (repoGenRef.current !== sendRepoGen) return;
+                  if (repoEpoch !== sendRepoEpoch) return;
                   const existing = drafts.get(targetKey) ?? "";
                   const restored = rawText === "" ? existing : existing.trim() === "" ? rawText : `${rawText}\n${existing}`;
                   if (restored !== "") drafts.set(targetKey, restored);

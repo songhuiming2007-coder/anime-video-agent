@@ -563,15 +563,26 @@ function ImagePreview({
     return () => ro.disconnect();
   }, [imgErr]);
 
-  // 框选模式下按住 Space 临时切平移，松手恢复框选；仅在预览可见且指针/焦点位于图片预览区内时接管，
-  // 并在 keydown + keyup 双双 preventDefault 阻止聚焦按钮误触发 click 与中栏误滚屏
+  // 框选模式下按住 Space 临时切平移，松手恢复框选；
+  // 仅在 annotate 模式、预览可见、非浮层/模态焦点且不劫持他栏交互按钮时接管，
+  // 并在 keydown + keyup 双双 preventDefault 阻止预览工具栏聚焦按钮误触发 click 与中栏误滚屏
   useEffect(() => {
-    if (!canAnnotate || !visible) return;
+    if (!canAnnotate || !visible || mode !== "annotate") {
+      spacePanActiveRef.current = false;
+      setSpacePan(false);
+      return;
+    }
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.code !== "Space" || isEditableTarget(e.target)) return;
       if (document.querySelector(".ui-modal-backdrop")) return;
+      const targetEl = e.target instanceof Element ? e.target : null;
+      if (targetEl?.closest(".ui-popover, .ui-modal-backdrop") !== null && targetEl !== null) return;
       const stageEl = stageRef.current;
       const inStage = stageEl !== null && e.target instanceof Node && stageEl.contains(e.target);
+      // 焦点落在左/中栏其他面板的交互控件（如审批卡按钮）上时，即便鼠标停在图片上也绝不吞掉 Space
+      if (!inStage && targetEl?.closest("button, a, [role='button'], [role='menuitem']") !== null && targetEl !== null) {
+        return;
+      }
       if (!pointerInWrapRef.current && !inStage) return;
       e.preventDefault();
       if (!e.repeat) {
@@ -598,7 +609,7 @@ function ImagePreview({
       window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("blur", onBlur);
     };
-  }, [canAnnotate, visible]);
+  }, [canAnnotate, visible, mode]);
 
   // 非 passive 滚轮监听：按 deltaY 比例缩放并以鼠标光标位置为缩放锚点
   useEffect(() => {

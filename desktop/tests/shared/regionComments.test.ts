@@ -127,6 +127,9 @@ describe("regionComments 协议校验与边界防线", () => {
     expect(validateImageAnnotations([{ ...sample, rel: "../secret.png" }]).ok).toBe(false);
     expect(validateImageAnnotations([{ ...sample, rel: "/abs/path.png" }]).ok).toBe(false);
     expect(validateImageAnnotations([{ ...sample, rel: `ep1/${"a".repeat(MAX_PATH_SEG_BYTES + 1)}.png` }]).ok).toBe(false);
+    // 多字节 UTF-8 段：86 汉字 = 86 字符 / 258 字节 > 255 字节上限（80 汉字 = 240 字节放行）
+    expect(validateImageAnnotations([{ ...sample, rel: `ep1/${"测".repeat(86)}.png` }]).ok).toBe(false);
+    expect(validateImageAnnotations([{ ...sample, rel: `ep1/${"测".repeat(80)}.png` }]).ok).toBe(true);
     expect(validateImageAnnotations([{ ...sample, rel: "2026-ep1/02-script.md" }]).ok).toBe(false);
     expect(validateImageAnnotations([{ ...sample, x: -0.1 }]).ok).toBe(false);
     expect(validateImageAnnotations([{ ...sample, x: 0.8, w: 0.3 }]).ok).toBe(false);

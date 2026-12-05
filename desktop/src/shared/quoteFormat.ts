@@ -59,36 +59,34 @@ export function formatQuotedMessage(quotes: readonly { text: string }[], body: s
   return `${blocks.join("\n\n")}\n\n${REPLY_HEADER}\n${reply}`;
 }
 
-function isEnvelopeStart(lines: readonly string[], idx: number): boolean {
-  if (idx + 1 >= lines.length) return false;
-  const h = lines[idx];
-  if (h !== SINGLE_HEADER && h !== "[引用助手原文 1]") return false;
-  const next = lines[idx + 1];
-  return next === ">" || next.startsWith("> ");
-}
+const LOGIN_WITH_ARGS_RE = /^\/login\s+\S/i;
 
-/** 从指定行号起解析单个严格引用信封（头部 + 引文块 + 可选 `[回复]` 及后续正文直至下个合法信封或文末）。 */
-function parseEnvelopeFrom(
-  lines: readonly string[],
-  start: number,
-): { quotes: string[]; bodies: string[] } | null {
-  if (start + 1 >= lines.length) return null;
-  const first = lines[start];
+/**
+ * 严格解析由 `formatQuotedMessage` 生成的单一引用信封（与 Python `protocol._parse_quoted_envelope` 同构）。
+ * 不扫描 `[回复]` 正文内部，确保即便用户回复里引用或讨论 `[引用助手原文]` 也能 100% 无损往返；
+ * 对所有不符合严格信封格式的历史/普通消息，原样返回 `{ quotes: [], body: raw }`，绝不误伤用户手写文本。
+ */
+export function parseQuotedMessage(raw: string): ParsedQuotedMessage {
+  const norm = raw.replace(/\r\n?/g, "\n");
+  const lines = norm.split("\n");
+  if (lines.length < 2) return { quotes: [], body: raw };
+
+  const first = lines[0];
   let multiMode = false;
   if (first === SINGLE_HEADER) {
     multiMode = false;
   } else if (first === "[引用助手原文 1]") {
     multiMode = true;
   } else {
-    return null;
+    return { quotes: [], body: raw };
   }
 
   const quotes: string[] = [];
-  let i = start;
+  let i = 0;
 
   while (i < lines.length) {
     const expectedHeader = multiMode ? `[引用助手原文 ${quotes.length + 1}]` : SINGLE_HEADER;
-    if (lines[i] !== expectedHeader) return null;
+    if (lines[i] !== expectedHeader) return { quotes: [], body: raw };
     i += 1;
 
     const qLines: string[] = [];
@@ -104,82 +102,37 @@ function parseEnvelopeFrom(
         break;
       }
     }
-    if (qLines.length === 0) return null;
+    if (qLines.length === 0) return { quotes: [], body: raw };
     quotes.push(qLines.join("\n"));
 
-    const finishSelf = (bodies: string[]) =>
-      multiMode && quotes.length < 2 ? null : { quotes, bodies };
-
     if (i === lines.length) {
-      return finishSelf([]);
-    }
-    // 紧接另一个被 `\n` 拼接的纯引文信封（如退回/合并的仅引文消息）
-    if (isEnvelopeStart(lines, i)) {
-      if (multiMode && quotes.length < 2) return null;
-      const rest = parseEnvelopeFrom(lines, i);
-      if (rest !== null) {
-        return { quotes: [...quotes, ...rest.quotes], bodies: rest.bodies };
-      }
-      return null;
+      if (multiMode && quotes.length < 2) return { quotes: [], body: raw };
+      return { quotes, body: "" };
     }
     // 区块之间必须恰有一行空行分隔
     if (lines[i] !== "" || i + 1 >= lines.length) {
-      return null;
+      return { quotes: [], body: raw };
     }
     i += 1;
 
     const nextHeader = lines[i];
     if (nextHeader === REPLY_HEADER) {
-      if (multiMode && quotes.length < 2) return null;
-      const bodyStart = i + 1;
-      // 扫描回复正文：仅当遇到独立信封头且其后整段构成合法信封序列时，才识别为拼接的下一条引用消息
-      for (let j = bodyStart; j < lines.length; j += 1) {
-        if (!isEnvelopeStart(lines, j)) continue;
-        const rest = parseEnvelopeFrom(lines, j);
-        if (rest !== null) {
-          let bodyEnd = j;
-          // 剥掉拼接两条信封时插入的单行空分隔符（`\n\n`）
-          if (bodyEnd > bodyStart && lines[bodyEnd - 1] === "") bodyEnd -= 1;
-          const ownBody = lines.slice(bodyStart, bodyEnd).join("\n");
-          const bodies = ownBody === "" ? rest.bodies : [ownBody, ...rest.bodies];
-          return { quotes: [...quotes, ...rest.quotes], bodies };
-        }
-      }
-      const body = bodyStart < lines.length ? lines.slice(bodyStart).join("\n") : "";
-      return { quotes, bodies: body === "" ? [] : [body] };
+      if (multiMode && quotes.length < 2) return { quotes: [], body: raw };
+      const body = i + 1 < lines.length ? lines.slice(i + 1).join("\n") : "";
+      return { quotes, body };
     }
     if (multiMode && nextHeader === `[引用助手原文 ${quotes.length + 1}]`) {
       continue;
     }
-    // 空行后紧接另一条独立信封（如 `[q1无回复, q2].join("\n\n")`）
-    if (isEnvelopeStart(lines, i)) {
-      if (multiMode && quotes.length < 2) return null;
-      const rest = parseEnvelopeFrom(lines, i);
-      if (rest !== null) {
-        return { quotes: [...quotes, ...rest.quotes], bodies: rest.bodies };
-      }
-    }
-    return null;
+    return { quotes: [], body: raw };
   }
 
-  return null;
-}
-
-/**
- * 解析由 `formatQuotedMessage` 生成的消息（并兼容多条拼接的严格信封）。
- * 对所有不符合严格信封格式的历史/普通消息，原样返回 `{ quotes: [], body: raw }`，绝不误伤用户手写文本。
- */
-export function parseQuotedMessage(raw: string): ParsedQuotedMessage {
-  const norm = raw.replace(/\r\n?/g, "\n");
-  const lines = norm.split("\n");
-  const parsed = parseEnvelopeFrom(lines, 0);
-  if (parsed === null) return { quotes: [], body: raw };
-  return { quotes: parsed.quotes, body: parsed.bodies.join("\n") };
+  return { quotes: [], body: raw };
 }
 
 /** 将多条消息（如排队退回/退出退回）无损合并为单条规范文本；若任意一条含引用信封，统一合成标准单一信封。 */
 export function mergeQuotedMessages(messages: readonly string[]): string {
-  const nonEmpty = messages.filter((m) => m !== "");
+  const nonEmpty = messages.filter((m) => m.trim() !== "");
   if (nonEmpty.length === 0) return "";
   if (nonEmpty.length === 1) return nonEmpty[0];
   const parsedList = nonEmpty.map((m) => parseQuotedMessage(m));
@@ -191,18 +144,30 @@ export function mergeQuotedMessages(messages: readonly string[]): string {
   for (const p of parsedList) {
     for (const q of p.quotes) allQuotes.push({ text: q });
     const cleaned = p.body.replace(/\r\n?/g, "\n").replace(/^\n+|\n+$/g, "");
-    if (cleaned !== "") allBodies.push(cleaned);
+    if (cleaned.trim() !== "") allBodies.push(cleaned);
   }
   return formatQuotedMessage(allQuotes, allBodies.join("\n"));
 }
 
+/** 是否属于「带引用信封或附带图片批注」的 `/login <参数>`——此类消息不会被本地命令消费、若放行会直发远端模型，须在发送闸门拒收。 */
+export function hasWrappedOrAnnotatedLogin(raw: string, hasAnnotations = false): boolean {
+  if (hasAnnotations && LOGIN_WITH_ARGS_RE.test(raw.trim())) return true;
+  const parsed = parseQuotedMessage(raw);
+  return parsed.quotes.length > 0 && LOGIN_WITH_ARGS_RE.test(parsed.body.trim());
+}
+
+/** 是否包含任意形式的 `/login <参数>`（裸命令或带引用信封），供前端输入框统一拦截并引导至登录弹窗。 */
+export function containsLoginSecret(raw: string): boolean {
+  return LOGIN_WITH_ARGS_RE.test(raw.trim()) || hasWrappedOrAnnotatedLogin(raw, false);
+}
+
 /** 脱敏用户消息中的 `/login <凭据>` 参数（含纯文本与带引用信封的回复体），防止密钥进时间线。 */
 export function redactLoginSecret(raw: string): string {
-  if (/^\/login\s+\S/i.test(raw.trim())) {
+  if (LOGIN_WITH_ARGS_RE.test(raw.trim())) {
     return "/login [凭据参数已脱敏]";
   }
   const parsed = parseQuotedMessage(raw);
-  if (parsed.quotes.length > 0 && /^\/login\s+\S/i.test(parsed.body.trim())) {
+  if (parsed.quotes.length > 0 && LOGIN_WITH_ARGS_RE.test(parsed.body.trim())) {
     return formatQuotedMessage(
       parsed.quotes.map((text) => ({ text })),
       "/login [凭据参数已脱敏]",

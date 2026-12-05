@@ -570,21 +570,30 @@ def test_resolve_annotations_idea_isolation_and_project_symlink_volume(tmp_path:
     )
     assert shots_ok[0]["display_path"] == "data/library/shots/anime-a/s1.png"
 
-    # 企划会话（D81）：放行直接一级软链成员卷，正确算 display_path；成员卷内部再放软链指向卷外必须被拒
+    # 企划会话（D81）：仅放行 project_members 判定的正式成员卷（须含 01-topic.md），
+    # 严拒非成员卷软链目录外泄，也拒成员卷内部再放软链逃逸出该卷
     proj = repo / "data" / "episodes" / "P"
     proj.mkdir()
     (proj / "00-project.md").write_text("企划: P\n", encoding="utf-8")
     ext_vol = tmp_path / "ext_vol"
     (ext_vol / "07-cover").mkdir(parents=True)
+    (ext_vol / "01-topic.md").write_text("# v1\n类型：杂谈\n", encoding="utf-8")
     _png(ext_vol / "07-cover" / "v.png")
     (ext_vol / "07-cover" / "escape.png").symlink_to(outside / "secret.png")
     (proj / "vol1").symlink_to(ext_vol)
+    (proj / "leak").symlink_to(outside)  # 无 01-topic.md，不是 D81 成员卷
 
     ok_proj = vision.resolve_annotations(
         [{"root": "episodes", "rel": "P/vol1/07-cover/v.png", "x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2, "comment": "软链卷"}],
         repo_root=repo, ep_dir=proj,
     )
     assert ok_proj[0]["display_path"] == "vol1/07-cover/v.png"
+
+    with pytest.raises(PermissionError, match="越界"):
+        vision.resolve_annotations(
+            [{"root": "episodes", "rel": "P/leak/secret.png", "x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2, "comment": "非卷软链外泄"}],
+            repo_root=repo, ep_dir=proj,
+        )
 
     with pytest.raises(PermissionError, match="越界"):
         vision.resolve_annotations(

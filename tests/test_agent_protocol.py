@@ -1511,13 +1511,13 @@ def test_region_annotations_e2e_projection_persistence_and_history_restore(world
         assert "不存在" in err_rt["message"]
         assert not any(f.get("t") == "turn_started" for f in proc.frames)
 
-        # 1c. 超 255 字节路径段与循环软链：拒收不崩长驻进程
+        # 1c. 超 255 字节多字节 UTF-8 路径段（86 汉字 = 258 字节）与循环软链：拒收不崩长驻进程
         (episode / "07-cover" / "loop1.png").symlink_to(episode / "07-cover" / "loop2.png")
         (episode / "07-cover" / "loop2.png").symlink_to(episode / "07-cover" / "loop1.png")
         proc.send({
             "t": "user_message",
-            "text": "超长段",
-            "annotations": [{**annots[0], "rel": f"{episode.name}/{'a' * 260}.png"}],
+            "text": "超长多字节段",
+            "annotations": [{**annots[0], "rel": f"{episode.name}/{'测' * 86}.png"}],
             "rid": "bad-long",
         })
         err_long = proc.wait_for("error", timeout=20)
@@ -1532,6 +1532,33 @@ def test_region_annotations_e2e_projection_persistence_and_history_restore(world
         err_loop = proc.wait_for("error", timeout=20)
         assert err_loop["code"] == "E_BAD_REQUEST" and err_loop.get("rid") == "bad-loop"
 
+        # 1d. 省略可选 rid 的外部 user_message 校验失败仍须遵守协议发 E_BAD_REQUEST（不得降级成 notice）
+        proc.send({
+            "t": "user_message",
+            "text": "无 rid 缺失文件",
+            "annotations": [{**annots[0], "rel": f"{episode.name}/07-cover/no-rid-missing.png"}],
+        })
+        err_no_rid = proc.wait_for("error", timeout=20)
+        assert err_no_rid["code"] == "E_BAD_REQUEST" and "rid" not in err_no_rid
+
+        # 1e. P0-3 防线：带引用或带批注的 `/login <密钥>` 必须在入站层直接拒收，不进模型也不落盘
+        proc.send({
+            "t": "user_message",
+            "text": "[引用助手原文]\n> 原话\n\n[回复]\n/login sk-core-never-leak",
+            "rid": "bad-login-quote",
+        })
+        err_lq = proc.wait_for("error", timeout=20)
+        assert err_lq["code"] == "E_BAD_REQUEST" and err_lq.get("rid") == "bad-login-quote"
+
+        proc.send({
+            "t": "user_message",
+            "text": "/login sk-core-annot-leak",
+            "annotations": [annots[0]],
+            "rid": "bad-login-annot",
+        })
+        err_la = proc.wait_for("error", timeout=20)
+        assert err_la["code"] == "E_BAD_REQUEST" and err_la.get("rid") == "bad-login-annot"
+
         # 2. 合法批注（允许仅发批注、text 为空）→ 模型收到总览 + 2 局部裁切 = 3 张 image_url
         proc.send({"t": "user_message", "text": "", "annotations": annots, "rid": "ok-1"})
         done = proc.wait_for("turn_finished", timeout=60)
@@ -1543,9 +1570,10 @@ def test_region_annotations_e2e_projection_persistence_and_history_restore(world
         img_parts = [p for p in user_msg["content"] if isinstance(p, dict) and p.get("type") == "image_url"]
         assert len(img_parts) == 3
 
-        # 3. 落盘 session.jsonl 绝不含 base64 图片字节
+        # 3. 落盘 session.jsonl 绝不含 base64 图片字节与被拒 /login 密钥
         raw_log = (episode / "session.jsonl").read_text(encoding="utf-8")
         assert "base64" not in raw_log and "data:image/" not in raw_log
+        assert "sk-core-never-leak" not in raw_log and "sk-core-annot-leak" not in raw_log
 
         proc.shutdown()
         assert proc.finish() == 0
@@ -1578,12 +1606,13 @@ def test_region_annotations_e2e_projection_persistence_and_history_restore(world
         proc2.proc.kill()
 
 
-def test_carry_and_steer_annotations_no_silent_drop_or_evaporation(tmp_path: Path) -> None:
-    """P0-3/P0-4/P0-7/P1-7：carry 超 12 分批退回不截断、失效先退回不蒸发、引用合并无损、steer 单图失效发 notice 保文字。"""
+def test_carry_and_steer_annotations_no_silent_drop_or_evaporation(tmp_path: Path, monkeypatch) -> None:
+    """P0-3/P0-4/P0-7/P1-1/P1-2/P1-5/P1-7：carry 分批、shutdown 竞态、中断安全、部分失败历史回放均闭环。"""
     import queue
+    import threading
     from types import SimpleNamespace
     from PIL import Image
-    from pipeline.agent import protocol
+    from pipeline.agent import protocol, vision
 
     repo = tmp_path / "repo"
     ep = repo / "data" / "episodes" / "ep1"
@@ -1591,7 +1620,7 @@ def test_carry_and_steer_annotations_no_silent_drop_or_evaporation(tmp_path: Pat
     Image.new("RGB", (100, 100), "#123456").save(ep / "07-cover" / "ok.png", "PNG")
 
     good_a = {"root": "episodes", "rel": "ep1/07-cover/ok.png", "x": 0.1, "y": 0.1, "w": 0.3, "h": 0.3, "comment": "合法批注"}
-    missing_a = {"root": "episodes", "rel": "ep1/07-cover/gone.png", "x": 0.1, "y": 0.1, "w": 0.3, "h": 0.3, "comment": "缺失批注原文"}
+    missing_a = {"root": "episodes", "rel": "ep1/07-cover/gone.png", "x": 0.1, "y": 0.1, "w": 0.3, "h": 0.3, "comment": "重要失效意见"}
 
     # 1. _merge_carry_frame 绝不静默截断 >12 批注，且多条带引用文本合并为标准单一信封
     q1_text = "[引用助手原文]\n> 原话A\n\n[回复]\n回复1"
@@ -1604,7 +1633,7 @@ def test_carry_and_steer_annotations_no_silent_drop_or_evaporation(tmp_path: Pat
     assert "[引用助手原文 1]" in merged["text"] and "[引用助手原文 2]" in merged["text"]
     assert merged["text"].endswith("[回复]\n回复1\n回复2")
 
-    # 2. _dispatch_carry_items：8 + 6 = 14 处 → 前 8 处送达，后 6 处经 steer_returned + notice 退回，绝不静默丢弃
+    # 2. _dispatch_carry_items（带真实 steer_lock）：8 + 6 = 14 → 前 8 送达且验证入队 next_frame 内容，后 6 退回
     sent_frames: list[dict] = []
 
     class _FakeWriter:
@@ -1612,7 +1641,14 @@ def test_carry_and_steer_annotations_no_silent_drop_or_evaporation(tmp_path: Pat
             sent_frames.append(frame)
 
     out_q: queue.Queue = queue.Queue()
-    slots = {"out": out_q, "steer": [], "in_flight": True, "shutdown": False, "eof": False}
+    slots = {
+        "out": out_q,
+        "steer": [],
+        "steer_lock": threading.Lock(),
+        "in_flight": True,
+        "shutdown": False,
+        "eof": False,
+    }
     host = SimpleNamespace(root=repo)
     protocol._dispatch_carry_items(
         slots, _FakeWriter(),
@@ -1627,11 +1663,64 @@ def test_carry_and_steer_annotations_no_silent_drop_or_evaporation(tmp_path: Pat
     assert len(ret_frames) == 1 and [i["id"] for i in ret_frames[0]["items"]] == ["q2"]
     deliv = [f for f in sent_frames if f["t"] == "steer_delivered"]
     assert len(deliv) == 1 and deliv[0]["ids"] == ["q1"]
-    assert out_q.qsize() == 1
+    kind, next_frame, next_rid = out_q.get_nowait()
+    assert kind == "user_message" and next_rid is None
+    assert next_frame["text"] == "批1"
+    assert next_frame.get("_from_carry") is True
+    assert len(next_frame.get("_pre_resolved", [])) == 8
 
-    # 3. _dispatch_carry_items：全部含失效图片 → 绝不发 steer_delivered，必须发 steer_returned + notice 并释放 in_flight
+    # 3. P1-2：shutdown 或 eof 窗口内绝不发 steer_delivered，原样退回全部 carry 并释放 in_flight
+    for flag in ("shutdown", "eof"):
+        sent_frames.clear()
+        s_exit = {
+            "out": queue.Queue(),
+            "steer": [],
+            "steer_lock": threading.Lock(),
+            "in_flight": True,
+            "shutdown": flag == "shutdown",
+            "eof": flag == "eof",
+        }
+        protocol._dispatch_carry_items(
+            s_exit, _FakeWriter(),
+            [{"id": "q-shut", "text": "未落盘", "annotations": [good_a]}],
+            turn_id="t-shut", host=host, ep_dir=ep,
+        )
+        assert not any(f["t"] == "steer_delivered" for f in sent_frames)
+        assert any(f["t"] == "steer_returned" and f["items"][0]["id"] == "q-shut" for f in sent_frames)
+        assert s_exit["in_flight"] is False and s_exit["out"].empty()
+
+    # 4. P1-1：解码期间收到 KeyboardInterrupt 不崩进程，原样退回并释放 in_flight
     sent_frames.clear()
-    slots2 = {"out": queue.Queue(), "steer": [], "in_flight": True, "shutdown": False, "eof": False}
+    s_kb = {
+        "out": queue.Queue(),
+        "steer": [],
+        "steer_lock": threading.Lock(),
+        "in_flight": True,
+        "shutdown": False,
+        "eof": False,
+    }
+    orig_resolve = vision.resolve_annotations
+    monkeypatch.setattr(vision, "resolve_annotations", lambda *a, **kw: (_ for _ in ()).throw(KeyboardInterrupt()))
+    protocol._dispatch_carry_items(
+        s_kb, _FakeWriter(),
+        [{"id": "q-int", "text": "中断窗口", "annotations": [good_a]}],
+        turn_id="t-int", host=host, ep_dir=ep,
+    )
+    monkeypatch.setattr(vision, "resolve_annotations", orig_resolve)
+    assert not any(f["t"] == "steer_delivered" for f in sent_frames)
+    assert any(f["t"] == "steer_returned" and f["items"][0]["id"] == "q-int" for f in sent_frames)
+    assert s_kb["in_flight"] is False and s_kb["out"].empty()
+
+    # 5. _dispatch_carry_items：全部含失效图片 → 绝不发 steer_delivered，发 steer_returned + notice 并释放 in_flight
+    sent_frames.clear()
+    slots2 = {
+        "out": queue.Queue(),
+        "steer": [],
+        "steer_lock": threading.Lock(),
+        "in_flight": True,
+        "shutdown": False,
+        "eof": False,
+    }
     protocol._dispatch_carry_items(
         slots2, _FakeWriter(),
         [{"id": "q-bad", "text": "请修改", "annotations": [missing_a]}],
@@ -1642,13 +1731,36 @@ def test_carry_and_steer_annotations_no_silent_drop_or_evaporation(tmp_path: Pat
     assert any(f["t"] == "notice" and f["code"] == "annotations_error" for f in sent_frames)
     assert slots2["in_flight"] is False and slots2["out"].empty()
 
-    # 4. _resolve_steer_items：单图失效不拖死同批合法图与全部 comment，且发 notice 告知用户
+    # 6. P1-5 & P1-7：逆序部分失败 [missing_a, good_a] → 保留合法图、发 notice，且 --continue _send_history 保留失效 comment
     sent_frames.clear()
     resolved_steer = protocol._resolve_steer_items(
-        [{"id": "q-mix", "text": "补充说明", "annotations": [good_a, missing_a]}],
+        [{"id": "q-mix", "text": "补充说明", "annotations": [missing_a, good_a]}],
         repo_root=repo, ep_dir=ep, writer=_FakeWriter(),
     )
     assert len(resolved_steer[0]["annotations_meta"]["items"]) == 1
+    assert resolved_steer[0]["annotations_meta"]["items"][0]["index"] == 2
     fmt = resolved_steer[0]["formatted_text"]
-    assert "合法批注" in fmt and "缺失批注原文" in fmt and "校验失败" in fmt and "补充说明" in fmt
+    assert "合法批注" in fmt and "重要失效意见" in fmt and "校验失败" in fmt and "补充说明" in fmt
     assert any(f["t"] == "notice" and f["code"] == "annotations_warn" for f in sent_frames)
+
+    hist_frames: list[dict] = []
+
+    class _HistWriter:
+        def send(self, frame: dict) -> None:
+            hist_frames.append(frame)
+
+    msg_rec = {
+        "k": "msg",
+        "seq": 1,
+        "origin": "user_steer",
+        "message": {
+            "role": "user",
+            "content": fmt,
+            vision.ANNOTATIONS_KEY: resolved_steer[0]["annotations_meta"],
+        },
+    }
+    protocol._send_history(_HistWriter(), [msg_rec])
+    assert len(hist_frames) == 1
+    assert hist_frames[0]["steer"] is True
+    assert len(hist_frames[0]["annotations"]) == 1
+    assert "重要失效意见" in hist_frames[0]["text"] and "补充说明" in hist_frames[0]["text"]

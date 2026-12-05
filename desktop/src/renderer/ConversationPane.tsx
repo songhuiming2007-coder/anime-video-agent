@@ -158,8 +158,8 @@ function hasNonCollapsedSelection(): boolean {
   return Boolean(sel && !sel.isCollapsed && sel.rangeCount > 0);
 }
 
-/** 读取当前位于单条可引用助手回复内、且在对话流视口可见的文本选区。 */
-function readAssistantSelection(streamEl: HTMLElement): { text: string; rect: VirtualRect } | null {
+/** 仅解析当前单条可引用助手回复内的有效 Range（供选区读取与轻量几何追踪共用）。 */
+function resolveAssistantRange(streamEl: HTMLElement): { sel: Selection; range: Range } | null {
   const sel = window.getSelection();
   if (!sel || sel.isCollapsed || sel.rangeCount === 0) return null;
   const range = sel.getRangeAt(0);
@@ -173,7 +173,7 @@ function readAssistantSelection(streamEl: HTMLElement): { text: string; rect: Vi
   let effectiveRange: Range = range;
   if (endBox !== startBox) {
     // Chromium 三击末段 <p> 时常把 range.endContainer 落到下一个兄弟容器 offset 0；
-    // 仅当 endOffset === 0 且 startBox 末尾到 endContainer 之间不含任何文本时，收缩到 startBox 末尾。
+    // 仅当 endOffset === 0 且 startBox 末尾到 endContainer 之间不含任何文本时，收缩用于几何定位的 effectiveRange。
     if (range.endOffset === 0) {
       try {
         const tail = document.createRange();
@@ -194,10 +194,11 @@ function readAssistantSelection(streamEl: HTMLElement): { text: string; rect: Vi
 
   const startBtn = startEl.closest("button");
   if (startBtn && startBtn === endEl.closest("button")) return null;
+  return { sel, range: effectiveRange };
+}
 
-  const text = normalizeQuoteText(effectiveRange.toString());
-  if (text === "") return null;
-
+/** 从 Range 与对话流视口计算裁切后的虚拟锚点矩形；滚出视口或容器隐藏时返回 null（零字符串提取开销）。 */
+function rangeToVisibleRect(effectiveRange: Range, streamEl: HTMLElement): VirtualRect | null {
   let rawRect = effectiveRange.getBoundingClientRect();
   if (rawRect.width === 0 && rawRect.height === 0) {
     const rects = effectiveRange.getClientRects();
@@ -224,11 +225,26 @@ function readAssistantSelection(streamEl: HTMLElement): { text: string; rect: Vi
   const left = Math.max(rawRect.left, streamRect.left);
   const right = Math.min(rawRect.right, streamRect.right);
   if (bottom <= top || right <= left) return null;
+  return { top, left, right, bottom, width: right - left, height: bottom - top };
+}
 
-  return {
-    text,
-    rect: { top, left, right, bottom, width: right - left, height: bottom - top },
-  };
+/** 轻量读取当前助手选区的可视矩形（供 FloatingAnchor autoUpdate 每帧追踪，不调 sel.toString()）。 */
+function readAssistantSelectionRect(streamEl: HTMLElement): VirtualRect | null {
+  const resolved = resolveAssistantRange(streamEl);
+  if (!resolved) return null;
+  return rangeToVisibleRect(resolved.range, streamEl);
+}
+
+/** 读取当前位于单条可引用助手回复内、且在对话流视口可见的文本选区。 */
+function readAssistantSelection(streamEl: HTMLElement): { text: string; rect: VirtualRect } | null {
+  const resolved = resolveAssistantRange(streamEl);
+  if (!resolved) return null;
+  // 必须用 Selection.toString() 而非 Range.toString()：前者尊重 CSS user-select:none（自动剔除代码块「复制」按钮）并保留块级/表格换行
+  const text = normalizeQuoteText(resolved.sel.toString());
+  if (text === "") return null;
+  const rect = rangeToVisibleRect(resolved.range, streamEl);
+  if (!rect) return null;
+  return { text, rect };
 }
 
 export function ConversationPane({
@@ -337,6 +353,12 @@ export function ConversationPane({
   useEffect(() => {
     setQuoteSel(null);
   }, [sessionGen]);
+
+  // Ctrl+O / Ctrl+T 展开或收起上方折叠块可能把选区顶出或拉回视口，同步更新浮动引用条可见性
+  useEffect(() => {
+    if (!onQuote) return;
+    if (hasNonCollapsedSelection() || quoteSelRef.current !== null) scheduleSyncSelection();
+  }, [onQuote, toolsExpanded, thinkingExpanded, rows.length, scheduleSyncSelection]);
 
   useEffect(() => {
     if (!onQuote) {
@@ -598,7 +620,7 @@ export function ConversationPane({
         <FloatingAnchor
           open={quoteSel !== null}
           anchorRect={quoteSel?.rect ?? null}
-          getAnchorRect={() => (ref.current ? readAssistantSelection(ref.current)?.rect ?? null : null)}
+          getAnchorRect={() => (ref.current ? readAssistantSelectionRect(ref.current) : null)}
           contextElement={ref.current}
           onOpenChange={(next) => {
             if (!next) setQuoteSel(null);
