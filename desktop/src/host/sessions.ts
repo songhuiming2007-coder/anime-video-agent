@@ -24,6 +24,7 @@ import { stringifyLossless } from "../shared/losslessJson";
 import { parseModelSourceInfo, parseModelSources, type ConvEntry, type ConvKey, type ConvPhase, type ConvSnapshot, type Envelope, type ErrCode, type ModelSourceInfo } from "../shared/protocol";
 import type { ImageAnnotation } from "../shared/regionComments";
 import { hasWrappedOrAnnotatedLogin, redactLoginSecret } from "../shared/quoteFormat";
+import type { KeyProblemReason, KeyResolution } from "./secrets";
 import type { SessionProc, SessionTemplate } from "./spawner";
 
 export class SessionError extends Error {
@@ -76,7 +77,7 @@ const DEFAULT_TIMING: SessionTiming = {
 export interface SessionDeps {
   spawnSession: (t: SessionTemplate, args: { ep?: string; sid?: string; fresh?: boolean; cont?: boolean }, ctx: { repoRoot: string }, extraEnv: Record<string, string>) => SessionProc;
   /** 每次 spawn SESSION_* 前执行一次（§2.9）；失败给 problem 文案，照常 spawn、如实降级 */
-  resolveKey: () => Promise<{ name: string; value: string } | { problem: string }>;
+  resolveKey: () => Promise<KeyResolution>;
   /** Spec 15 §2.7：web 检索链上声明的密钥（LLM 名字之后执行）；自身兜住一切失败，只返回读成功的 */
   resolveWebKeys: (llmName: string | null) => Promise<Record<string, string>>;
   now: () => number;
@@ -139,6 +140,7 @@ interface SessionState {
   settle: SettleSlot | null;
   settleTimer: NodeJS.Timeout | null;
   keyProblem: string | null;
+  keyProblemReason: KeyProblemReason | null;
   /** D45：最近一帧携带的会话号（新会话首回合前为 null）；会话列表据此标出活会话 */
   sid: string | null;
   /** 当前会话已知模型名（ready / model 切换时记录，用于退出登录对应服务商时自动复位） */
@@ -1068,6 +1070,7 @@ export class SessionManager {
       settle: null,
       settleTimer: null,
       keyProblem: null,
+      keyProblemReason: null,
       sid: null,
       activeModel: null,
       applyDefaults: allowDefaults && (target.mode === "new" || (target.mode === "idea" && target.sid === undefined)),
@@ -1101,7 +1104,10 @@ export class SessionManager {
     // 密钥（§2.9）：任一步失败照常 spawn、如实降级
     const extraEnv: Record<string, string> = {};
     const keyInfo = await this.deps.resolveKey();
-    if ("problem" in keyInfo) s.keyProblem = keyInfo.problem;
+    if ("problem" in keyInfo) {
+      s.keyProblem = keyInfo.problem;
+      s.keyProblemReason = keyInfo.reason ?? null;
+    }
     else extraEnv[keyInfo.name] = keyInfo.value;
     // Spec 15 §2.7：web 密钥失败只是不注入该名字——LLM 密钥与 keyProblem 不受影响
     const webEnv = await this.deps.resolveWebKeys("problem" in keyInfo ? null : keyInfo.name);
@@ -1197,9 +1203,19 @@ export class SessionManager {
       }
     }
     switch (f.t) {
-      case "ready":
+      case "ready": {
         s.readySeen = true;
         s.startupError = null;
+        const credSource = typeof f.credential_source === "string" ? f.credential_source : null;
+        if (
+          f.llm === "ok" &&
+          s.keyProblem !== null &&
+          ((s.keyProblemReason === "missing_keychain" && credSource === "auth_match") ||
+            (s.keyProblemReason === "missing_config" && (credSource === "auth_match" || credSource === "auth_fallback")))
+        ) {
+          s.keyProblem = null;
+          s.keyProblemReason = null;
+        }
         if (typeof f.model === "string" && f.model.trim()) s.activeModel = f.model.trim();
         // A2：若 core 实际恢复了历史会话（例如裸 --idea 续接旧段），不得覆写历史会话的模型/推理强度
         if (f.continue_status === "resumed" || (typeof f.history_count === "number" && f.history_count > 0)) {
@@ -1213,6 +1229,7 @@ export class SessionManager {
           }
         }
         break;
+      }
       case "turn_started": {
         s.phase = "running";
         s.turnId = String(f.turn_id);

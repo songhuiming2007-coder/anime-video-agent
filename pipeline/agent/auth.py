@@ -3147,6 +3147,189 @@ def resolve_model_provider(model_name: str, *, root: Path | None = None) -> tupl
     return spec.id, wire, cred
 
 
+_EXCLUSIVE_API_PROTOCOLS: frozenset[str] = frozenset({
+    "google-generative-ai",
+    "google-vertex",
+    "bedrock-converse-stream",
+    "mistral-conversations",
+    "openai-codex-responses",
+    "azure-openai-responses",
+})
+
+
+def _accepts_slashed_wire_models(spec: ProviderSpec) -> bool:
+    """多厂商聚合网关与本地代理（OpenRouter / Vercel AI Gateway / CLIProxyAPI 等）：真实 wire 模型名天然带 `<vendor>/`。"""
+    return spec.category == "local" or any("/" in m for m in spec.default_models)
+
+
+def _norm_base_url(url: str | None) -> str:
+    """规范化 base_url（小写 scheme/host、去默认端口与尾斜杠、剥 userinfo）用于等价匹配。"""
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    if "://" not in raw and not raw.startswith("//"):
+        raw = f"http://{raw}"
+    try:
+        parsed = urllib.parse.urlparse(raw)
+    except ValueError:
+        return raw.rstrip("/")
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not host:
+        return raw.rstrip("/")
+    port = parsed.port
+    default_port = (scheme == "https" and port == 443) or (scheme == "http" and port == 80)
+    formatted_host = f"[{host}]" if ":" in host else host
+    netloc = formatted_host if (port is None or default_port) else f"{formatted_host}:{port}"
+    path_part = parsed.path.rstrip("/")
+    return f"{scheme}://{netloc}{path_part}"
+
+
+def _norm_host(url: str | None) -> str | None:
+    """提取规范化后的 `host[:port]`（小写、去默认端口与 userinfo）。"""
+    raw = str(url or "").strip()
+    if not raw:
+        return None
+    if "://" not in raw and not raw.startswith("//"):
+        raw = f"http://{raw}"
+    try:
+        parsed = urllib.parse.urlparse(raw)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        port = parsed.port
+    except ValueError:
+        return None
+    if not host:
+        return None
+    scheme = (parsed.scheme or "").lower()
+    default_port = (scheme == "https" and port == 443) or (scheme == "http" and port == 80)
+    formatted = f"[{host}]" if ":" in host else host
+    return formatted if (port is None or default_port) else f"{formatted}:{port}"
+
+
+def match_stored_provider_credential(
+    root: Path | None = None,
+    *,
+    api_key_env: str = "",
+    model: str = "",
+    base_url: str = "",
+    api_protocol: str = "",
+) -> tuple[ProviderSpec, dict[str, Any]] | None:
+    """按 `agent*.json` 配置信号匹配 `config/auth.local.json` 中已登录服务商凭据（仅查落盘凭据）。
+
+    优先级：① `model` 的 `<provider>/` 前缀；② `api_key_env` 命中 `spec.env_vars`；
+    ③ `base_url` 归一化精确/同 host 匹配；④ 专属原生 `api_protocol` 唯一匹配。
+    仅在选定唯一目标服务商后调用 `resolve_provider_credential(..., allow_env=False)`，
+    完整保留 OAuth 自动续期语义且避免无关服务商触发额外续期。
+    """
+    path = auth_path(root)
+    if not path.exists():
+        return None
+    with _auth_lock(path):
+        store = _read_store_unlocked(path)
+    providers = store.get("providers", {})
+    if not isinstance(providers, dict) or not providers:
+        return None
+
+    connected: list[tuple[ProviderSpec, dict[str, Any]]] = []
+    connected_by_id: dict[str, tuple[ProviderSpec, dict[str, Any]]] = {}
+    for spec in PROVIDERS:
+        found = _stored_entry_for_spec(providers, spec)
+        if found is None:
+            continue
+        pair = (spec, found[1])
+        connected.append(pair)
+        connected_by_id[spec.id] = pair
+    if not connected:
+        return None
+
+    env_clean = api_key_env.strip()
+    model_clean = model.strip()
+    base_clean = base_url.strip()
+    proto_clean = api_protocol.strip()
+    want_url = _norm_base_url(base_clean)
+    want_host = _norm_host(base_clean)
+
+    def _entry_signals(spec: ProviderSpec, entry: dict[str, Any]) -> tuple[bool, bool, bool, bool]:
+        entry_base = str(entry.get("base_url") or spec.default_base_url)
+        entry_proto = str(entry.get("api_protocol") or spec.api_protocol)
+        known_urls = {_norm_base_url(entry_base), _norm_base_url(spec.default_base_url)} - {""}
+        known_hosts = {_norm_host(entry_base), _norm_host(spec.default_base_url)} - {None}
+        url_exact = bool(want_url and want_url in known_urls)
+        host_match = bool(want_host and want_host in known_hosts)
+        env_match = bool(env_clean and env_clean in spec.env_vars)
+        proto_match = bool(proto_clean and proto_clean == entry_proto)
+        return url_exact, host_match, env_match, proto_match
+
+    signals: dict[str, tuple[bool, bool, bool, bool]] = {
+        spec.id: _entry_signals(spec, entry) for spec, entry in connected
+    }
+
+    chosen: ProviderSpec | None = None
+
+    # P1: model 显式带 `<provider>/`（含兼容别名）前缀
+    if "/" in model_clean:
+        prefix, rest = model_clean.split("/", 1)
+        pref_spec = PROVIDER_MAP.get(prefix)
+        wire = rest.strip()
+        if pref_spec is not None and wire and pref_spec.id in connected_by_id:
+            pref_explicit = signals[pref_spec.id][0] or signals[pref_spec.id][2]
+            slashed_peer_explicit = any(
+                sp.id != pref_spec.id
+                and _accepts_slashed_wire_models(sp)
+                and (signals[sp.id][0] or signals[sp.id][2])
+                for sp, _ in connected
+            )
+            if not (slashed_peer_explicit and not pref_explicit):
+                chosen = pref_spec
+
+    # P2: api_key_env 命中 spec.env_vars（多变体按 url_exact > host_match > proto_match 消歧）
+    if chosen is None and env_clean:
+        env_cands = [spec for spec, _ in connected if signals[spec.id][2]]
+        if env_cands:
+            other_url_exact = any(
+                spec not in env_cands and signals[spec.id][0]
+                for spec, _ in connected
+            )
+            any_env_host = any(signals[spec.id][1] for spec in env_cands)
+            if not (want_url and not any_env_host and other_url_exact):
+                env_cands.sort(
+                    key=lambda sp: (signals[sp.id][0], signals[sp.id][1], signals[sp.id][3]),
+                    reverse=True,
+                )
+                chosen = env_cands[0]
+
+    # P3: base_url 归一化精确匹配或同 host 匹配
+    if chosen is None and want_url:
+        exact_cands = [spec for spec, _ in connected if signals[spec.id][0]]
+        if exact_cands:
+            exact_cands.sort(
+                key=lambda sp: (signals[sp.id][2], signals[sp.id][3]),
+                reverse=True,
+            )
+            chosen = exact_cands[0]
+        elif want_host:
+            host_cands = [spec for spec, _ in connected if signals[spec.id][1]]
+            if host_cands:
+                host_cands.sort(
+                    key=lambda sp: (signals[sp.id][2], signals[sp.id][3]),
+                    reverse=True,
+                )
+                chosen = host_cands[0]
+
+    # P4: 专属原生 api_protocol 唯一匹配
+    if chosen is None and proto_clean and proto_clean in _EXCLUSIVE_API_PROTOCOLS:
+        proto_cands = [spec for spec, _ in connected if signals[spec.id][3]]
+        if len(proto_cands) == 1:
+            chosen = proto_cands[0]
+
+    if chosen is None:
+        return None
+    cred = resolve_provider_credential(chosen.id, root=root, allow_env=False)
+    if cred is None:
+        return None
+    return chosen, cred
+
+
 def first_authenticated_config(root: Path | None = None) -> dict[str, Any] | None:
     """当 `config/agent*.json` 未就绪时，从第一个已登录服务商构造默认连接参数。"""
     path = auth_path(root)

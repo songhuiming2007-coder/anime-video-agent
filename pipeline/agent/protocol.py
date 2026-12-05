@@ -803,6 +803,12 @@ def main(argv: list[str] | None = None) -> int:
         "project": host.project_dir.name if host.project_dir is not None else None,
         # D91：本会话实际模型与推理强度（界面常驻显示）
         **_model_info(host, ep_dir, status),
+        # 仅当本次凭据由 auth.local.json 满足时带出条件键（TS 侧 convFrames.CONDITIONAL.ready 对拍）
+        **(
+            {"credential_source": config.credential_source}
+            if config is not None and config.credential_source != "env"
+            else {}
+        ),
     })
     _send_model_config(writer, host, ep_dir, status)
     if not freeze_ok:

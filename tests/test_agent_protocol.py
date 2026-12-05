@@ -1764,3 +1764,70 @@ def test_carry_and_steer_annotations_no_silent_drop_or_evaporation(tmp_path: Pat
     assert hist_frames[0]["steer"] is True
     assert len(hist_frames[0]["annotations"]) == 1
     assert "重要失效意见" in hist_frames[0]["text"] and "补充说明" in hist_frames[0]["text"]
+
+
+def test_ready_frame_credential_source_contract(world, endpoint, tmp_path: Path) -> None:
+    """ready 帧条件键 credential_source：env 路径不带（守 TX-0）；auth_match / auth_fallback 如实带出。"""
+    from pipeline.agent import auth
+
+    root, _episode = world
+
+    # 1) env 路径（正常钥匙串注入）：不带 credential_source，与 TX-0 逐键一致
+    proc_env = Protocol(root, endpoint, tmp=tmp_path / "env")
+    try:
+        ready_env = proc_env.wait_for_ready()
+        assert ready_env["llm"] == "ok"
+        assert "credential_source" not in ready_env
+        proc_env.shutdown()
+    finally:
+        assert proc_env.finish() == 0
+
+    # 2) auth_match：agent.local.json 的 api_key_env 在 env 为空，但 auth.local.json 匹配到 google
+    auth_file = root / "config" / "auth.local.json"
+    auth.complete_auth_flow(
+        "google",
+        {"mode": "api_key", "api_key": "AIza-proto-match-12345", "base_url": endpoint.url, "skip_probe": True},
+        root=root,
+    )
+    (root / "config" / "agent.local.json").write_text(
+        json.dumps({
+            "base_url": "https://generativelanguage.googleapis.com/v1beta",
+            "api_protocol": "google-generative-ai",
+            "model": "gemini-4-hydrogen",
+            "api_key_env": "GEMINI_API_KEY",
+        }),
+        encoding="utf-8",
+    )
+    proc_match = Protocol(
+        root,
+        endpoint,
+        tmp=tmp_path / "match",
+        env={"AVA_TEST_KEY": "", "GEMINI_API_KEY": "", "AVA_AUTH_PATH": str(auth_file)},
+    )
+    try:
+        ready_match = proc_match.wait_for_ready()
+        assert ready_match["llm"] == "ok"
+        assert ready_match.get("credential_source") == "auth_match"
+        assert ready_match.get("model") == "gemini-4-hydrogen"
+        proc_match.shutdown()
+    finally:
+        assert proc_match.finish() == 0
+
+    # 3) auth_fallback：无 agent*.json，纯靠 auth.local.json 首个已登录服务商
+    for cfg_name in ("agent.local.json", "agent.json"):
+        p = root / "config" / cfg_name
+        if p.exists():
+            p.unlink()
+    proc_fb = Protocol(
+        root,
+        endpoint,
+        tmp=tmp_path / "fb",
+        env={"AVA_TEST_KEY": "", "GEMINI_API_KEY": "", "AVA_AUTH_PATH": str(auth_file)},
+    )
+    try:
+        ready_fb = proc_fb.wait_for_ready()
+        assert ready_fb["llm"] == "ok"
+        assert ready_fb.get("credential_source") == "auth_fallback"
+        proc_fb.shutdown()
+    finally:
+        assert proc_fb.finish() == 0

@@ -77,13 +77,19 @@ def effective_config(cfg: LLMConfig | None, override: Override, *, root: Path | 
     if "/" in out.model:
         from pipeline.agent import auth
 
+        raw_pid = out.model.split("/", 1)[0]
+        spec = auth.PROVIDER_MAP.get(raw_pid)
+        if override.model is None and out.provider:
+            out_spec = auth.PROVIDER_MAP.get(out.provider)
+            if (spec is not None and spec.id == out.provider) or (
+                out_spec is not None and auth._accepts_slashed_wire_models(out_spec)
+            ):
+                return out
         try:
             resolved = auth.resolve_model_provider(out.model, root=root)
         except auth.AuthError as exc:
             from pipeline.agent.llm import LLMError
 
-            raw_pid = out.model.split("/", 1)[0]
-            spec = auth.PROVIDER_MAP.get(raw_pid)
             pid_hint = spec.id if spec is not None else raw_pid
             raise LLMError(
                 f"认证凭据不可用或续期失败: {exc}（请执行 /login {pid_hint} 重新登录）",
@@ -96,11 +102,13 @@ def effective_config(cfg: LLMConfig | None, override: Override, *, root: Path | 
                 base_url=str(cred["base_url"]),
                 model=wire_model,
                 api_key=str(cred.get("api_key") or ""),
-                models={},
+                models={} if override.model is not None else out.models,
                 api_protocol=str(cred.get("api_protocol") or "openai-completions"),
                 extra_headers=dict(cred.get("extra_headers") or {}),
                 extra_config=dict(cred.get("extra_config") or {}),
                 auth_type=cred.get("auth_type"),
+                provider=_pid,
+                credential_source="env" if cred.get("auth_type") == "env" else "auth_match",
             )
     return out
 

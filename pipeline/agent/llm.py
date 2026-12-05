@@ -271,9 +271,37 @@ class LLMConfig:
     extra_headers: dict[str, str] = field(default_factory=dict)
     extra_config: dict[str, str] = field(default_factory=dict)
     auth_type: str | None = None
+    # 已匹配/归属的服务商规范 ID 与凭据来源（env | auth_match | auth_fallback）
+    provider: str | None = None
+    credential_source: Literal["env", "auth_match", "auth_fallback"] = "env"
+
+    def wire_model_for(self, purpose: str | None) -> str:
+        """发往上游协议层的真实模型 ID：剥离已归属服务商的单层 `<provider>/` 前缀，不误剥二层 vendor 前缀。"""
+        raw = self.model_for(purpose)
+        if "/" not in raw:
+            return raw
+        prefix, rest = raw.split("/", 1)
+        wire = rest.strip()
+        if not wire:
+            return raw
+        from pipeline.agent import auth
+
+        spec = auth.PROVIDER_MAP.get(prefix)
+        if spec is None:
+            return raw
+        if self.provider:
+            return wire if spec.id == self.provider else raw
+        if spec.api_protocol != self.api_protocol:
+            return raw
+        if self.api_protocol in auth._EXCLUSIVE_API_PROTOCOLS:
+            return wire
+        host = auth._norm_host(self.base_url)
+        if host is not None and host == auth._norm_host(spec.default_base_url):
+            return wire
+        return raw
 
     def _effective_model(self, purpose: str | None) -> str:
-        raw = self.model_for(purpose)
+        raw = self.wire_model_for(purpose)
         if self.api_protocol == "azure-openai-responses":
             dep = str(self.extra_config.get("deployment_name") or "").strip()
             if dep:
@@ -315,12 +343,12 @@ class LLMConfig:
         if proto == "google-generative-ai":
             if ":streamGenerateContent" in base or ":generateContent" in base:
                 return base
-            model_id = urllib.parse.quote(self.model_for(purpose), safe="")
+            model_id = urllib.parse.quote(self.wire_model_for(purpose), safe="")
             return f"{base}/models/{model_id}:streamGenerateContent?alt=sse"
         if proto == "google-vertex":
             if ":streamGenerateContent" in base or ":generateContent" in base:
                 return base
-            model_id = urllib.parse.quote(self.model_for(purpose), safe="")
+            model_id = urllib.parse.quote(self.wire_model_for(purpose), safe="")
             project_id = str(self.extra_config.get("project_id") or os.environ.get("GOOGLE_CLOUD_PROJECT") or "").strip()
             location = str(self.extra_config.get("location") or os.environ.get("GOOGLE_CLOUD_LOCATION") or "us-central1").strip() or "us-central1"
             if project_id and "/projects/" not in base:
@@ -329,7 +357,7 @@ class LLMConfig:
         if proto == "bedrock-converse-stream":
             if base.endswith("/converse") or base.endswith("/converse-stream"):
                 return base
-            model_id = urllib.parse.quote(self.model_for(purpose), safe="")
+            model_id = urllib.parse.quote(self.wire_model_for(purpose), safe="")
             return f"{base}/model/{model_id}/converse"
         if proto == "mistral-conversations":
             if base.endswith("/chat/completions"):
@@ -471,30 +499,12 @@ def _load_auth_fallback_cfg(
         extra_headers=dict(cred.get("extra_headers") or {}),
         extra_config=dict(cred.get("extra_config") or {}),
         auth_type=cred.get("auth_type"),
+        provider=str(cred["provider"]) if cred.get("provider") else None,
+        credential_source="auth_fallback",
     )
 
 
-def load_llm_config(root: Path | None = None) -> LLMConfig | None:
-    """读 config/agent.local.json（优先）或 config/agent.json + 指名环境变量；缺省时回落已登录服务商。
-
-    无配置 / JSON 损坏 / 字段不全 / 密钥空 → None（若 auth.local.json 也未登录）。没有 models 段时行为与单模型完全一致。
-    """
-    loaded = _load_agent_cfg(root)
-    if loaded is None:
-        return _load_auth_fallback_cfg(root)
-    data, cfg_file, using_local, local_cfg = loaded
-    cfg_dir = cfg_file.parent
-    effort = _parse_effort(data, cfg_file)
-    timeout = _parse_timeout(data, cfg_file)
-    base_url = str(data.get("base_url") or "").strip()
-    model = str(data.get("model") or "").strip()
-    env_name = _env_name_of(data)  # 与 api_key_env_name 同一段规则，但不再重读配置文件
-    if env_name is None:
-        return _load_auth_fallback_cfg(root, reasoning_effort=effort, request_timeout_s=timeout)
-    api_key = os.environ.get(env_name, "").strip()
-    if not api_key:
-        return _load_auth_fallback_cfg(root, reasoning_effort=effort, request_timeout_s=timeout)
-
+def _warn_models_shadowed(using_local: bool, data: dict[str, Any], cfg_dir: Path, local_cfg: Path) -> None:
     if using_local and "models" not in data:
         # local 是整文件取代：写在 agent.json 的 models 会被静默埋掉，必须响亮
         try:
@@ -507,13 +517,109 @@ def load_llm_config(root: Path | None = None) -> LLMConfig | None:
                 "models 段写在 agent.json，但本机 agent.local.json 整文件取代它，分档未生效",
             )
 
-    protocol = str(data.get("api_protocol") or "openai-completions").strip() or "openai-completions"
-    return LLMConfig(
-        base_url=base_url, model=model, api_key=api_key, models=_parse_models(data, cfg_file),
-        reasoning_effort=effort,
-        request_timeout_s=timeout,
-        api_protocol=protocol,
-    )
+
+def load_llm_config(root: Path | None = None) -> LLMConfig | None:
+    """读 config/agent.local.json（优先）或 config/agent.json + 指名环境变量；缺省时匹配或回落已登录服务商。
+
+    无配置 / JSON 损坏 / 字段不全 / 密钥空 → 先尝试按配置匹配 `auth.local.json`（保留 model/models/effort/timeout），
+    未命中再回落 `auth.local.json` 首个已登录服务商；均不可用 → None。没有 models 段时行为与单模型完全一致。
+    """
+    loaded = _load_agent_cfg(root)
+    if loaded is None:
+        return _load_auth_fallback_cfg(root)
+    data, cfg_file, using_local, local_cfg = loaded
+    cfg_dir = cfg_file.parent
+    effort = _parse_effort(data, cfg_file)
+    timeout = _parse_timeout(data, cfg_file)
+    base_url = str(data.get("base_url") or "").strip()
+    model = str(data.get("model") or "").strip()
+    raw_env_name = str(data.get("api_key_env") or "").strip()
+    raw_protocol = str(data.get("api_protocol") or "").strip()
+    env_name = _env_name_of(data)  # 与 api_key_env_name 同一段规则，但不再重读配置文件
+    api_key = os.environ.get(env_name, "").strip() if env_name is not None else ""
+    if api_key:
+        _warn_models_shadowed(using_local, data, cfg_dir, local_cfg)
+        protocol = raw_protocol or "openai-completions"
+        return LLMConfig(
+            base_url=base_url,
+            model=model,
+            api_key=api_key,
+            models=_parse_models(data, cfg_file),
+            reasoning_effort=effort,
+            request_timeout_s=timeout,
+            api_protocol=protocol,
+            credential_source="env",
+        )
+
+    if model:
+        from pipeline.agent import auth
+
+        try:
+            matched = auth.match_stored_provider_credential(
+                root,
+                api_key_env=raw_env_name,
+                model=model,
+                base_url=base_url,
+                api_protocol=raw_protocol,
+            )
+        except auth.AuthError as exc:
+            print(f"[WARN] 读取已登录凭据失败（已回落降级模式）：{exc}", file=sys.stderr)
+            return None
+        if matched is not None:
+            spec, cred = matched
+            _warn_models_shadowed(using_local, data, cfg_dir, local_cfg)
+            cred_base = str(cred["base_url"])
+            cred_protocol = str(cred.get("api_protocol") or "openai-completions")
+            norm_base = auth._norm_base_url(base_url)
+            norm_default = auth._norm_base_url(spec.default_base_url)
+            norm_cred = auth._norm_base_url(cred_base)
+            want_host = auth._norm_host(base_url)
+            spec_hosts = {auth._norm_host(spec.default_base_url), auth._norm_host(cred_base)} - {None}
+            other_provider_host = bool(
+                want_host
+                and want_host not in spec_hosts
+                and any(
+                    sp.id != spec.id and auth._norm_host(sp.default_base_url) == want_host
+                    for sp in auth.PROVIDERS
+                )
+            )
+            other_provider_env = bool(raw_env_name and raw_env_name not in spec.env_vars)
+            # 非 api_key 凭据（OAuth/ADC/SigV4）或 agent*.json 的 base_url/api_key_env 属于别家服务商时，
+            # 强制走目标服务商自身端点与协议，避免跨服务商泄露密钥或误发错协议
+            force_cred_endpoint = (
+                cred.get("auth_type") != "api_key"
+                or other_provider_host
+                or other_provider_env
+            )
+            if force_cred_endpoint or not base_url or (norm_default and norm_base == norm_default):
+                eff_base = cred_base
+            else:
+                eff_base = base_url
+            norm_eff = auth._norm_base_url(eff_base)
+            if force_cred_endpoint:
+                eff_protocol = cred_protocol
+            elif raw_protocol:
+                eff_protocol = raw_protocol
+            elif not base_url or norm_eff in {norm_cred, norm_default}:
+                eff_protocol = cred_protocol
+            else:
+                eff_protocol = "openai-completions"
+            return LLMConfig(
+                base_url=eff_base,
+                model=model,
+                api_key=str(cred.get("api_key") or ""),
+                models=_parse_models(data, cfg_file),
+                reasoning_effort=effort,
+                request_timeout_s=timeout,
+                api_protocol=eff_protocol,
+                extra_headers=dict(cred.get("extra_headers") or {}),
+                extra_config=dict(cred.get("extra_config") or {}),
+                auth_type=cred.get("auth_type"),
+                provider=spec.id,
+                credential_source="auth_match",
+            )
+
+    return _load_auth_fallback_cfg(root, reasoning_effort=effort, request_timeout_s=timeout)
 
 
 def _parse_timeout(data: dict[str, Any], cfg_file: Path) -> float | None:
@@ -790,7 +896,7 @@ def _anthropic_request(
 ) -> tuple[dict[str, Any], dict[str, str]]:
     from pipeline.agent import model_switch
 
-    model_name = cfg.model_for(purpose)
+    model_name = cfg.wire_model_for(purpose)
     system_parts: list[str] = []
     anth_msgs: list[dict[str, Any]] = []
     for msg in wired:
@@ -1441,8 +1547,9 @@ def _completions_request(
                 clean["tool_call_id"] = _mistral_tool_call_id(str(clean["tool_call_id"]), id_cache)
         oai_msgs.append(clean)
 
+    model_name = cfg.wire_model_for(purpose)
     payload: dict[str, Any] = {
-        "model": cfg.model_for(purpose),
+        "model": model_name,
         "messages": oai_msgs,
     }
     if tools:
@@ -1453,7 +1560,7 @@ def _completions_request(
         # D155/D168：按协议与模型映射推理参数；reasoning_effort=none 语义 = 不发档
         model_switch.apply_effort_to_extra_body(
             payload,
-            cfg.model_for(purpose),
+            model_name,
             cfg.reasoning_effort,
             protocol="openai-completions",
         )
@@ -1769,7 +1876,7 @@ def _google_request(
             if t:
                 system_parts.append({"text": t})
         elif role == "assistant":
-            model_id = cfg.model_for(purpose)
+            model_id = cfg.wire_model_for(purpose)
             parts: list[dict[str, Any]] = []
             for tb in msg.get("thinking_blocks") or []:
                 if isinstance(tb, dict) and tb.get("type") == "thinking":
@@ -1854,7 +1961,7 @@ def _google_request(
         lvl = model_switch.validate_effort(cfg.reasoning_effort)
         if lvl:
             # 不附带 includeThoughts：AVA 不展示思维摘要，且 gemini-4-hydrogen 等模型在长上下文开启 includeThoughts 时易触发 MALFORMED_RESPONSE 空回包
-            thinking_cfg = _google_thinking_config(cfg.model_for(purpose), lvl)
+            thinking_cfg = _google_thinking_config(cfg.wire_model_for(purpose), lvl)
             if thinking_cfg is not None:
                 payload["generationConfig"] = {"thinkingConfig": thinking_cfg}
 
@@ -2232,7 +2339,7 @@ def _bedrock_request(
     purpose: str | None,
     tool_choice: str | None,
 ) -> tuple[dict[str, Any], dict[str, str]]:
-    model_name = cfg.model_for(purpose)
+    model_name = cfg.wire_model_for(purpose)
     is_claude = "claude" in model_name.lower() or "anthropic." in model_name.lower()
     system_blocks: list[dict[str, str]] = []
     bedrock_msgs: list[dict[str, Any]] = []
@@ -2429,7 +2536,7 @@ def _stamp_google_sig_model(msg: dict[str, Any], cfg: LLMConfig, purpose: str | 
     """为 Gemini / Vertex 响应的 thoughtSignature 标注来源模型，切模型时跳过过期签名回放。"""
     if cfg.api_protocol not in ("google-generative-ai", "google-vertex"):
         return msg
-    model_id = cfg.model_for(purpose)
+    model_id = cfg.wire_model_for(purpose)
     for tc in msg.get("tool_calls") or []:
         if isinstance(tc, dict) and tc.get("thoughtSignature"):
             tc["_ava_sig_model"] = model_id
@@ -2722,6 +2829,82 @@ def _open_llm_request(request: urllib.request.Request, *, timeout: float | None)
     return urllib.request.urlopen(request, timeout=timeout)
 
 
+def _resolve_config_for_purpose(
+    cfg: LLMConfig,
+    purpose: str | None,
+    *,
+    root: Path | None = None,
+) -> LLMConfig:
+    """发请求前解析当前 purpose 目标模型的 `<provider>/` 路由（覆盖后台模块直调与跨服务商分档）。"""
+    target = cfg.model_for(purpose)
+    if "/" not in target:
+        return cfg
+    prefix, rest = target.split("/", 1)
+    wire = rest.strip()
+    if not wire:
+        return cfg
+    from pipeline.agent import auth
+
+    spec = auth.PROVIDER_MAP.get(prefix)
+    if spec is None:
+        return cfg
+    if cfg.provider:
+        if spec.id == cfg.provider:
+            return cfg
+        cfg_spec = auth.PROVIDER_MAP.get(cfg.provider)
+        if cfg_spec is not None and auth._accepts_slashed_wire_models(cfg_spec):
+            return cfg
+    else:
+        cfg_host = auth._norm_host(cfg.base_url)
+        if cfg_host and any(
+            sp.id != spec.id
+            and auth._accepts_slashed_wire_models(sp)
+            and auth._norm_host(sp.default_base_url) == cfg_host
+            for sp in auth.PROVIDERS
+        ):
+            return cfg
+    # 已是该服务商的 env 直连端点时走原配置（由 wire_model_for 剥前缀），避免被 auth.local.json 覆盖或误打远端
+    if (
+        cfg.credential_source == "env"
+        and spec.api_protocol == cfg.api_protocol
+        and (
+            cfg.api_protocol in auth._EXCLUSIVE_API_PROTOCOLS
+            or (
+                auth._norm_host(cfg.base_url) is not None
+                and auth._norm_host(cfg.base_url) == auth._norm_host(spec.default_base_url)
+            )
+        )
+    ):
+        return cfg
+    try:
+        resolved = auth.resolve_model_provider(target, root=root)
+        if resolved is None and cfg.credential_source != "env":
+            cred = auth.resolve_provider_credential(spec.id, root=root, allow_env=False)
+            if cred is not None:
+                resolved = (spec.id, wire, cred)
+    except auth.AuthError as exc:
+        raise LLMError(
+            f"认证凭据不可用或续期失败: {exc}（请执行 /login {spec.id} 重新登录）",
+            retryable=False,
+        ) from exc
+    if resolved is None:
+        return cfg
+    pid, wire_model, cred = resolved
+    return replace(
+        cfg,
+        base_url=str(cred["base_url"]),
+        model=wire_model,
+        api_key=str(cred.get("api_key") or ""),
+        models={},
+        api_protocol=str(cred.get("api_protocol") or "openai-completions"),
+        extra_headers=dict(cred.get("extra_headers") or {}),
+        extra_config=dict(cred.get("extra_config") or {}),
+        auth_type=cred.get("auth_type"),
+        provider=pid,
+        credential_source="env" if cred.get("auth_type") == "env" else "auth_match",
+    )
+
+
 def chat_complete(
     messages: list[dict[str, Any]],
     tools: list[dict[str, Any]] | None = None,
@@ -2741,9 +2924,11 @@ def chat_complete(
     `egress_trusted`：出网断言的可信文本集（仓库规程正文，Spec 16 §5.2），原样交给断言。
     `timeout=None`（默认）用配置的 `request_timeout_s`（D93）；显式传值的调用方（标题、压缩、对抗审查）照旧优先。
     """
-    cfg = config if config is not None else load_llm_config(root)
+    eff_root = root if root is not None else _REQUEST_ROOT.get()
+    cfg = config if config is not None else load_llm_config(eff_root)
     if cfg is None:
         return local_directive_message(scope, "缺少 config/agent.json 或环境变量密钥")
+    cfg = _resolve_config_for_purpose(cfg, purpose, root=eff_root)
 
     wired = _wire_messages(messages, purpose)
     endpoint = cfg.endpoint_for(purpose)

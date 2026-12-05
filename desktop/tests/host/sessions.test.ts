@@ -348,6 +348,69 @@ describe("TH-7 密钥缺失与不合规", () => {
     });
     expect(problem).toContain("未能读取 config/agent*.json 的 api_key_env");
   });
+
+  it("钥匙串退 44 且 core ready 明确报 credential_source=auth_match → 清空 keyProblem，不误报缺密钥", async () => {
+    const b = await boot({ realCore: true, realKey: true });
+    const readyAuthMatch = { op: "emit", frame: { ...READY(b.epKey).frame, credential_source: "auth_match" } };
+    sessionScript(b.repo, b.epKey, [readyAuthMatch, { op: "serve", on_turn: [TURN_STARTED, TURN_ENDED, STOP_POINTS], on_shutdown: "exit" }]);
+    await b.svc.dispatch("conv.send", { convKey: b.key, text: "hi" });
+    const snap = await snapOf(b.svc, b.key);
+    expect(snap.keyProblem).toBeNull();
+  });
+
+  for (const credSource of ["auth_match", "auth_fallback"] as const) {
+    it(`PROBE 输出空串且 core ready 报 credential_source=${credSource} → 清空 keyProblem`, async () => {
+      const b = await boot({ realCore: true, realKey: true });
+      fixtureWrite(b.repo.root, "config/agent.local.json", JSON.stringify({ base_url: "http://127.0.0.1:9/v1", model: "fake", api_key_env: "" }));
+      const readyAuth = { op: "emit", frame: { ...READY(b.epKey).frame, credential_source: credSource } };
+      sessionScript(b.repo, b.epKey, [readyAuth, { op: "serve", on_turn: [TURN_STARTED, TURN_ENDED, STOP_POINTS], on_shutdown: "exit" }]);
+      await b.svc.dispatch("conv.send", { convKey: b.key, text: "hi" });
+      const snap = await snapOf(b.svc, b.key);
+      expect(snap.keyProblem).toBeNull();
+    });
+  }
+
+  it("配置指名 PATH 或钥匙串值非 ASCII → 即使 ready 报 credential_source=auth_match 也照旧保留 keyProblem", async () => {
+    const bBadEnv = await boot({ realCore: true, realKey: true });
+    fixtureWrite(bBadEnv.repo.root, "config/agent.local.json", JSON.stringify({ base_url: "http://127.0.0.1:9/v1", model: "fake", api_key_env: "PATH" }));
+    sessionScript(bBadEnv.repo, bBadEnv.epKey, [
+      { op: "emit", frame: { ...READY(bBadEnv.epKey).frame, credential_source: "auth_match" } },
+      { op: "serve", on_turn: [TURN_STARTED, TURN_ENDED, STOP_POINTS], on_shutdown: "exit" },
+    ]);
+    await bBadEnv.svc.dispatch("conv.send", { convKey: bBadEnv.key, text: "hi" });
+    const snapBadEnv = await snapOf(bBadEnv.svc, bBadEnv.key);
+    expect(snapBadEnv.keyProblem).toContain("配置指名的变量名不合规");
+
+    const bBadVal = await boot({ realCore: true, realKey: true });
+    sessionKey(bBadVal.repo, "a b");
+    sessionScript(bBadVal.repo, bBadVal.epKey, [
+      { op: "emit", frame: { ...READY(bBadVal.epKey).frame, credential_source: "auth_match" } },
+      { op: "serve", on_turn: [TURN_STARTED, TURN_ENDED, STOP_POINTS], on_shutdown: "exit" },
+    ]);
+    await bBadVal.svc.dispatch("conv.send", { convKey: bBadVal.key, text: "hi" });
+    const snapBadVal = await snapOf(bBadVal.svc, bBadVal.key);
+    expect(snapBadVal.keyProblem).toContain("不是可打印 ASCII");
+  });
+
+  it("钥匙串退 44 但 core 仅 auth_fallback（未匹配 agent*.json）或 llm=degraded → 照旧保留 keyProblem", async () => {
+    const bFb = await boot({ realCore: true, realKey: true });
+    sessionScript(bFb.repo, bFb.epKey, [
+      { op: "emit", frame: { ...READY(bFb.epKey).frame, credential_source: "auth_fallback" } },
+      { op: "serve", on_turn: [TURN_STARTED, TURN_ENDED, STOP_POINTS], on_shutdown: "exit" },
+    ]);
+    await bFb.svc.dispatch("conv.send", { convKey: bFb.key, text: "hi" });
+    const snapFb = await snapOf(bFb.svc, bFb.key);
+    expect(snapFb.keyProblem).toContain("security add-generic-password -s ava -a AVA_TEST_KEY -w");
+
+    const bDeg = await boot({ realCore: true, realKey: true });
+    sessionScript(bDeg.repo, bDeg.epKey, [
+      { op: "emit", frame: { ...READY(bDeg.epKey).frame, llm: "degraded", degrade_reason: "missing", credential_source: "auth_match" } },
+      { op: "serve", on_turn: [TURN_STARTED, TURN_ENDED, STOP_POINTS], on_shutdown: "exit" },
+    ]);
+    await bDeg.svc.dispatch("conv.send", { convKey: bDeg.key, text: "hi" });
+    const snapDeg = await snapOf(bDeg.svc, bDeg.key);
+    expect(snapDeg.keyProblem).toContain("security add-generic-password -s ava -a AVA_TEST_KEY -w");
+  });
 });
 
 describe("TH-W1～W4 web 检索密钥注入（Spec 15 §2.7）", () => {

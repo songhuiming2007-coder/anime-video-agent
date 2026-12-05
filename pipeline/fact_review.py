@@ -221,12 +221,12 @@ def review(target: Path, *, now: dt.datetime | None = None, root: Path | None = 
     user = build_user_prompt(items)
     if len(SYSTEM_PROMPT) + len(user) > MAX_INPUT_CHARS:
         raise ValueError(f"核对输入 {len(SYSTEM_PROMPT) + len(user)} 字，超过上限 {MAX_INPUT_CHARS}；未调用模型。分批：先 promote 一部分再审")
-    cfg = load_llm_config()
+    cfg = load_llm_config(root)
     if cfg is None:
         raise ValueError("缺少 LLM 配置（config/agent.json 与密钥环境变量）")
     messages = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user}]
     try:
-        reply = chat_complete(messages, config=cfg, purpose="adversarial", timeout=LLM_TIMEOUT_S)
+        reply = chat_complete(messages, config=cfg, root=root, purpose="adversarial", timeout=LLM_TIMEOUT_S)
     except PermissionError as exc:
         raise ValueError(f"出网断言拦下了这次核对：{exc}") from None
     except LLMError as exc:

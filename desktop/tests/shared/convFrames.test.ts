@@ -183,4 +183,12 @@ describe("TV-1 parseOutFrame", () => {
     expect(parseOutFrame(JSON.stringify({ ...queued, annotations: annots })).ok).toBe(true);
     expect(parseOutFrame(JSON.stringify({ ...queued, annotations: null })).ok).toBe(false);
   });
+
+  it("ready 条件键 credential_source 有键才查，必须是字符串", () => {
+    expect(parseOutFrame(JSON.stringify({ ...base, t: "ready", ...valid.ready })).ok).toBe(true);
+    expect(parseOutFrame(JSON.stringify({ ...base, t: "ready", ...valid.ready, credential_source: "auth_match" })).ok).toBe(true);
+    expect(parseOutFrame(JSON.stringify({ ...base, t: "ready", ...valid.ready, credential_source: "auth_fallback" })).ok).toBe(true);
+    expect(parseOutFrame(JSON.stringify({ ...base, t: "ready", ...valid.ready, credential_source: null })).ok).toBe(false);
+    expect(parseOutFrame(JSON.stringify({ ...base, t: "ready", ...valid.ready, credential_source: 123 })).ok).toBe(false);
+  });
 });

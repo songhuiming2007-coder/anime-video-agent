@@ -8,7 +8,14 @@ import type { CoreResult, Template, TemplateArgs } from "./spawner";
 
 export type RunCore = <T extends Template>(t: T, args: TemplateArgs[T], ctx: { repoRoot: string }) => Promise<CoreResult>;
 
-export type KeyResolution = { name: string; value: string } | { problem: string };
+export type KeyProblemReason =
+  | "missing_config"
+  | "invalid_env_name"
+  | "missing_keychain"
+  | "keychain_error"
+  | "invalid_value";
+
+export type KeyResolution = { name: string; value: string } | { problem: string; reason?: KeyProblemReason };
 
 const OPT_OUT = "未注入钥匙串密钥；会话照常启动（如已在「登录」中连接服务商则不受影响）";
 
@@ -20,16 +27,16 @@ export async function resolveLlmKey(run: RunCore, repoRoot: string): Promise<Key
   const probe = await run("PROBE_KEY_ENV", {}, { repoRoot });
   const name = probe.stdoutTail.trim();
   if (probe.code !== 0 || name === "") {
-    return { problem: `未能读取 config/agent*.json 的 api_key_env（${OPT_OUT}）` };
+    return { problem: `未能读取 config/agent*.json 的 api_key_env（${OPT_OUT}）`, reason: "missing_config" };
   }
   if (!validKeyEnvName(name)) {
-    return { problem: `配置指名的变量名不合规：${name}｜${setupHint(name)}｜${OPT_OUT}` };
+    return { problem: `配置指名的变量名不合规：${name}｜${setupHint(name)}｜${OPT_OUT}`, reason: "invalid_env_name" };
   }
   const read = await run("KEYCHAIN_READ", { envName: name }, { repoRoot });
-  if (read.code === 44) return { problem: `钥匙串里没有该密钥｜${setupHint(name)}｜${OPT_OUT}` };
-  if (read.code !== 0) return { problem: `钥匙串读取失败（退出码 ${read.code ?? "signal"}）｜${setupHint(name)}｜${OPT_OUT}` };
+  if (read.code === 44) return { problem: `钥匙串里没有该密钥｜${setupHint(name)}｜${OPT_OUT}`, reason: "missing_keychain" };
+  if (read.code !== 0) return { problem: `钥匙串读取失败（退出码 ${read.code ?? "signal"}）｜${setupHint(name)}｜${OPT_OUT}`, reason: "keychain_error" };
   const value = keyFromSecurityStdout(read.stdoutTail);
-  if (value === null) return { problem: `钥匙串里的值不是可打印 ASCII（只存密钥原文）｜${setupHint(name)}｜${OPT_OUT}` };
+  if (value === null) return { problem: `钥匙串里的值不是可打印 ASCII（只存密钥原文）｜${setupHint(name)}｜${OPT_OUT}`, reason: "invalid_value" };
   return { name, value };
 }
 

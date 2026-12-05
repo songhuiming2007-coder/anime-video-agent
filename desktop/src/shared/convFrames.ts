@@ -131,6 +131,8 @@ export const REQUIRED: Record<OutType, Record<string, readonly Kind[]>> = {
 /** history 的 tool 条目多一个必需键 ok（S9-R1）；bash 的 tool 帧与 history 的 bash 条目多一个必需键 command
  *  （D76：完整命令，工具行复制用；继续会话后的旧工具行同样能复制）。 */
 export const CONDITIONAL: Partial<Record<OutType, (f: Record<string, unknown>) => Record<string, readonly Kind[]> | null>> = {
+  // 凭据由 auth.local.json 满足时 core 带出 credential_source（auth_match | auth_fallback）；有键才查，必须是字符串
+  ready: (f) => ("credential_source" in f ? { credential_source: ["string"] } : null),
   history: (f): Record<string, readonly Kind[]> | null => {
     if (f.role === "tool") {
       return {
