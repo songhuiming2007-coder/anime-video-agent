@@ -974,7 +974,17 @@ def rent_instructions(cfg_global: dict, provider: str = "autodl") -> list[str]:
         "  · 控制台：https://www.autodl.com/market/list",
         "开机后把控制台的 SSH 登录指令（ssh -p … root@…）和这台的按量单价（元/小时）交给 AVA，"
         "走 cloud connect，再 cloud up --rate <单价>（账本按这个数记，不报只能估算）。",
+        "  · 若需全自动无头开机，可改用 Colab：cloud up --provider colab（或 cloud use colab 切为默认后端）。",
     ]
+
+
+def should_fast_fail_unreachable_up(provider: str, has_active_session: bool) -> bool:
+    """判断 `cloud up` 初探 SSH 不可达时是否应直接快速失败（纯函数）。
+
+    AutoDL 实例用完即弃（D102），且 `cloud connect` 已前置验过连通；
+    当前槽位无活跃会话时，SSH 不可达说明尚未租机或旧实例已释放，继续 300s 轮询毫无意义。
+    """
+    return provider == "autodl" and not has_active_session
 
 
 # 上行前的余量安全系数。为什么是 2×：
@@ -3395,10 +3405,16 @@ def cmd_up(args: argparse.Namespace) -> int:
                     print("[*] 尚未检测到 Colab 隔离浏览器登录态；如需无人值守自动开机，可先执行一次：")
                     print("    python -m pipeline.cloud connect --provider colab --browser-login")
 
-            if not is_ssh_reachable(host):
+            still_unreachable = (not is_ssh_reachable(host)) if provider == "colab" else True
+            if still_unreachable:
                 print()
                 for line in rent_instructions(cfg_global, provider):
                     print(f"[!] {line}")
+                if should_fast_fail_unreachable_up(provider, sfile.exists()):
+                    raise SystemExit(
+                        "FAIL AutoDL 实例不可达且当前槽位无活跃会话：请先新租实例并执行 "
+                        '`cloud connect "<SSH指令>"`，或改用 `--provider colab`（`cloud use colab`）。'
+                    )
                 print(f"[*] 轮询等待 SSH 可达中（超时 {args.timeout} 秒；期间 connect 换了连接也会接上）...")
 
                 start_wait = time.time()

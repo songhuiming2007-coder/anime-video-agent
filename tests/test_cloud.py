@@ -1188,6 +1188,63 @@ def test_up连不上时打印租机四项(monkeypatch, capsys):
     assert "ava-py312-torch28-cu128-20261015" in out and "cloud connect" in out
 
 
+def test_should_fast_fail_unreachable_up():
+    assert cloud.should_fast_fail_unreachable_up("autodl", has_active_session=False) is True
+    assert cloud.should_fast_fail_unreachable_up("autodl", has_active_session=True) is False
+    assert cloud.should_fast_fail_unreachable_up("colab", has_active_session=False) is False
+    assert cloud.should_fast_fail_unreachable_up("colab", has_active_session=True) is False
+    assert cloud.should_fast_fail_unreachable_up("colab-drive", has_active_session=False) is False
+
+
+def test_up_autodl_无活跃会话离线时快速失败不轮询(monkeypatch, tmp_path, capsys):
+    _no_config(monkeypatch)
+    monkeypatch.setattr(cloud.paths, "DATA", tmp_path / "data")
+    cfg = {"provider": "autodl", "region": "西北B区", "image": "ava-py312-torch28-cu128-20261015"}
+    monkeypatch.setattr(cloud, "load_cloud_config", lambda *a, **k: (cfg, {}))
+    monkeypatch.setattr(cloud, "is_ssh_reachable", lambda host: False)
+
+    def no_sleep(_sec):
+        raise AssertionError("AutoDL 无活跃会话离线时不应进入轮询等待")
+
+    monkeypatch.setattr(cloud.time, "sleep", no_sleep)
+    with pytest.raises(SystemExit) as ei:
+        cloud.cmd_up(argparse.Namespace(provider="autodl", mode="gpu", timeout=300, episode=None))
+    out = capsys.readouterr().out
+    assert "西北B区" in out and "cloud connect" in out and "--provider colab" in out
+    assert "轮询等待" not in out
+    assert "AutoDL 实例不可达且当前槽位无活跃会话" in str(ei.value)
+    assert "--provider colab" in str(ei.value)
+
+
+def test_up_autodl_存在活跃会话离线时保留轮询等待(monkeypatch, tmp_path, capsys):
+    _no_config(monkeypatch)
+    data = tmp_path / "data"
+    monkeypatch.setattr(cloud.paths, "DATA", data)
+    sfile = cloud.session_file_for("autodl", "default", migrate=False)
+    sfile.parent.mkdir(parents=True, exist_ok=True)
+    sfile.write_text(json.dumps({"session": "s-existing", "provider": "autodl", "slot": "default"}), encoding="utf-8")
+
+    cfg = {"provider": "autodl", "region": "西北B区", "image": "ava-py312-torch28-cu128-20261015"}
+    monkeypatch.setattr(cloud, "load_cloud_config", lambda *a, **k: (cfg, {}))
+    monkeypatch.setattr(cloud, "is_ssh_reachable", lambda host: False)
+
+    now = [1000.0]
+    sleeps: list[float] = []
+    monkeypatch.setattr(cloud.time, "time", lambda: now[0])
+
+    def fake_sleep(sec):
+        sleeps.append(sec)
+        now[0] += sec
+
+    monkeypatch.setattr(cloud.time, "sleep", fake_sleep)
+    with pytest.raises(SystemExit) as ei:
+        cloud.cmd_up(argparse.Namespace(provider="autodl", mode="gpu", timeout=10, episode=None))
+    out = capsys.readouterr().out
+    assert "轮询等待 SSH 可达中" in out
+    assert sleeps and any(s == 5 for s in sleeps)
+    assert "未能成功连接" in str(ei.value)
+
+
 def _bash(script: str) -> str:
     return _sp.run(["bash", "-c", script], capture_output=True, text=True, check=False).stdout.strip()
 
