@@ -2395,4 +2395,75 @@ describe("P0 孤儿进程回收与启动期错误透传（2026-12-05 事故回�
     const oldStdin = stdinLines(b.repo, "春物-忙期").map((l) => JSON.parse(l) as Record<string, unknown>);
     expect(oldStdin.some((f) => f.t === "shutdown")).toBe(true);
   });
+
+  it("软链别名停在预启动 !proc 空窗时，新期 conv.delete 确认后直接中止启动且绝不 spawn", async () => {
+    const SID = "1234abcd5678ef00";
+    let releaseKey!: () => void;
+    const keyGate = new Promise<void>((r) => {
+      releaseKey = r;
+    });
+    const runCoreSpy: HostDeps["runCore"] = (async (t: string) => {
+      if (t === "LIST_SESSIONS") {
+        return {
+          code: 0,
+          signal: null,
+          stdoutTail: "",
+          stdoutFull: JSON.stringify([
+            { sid: SID, messages: 2, assistants: 1, last_activity: "2026-12-05T08:00:00Z", first_user: "聊", resumable: true },
+          ]),
+          stderrTail: "",
+          timedOut: false,
+          stdoutOverflow: false,
+        };
+      }
+      if (t === "DELETE_SESSION") {
+        return {
+          code: 0,
+          signal: null,
+          stdoutTail: JSON.stringify({ moved: 2, trash: "t.jsonl" }),
+          stdoutFull: JSON.stringify({ moved: 2, trash: "t.jsonl" }),
+          stderrTail: "",
+          timedOut: false,
+          stdoutOverflow: false,
+        };
+      }
+      return { code: t === "GIT_HEAD" ? 128 : 0, signal: null, stdoutTail: "", stderrTail: "", timedOut: false, stdoutOverflow: false };
+    }) as unknown as HostDeps["runCore"];
+
+    const b = await boot({
+      epKey: "春物-预启动别名",
+      realCore: true,
+      realKey: true,
+      overrides: {
+        runCore: runCoreSpy,
+        resolveSessionKey: async () => {
+          await keyGate;
+          return { name: "AVA_TEST_KEY", value: "SK-TEST" };
+        },
+      },
+    });
+    const oldDir = join(b.repo.root, "data", "episodes", "春物-预启动别名");
+    const newDir = join(b.repo.root, "data", "episodes", "2026-12-05-春物-预启动别名");
+    renameSync(oldDir, newDir);
+    symlinkSync(newDir, oldDir);
+    b.svc.refreshEpisodes();
+
+    // 旧软链路径起 conv.send，卡在 await resolveSessionKey（phase=starting, proc=null）
+    const sendPromise = b.svc.dispatch("conv.send", { convKey: b.key, text: "hi" });
+    await waitFor(async () => (await snapOf(b.svc, b.key)).phase === "starting");
+
+    // 在新期删除该 sid 并确认：应弹确认框、直接中止旧别名预启动并成功删掉
+    const delRes = (await b.svc.dispatch("conv.delete", {
+      convKey: "ep:2026-12-05-春物-预启动别名",
+      sid: SID,
+    })) as { deleted: boolean; moved: number };
+    expect(b.stub.calls).toBe(1);
+    expect(delRes).toMatchObject({ deleted: true, moved: 2 });
+
+    // 放行密钥后，被中止的旧请求应直接报错且零 spawn
+    releaseKey();
+    await expect(sendPromise).rejects.toMatchObject({ code: "E_SESSION" });
+    expect(sessionSpawns()).toEqual([]);
+    expect((await snapOf(b.svc, b.key)).phase).toBe("none");
+  });
 });

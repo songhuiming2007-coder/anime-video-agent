@@ -372,7 +372,8 @@ _EPISODE_TOP_DIR = re.compile(r"(?:^|/)episodes/(?!\.\.?$)[^/]+$")
 _EPISODE_VOL_DIR = re.compile(r"(?:^|/)episodes/([^/]+)/([^/]+)$")
 _PY_RENAME_OP = re.compile(
     r"\b(?:os\.rename|os\.replace|shutil\.move)\s*\("
-    r"|\.\s*(?:rename|replace)\s*\("
+    r"|\.\s*rename\s*\("
+    r"|\.\s*replace\s*\(\s*(?:[^,()]+|\([^()]*\))+\s*\)"
     r"|\bfrom\s+(?:os|shutil)\s+import\s+[^;\n]*\b(?:rename|replace|move)\b"
 )
 _PY_EPISODE_TOP_LITERAL = re.compile(
@@ -382,19 +383,25 @@ _PY_EPISODE_VOL_LITERAL = re.compile(
     r"['\"]([^'\"]*episodes/+[^/\s'\"]+/+[^/\s'\"]+)(?:/\.?)?['\"]"
 )
 _PY_CWD_LITERAL = re.compile(
-    r"(?:rename|replace|move|Path)\s*\(\s*['\"]\./?['\"]"
-    r"|\bos\.getcwd\s*\(\s*\)|\bPath\.cwd\s*\(\s*\)"
+    r"(?:rename|replace|move)\s*\(\s*['\"]\./?['\"]"
+    r"|\bPath\s*\(\s*['\"]\./?['\"]\s*\)(?!\s*/)"
+    r"|\bos\.getcwd\s*\(\s*\)(?!\s*/)|\bPath\.cwd\s*\(\s*\)(?!\s*/)"
 )
-_PY_PARENT_LITERAL = re.compile(r"(?:rename|replace|move|Path)\s*\(\s*['\"]\.\./?['\"]")
+_PY_PARENT_LITERAL = re.compile(
+    r"(?:rename|replace|move)\s*\(\s*['\"]\.\./?['\"]"
+    r"|\bPath\s*\(\s*['\"]\.\./?['\"]\s*\)(?!\s*/)"
+)
 _SHELL_SEP_TOKENS = frozenset({";", "&&", "||", "|", "&", "\n"})
 _SHELL_WRAPPER_CMDS = frozenset(
-    {"env", "command", "nohup", "exec", "time", "sudo", "then", "do", "else", "elif", "!"}
+    {"env", "command", "nohup", "exec", "time", "sudo", "then", "do", "else", "elif", "!", "{"}
 )
 _WRAPPER_VALUE_OPTS: dict[str, frozenset[str]] = {
     "env": frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}),
     "sudo": frozenset({"-u", "-g", "-C", "-p", "-h", "-r", "-t"}),
+    "exec": frozenset({"-a"}),
 }
 _SHELL_SUBSHELL_CMDS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
+_AMP_REDIR_PAT = re.compile(r"(?:(?<=^)|(?<=[\s;&|()]))(?:[0-9]*[<>]&[0-9-]+|&>>?\s*[^\s;&|()]+)")
 _REDIR_OP_ONLY = re.compile(r"^(?:[0-9]*|&)(?:>>|<<-?|<<<|<&|>&|<>|>\|?|<)$")
 _REDIR_WITH_TARGET = re.compile(r"^(?:[0-9]*|&)(?:>>|<<-?|<<<|<&|>&|<>|>\|?|<).+")
 
@@ -440,17 +447,13 @@ def _episode_rel_tails(ep_dir: Path) -> set[str]:
 
 
 def _is_volume_dir_candidate(norm: str, ep_dir: Path | None) -> bool:
-    """判定两段路径 `episodes/<proj>/<seg>` 是否指向企划下的成员卷目录（不误伤普通期子文件如 `ep1/tmp.txt`）。"""
+    """判定两段路径 `episodes/<proj>/<seg>` 是否指向企划下的成员卷目录（不误伤普通期子文件或企划内非卷工作子目录）。"""
     m = _EPISODE_VOL_DIR.search(norm)
     if not m:
         return False
     proj, seg = m.group(1), m.group(2)
     if seg in (".", "..") or seg.startswith((".", "_")):
         return False
-    if ep_dir is not None and _is_volume_ep_dir(ep_dir):
-        if ep_dir.parent.name == proj or ep_dir.resolve().parent.name == proj:
-            if not Path(seg).suffix:
-                return True
     disk_candidates: list[Path] = []
     if norm.startswith("/"):
         disk_candidates.append(Path(norm))
@@ -461,16 +464,23 @@ def _is_volume_dir_candidate(norm: str, ep_dir: Path | None) -> bool:
         from pipeline import paths as pipeline_paths
 
         disk_candidates.append(pipeline_paths.ROOT / "data" / "episodes" / proj / seg)
+    saw_existing = False
     for p in disk_candidates:
         try:
             if (p / "01-topic.md").exists() or (p / "session.jsonl").exists() or (p / "_agent").is_dir():
                 return True
-            if (p.parent / "00-project.md").is_file() and (
-                p.is_dir() or (not p.exists() and not Path(seg).suffix)
-            ):
+            if p.exists():
+                # 盘上已存在但不含任何卷标志（01-topic.md / session.jsonl / _agent）：按普通工作子目录或文件放行
+                saw_existing = True
+                continue
+            if (p.parent / "00-project.md").is_file() and not Path(seg).suffix:
                 return True
         except OSError:
             continue
+    if not saw_existing and ep_dir is not None and _is_volume_ep_dir(ep_dir):
+        if ep_dir.parent.name == proj or ep_dir.resolve().parent.name == proj:
+            if not Path(seg).suffix:
+                return True
     return False
 
 
@@ -533,7 +543,7 @@ def _is_episode_dir_operand(
 
 def _split_shell_segments(command: str) -> list[list[str]]:
     """按 shell 控制分隔符（含换行）拆分子命令词列表；保留 `(` / `)` 为独立标记以支持子 shell `cd` 栈。"""
-    normalized = re.sub(r"\\\r?\n", "", command)
+    normalized = _AMP_REDIR_PAT.sub(" ", re.sub(r"\\\r?\n", "", command))
     try:
         lex = shlex.shlex(normalized, posix=True, punctuation_chars=";&|()\n")
         lex.whitespace = " \t\r"
@@ -678,6 +688,7 @@ def _episode_move_hit(
     ep = Path(episode_dir) if episode_dir is not None else None
     virtual_cwd: str | None = _cwd if _cwd is not None else (_norm_posix(str(ep)) if ep is not None else None)
     cwd_stack: list[str | None] = []
+    dir_stack: list[str | None] = []
 
     for raw_seg in _split_shell_segments(command):
         if raw_seg == ["("]:
@@ -722,7 +733,7 @@ def _episode_move_hit(
             continue
         head = seg[idx]
         head_base = head.rsplit("/", 1)[-1]
-        if head_base == "cd":
+        if head_base in ("cd", "pushd"):
             cd_target: str | None = None
             j = idx + 1
             while j < len(seg):
@@ -736,7 +747,22 @@ def _episode_move_hit(
                     continue
                 cd_target = a
                 break
+            if head_base == "pushd" and cd_target is not None:
+                dir_stack.append(virtual_cwd)
             virtual_cwd = _advance_virtual_cwd(seg_cwd, cd_target or "") if cd_target is not None else None
+            continue
+        if head_base == "popd":
+            if dir_stack:
+                virtual_cwd = dir_stack.pop()
+            continue
+        if head_base == "eval" and _depth < 3:
+            eval_args = seg[idx + 1 :]
+            if eval_args and eval_args[0] == "--":
+                eval_args = eval_args[1:]
+            if eval_args and _episode_move_hit(
+                " ".join(eval_args), episode_dir=ep, _cwd=seg_cwd, _depth=_depth + 1
+            ):
+                return True
             continue
         if head_base in _SHELL_SUBSHELL_CMDS and _depth < 3:
             j = idx + 1
@@ -745,8 +771,11 @@ def _episode_move_hit(
                 if a == "--":
                     break
                 if a.startswith("-") and not a.startswith("--") and "c" in a[1:]:
-                    if j + 1 < len(seg) and _episode_move_hit(
-                        seg[j + 1], episode_dir=ep, _cwd=seg_cwd, _depth=_depth + 1
+                    script_idx = j + 1
+                    if script_idx < len(seg) and seg[script_idx] == "--":
+                        script_idx += 1
+                    if script_idx < len(seg) and _episode_move_hit(
+                        seg[script_idx], episode_dir=ep, _cwd=seg_cwd, _depth=_depth + 1
                     ):
                         return True
                     break

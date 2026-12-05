@@ -592,7 +592,11 @@ export class SessionManager {
       // H4：立刻向 renderer 同步 ending 状态，避免关闭进程宽限期内界面看起来无反应
       if (this.focused.get(s.key) === s.stateKey) this.pushSnapshot(s.key);
       this.deps.changed();
-      this.writeFrame(s, SHUTDOWN_FRAME());
+      try {
+        this.writeFrame(s, SHUTDOWN_FRAME());
+      } catch {
+        // 管道已断（EPIPE）：落入 waitEnd / SIGTERM 收尾，不产生未捕获 Rejection
+      }
       const ended = await this.waitEnd(s, this.timing.endWaitMs);
       if (ended) return ended;
       // 只把 SIGTERM 发给会话 pid：同组里的 browser driver 会在会话处理器之前被杀
@@ -830,7 +834,7 @@ export class SessionManager {
     s.pendingOrphanEnd = false;
     s.orphanClosing = true;
     this.deps.diag(diagMsg);
-    void this.endState(s);
+    void this.endState(s).catch(() => undefined);
   }
 
   /**
@@ -954,7 +958,16 @@ export class SessionManager {
 
     await Promise.all(
       targets.map(async (s) => {
-        if (s.phase === "ending") {
+        if (!s.proc) {
+          if (opts.forceBusy) {
+            s.pendingOrphanEnd = true;
+            s.orphanClosing = true;
+            this.finishExit(s, null, null);
+          } else if (s.pendingOrphanEnd) {
+            s.orphanClosing = true;
+            await this.waitEnd(s, this.timing.readyMs + this.timing.endWaitMs + this.timing.killGraceMs);
+          }
+        } else if (s.phase === "ending") {
           s.orphanClosing = true;
           if (s.endPromise) await s.endPromise;
           if ((s.phase as ConvPhase) !== "exited") await this.waitEnd(s, this.timing.killGraceMs);

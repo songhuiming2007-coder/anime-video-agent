@@ -96,7 +96,7 @@ def test_model_switch_copy_entry_effort_only_empty_and_corrupt_source(tmp_path: 
     bad_path.parent.mkdir(parents=True, exist_ok=True)
     bad_path.write_text("{not-json", encoding="utf-8")
     warn_msg = model_switch.copy_entry(bad_src, bad_dst, sid)
-    assert warn_msg is not None and "损坏" in warn_msg or (warn_msg is not None and len(warn_msg) > 0)
+    assert warn_msg is not None and "无法解析" in warn_msg
     assert not model_switch.store_path(bad_dst).exists()
 
 
@@ -235,18 +235,27 @@ def test_claim_sid_lock_message_distinguishes_idea_and_episode(
         "mv ../03-破晓淬火 ../03-新名",
         "mv .. ../企划新名",
         "cd .. && mv 03-破晓淬火 03-新名",
+        "pushd .. && mv 03-破晓淬火 03-新名",
         "(cd .. && mv 03-破晓淬火 03-新名)",
         "set -e\nmv data/episodes/ep1 data/episodes/ep2",
         "# rename episode\nmv data/episodes/ep1 data/episodes/ep2",
+        "mv 2>&1 data/episodes/ep1 data/episodes/ep2",
+        "mv &>/dev/null data/episodes/ep1 data/episodes/ep2",
+        "{ mv data/episodes/ep1 data/episodes/ep2; }",
         "mv data/episodes/ep1/. data/episodes/ep2",
         "mv data/episodes/ep1/../ep1 data/episodes/ep2",
         "mv data/episodes//ep1 data/episodes/ep2",
         "env -i mv data/episodes/ep1 data/episodes/ep2",
         "command -p mv data/episodes/ep1 data/episodes/ep2",
+        "exec -a fake_mv mv data/episodes/ep1 data/episodes/ep2",
         'bash -c "mv data/episodes/ep1 data/episodes/ep2"',
+        'bash -c -- "mv data/episodes/ep1 data/episodes/ep2"',
+        'eval "mv data/episodes/ep1 data/episodes/ep2"',
+        "eval mv data/episodes/ep1 data/episodes/ep2",
         "mv data/episodes/Aimer-传奇企划志/03-破晓淬火 data/episodes/Aimer-传奇企划志/03-新名",
         'python3 -c "import os; os.rename(\'data/episodes/ep1\', \'data/episodes/ep2\')"',
         'python3 -c "from pathlib import Path; Path(\'data/episodes/ep1\').replace(\'data/episodes/ep2\')"',
+        'python3 -c "from pathlib import Path; Path(\'data/episodes/ep1\').replace(Path(\'data/episodes/ep2\'))"',
         'python3 -c "from os import rename; rename(\'.\', \'../ep2\')"',
         'python3 -c "import os; os.rename(os.getcwd(), \'../ep2\')"',
     ],
@@ -280,6 +289,14 @@ def test_bash_danger_tags_catches_non_active_volume_move_from_project_and_idea(
         'python3 -c "import os; os.rename(\'data/episodes/Aimer-传奇企划志/03-破晓淬火\', \'data/episodes/Aimer-传奇企划志/03-新名\')"',
         episode_dir=None,
     )
+    # 企划内非卷普通工作子目录（无 01-topic.md / session.jsonl / _agent）改名不误伤
+    assets_dir = proj / "assets"
+    assets_dir.mkdir()
+    assert "[移动/重命名期目录]" not in status_card.bash_danger_tags("mv assets assets-bak", episode_dir=proj)
+    assert "[移动/重命名期目录]" not in status_card.bash_danger_tags(
+        "mv data/episodes/Aimer-传奇企划志/assets data/episodes/Aimer-传奇企划志/assets-bak",
+        episode_dir=None,
+    )
     # 但企划会话里移动普通文件（如非目录且带后缀）或其它普通期下 tmp.txt 不误伤
     plain = repo / "data" / "episodes" / "ep1"
     plain.mkdir(parents=True)
@@ -306,6 +323,11 @@ def test_bash_danger_tags_catches_non_active_volume_move_from_project_and_idea(
         'python3 -c "import os; os.rename(\'data/episodes/Aimer-传奇企划志/03-破晓淬火/07-cover/a.png\', \'data/episodes/Aimer-传奇企划志/03-破晓淬火/07-cover/b.png\')"',
         'python3 -c "import shutil; shutil.move(\'/tmp/cover.png\', \'.\')"',
         'python3 -c "import pandas as pd; p=\'data/episodes/ep1/data.csv\'; df.rename(columns={\'a\':\'b\'})"',
+        'python3 -c "from pathlib import Path; t=(Path(\'.\')/\'02-script.md\').read_text().replace(\'a\',\'b\'); print(t)"',
+        'python3 -c "from pathlib import Path; print([f.name.replace(\'.png\',\'.jpg\') for f in Path.cwd().glob(\'*.png\')])"',
+        'python3 -c "import os; print(os.getcwd().replace(\'/\',\'_\'))"',
+        'python3 -c "from pathlib import Path; ep=Path(\'data/episodes/ep1\'); print((ep/\'01-topic.md\').read_text().replace(\'a\',\'b\'))"',
+        'python3 -c "from pathlib import Path; (Path(\'.\')/\'07-cover\'/\'a.png\').rename(\'07-cover/b.png\')"',
     ],
 )
 def test_bash_danger_tags_allows_normal_file_moves_in_episode(cmd: str, tmp_path: Path) -> None:
