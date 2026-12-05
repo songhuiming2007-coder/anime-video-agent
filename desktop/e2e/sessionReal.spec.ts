@@ -4,7 +4,7 @@
 // - 帧的形状：以真实 core 实际发出的帧为准，逐类与 TS 侧 `convFrames.REQUIRED` 比对键集合（TX-0）；
 // - 失败原文：界面文本与真实 `session.jsonl` 里对应 tool 消息的 content 逐字节比对（TX-1）；
 // - 配对：假端点对配对不齐的历史回 400，`badPairings == 0` 由真实请求体证明。
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { copyFileSync, existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test, type Page } from "@playwright/test";
@@ -14,6 +14,7 @@ import { convSnapshot, fingerprintOf, launchSession, pendingObj, quitStubCalls, 
 import { ACK_TEMPLATES, spawns } from "./ackFixtures";
 import { CONDITIONAL, OUT_TYPES, parseOutFrame, REQUIRED } from "../src/shared/convFrames";
 import { parseLossless } from "../src/shared/losslessJson";
+import { PY } from "../tests/helpers";
 import { fixtureWrite } from "../tests/fixtures/session";
 
 type Ctx = SessionFixture & { L: Launched; llm: FakeLlm };
@@ -120,6 +121,8 @@ test("TX-0 契约：真实 core 的每一帧都过 parseOutFrame、framesLost==0
     const snap = await convSnapshot(L, "ep:SESS-A");
     expect(snap.framesLost).toBe(0);
     expect(llm.badPairings).toBe(0);
+    // activity 瞬态槽绝不进入 entries[] 历史缓冲
+    expect(frames.some((f) => f.t === "activity")).toBe(false);
 
     const seen = assertFrameContract(frames);
     // 这一轮必须真的覆盖到这些帧类（含 D173 新增 thinking_delta / thinking / turn_finished.thoughts_tokens），否则对拍是空转
@@ -158,6 +161,92 @@ test("TX-0 契约：真实 core 的每一帧都过 parseOutFrame、framesLost==0
     const histEnd = replayFrames.find((f) => f.t === "history" && f.role === "turn_end");
     expect(histEnd?.thoughts_tokens).toBe(500);
   });
+});
+
+test("TX-0d 契约：真实 core 原始 stdout 帧（含 activity 全部运行态与 step 块号）双向精确键集对拍", async () => {
+  const llm = await startFakeLlm();
+  const fx = realCoreFixture(llm.url, ["SESS-A"]);
+  try {
+    // 触发 retrying(503) -> requesting -> thinking(stream) -> tools + awaiting_human -> streaming -> turn_finished
+    const step1 = toolCalls({ name: "read_status", args: {} }, CARD_RM);
+    llm.push(
+      { message: { role: "assistant", content: null }, status: 503, errorMessage: "upstream busy" },
+      {
+        message: { ...step1.message, reasoning_content: "核对状态并准备清理临时文件。".repeat(2) },
+        usage: { prompt_tokens: 900, thoughts_tokens: 120 },
+        stream: true,
+      },
+      {
+        message: { role: "assistant", content: "处理完了。", reasoning_content: "汇总工具结果。".repeat(2) },
+        usage: { prompt_tokens: 1100, thoughts_tokens: 80 },
+        stream: true,
+      },
+    );
+
+    const proc = spawn(PY, ["-m", "pipeline.agent.protocol", join(fx.repo.eps, "SESS-A")], {
+      cwd: fx.repo.root,
+      env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1", PYTHONUTF8: "1", AVA_TEST_KEY: "sk-ava-test-key" },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    const allFrames: Frame[] = [];
+    let buf = "";
+    const write = (obj: Record<string, unknown>) => proc.stdin.write(`${JSON.stringify({ v: 1, ...obj })}\n`);
+    let sentUser = false;
+    let sentShutdown = false;
+
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        proc.kill("SIGKILL");
+        reject(new Error(`TX-0d 超时；已收帧类型：${allFrames.map((f) => `${f.t}${f.t === "activity" ? `(${String(f.phase)})` : ""}`).join(", ")}`));
+      }, 30_000);
+      proc.on("error", (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+      proc.on("exit", () => {
+        clearTimeout(timer);
+        resolve();
+      });
+      proc.stdout.on("data", (chunk: Buffer) => {
+        buf += chunk.toString("utf-8");
+        let nl = buf.indexOf("\n");
+        while (nl >= 0) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          nl = buf.indexOf("\n");
+          if (!line) continue;
+          const f = JSON.parse(line) as Frame;
+          allFrames.push(f);
+          if (f.t === "ready" && !sentUser) {
+            sentUser = true;
+            write({ t: "user_message", text: "看下状态并删临时文件", rid: "r1" });
+          } else if (f.t === "request") {
+            write({ t: "answer", request_id: String(f.request_id), decision: "approve", feedback: null, rid: "r2" });
+          } else if (f.t === "turn_finished" && !sentShutdown) {
+            sentShutdown = true;
+            write({ t: "shutdown" });
+          }
+        }
+      });
+    });
+
+    const seen = assertFrameContract(allFrames);
+    expect(seen.has("activity")).toBe(true);
+    const actPhases = new Set(allFrames.filter((f) => f.t === "activity").map((f) => String(f.phase)));
+    for (const ph of ["requesting", "retrying", "thinking", "streaming", "tools", "awaiting_human"]) {
+      expect(actPhases.has(ph), `真实 core 未发出 activity(${ph})`).toBe(true);
+    }
+    // 确认流式与定型内容帧均携带合法 step
+    for (const t of ["thinking_delta", "thinking", "assistant_delta", "assistant"]) {
+      const sample = allFrames.find((f) => f.t === t);
+      expect(sample, `缺少 ${t} 帧`).toBeDefined();
+      expect(typeof sample?.step).toBe("number");
+    }
+  } finally {
+    await llm.close();
+    fx.cleanup();
+  }
 });
 
 test("TX-0c 契约（D81）：卷会话与企划会话的帧过契约；企划会话 read_artifact 读到两卷定稿；卷会话首轮请求含卷表", async () => {

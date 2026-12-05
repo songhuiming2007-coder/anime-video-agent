@@ -91,6 +91,16 @@ def record(*, url: str, final_url: str | None, kind: str, text: str, sid: str | 
     return rid
 
 
+def record_paths(rid: str, *, has_refs: bool = False) -> tuple[str, str | None]:
+    """根据 `record()` 返回的记录号推导相对 `data/library/` 的全文与 refs 路径（供 `read_artifact(area="library")` 切片复查）。"""
+    key, sep, rest = str(rid or "").partition("-")
+    if not key or not sep or not rest:
+        raise ValueError(f"非法抓取记录号: {rid!r}")
+    text_rel = f"fetch-log/{key}/{rest}.txt"
+    refs_rel = f"fetch-log/{key}/{rest}.refs.json" if has_refs else None
+    return text_rel, refs_rel
+
+
 def origin_label(entry: dict[str, Any]) -> str:
     """报告里怎么标这份留档的来源（D136 ③）。"""
     origin = entry.get("origin") or "session"

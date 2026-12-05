@@ -436,10 +436,10 @@ def test_tp1_fd_isolation_and_forged_frames(world, endpoint, tmp_path) -> None:
     assert any("PRINT-TO-STDOUT" in f["text"] for f in logs)
     assert all(f["stream"] in ("stdout", "stderr") for f in logs)
     # 每一行都能解析且 t 属于出站闭集
-    outbound = {"ready", "history", "turn_started", "thinking_delta", "thinking", "assistant_delta",
+    outbound = {"ready", "history", "turn_started", "activity", "thinking_delta", "thinking", "assistant_delta",
                 "assistant", "tool", "request", "request_closed",
                 "command_result", "stop_points", "turn_finished", "log", "notice", "error", "bye",
-                "model_config"}   # D91：ready 之后报本会话模型；D173：thinking 流式/定型帧
+                "model_config"}   # D91：ready 之后报本会话模型；D173：thinking 流式/定型帧；统一运行态 activity 帧
     assert set(proto_proc.kinds()) <= outbound
 
 
@@ -504,7 +504,7 @@ def test_d52_blocked_turn_sends_notice_with_pattern(world, endpoint, tmp_path) -
     turn_frames = frames[start:end + 1]  # 启动期另有回合外 notice，不算本轮
     kinds = [f["t"] for f in turn_frames]
     assert kinds == ["turn_started", "notice", "turn_finished", "stop_points"], kinds
-    notice = turn_frames[1]
+    notice = next(f for f in turn_frames if f["t"] == "notice")
     assert notice["level"] == "error" and notice["code"] == "egress_blocked"
     assert "「cloud.local.json」" in notice["text"]
     assert "SEKRIT-42" not in notice["text"], "notice 只给模式名，不转述请求内容"
@@ -533,8 +533,9 @@ def test_failed_turn_sends_error_notice_and_logs_error(world, endpoint, tmp_path
     end = next(i for i, f in enumerate(frames)
                if f.get("t") == "stop_points" and f.get("turn_id") == finished["turn_id"])
     turn_frames = frames[start:end + 1]
-    assert [f["t"] for f in turn_frames] == ["turn_started", "notice", "turn_finished", "stop_points"]
-    notice = turn_frames[1]
+    assert [f["t"] for f in turn_frames if f["t"] != "activity"] == ["turn_started", "notice", "turn_finished", "stop_points"]
+    assert any(f["t"] == "activity" and f.get("phase") == "requesting" for f in turn_frames)
+    notice = next(f for f in turn_frames if f["t"] == "notice")
     assert notice["level"] == "error" and notice["code"] == "turn_failed"
     assert "gemini-3.7-flash-high" in notice["text"] and "400" in notice["text"]
     assert "已回滚" in notice["text"] and "重发" in notice["text"]

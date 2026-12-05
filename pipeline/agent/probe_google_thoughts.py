@@ -1,0 +1,348 @@
+"""`python -m pipeline.agent.probe_google_thoughts`：实测 Google 原生模型 `includeThoughts` 与思考签名稳定性。
+
+对每个候选模型执行三项真实流式用例（均携带 `includeThoughts: true`）：
+1. **Case 1（短推理流式）**：验证 `thinking_delta` 实时到达、`thoughts_tokens > 0`、正文非空；
+2. **Case 2（多轮并发工具调用 + 签名回放）**：验证 `functionCall.id`、`thoughtSignature`、
+   `text_thought_signature` 跨轮回放无 `MALFORMED_RESPONSE` / 空 `STOP`；
+3. **Case 3（~100k 字符长上下文压测）**：以 `reasoning_effort="high"` 压测长上下文下的
+   思维流保活首包时间、召回准确度与完整结束。
+
+默认仅打印实测报告（dry-run）；传 `--write` 时把三项全过的模型写入 `config/agent/compact.json`
+的 `google_include_thoughts: true` 与 `google_thinking_mode`，并在 `_source` 留存实测数据。
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import json
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+from pipeline import paths
+from pipeline.agent import auth, llm
+
+DEFAULT_MODELS: tuple[str, ...] = (
+    "gemini-4-neon",
+    "gemini-4-argon",
+    "gemini-4-carbon",
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+)
+
+_PROBE_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "lookup_episode",
+            "description": "查询指定集数的剧情要点。",
+            "parameters": {
+                "type": "object",
+                "properties": {"episode": {"type": "integer"}},
+                "required": ["episode"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "lookup_character",
+            "description": "查询指定角色的性格关键词。",
+            "parameters": {
+                "type": "object",
+                "properties": {"name": {"type": "string"}},
+                "required": ["name"],
+            },
+        },
+    },
+]
+
+
+def _build_long_context(target_chars: int = 100_000) -> str:
+    anchor = "【第07集 14:22 关键道具记录】社团活动室桌角抽屉里藏着一支蓝色玻璃钢笔，笔帽刻有缩写 Y.I.。"
+    unit = (
+        "【场景记录】午后教室窗边光线斜落，侍奉部成员围绕活动委托展开讨论，对话在克制与试探之间来回推进。"
+        "背景细节包含黑板值日表、旧笔记本、红茶杯与走廊远处社团部员的脚步声，节奏平稳且无剧烈冲突。\n"
+    )
+    chunks: list[str] = []
+    total = 0
+    inserted = False
+    idx = 1
+    while total < target_chars:
+        if not inserted and total >= target_chars // 2:
+            chunks.append(anchor + "\n")
+            total += len(anchor) + 1
+            inserted = True
+        line = f"段落 {idx:04d}：{unit}"
+        chunks.append(line)
+        total += len(line)
+        idx += 1
+    return "".join(chunks)
+
+
+def _call_with_metrics(
+    cfg: llm.LLMConfig,
+    messages: list[dict[str, Any]],
+    *,
+    tools: list[dict[str, Any]] | None = None,
+    tool_choice: str | None = None,
+    timeout: float = 180.0,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    think_chunks: list[str] = []
+    text_chunks: list[str] = []
+    t0 = time.monotonic()
+    first_think_s: float | None = None
+    first_text_s: float | None = None
+
+    def _on_think(s: str) -> None:
+        nonlocal first_think_s
+        if first_think_s is None:
+            first_think_s = round(time.monotonic() - t0, 2)
+        think_chunks.append(s)
+
+    def _on_text(s: str) -> None:
+        nonlocal first_text_s
+        if first_text_s is None:
+            first_text_s = round(time.monotonic() - t0, 2)
+        text_chunks.append(s)
+
+    llm._LAST_USAGE.set(None)
+    t_inc = llm._GOOGLE_THOUGHTS_OVERRIDE.set(True)
+    t_thk = llm._ON_THINKING_DELTA.set(_on_think)
+    t_txt = llm._ON_TEXT_DELTA.set(_on_text)
+    try:
+        msg = llm.chat_complete(
+            messages,
+            tools=tools,
+            config=cfg,
+            timeout=timeout,
+            tool_choice=tool_choice,
+        )
+    finally:
+        llm._ON_TEXT_DELTA.reset(t_txt)
+        llm._ON_THINKING_DELTA.reset(t_thk)
+        llm._GOOGLE_THOUGHTS_OVERRIDE.reset(t_inc)
+
+    usage = llm._LAST_USAGE.get() or {}
+    metrics = {
+        "total_s": round(time.monotonic() - t0, 2),
+        "first_think_s": first_think_s,
+        "first_text_s": first_text_s,
+        "think_chunks": len(think_chunks),
+        "think_chars": sum(len(x) for x in think_chunks),
+        "text_chunks": len(text_chunks),
+        "text_chars": sum(len(x) for x in text_chunks),
+        "prompt_tokens": usage.get("prompt_tokens"),
+        "thoughts_tokens": usage.get("thoughts_tokens"),
+        "thinking_blocks": len(msg.get("thinking_blocks") or []),
+        "has_text_sig": bool(msg.get("text_thought_signature")),
+    }
+    return msg, metrics
+
+
+def _make_google_cfg(cred: dict[str, Any], model: str, effort: str) -> llm.LLMConfig:
+    return llm.LLMConfig(
+        base_url=str(cred["base_url"]),
+        model=model,
+        api_key=str(cred.get("api_key") or ""),
+        api_protocol=str(cred.get("api_protocol") or "google-generative-ai"),
+        extra_headers=dict(cred.get("extra_headers") or {}),
+        extra_config=dict(cred.get("extra_config") or {}),
+        reasoning_effort=effort,
+        auth_type=cred.get("auth_type"),
+        provider="google",
+    )
+
+
+def probe_model(cred: dict[str, Any], model: str, *, timeout: float = 180.0) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "model": model,
+        "thinking_mode": "level" if llm._uses_google_thinking_level(model) else "budget",
+        "cases": {},
+        "passed": False,
+    }
+
+    # Case 1: 短推理流式（使用需要多步排除法的逻辑题，触发真实思考摘要）
+    try:
+        cfg1 = _make_google_cfg(cred, model, "high")
+        msg1, m1 = _call_with_metrics(
+            cfg1,
+            [{
+                "role": "user",
+                "content": (
+                    "五人排成一排（1到5号）：甲不在两端；乙紧挨着丙的左边；丁在戊右边且两人中间恰隔1人；"
+                    "甲和戊不相邻；丙不在5号位。请列出唯一合法排列（1到5号）并简述关键排除步骤。"
+                ),
+            }],
+            timeout=timeout,
+        )
+        ok1 = bool((msg1.get("content") or "").strip())
+        out["cases"]["case1_short_stream"] = {
+            "ok": ok1,
+            **m1,
+            "reply_head": str(msg1.get("content") or "")[:80],
+        }
+    except Exception as exc:  # noqa: BLE001 - 探针必须如实记录单用例失败
+        out["cases"]["case1_short_stream"] = {
+            "ok": False,
+            "error": str(exc),
+            "error_kind": getattr(exc, "error_kind", None),
+        }
+
+    # Case 2: 多轮并发工具调用 + thoughtSignature 回放
+    try:
+        cfg2 = _make_google_cfg(cred, model, "medium")
+        convo2: list[dict[str, Any]] = [
+            {
+                "role": "user",
+                "content": "请同时调用 lookup_episode(episode=7) 和 lookup_character(name='一色彩羽') 两个工具，不要直接回答。",
+            }
+        ]
+        msg2a, m2a = _call_with_metrics(
+            cfg2, convo2, tools=_PROBE_TOOLS, tool_choice="required", timeout=timeout
+        )
+        calls = msg2a.get("tool_calls") or []
+        if not calls:
+            raise llm.LLMError("Case 2 首轮未返回 tool_calls", error_kind="empty_response")
+        convo2.append(msg2a)
+        for c in calls:
+            cid = str(c.get("id") or "")
+            cname = str((c.get("function") or {}).get("name") or "")
+            res = (
+                {"ok": True, "episode": 7, "summary": "第7集文化祭筹备与咖啡厅试营业"}
+                if cname == "lookup_episode"
+                else {"ok": True, "name": "一色彩羽", "traits": ["后辈感", "社交推进"]}
+            )
+            convo2.append({
+                "role": "tool",
+                "tool_call_id": cid,
+                "name": cname,
+                "content": json.dumps(res, ensure_ascii=False),
+            })
+        msg2b, m2b = _call_with_metrics(
+            cfg2, convo2, tools=_PROBE_TOOLS, tool_choice="none", timeout=timeout
+        )
+        ok2 = bool((msg2b.get("content") or "").strip())
+        out["cases"]["case2_tool_signature_replay"] = {
+            "ok": ok2,
+            "turn1_calls": len(calls),
+            "turn1_call_sigs": sum(1 for c in calls if c.get("thoughtSignature")),
+            "turn1": m2a,
+            "turn2": m2b,
+            "reply_head": str(msg2b.get("content") or "")[:80],
+        }
+    except Exception as exc:  # noqa: BLE001
+        out["cases"]["case2_tool_signature_replay"] = {
+            "ok": False,
+            "error": str(exc),
+            "error_kind": getattr(exc, "error_kind", None),
+        }
+
+    # Case 3: ~100k 字符长上下文压测（high effort）
+    try:
+        cfg3 = _make_google_cfg(cred, model, "high")
+        long_doc = _build_long_context(100_000)
+        msg3, m3 = _call_with_metrics(
+            cfg3,
+            [
+                {
+                    "role": "user",
+                    "content": (
+                        f"{long_doc}\n\n请根据上面资料完成两件事："
+                        "1) 找到第07集 14:22 的关键道具及笔帽缩写；"
+                        "2) 对比前文其他常规段落，用两句话推理为什么这条记录的叙事密度明显异于周围段落。"
+                    ),
+                }
+            ],
+            timeout=timeout,
+        )
+        reply3 = str(msg3.get("content") or "")
+        recalled = ("蓝色玻璃钢笔" in reply3) and ("Y.I." in reply3 or "Y.I" in reply3)
+        ok3 = bool(reply3.strip() and recalled)
+        out["cases"]["case3_long_context_100k"] = {
+            "ok": ok3,
+            "recalled": recalled,
+            **m3,
+            "reply_head": reply3[:100],
+        }
+    except Exception as exc:  # noqa: BLE001
+        out["cases"]["case3_long_context_100k"] = {
+            "ok": False,
+            "error": str(exc),
+            "error_kind": getattr(exc, "error_kind", None),
+        }
+
+    # 准入硬门：三项用例全部零异常完成，且至少在一项用例实测收到流式 thinking_delta（证明该模型开启 includeThoughts 确有思维流产出）
+    any_thought_stream = any(
+        (c.get("think_chars") or 0) > 0
+        or ((c.get("turn1") or {}).get("think_chars") or 0) > 0
+        or ((c.get("turn2") or {}).get("think_chars") or 0) > 0
+        for c in out["cases"].values()
+    )
+    out["saw_thought_stream"] = any_thought_stream
+    out["passed"] = any_thought_stream and all(bool(c.get("ok")) for c in out["cases"].values())
+    return out
+
+
+def _apply_to_compact_json(results: list[dict[str, Any]], root: Path) -> None:
+    cfg_path = root / "config" / "agent" / "compact.json"
+    data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    models_map = data.setdefault("models", {})
+    today = datetime.date.today().isoformat()
+    for res in results:
+        model = res["model"]
+        entry = models_map.setdefault(model, {"window": 1048576, "reliable_ratio": 1.0})
+        entry["google_thinking_mode"] = res["thinking_mode"]
+        entry["google_include_thoughts"] = bool(res["passed"])
+        c1 = res["cases"].get("case1_short_stream", {})
+        c2 = res["cases"].get("case2_tool_signature_replay", {})
+        c3 = res["cases"].get("case3_long_context_100k", {})
+        if res["passed"]:
+            note = (
+                f"probe_google_thoughts {today}: 三项实测全通过（mode={res['thinking_mode']}；"
+                f"短推理首思 {c1.get('first_think_s')}s/{c1.get('think_chars')}字；"
+                f"2轮工具签名回放 ok；100k长文high首思 {c3.get('first_think_s')}s/总计 {c3.get('total_s')}s 召回准确）→ 启用 includeThoughts。"
+            )
+        else:
+            failed = [k for k, v in res["cases"].items() if not v.get("ok")]
+            note = (
+                f"probe_google_thoughts {today}: 未全通过（失败项 {failed}；"
+                f"c1={c1.get('error') or c1.get('ok')} c2={c2.get('error') or c2.get('ok')} "
+                f"c3={c3.get('error') or c3.get('ok')}）→ 保持 includeThoughts=false。"
+            )
+        src = str(entry.get("_source") or "")
+        entry["_source"] = (src.rstrip("。") + "。" if src else "") + note
+    cfg_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="实测 Google 原生模型 includeThoughts 稳定性")
+    parser.add_argument("--models", nargs="+", default=list(DEFAULT_MODELS), help="待测模型列表")
+    parser.add_argument("--timeout", type=float, default=180.0, help="单用例超时秒数")
+    parser.add_argument("--write", action="store_true", help="将实测结果写回 config/agent/compact.json")
+    args = parser.parse_args(argv)
+
+    cred = auth.resolve_provider_credential("google", root=paths.ROOT)
+    if cred is None:
+        print("probe_google_thoughts: 未找到已登录的 google 凭据，请先 /login google", file=sys.stderr)
+        return 2
+
+    results: list[dict[str, Any]] = []
+    for model in args.models:
+        print(f"=== Probing {model} ===", file=sys.stderr, flush=True)
+        res = probe_model(cred, model, timeout=args.timeout)
+        results.append(res)
+        status = "PASS" if res["passed"] else "FAIL"
+        print(f"  -> {model}: {status} ({json.dumps(res['cases'], ensure_ascii=False)})", file=sys.stderr, flush=True)
+
+    print(json.dumps(results, ensure_ascii=False, indent=2))
+    if args.write:
+        _apply_to_compact_json(results, paths.ROOT)
+        print("probe_google_thoughts: 已写入 config/agent/compact.json", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

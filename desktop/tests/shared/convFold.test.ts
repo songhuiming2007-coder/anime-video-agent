@@ -492,15 +492,15 @@ describe("D173 思考块流式与定型、结果摘要、0 工具页脚透明度
     ];
     const streaming = foldConv(entries);
     expect(streaming.rows).toHaveLength(2);
-    expect(streaming.rows[1]).toMatchObject({ k: "thinking", text: "先看草稿。", streaming: true, unfinalized: true });
+    expect(streaming.rows[1]).toMatchObject({ k: "thinking", text: "先看草稿。", state: "streaming" });
+    expect("unfinalized" in streaming.rows[1]).toBe(false);
 
     const withTextDelta = foldConv([
       ...entries,
       { k: "frame", at: 4, frame: F("assistant_delta", { turn_id: "t1", text: "好的" }, 3) },
     ]);
-    expect(withTextDelta.rows[1]).toMatchObject({ k: "thinking", text: "先看草稿。", unfinalized: true });
-    expect("streaming" in withTextDelta.rows[1] && withTextDelta.rows[1].streaming).toBeFalsy();
-    expect(withTextDelta.rows[2]).toMatchObject({ k: "assistant", text: "好的", streaming: true });
+    expect(withTextDelta.rows[1]).toMatchObject({ k: "thinking", text: "先看草稿。", state: "final" });
+    expect(withTextDelta.rows[2]).toMatchObject({ k: "assistant", text: "好的", state: "streaming" });
 
     const finalized = foldConv([
       ...entries,
@@ -509,8 +509,25 @@ describe("D173 思考块流式与定型、结果摘要、0 工具页脚透明度
       { k: "frame", at: 6, frame: F("assistant", { turn_id: "t1", kind: "answer", text: "好的，已看。" }, 5) },
     ]);
     expect(finalized.rows.map((r) => r.k)).toEqual(["user", "thinking", "assistant"]);
-    expect(finalized.rows[1]).toMatchObject({ k: "thinking", text: "先看草稿（完整版）。" });
-    expect("unfinalized" in finalized.rows[1] && finalized.rows[1].unfinalized).toBeFalsy();
+    expect(finalized.rows[1]).toMatchObject({ k: "thinking", text: "先看草稿（完整版）。", state: "final" });
+    expect(finalized.rows[2]).toMatchObject({ k: "assistant", text: "好的，已看。", state: "final" });
+  });
+
+  it("按 (turn_id, step) 精确对齐多步骤内容块；thoughts_degraded / timeout_aged_retry 只丢弃当前未定型块", () => {
+    const folded = foldConv([
+      { k: "user", at: 1, text: "多步查证" },
+      { k: "frame", at: 2, frame: F("thinking_delta", { turn_id: "t1", step: 1, text: "步骤1思考" }, 1) },
+      { k: "frame", at: 3, frame: F("thinking", { turn_id: "t1", step: 1, text: "步骤1完整思考" }, 2) },
+      { k: "frame", at: 4, frame: toolStart("read_status", "", 0, 3) },
+      { k: "frame", at: 5, frame: toolEnd("read_status", 0, true, 4) },
+      { k: "frame", at: 6, frame: F("thinking_delta", { turn_id: "t1", step: 2, text: "半截坏思考" }, 5) },
+      { k: "frame", at: 7, frame: F("notice", { level: "warn", code: "thoughts_degraded", text: "已关闭思维流重试" }, 6) },
+      { k: "frame", at: 8, frame: F("assistant_delta", { turn_id: "t1", step: 2, text: "最终答复" }, 7) },
+      { k: "frame", at: 9, frame: F("assistant", { turn_id: "t1", step: 2, kind: "answer", text: "最终答复完毕。" }, 8) },
+    ]);
+    expect(folded.rows.map((r) => r.k)).toEqual(["user", "thinking", "tool", "notice", "assistant"]);
+    expect(folded.rows[1]).toMatchObject({ k: "thinking", blockId: "t1:1", text: "步骤1完整思考", state: "final" });
+    expect(folded.rows[4]).toMatchObject({ k: "assistant", blockId: "t1:2", text: "最终答复完毕。", state: "final" });
   });
 
   it("thinking_delta 在 llm_retry / error 场景下丢弃，避免残留残缺思考块", () => {

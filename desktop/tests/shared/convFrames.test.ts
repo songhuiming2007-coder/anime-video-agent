@@ -26,6 +26,7 @@ const valid: Record<string, Record<string, unknown>> = {
   steer_returned: { items: [{ id: "q1", text: "改成 X" }] },
   session_title: { title: "检查稿件字数", source: "generated" },
   model_config: { model: "kimi-k3", reasoning_effort: null, model_source: "session", effort_source: "default" },
+  activity: { turn_id: "t1", phase: "streaming", step: 1, since_ms: 1700000000000 },
 };
 
 describe("TV-1 parseOutFrame", () => {
@@ -190,5 +191,35 @@ describe("TV-1 parseOutFrame", () => {
     expect(parseOutFrame(JSON.stringify({ ...base, t: "ready", ...valid.ready, credential_source: "auth_fallback" })).ok).toBe(true);
     expect(parseOutFrame(JSON.stringify({ ...base, t: "ready", ...valid.ready, credential_source: null })).ok).toBe(false);
     expect(parseOutFrame(JSON.stringify({ ...base, t: "ready", ...valid.ready, credential_source: 123 })).ok).toBe(false);
+  });
+
+  it("activity 帧 8 种 phase 精确校验 + 非法 phase/缺键/坏 active 项判 malformed；step 条件键校验", () => {
+    const phases: Record<string, Record<string, unknown>> = {
+      requesting: { payload_bytes: 120_000, est_tokens: 40_000, model: "gemini-4-neon", effort: "high", timeout_s: 300 },
+      thinking: { has_stream: true },
+      streaming: {},
+      tools: { active: [{ index: 0, name: "web_fetch", summary: "https://a", started_ms: 1000 }] },
+      retrying: { attempt: 1, max_attempts: 2, delay_s: 2, reason: "timeout", action: "aged_retry" },
+      compacting: { reason: "manual" },
+      awaiting_human: { request_id: "q1", kind: "tool_call", tool: "bash" },
+      wrapup: { reason: "interrupted" },
+    };
+    for (const [phase, extra] of Object.entries(phases)) {
+      const f = { ...base, t: "activity", turn_id: "t1", phase, step: 1, since_ms: 1000, ...extra };
+      expect(parseOutFrame(JSON.stringify(f)).ok, phase).toBe(true);
+    }
+    // requesting 的 effort 与 timeout_s 允许 null
+    expect(parseOutFrame(JSON.stringify({ ...base, t: "activity", turn_id: "t1", phase: "requesting", step: 1, since_ms: 1000, payload_bytes: 100, est_tokens: 20, model: "m", effort: null, timeout_s: null })).ok).toBe(true);
+    // awaiting_human 的 tool 允许 null
+    expect(parseOutFrame(JSON.stringify({ ...base, t: "activity", turn_id: "t1", phase: "awaiting_human", step: 1, since_ms: 1000, request_id: "q1", kind: "checkpoint", tool: null })).ok).toBe(true);
+    // 未知 phase / 缺条件键 / active 坏元素 → malformed
+    expect(parseOutFrame(JSON.stringify({ ...base, t: "activity", turn_id: "t1", phase: "bogus", step: 1, since_ms: 1000 })).ok).toBe(false);
+    expect(parseOutFrame(JSON.stringify({ ...base, t: "activity", turn_id: "t1", phase: "thinking", step: 1, since_ms: 1000 })).ok).toBe(false);
+    expect(parseOutFrame(JSON.stringify({ ...base, t: "activity", turn_id: "t1", phase: "tools", step: 1, since_ms: 1000, active: [{ index: "0", name: "x", summary: "", started_ms: 1 }] })).ok).toBe(false);
+    // step 条件键：有键必为数字
+    for (const t of ["thinking_delta", "thinking", "assistant_delta", "assistant"] as const) {
+      expect(parseOutFrame(JSON.stringify({ ...base, t, ...valid[t], step: 2 })).ok, t).toBe(true);
+      expect(parseOutFrame(JSON.stringify({ ...base, t, ...valid[t], step: "2" })).ok, t).toBe(false);
+    }
   });
 });

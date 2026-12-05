@@ -124,10 +124,22 @@ def _stale_placeholder(path: str, content: str) -> str:
     )
 
 
+def _extract_result_dict(content: str) -> dict[str, Any] | None:
+    try:
+        obj = json.loads(content)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    result = obj.get("result")
+    return result if isinstance(result, dict) else None
+
+
 def _placeholder(tool_name: str | None, content: str) -> str:
-    """占位串（spec §3.2 + D172 强化，按工具分文案）。head = 原文前 300 字符，盖住结果的身份区。"""
+    """占位串（spec §3.2 + D172 + 结构化路径指针，按工具分文案）。head = 原文前 300 字符，盖住结果的身份区。"""
     head = content[:AGE_HEAD_CHARS]
     n = len(content)
+    res = _extract_result_dict(content)
     if tool_name == "run_pipeline":
         # 执行型：重调 = 重新执行命令（tts run 实测单次可达 1500s，回合级判重挡不住跨回合重放），
         # 故不指引重调，指向 read_status 拿最新状态
@@ -137,13 +149,56 @@ def _placeholder(tool_name: str | None, content: str) -> str:
     if tool_name == "bash":
         # 同为执行型（D77 / ADR-0029）：原命令可能是 cp / rm / sips 改盘，重放 = 再改一遍。
         # 只指向「用只读命令重新查看」（ls / cat / ffprobe 免卡），不指引重调原命令
+        rc_tag = f"｜rc={res['returncode']}" if (res and "returncode" in res) else ""
         return (
-            f"[工具结果已老化｜原 {n} 字符｜该结果来自 bash，不要重放原命令；"
+            f"[工具结果已老化｜原 {n} 字符{rc_tag}｜该结果来自 bash，不要重放原命令；"
             f"需要现状请用只读命令（ls / cat / ffprobe 等）重新查看]\n{head}"
         )
-    if tool_name == "read_artifact":
+    if tool_name in ("web_fetch", "crawl") and res:
+        meta_bits: list[str] = []
+        url = str(res.get("final_url") or res.get("url") or "").strip()
+        if url:
+            meta_bits.append(f"url={url[:160]}")
+        fetch_file = str(res.get("fetch_file") or "").strip()
+        if fetch_file:
+            meta_bits.append(f"fetch_file={fetch_file}")
+        refs_file = str(res.get("refs_file") or "").strip()
+        if refs_file:
+            meta_bits.append(f"refs_file={refs_file}")
+        meta_s = ("｜" + "｜".join(meta_bits)) if meta_bits else ""
+        if fetch_file:
+            return (
+                f"[工具结果已老化｜原 {n} 字符{meta_s}｜已移出，勿凭印象；"
+                f"复查原文请调 read_artifact(path={fetch_file!r}, area='library', query=...) 或重新调用 {tool_name}]\n{head}"
+            )
         return (
-            f"[工具结果已老化｜原 {n} 字符｜已移出，勿凭印象；需要全文请重新调用 read_artifact（可切片/检索）]\n{head}"
+            f"[工具结果已老化｜原 {n} 字符{meta_s}｜已移出，勿凭印象；需要全文请重新调用 {tool_name}]\n{head}"
+        )
+    if tool_name == "read_artifact":
+        meta_bits = []
+        if res:
+            p = str(res.get("path") or "").strip()
+            if p:
+                meta_bits.append(f"path={p}")
+            if res.get("start_line") is not None and res.get("end_line") is not None:
+                meta_bits.append(f"lines={res['start_line']}-{res['end_line']}")
+        meta_s = ("｜" + "｜".join(meta_bits)) if meta_bits else ""
+        return (
+            f"[工具结果已老化｜原 {n} 字符{meta_s}｜已移出，勿凭印象；需要全文请重新调用 read_artifact（可切片/检索）]\n{head}"
+        )
+    if tool_name == "search_notes" and res:
+        meta_bits = []
+        if res.get("source"):
+            meta_bits.append(f"source={res['source']}")
+        if res.get("episode"):
+            meta_bits.append(f"ep={res['episode']}")
+        if res.get("query"):
+            meta_bits.append(f"query={str(res['query'])[:60]}")
+        if isinstance(res.get("hits"), list):
+            meta_bits.append(f"hits={len(res['hits'])}")
+        meta_s = ("｜" + "｜".join(meta_bits)) if meta_bits else ""
+        return (
+            f"[工具结果已老化｜原 {n} 字符{meta_s}｜已移出，勿凭印象；需要全文请重新调用 search_notes]\n{head}"
         )
     if tool_name:
         return (
@@ -290,6 +345,7 @@ def age_current_turn_tool_results(
     *,
     keep_recent_batches: int = 1,
     target_chars: int | None = None,
+    target_bytes: int | None = None,
     pin_latest_paths: Collection[str] = (),
     stale_paths: Collection[str] = (),
     max_pinned_chars: int = PINNED_TOOL_MAX_CHARS,
@@ -298,7 +354,7 @@ def age_current_turn_tool_results(
 
     - 优先保留最近 `keep_recent_batches` 批工具调用的完整结果（默认保留最新 1 批，免得模型看不见刚取回的页）。
     - `keep_recent_batches <= 0`（紧急兜底 / 超限收尾）时，允许老化本回合全部大体积工具结果。
-    - 给了 `target_chars` 时，总字符降到阈值及以下即停，尽量少动还能用得上的近期结果。
+    - 给了 `target_chars` / `target_bytes` 时，总字符与 UTF-8 字节均降到目标以下即停（迟滞低水位），尽量少动还能用得上的近期结果。
     - 纯函数：不改 `messages` 与其中的消息字典。返回 `(projected_messages, newly_aged_count)`。
     """
     aged = age_tool_results(
@@ -312,7 +368,20 @@ def age_current_turn_tool_results(
     if boundary is None:
         return aged, 0
     total_chars = sum(message_chars(m) for m in aged)
-    if target_chars is not None and total_chars <= target_chars:
+    total_bytes = (
+        len(json.dumps(aged, ensure_ascii=False).encode("utf-8"))
+        if target_bytes is not None
+        else 0
+    )
+
+    def _reached_targets() -> bool:
+        if target_chars is None and target_bytes is None:
+            return False
+        chars_ok = target_chars is None or total_chars <= target_chars
+        bytes_ok = target_bytes is None or total_bytes <= target_bytes
+        return chars_ok and bytes_ok
+
+    if _reached_targets():
         return aged, 0
 
     batches: list[list[int]] = []
@@ -351,7 +420,9 @@ def age_current_turn_tool_results(
             placeholder = _placeholder(tool_name, content)
             aged[i] = {**msg, "content": placeholder}
             total_chars -= len(content) - len(placeholder)
+            if target_bytes is not None:
+                total_bytes -= len(content.encode("utf-8")) - len(placeholder.encode("utf-8"))
             aged_count += 1
-            if target_chars is not None and total_chars <= target_chars:
+            if _reached_targets():
                 return aged, aged_count
     return aged, aged_count

@@ -2572,3 +2572,77 @@ describe("P0 孤儿进程回收与启动期错误透传（2026-12-05 事故回�
     expect((await snapOf(b.svc, b.key)).phase).toBe("none");
   });
 });
+
+describe("单一权威运行态 activity 瞬态槽（不进 entries[]、空条目仍推 conv.delta、回合结束清零）", () => {
+  it("core 发出的 activity 帧驱动 snapshot/delta.activity 且零写入 entries[]；并发工具早完不误退回思考态", async () => {
+    const b = await boot();
+    sessionScript(b.repo, b.epKey, [
+      READY(b.epKey),
+      { op: "wait", lines: 1 },
+      {
+        op: "reply",
+        frames: [
+          TURN_STARTED,
+          { t: "activity", turn_id: "$turn", phase: "requesting", step: 1, since_ms: 1000, payload_bytes: 81920, est_tokens: 20000, model: "fake", effort: "high", timeout_s: 300 },
+        ],
+      },
+      { op: "sleep", seconds: 0.15 },
+      {
+        op: "reply",
+        frames: [
+          {
+            t: "activity",
+            turn_id: "$turn",
+            phase: "tools",
+            step: 1,
+            since_ms: 1200,
+            active: [
+              { index: 0, name: "web_fetch", summary: "a", started_ms: 1200 },
+              { index: 1, name: "search_notes", summary: "b", started_ms: 1210 },
+            ],
+          },
+        ],
+      },
+      { op: "sleep", seconds: 0.15 },
+      {
+        op: "reply",
+        frames: [
+          { t: "tool", turn_id: "$turn", phase: "end", index: 1, name: "search_notes", summary: "b", ok: true, observation: null, duplicate: false },
+          {
+            t: "activity",
+            turn_id: "$turn",
+            phase: "tools",
+            step: 1,
+            since_ms: 1200,
+            active: [{ index: 0, name: "web_fetch", summary: "a", started_ms: 1200 }],
+          },
+        ],
+      },
+      { op: "sleep", seconds: 0.15 },
+      { op: "reply", frames: [TURN_ENDED, STOP_POINTS] },
+      { op: "loop" },
+    ]);
+
+    await b.svc.dispatch("conv.send", { convKey: b.key, text: "查两路" });
+    await waitFor(async () => (await snapOf(b.svc, b.key)).phase === "idle");
+
+    const snap = await snapOf(b.svc, b.key);
+    expect(snap.framesLost).toBe(0);
+    // activity 绝不进入 entries[] 历史缓冲
+    expect(snap.entries.some((e) => e.k === "frame" && e.frame.t === "activity")).toBe(false);
+    // 回合结束后 activity 清零
+    expect(snap.activity).toBeNull();
+
+    // 推送的 conv.delta 必须完整捕获 requesting -> tools(2) -> tools(1) -> null（含纯 activity 变更时 entries=[] 照推）
+    const convDeltas = b.pushes
+      .filter((p): p is Extract<Envelope, { kind: "push" }> => p.kind === "push" && p.topic === "conv.delta" && p.convKey === b.key)
+      .map((p) => p.data as { entries: unknown[]; activity?: { phase: string; active?: unknown[] } | null });
+    const phases = convDeltas.map((d) => (d.activity ? `${d.activity.phase}${d.activity.active ? `:${String(d.activity.active.length)}` : ""}` : "null"));
+    expect(phases).toContain("requesting");
+    expect(phases).toContain("tools:2");
+    expect(phases).toContain("tools:1");
+    expect(phases.at(-1)).toBe("null");
+    // 纯 activity 帧推送时 entries 为空仍触发 conv.delta
+    expect(convDeltas.some((d) => d.entries.length === 0 && d.activity?.phase === "tools")).toBe(true);
+  });
+});

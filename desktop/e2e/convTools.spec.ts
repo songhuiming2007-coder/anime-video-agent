@@ -4,7 +4,8 @@
 import { expect, test, type Page } from "@playwright/test";
 import { domAudit } from "./audit";
 import { assistant, startFakeLlm, toolCalls } from "./fakeLlm";
-import { convSnapshot, launchSession, realCoreFixture, stubQuit } from "./sessionFixtures";
+import { convSnapshot, launchSession, realCoreFixture, sessionFixture, stubQuit } from "./sessionFixtures";
+import { sessionScript } from "../tests/fixtures/session";
 
 const EP = "SESS-A";
 const OTHER = "SESS-B";
@@ -342,5 +343,129 @@ test("D80 R6 真实 core：卡片比对话流还高（多行命令）→ 弹出�
     await L.app.close().catch(() => undefined);
     await llm.close();
     fx.cleanup();
+  }
+});
+
+test("单一权威运行态 UI：真实 core 首包等待 + 503 重试倒计时；并发工具早完不误切思考 + 无思维流诚实提示 + 压缩态", async () => {
+  test.setTimeout(90_000);
+  // 1) 真实 core：首包等待(requesting) → 503 退避重试(retrying 倒计时) → 流式思考与答复收尾
+  const llm = await startFakeLlm();
+  const fx = realCoreFixture(llm.url, [EP]);
+  const L = await launchSession(fx.repo, [], { previewOpen: false });
+  const p = L.page;
+  try {
+    await p.setViewportSize({ width: 1280, height: 800 });
+    await openEp(p, EP);
+    llm.push(
+      { message: { role: "assistant", content: null }, delayMs: 900, status: 503, errorMessage: "upstream overloaded" },
+      {
+        message: { role: "assistant", content: "重试后已成功返回。", reasoning_content: "检查完上下文后直接回答。" },
+        stream: true,
+      },
+    );
+    await send(p, "测试首包等待与重试倒计时");
+    const act = p.getByTestId("conv-activity");
+    await expect(act).toHaveAttribute("data-phase", "requesting", { timeout: 10_000 });
+    await expect(act).toContainText("等待模型首包");
+    await expect(act).toHaveAttribute("data-phase", "retrying", { timeout: 10_000 });
+    await expect(act).toContainText("请求失败");
+    await expect(act).toContainText("重试");
+    await expect(act).toContainText(/秒后重发|正在重发/);
+    await expect(p.locator("[data-testid=conv-row][data-kind=answer]")).toContainText("重试后已成功返回。", { timeout: 20_000 });
+    await expect(act).toHaveCount(0);
+    const snap = await convSnapshot(L, `ep:${EP}`);
+    expect(snap.framesLost).toBe(0);
+    expect(snap.entries.some((e) => e.k === "frame" && e.frame?.t === "activity")).toBe(false);
+  } finally {
+    await stubQuit(L, "quit").catch(() => undefined);
+    await L.app.close().catch(() => undefined);
+    await llm.close();
+    fx.cleanup();
+  }
+
+  // 2) 并发多工具早完不误退回「正在思考」 + 无思维流诚实提示 + 压缩态 + VE-1 浅/深双主题对比度
+  const fx2 = sessionFixture([EP]);
+  const READY = { op: "emit", frame: { t: "ready", episode: EP, scope: "pipeline", continue_status: "new", llm: "ok", degrade_reason: null, code_freeze_ok: true, history_count: 0, session_bytes: 0, other_sessions: [], resume_prompt_tokens: null, resume_prompt_chars: null, context_window: 1_048_576, session_kind: "episode", project: null, model: "gemini-4-neon", reasoning_effort: "high", model_source: "default", effort_source: "default" } };
+  const now = Date.now();
+  sessionScript(fx2.repo, EP, [
+    READY,
+    { op: "wait", lines: 1 },
+    {
+      op: "reply",
+      frames: [
+        { t: "turn_started", turn_id: "$turn", rid: "$rid" },
+        { t: "tool", turn_id: "$turn", phase: "start", index: 0, name: "web_fetch", summary: "https://a", ok: null, observation: null, duplicate: false },
+        { t: "tool", turn_id: "$turn", phase: "start", index: 1, name: "search_notes", summary: "S01", ok: null, observation: null, duplicate: false },
+        { t: "tool", turn_id: "$turn", phase: "end", index: 1, name: "search_notes", summary: "S01", ok: true, observation: null, duplicate: false },
+        {
+          t: "activity",
+          turn_id: "$turn",
+          phase: "tools",
+          step: 1,
+          since_ms: now,
+          active: [{ index: 0, name: "web_fetch", summary: "https://a", started_ms: now }],
+        },
+      ],
+    },
+    { op: "sleep", seconds: 1.8 },
+    {
+      op: "reply",
+      frames: [
+        { t: "tool", turn_id: "$turn", phase: "end", index: 0, name: "web_fetch", summary: "https://a", ok: true, observation: null, duplicate: false },
+        { t: "activity", turn_id: "$turn", phase: "thinking", step: 2, since_ms: now + 1800, has_stream: false },
+      ],
+    },
+    { op: "sleep", seconds: 1.4 },
+    {
+      op: "reply",
+      frames: [{ t: "activity", turn_id: "$turn", phase: "compacting", step: 2, since_ms: now + 3200, reason: "manual" }],
+    },
+    { op: "sleep", seconds: 1.2 },
+    {
+      op: "reply",
+      frames: [
+        { t: "assistant", turn_id: "$turn", step: 2, kind: "answer", text: "全部核查完毕。" },
+        { t: "turn_finished", turn_id: "$turn", stopped: "done", llm_calls: 2, tool_calls: 2, tool_executions: 2, duplicates_rejected: 0, checkpoints: 0, wrapup: "none", duration_s: 4.5, prompt_chars: 260_000, prompt_tokens: 190_000, lookups: null, compacted: false, tokens_before: null, tokens_after: null, context_window: 1_048_576 },
+        { t: "stop_points", items: [], turn_id: "$turn" },
+      ],
+    },
+    { op: "loop" },
+  ]);
+  const L2 = await launchSession(fx2.repo, [], { previewOpen: false });
+  const p2 = L2.page;
+  try {
+    await p2.setViewportSize({ width: 1280, height: 800 });
+    await openEp(p2, EP);
+    await send(p2, "并发查证");
+    const act2 = p2.getByTestId("conv-activity");
+    // 末条 tool(index=1) 已经结束，但 index=0 仍在跑 → 必须稳稳停留在 tools 态
+    await expect(act2).toHaveAttribute("data-phase", "tools", { timeout: 10_000 });
+    await expect(act2).toHaveAttribute("data-what", "tool");
+    await expect(act2).toContainText("正在执行 网页");
+    // 全部结束后进入无思维流 thinking 态：诚实提示
+    await expect(act2).toHaveAttribute("data-phase", "thinking", { timeout: 10_000 });
+    await expect(act2).toContainText("等待模型推理（当前通道不返回思维流）");
+    // 进入压缩态
+    await expect(act2).toHaveAttribute("data-phase", "compacting", { timeout: 10_000 });
+    await expect(act2).toContainText("正在压缩上下文（手动）");
+    // 回合结束：prompt_tokens=190k ≥ 180k → 非阻塞 /compact 建议条出现，且通过浅/深 VE-1 对比度审计
+    const suggest = p2.getByTestId("compact-suggest");
+    await expect(suggest).toBeVisible({ timeout: 10_000 });
+    for (const mode of ["light", "dark"] as const) {
+      await p2.evaluate((m) => {
+        document.documentElement.dataset.theme = m;
+      }, mode);
+      await p2.waitForTimeout(80);
+      const audit = await p2.evaluate(domAudit, "[data-testid=compact-suggest]");
+      expect(audit.n, `compact-suggest ${mode} 审计不应为空`).toBeGreaterThan(0);
+      expect(audit.fails, `compact-suggest ${mode} 对比度不足`).toEqual([]);
+      expect(audit.small, `compact-suggest ${mode} 字号过小`).toEqual([]);
+    }
+    await suggest.getByTestId("compact-suggest-btn").click();
+    await expect(p2.getByTestId("composer-input")).toHaveValue("/compact");
+  } finally {
+    await stubQuit(L2, "quit").catch(() => undefined);
+    await L2.app.close().catch(() => undefined);
+    fx2.cleanup();
   }
 });

@@ -861,12 +861,22 @@ READ_ALLOWED_SUFFIXES = frozenset({
 _REPO_READ_DIRS = frozenset({"docs", "skills", "config", "tickets"})
 _REPO_READ_FILES = frozenset({"AGENTS.md", "README.md", "pyproject.toml"})
 
-MAX_READ_BYTES = 200_000      # read_artifact 单次读出上限
+# read_artifact 单次全量读出默认上限（64 KB，对齐 Pi 50 KB 口径并兼顾中文 UTF-8 约 2.1 万字密度；
+# 2026-12-05 春物事故实测 200 KB 默认上限易在单回合多文件读盘中迅速灌爆上下文）。
+# 当期/当卷活跃主稿件（02-script.md / 02-script.draft.md）保留 100 KB 例外以兼容 D172 整篇保鲜。
+MAX_READ_BYTES = 64_000
+MAX_ACTIVE_SCRIPT_READ_BYTES = 100_000
 # D172：read_artifact 切片/检索模式的源文件读取上限（10 MB）。
-# 2026-12-04 实测 Aimer 卷三 facts.jsonl 已达 328,981 字节，超出 200 KB 导致末尾条目（如 F155）
+# 2026-12-04 实测 Aimer 卷三 facts.jsonl 已达 328,981 字节，超出全量直读上限导致末尾条目（如 F155）
 # 整篇直读被截断；切片/检索先在受控上限内读完整源文本，输出结果仍受 MAX_READ_BYTES 约束。
 MAX_SLICE_SOURCE_BYTES = 10_000_000
 MAX_NOTE_BYTES = 1_000_000    # search_notes 单文件扫描上限
+# web_fetch / crawl 在非 asset 模式下默认附带的 links / images 样本条数（完整列表已落 fetch-log/*.refs.json）
+WEB_SLIM_REFS_SAMPLE = 5
+# 单批并发/多路工具调用入上下文总字符预算（2026-12-05 春物事故单批 6–8 路并发曾一次灌入 125k 字）；
+# 超限时将超大条目全文原子落盘至 _agent/tool-outputs/，上下文仅留结构化头尾摘要与重读路径。
+MAX_BATCH_TOOL_CHARS = 60_000
+TOOL_OUTPUTS_DIR = ("_agent", "tool-outputs")
 
 
 def read_bounded_bytes(path: Path, max_bytes: int) -> bytes | None:
@@ -1136,15 +1146,19 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         "description": (
             "抓取单个 URL 的网页净文（只读，升级链第一级静态获取）。"
             "限 http/https，拒连内网与二进制内容；失败如实报错并提示升级 crawl。"
-            "返回含 `links`（本页可跟进链接清单，同站优先，去重，≤200 条）与"
-            " `links_truncated`；清单被截断或静态被挡时升级 crawl。"
-            "另含 `images`（图片直链：og:image 在前，<img> 取 srcset 最大档，≤80 条）与 `images_truncated`；"
+            "全文与完整链接/图片列表自动留档至 fetch-log 并返回 fetch_file / refs_file 路径，"
+            "可用 read_artifact(area='library', query=...) 按需检索。"
+            "默认返回前 5 条 links/images 样本与总数；传 include_refs=true（或在 asset 模式下）返回完整清单。"
             "补料要用的图交 acquire_propose（type scan）由人审，不许自己下载。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "url": {"type": "string", "description": "http/https URL"},
+                "include_refs": {
+                    "type": "boolean",
+                    "description": "是否返回完整 links / images 清单（默认 false 仅返回前 5 条样本与 refs_file 路径；asset 模式默认返回完整清单）",
+                },
             },
             "required": ["url"],
             "additionalProperties": False,
@@ -1235,7 +1249,8 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
             "无头渲染抓取单个 URL（只读，升级链第二级）。仅在 web_fetch 失败后使用，"
             "reason 必填说明下级为何不够；stealth 仅在普通无头被盾时显式开启。"
             "失败如实报错并提示升级 browser，严禁静默降级为水百科。"
-            "返回含 `images`（渲染后页面的图片直链，口径同 web_fetch）；补料用图交 acquire_propose 由人审。"
+            "全文与完整图片列表自动留档并返回 fetch_file / refs_file；默认返回前 5 条 images 样本与总数，"
+            "传 include_refs=true（或在 asset 模式下）返回完整列表；补料用图交 acquire_propose 由人审。"
         ),
         "parameters": {
             "type": "object",
@@ -1243,6 +1258,10 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
                 "url": {"type": "string", "description": "http/https URL"},
                 "reason": {"type": "string", "description": "为什么 web_fetch 不够（其报错原文/遇到的盾）"},
                 "stealth": {"type": "boolean", "description": "绕盾模式，默认 false"},
+                "include_refs": {
+                    "type": "boolean",
+                    "description": "是否返回完整 images 清单（默认 false 仅返回前 5 条样本与 refs_file 路径；asset 模式默认返回完整清单）",
+                },
             },
             "required": ["url", "reason"],
             "additionalProperties": False,
@@ -1762,6 +1781,147 @@ def _read_candidates(rel: Path, area: str | None, ctx: ToolContext) -> list[tupl
     return out
 
 
+_SAFE_SPILL_RE = re.compile(r"[^A-Za-z0-9_-]+")
+_MD_HEADING_RE = re.compile(r"^(#{1,3})\s+(.+)$")
+
+
+def _read_limit_for_target(target: Path, ctx: ToolContext) -> int:
+    """活跃主稿件（当期/当卷 02-script.md / 02-script.draft.md）保留 100 KB 读取上限，其余默认 64 KB。"""
+    if target.name in (SCRIPT_FILENAME, DRAFT_FILENAME) and ctx.episode_dir is not None:
+        try:
+            if target.parent == Path(ctx.episode_dir).resolve():
+                return MAX_ACTIVE_SCRIPT_READ_BYTES
+        except OSError:
+            pass
+    return MAX_READ_BYTES
+
+
+def _truncated_file_outline(target: Path, size: int) -> tuple[int | None, list[str]]:
+    """对超出单次读出上限的文本文件提供行数与 Markdown 章节大纲（最多 30 条，限制源文件 ≤ MAX_SLICE_SOURCE_BYTES）。"""
+    if size > MAX_SLICE_SOURCE_BYTES:
+        return None, []
+    try:
+        blob = read_bounded_bytes(target, MAX_SLICE_SOURCE_BYTES)
+    except OSError:
+        return None, []
+    if blob is None:
+        return None, []
+    text = blob.decode("utf-8", errors="replace")
+    lines = text.splitlines()
+    outline: list[str] = []
+    if target.suffix.casefold() == ".md":
+        for lineno, line in enumerate(lines, 1):
+            m = _MD_HEADING_RE.match(line.strip())
+            if m:
+                outline.append(f"L{lineno}: {m.group(1)} {m.group(2).strip()[:60]}")
+                if len(outline) >= 30:
+                    break
+    return len(lines), outline
+
+
+def spill_tool_outcome(
+    outcome: dict[str, Any],
+    *,
+    call_id: str,
+    tool_name: str,
+    spill_dir: Path | None,
+    max_inline_chars: int,
+    turn_id: str = "",
+) -> dict[str, Any]:
+    """Batch Ingestion Guard：把超额工具结果全文原子落盘至 `_agent/tool-outputs/`，向上下文返回结构化头尾摘要与重读路径。"""
+    raw_json = json.dumps(outcome, ensure_ascii=False)
+    orig_chars = len(raw_json)
+    if orig_chars <= max_inline_chars:
+        return outcome
+
+    spill_rel: str | None = None
+    if spill_dir is not None:
+        try:
+            base = Path(spill_dir)
+            if base.is_dir():
+                out_dir = base.joinpath(*TOOL_OUTPUTS_DIR)
+                out_dir.mkdir(parents=True, exist_ok=True)
+                t_part = _SAFE_SPILL_RE.sub("_", turn_id or "turn")[:24].strip("_") or "turn"
+                c_part = _SAFE_SPILL_RE.sub("_", call_id or "call")[:32].strip("_") or "call"
+                fname = f"{t_part}-{c_part}.txt"
+                target = out_dir / fname
+                # 优先落可读正文 + 元数据 JSON，便于 read_artifact(start_line/query) 检索
+                paths.atomic_write(target, raw_json)
+                spill_rel = f"{TOOL_OUTPUTS_DIR[0]}/{TOOL_OUTPUTS_DIR[1]}/{fname}"
+        except OSError:
+            spill_rel = None
+
+    preview_budget = max(600, max_inline_chars - 900)
+    head_n = int(preview_budget * 0.75)
+    tail_n = max(150, preview_budget - head_n)
+
+    if outcome.get("ok") is not True:
+        err_text = str(outcome.get("error") or raw_json)
+        slim_err = err_text[:head_n] + (f"\n…[已截断，原 {len(err_text)} 字符]" if len(err_text) > head_n else "")
+        out: dict[str, Any] = {"ok": False, "error": slim_err, "spilled": True, "orig_chars": orig_chars}
+        if spill_rel:
+            out["spill_path"] = spill_rel
+        return out
+
+    res = outcome.get("result")
+    meta: dict[str, Any] = {}
+    body_text = ""
+    if isinstance(res, dict):
+        for k in (
+            "url",
+            "final_url",
+            "title",
+            "path",
+            "fetch_record",
+            "fetch_file",
+            "refs_file",
+            "source",
+            "animes",
+            "episode",
+            "query",
+            "truncated",
+            "links_total",
+            "images_total",
+        ):
+            if k in res and res[k] is not None:
+                meta[k] = res[k]
+        for body_key in ("text", "markdown", "transcript", "stdout", "stdout_tail"):
+            if isinstance(res.get(body_key), str) and res[body_key]:
+                body_text = res[body_key]
+                break
+    if not body_text:
+        body_text = raw_json
+
+    preview_head = body_text[:head_n]
+    preview_tail = body_text[-tail_n:] if len(body_text) > head_n + tail_n else ""
+    if spill_rel:
+        hint = (
+            f"本批并发工具返回总量超限（>{MAX_BATCH_TOOL_CHARS} 字），"
+            f"此条 {tool_name} 完整返回（{orig_chars} 字）已落盘至 {spill_rel}；"
+            f"如需细读请调 read_artifact(path={spill_rel!r}, start_line=..., end_line=...) 或 query=..."
+        )
+    elif meta.get("fetch_file"):
+        hint = (
+            f"本批并发工具返回总量超限（>{MAX_BATCH_TOOL_CHARS} 字），此条已精简；"
+            f"全文请调 read_artifact(path={meta['fetch_file']!r}, area='library', query=...)"
+        )
+    else:
+        hint = (
+            f"本批并发工具返回总量超限（>{MAX_BATCH_TOOL_CHARS} 字），此条已精简为头尾预览；"
+            f"如需全文请缩小单次范围单独调用 {tool_name}"
+        )
+    slim_res: dict[str, Any] = {
+        **meta,
+        "spilled": True,
+        "orig_chars": orig_chars,
+        "preview_head": preview_head,
+        **({"preview_tail": preview_tail} if preview_tail else {}),
+        **({"spill_path": spill_rel} if spill_rel else {}),
+        "hint": hint,
+    }
+    return {"ok": True, "result": slim_res}
+
+
 def _tool_read_artifact(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     """受控只读读域：当期/企划(含卷会话读兄弟卷)/其他期/library/仓库文档配置。
 
@@ -1872,9 +2032,10 @@ def _tool_read_artifact(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
                 return {"path": str(target), "sliced": True, **sliced}
 
             size = target.stat().st_size
+            read_limit = _read_limit_for_target(target, ctx)
             with target.open("rb") as fh:
-                blob = fh.read(MAX_READ_BYTES)
-            truncated = size > MAX_READ_BYTES
+                blob = fh.read(read_limit)
+            truncated = size > read_limit
             res: dict[str, Any] = {
                 "path": str(target),
                 "text": blob.decode("utf-8", errors="replace"),
@@ -1882,8 +2043,15 @@ def _tool_read_artifact(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
             }
             if truncated:
                 res["total_bytes"] = size
+                total_lines, outline = _truncated_file_outline(target, size)
+                if total_lines is not None:
+                    res["total_lines"] = total_lines
+                if outline:
+                    res["outline"] = outline
                 res["hint"] = (
-                    f"文件共 {size} 字节，已截断至前 {MAX_READ_BYTES} 字节；"
+                    f"文件共 {size} 字节"
+                    + (f"（约 {total_lines} 行）" if total_lines is not None else "")
+                    + f"，已截断至前 {read_limit} 字节；"
                     "读取后续或特定条目请用 segments / start_line+end_line / query 参数"
                 )
             return res
@@ -2445,7 +2613,7 @@ def _tool_search_notes(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
     return result
 
 
-SUBS_TRANSCRIPT_MAX_CHARS = 20_000  # 整集台词上限；一集约 6–8k 字，余量两倍多
+SUBS_TRANSCRIPT_MAX_CHARS = 15_000  # 整集台词上限；24 分钟一集约 6–8k 字，留两倍余量防超长合集灌爆上下文
 _EP_CODE = re.compile(r"^S\d+E\d+$")
 
 
@@ -2567,13 +2735,50 @@ def _tool_fact_add(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     return facts.add(entries, target=Path(target), sid=ctx.session_id, root=ctx.root)
 
 
+def _slim_web_refs(res: dict[str, Any], *, include_refs: bool) -> dict[str, Any]:
+    """非 asset 模式下默认精简 web_fetch / crawl 的 links / images 为计数 + 前 5 条样本 + refs_file 路径。"""
+    if include_refs:
+        return res
+    omitted_any = False
+    for key in ("links", "images"):
+        items = res.get(key)
+        if not isinstance(items, list):
+            continue
+        total = res.get(f"{key}_total")
+        if not isinstance(total, int) or total < len(items):
+            total = len(items)
+            res[f"{key}_total"] = total
+        if len(items) > WEB_SLIM_REFS_SAMPLE:
+            res[key] = items[:WEB_SLIM_REFS_SAMPLE]
+            res[f"{key}_omitted"] = total - WEB_SLIM_REFS_SAMPLE
+            res[f"{key}_truncated"] = True
+            omitted_any = True
+        elif total > len(items):
+            res[f"{key}_omitted"] = total - len(items)
+    if (res.get("truncated") or omitted_any) and (res.get("fetch_file") or res.get("refs_file")):
+        parts: list[str] = []
+        if res.get("truncated") and res.get("fetch_file"):
+            parts.append(
+                f"正文已截断，全文在 fetch_file={res['fetch_file']}（可调 read_artifact(path={res['fetch_file']!r}, area='library', query=...)）"
+            )
+        if omitted_any and res.get("refs_file"):
+            parts.append(
+                f"链接/图片仅列前 {WEB_SLIM_REFS_SAMPLE} 条样本，完整清单在 refs_file={res['refs_file']}（或重调时传 include_refs=true）"
+            )
+        if parts:
+            res["hint"] = "；".join(parts)
+    return res
+
+
 def _tool_web_fetch(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     from pipeline.agent.web import fetch_web
 
     url = str(args.get("url", "")).strip()
     if not url:
         raise ValueError("url 不能为空")
-    return _keep_record(fetch_web(url, root=ctx.root, keep_full=True), "fetch", url, ctx)
+    include_refs = bool(args.get("include_refs", False)) or ctx.scope == "asset"
+    res = _keep_record(fetch_web(url, root=ctx.root, keep_full=True), "fetch", url, ctx)
+    return _slim_web_refs(res, include_refs=include_refs)
 
 
 def _tool_acquire_propose(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
@@ -2604,7 +2809,9 @@ def _tool_crawl(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     if not reason:
         raise ValueError("reason 不能为空")
     stealth = bool(args.get("stealth", False))
-    return _keep_record(crawl_page(url, reason, stealth=stealth, root=ctx.root, keep_full=True), "crawl", url, ctx)
+    include_refs = bool(args.get("include_refs", False)) or ctx.scope == "asset"
+    res = _keep_record(crawl_page(url, reason, stealth=stealth, root=ctx.root, keep_full=True), "crawl", url, ctx)
+    return _slim_web_refs(res, include_refs=include_refs)
 
 
 def _tool_browser(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:

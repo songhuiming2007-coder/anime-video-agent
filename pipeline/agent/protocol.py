@@ -382,6 +382,88 @@ class _LogStream:
         return False
 
 
+def _build_activity_frame(payload: dict[str, Any], default_turn_id: str) -> dict[str, Any] | None:
+    """按 phase 白名单构造 `t: "activity"` 帧，确保与 TS `convFrames.REQUIRED/CONDITIONAL` 双向键集零偏差（TX-0）。"""
+    phase = str(payload.get("phase") or "")
+    step_raw = payload.get("step", 0)
+    step = int(step_raw) if isinstance(step_raw, int) and not isinstance(step_raw, bool) and step_raw >= 0 else 0
+    since_raw = payload.get("since_ms")
+    since_ms = (
+        int(since_raw)
+        if isinstance(since_raw, int) and not isinstance(since_raw, bool) and since_raw >= 0
+        else int(time.time() * 1000)
+    )
+    frame: dict[str, Any] = {
+        "t": "activity",
+        "turn_id": str(payload.get("turn_id") or default_turn_id or ""),
+        "phase": phase,
+        "step": step,
+        "since_ms": since_ms,
+    }
+    if phase == "requesting":
+        t_s = payload.get("timeout_s")
+        timeout_val = (
+            float(t_s)
+            if isinstance(t_s, (int, float)) and not isinstance(t_s, bool)
+            else None
+        )
+        eff = payload.get("effort")
+        frame.update({
+            "payload_bytes": int(payload.get("payload_bytes") or 0),
+            "est_tokens": int(payload.get("est_tokens") or 0),
+            "model": str(payload.get("model") or ""),
+            "effort": str(eff) if eff is not None else None,
+            "timeout_s": timeout_val,
+        })
+        return frame
+    if phase == "thinking":
+        frame["has_stream"] = bool(payload.get("has_stream", False))
+        return frame
+    if phase == "streaming":
+        return frame
+    if phase == "tools":
+        raw_active = payload.get("active")
+        active: list[dict[str, Any]] = []
+        if isinstance(raw_active, list):
+            for item in raw_active:
+                if not isinstance(item, dict):
+                    continue
+                active.append({
+                    "index": int(item.get("index") or 0),
+                    "name": str(item.get("name") or ""),
+                    "summary": str(item.get("summary") or ""),
+                    "started_ms": int(item.get("started_ms") or since_ms),
+                })
+        frame["active"] = active
+        return frame
+    if phase == "retrying":
+        delay_raw = payload.get("delay_s", 0)
+        delay_val = float(delay_raw) if isinstance(delay_raw, (int, float)) and not isinstance(delay_raw, bool) else 0.0
+        frame.update({
+            "attempt": int(payload.get("attempt") or 1),
+            "max_attempts": int(payload.get("max_attempts") or 1),
+            "delay_s": delay_val,
+            "reason": str(payload.get("reason") or "")[:240],
+            "action": str(payload.get("action") or "same_payload"),
+        })
+        return frame
+    if phase == "compacting":
+        frame["reason"] = str(payload.get("reason") or "manual")
+        return frame
+    if phase == "awaiting_human":
+        tool_val = payload.get("tool")
+        frame.update({
+            "request_id": str(payload.get("request_id") or ""),
+            "kind": str(payload.get("kind") or ""),
+            "tool": str(tool_val) if tool_val is not None else None,
+        })
+        return frame
+    if phase == "wrapup":
+        frame["reason"] = str(payload.get("reason") or "")
+        return frame
+    return None
+
+
 class ProtocolChannel:
     """HumanChannel 的协议实现（§4.4）。"""
 
@@ -411,37 +493,52 @@ class ProtocolChannel:
             })
         elif kind == "interim_answer":
             # D79：模型本已作答、因排队消息而续了一轮——这条答复不再是回合终稿，先推上屏
+            step = payload.get("step")
             self.writer.send({
-                "t": "assistant", "turn_id": str(payload.get("turn_id") or self.slots.get("turn_id") or ""),
-                "kind": "answer", "text": str(payload.get("text", "")),
+                "t": "assistant",
+                "turn_id": str(payload.get("turn_id") or self.slots.get("turn_id") or ""),
+                "kind": "answer",
+                "text": str(payload.get("text", "")),
+                **({"step": int(step)} if isinstance(step, int) and not isinstance(step, bool) else {}),
             })
         elif kind == "thinking_delta":
             # D173：流式思考增量帧，模型思考期间实时推上屏
             text = str(payload.get("text", ""))
             if text:
+                step = payload.get("step")
                 self.writer.send({
                     "t": "thinking_delta",
                     "turn_id": str(payload.get("turn_id") or self.slots.get("turn_id") or ""),
                     "text": text,
+                    **({"step": int(step)} if isinstance(step, int) and not isinstance(step, bool) else {}),
                 })
         elif kind == "thinking":
             # D173：定型思考帧，取代同步骤的 thinking_delta，与历史回放 role="thinking" 同构
             text = str(payload.get("text", ""))
             if text:
+                step = payload.get("step")
                 self.writer.send({
                     "t": "thinking",
                     "turn_id": str(payload.get("turn_id") or self.slots.get("turn_id") or ""),
                     "text": text,
+                    **({"step": int(step)} if isinstance(step, int) and not isinstance(step, bool) else {}),
                 })
         elif kind == "assistant_delta":
             # 流式正文增量帧：模型生成期间实时推上屏，消除长回复全量阻塞黑屏
             text = str(payload.get("text", ""))
             if text:
+                step = payload.get("step")
                 self.writer.send({
                     "t": "assistant_delta",
                     "turn_id": str(payload.get("turn_id") or self.slots.get("turn_id") or ""),
                     "text": text,
+                    **({"step": int(step)} if isinstance(step, int) and not isinstance(step, bool) else {}),
                 })
+        elif kind == "activity":
+            act = _build_activity_frame(payload, str(self.slots.get("turn_id") or ""))
+            if act is not None:
+                self.slots["current_step"] = act["step"]
+                self.writer.send(act)
         # "echo" / "card"：终端专用，协议下由 tool 帧的 summary 与 request 帧承担
 
     # ---- 人审 ----
@@ -472,6 +569,25 @@ class ProtocolChannel:
             # D82 Q5：条件键（TS 侧 convFrames.CONDITIONAL.request 登记）；没有摘要的卡不带这个键
             **({"card_summary": request.card_summary} if request.card_summary is not None else {}),
         })
+        req_tool = (
+            str(request.fields["tool"])
+            if isinstance(request.fields, dict) and request.fields.get("tool")
+            else None
+        )
+        act_wait = _build_activity_frame(
+            {
+                "turn_id": str(request.turn_id or self.slots.get("turn_id") or ""),
+                "phase": "awaiting_human",
+                "step": int(self.slots.get("current_step") or 0),
+                "since_ms": int(time.time() * 1000),
+                "request_id": request.request_id,
+                "kind": request.kind,
+                "tool": req_tool,
+            },
+            str(self.slots.get("turn_id") or ""),
+        )
+        if act_wait is not None:
+            self.writer.send(act_wait)
         try:
             while not entry["event"].wait(0.2):
                 if self.slots.get("eof") or self.slots.get("shutdown"):
@@ -1604,12 +1720,18 @@ def _run_turn(host, writer, slots, messages, tracker, ep_dir, frame, rid) -> int
 
     final = outcome.get("final") or {}
     text = str(final.get("content") or "")
+    final_step = int(outcome.get("llm_calls") or 1)
     if text:
         kind = "wrapup" if outcome.get("stopped") not in (None, "done") and outcome.get("wrapup") == "ok" else "answer"
-        writer.send({"t": "assistant", "turn_id": turn_id, "kind": kind, "text": text})
+        writer.send({"t": "assistant", "turn_id": turn_id, "kind": kind, "text": text, "step": final_step})
     if outcome.get("local_note"):
-        writer.send({"t": "assistant", "turn_id": turn_id, "kind": "local_note",
-                     "text": str(outcome["local_note"])})
+        writer.send({
+            "t": "assistant",
+            "turn_id": turn_id,
+            "kind": "local_note",
+            "text": str(outcome["local_note"]),
+            "step": int(outcome.get("llm_calls") or 0) + 1,
+        })
     if outcome.get("stopped") == "blocked":
         # N52/D52：桌面端原先只收到 turn_finished{blocked}，看不到原因。只给模式名，不给请求体
         writer.send({"t": "notice", "level": "error", "code": "egress_blocked",

@@ -17,8 +17,8 @@ import {
   SETTLE_TIMEOUT_MS,
 } from "../shared/constants";
 import { turnAttention, type Attention } from "../shared/attention";
-import { applyConvEntry, convSummary } from "../shared/convFold";
-import { parseOutFrame, type OutFrame } from "../shared/convFrames";
+import { applyConvEntry, convSummary, frameBlockId } from "../shared/convFold";
+import { parseActivityFrame, parseOutFrame, type ActiveToolInfo, type ConvActivity, type OutFrame } from "../shared/convFrames";
 import { LineSplitter } from "../shared/jsonl";
 import { stringifyLossless } from "../shared/losslessJson";
 import { parseModelSourceInfo, parseModelSources, type ConvEntry, type ConvKey, type ConvPhase, type ConvSnapshot, type Envelope, type ErrCode, type ModelSourceInfo } from "../shared/protocol";
@@ -131,6 +131,14 @@ interface SessionState {
   generation: string;
   phase: ConvPhase;
   turnId: string | null;
+  /** 单一权威运行态瞬态槽（core `t: "activity"` 直接写入，不进 entries[]） */
+  activity: ConvActivity | null;
+  /** activity 自上次 flush 后是否发生变化（即使 buffered 为空也要推 conv.delta） */
+  activityDirty: boolean;
+  /** 一旦收到真实 core 的 `t: "activity"`，完全关闭对旧无 activity 假脚本的兼容推导 */
+  hasCoreActivity: boolean;
+  /** 仅用于无 activity 帧的旧假脚本回退：精确维护未结束工具集合（绝不靠 rows[last] 反推） */
+  legacyOpenTools: Map<number, ActiveToolInfo>;
   entries: ConvEntry[];
   bytes: number;
   truncatedHead: boolean;
@@ -312,6 +320,7 @@ export class SessionManager {
         settlePending: null,
         keyProblem: null,
         pending: this.pendingOf(key),
+        activity: null,
       };
     }
     return {
@@ -328,6 +337,7 @@ export class SessionManager {
       keyProblem: s.keyProblem,
       pending: this.pendingOf(key),
       sid: s.sid,
+      activity: s.activity,
     };
   }
 
@@ -1061,6 +1071,10 @@ export class SessionManager {
       generation: `${this.deps.bootId}:${this.n}`,
       phase: "starting",
       turnId: null,
+      activity: null,
+      activityDirty: false,
+      hasCoreActivity: false,
+      legacyOpenTools: new Map(),
       entries: [],
       bytes: 0,
       truncatedHead: false,
@@ -1184,12 +1198,12 @@ export class SessionManager {
     this.flush(s);
   }
 
+  private setActivity(s: SessionState, next: ConvActivity | null): void {
+    s.activity = next;
+    s.activityDirty = true;
+  }
+
   private onFrame(s: SessionState, f: OutFrame): void {
-    const safeFrame: OutFrame =
-      f.t === "queued" && typeof f.text === "string"
-        ? { ...f, text: redactLoginSecret(f.text) }
-        : f;
-    this.append(s, { k: "frame", at: this.deps.now(), frame: safeFrame });
     if (typeof f.sid === "string" && f.sid !== s.sid) {
       // D157：pending 段的 stateKey 用占位符，拿到真实 sid（session_start 帧）后重键；focused 一并迁
       const oldKey = s.stateKey;
@@ -1202,10 +1216,25 @@ export class SessionManager {
         if (this.focused.get(s.key) === oldKey) this.focused.set(s.key, newKey);
       }
     }
+    // 单一权威运行态帧：直接写入瞬态槽，不进 entries[] 历史缓冲（百步长回合零内存膨胀）
+    if (f.t === "activity") {
+      s.hasCoreActivity = true;
+      s.legacyOpenTools.clear();
+      const parsed = parseActivityFrame(f);
+      if (parsed !== null) this.setActivity(s, parsed);
+      return;
+    }
+    const safeFrame: OutFrame =
+      f.t === "queued" && typeof f.text === "string"
+        ? { ...f, text: redactLoginSecret(f.text) }
+        : f;
+    this.append(s, { k: "frame", at: this.deps.now(), frame: safeFrame });
     switch (f.t) {
       case "ready": {
         s.readySeen = true;
         s.startupError = null;
+        s.legacyOpenTools.clear();
+        if (s.activity !== null) this.setActivity(s, null);
         const credSource = typeof f.credential_source === "string" ? f.credential_source : null;
         if (
           f.llm === "ok" &&
@@ -1233,6 +1262,10 @@ export class SessionManager {
       case "turn_started": {
         s.phase = "running";
         s.turnId = String(f.turn_id);
+        s.legacyOpenTools.clear();
+        if (!s.hasCoreActivity) {
+          this.setActivity(s, { turnId: s.turnId, phase: "thinking", step: 0, sinceMs: this.deps.now(), hasStream: false });
+        }
         const rid = ridOf(f);
         const w = rid ? s.sendWaiters.get(rid) : undefined;
         if (rid && w) {
@@ -1261,6 +1294,8 @@ export class SessionManager {
       case "turn_finished": {
         s.phase = "idle";
         s.turnId = null;
+        s.legacyOpenTools.clear();
+        if (s.activity !== null) this.setActivity(s, null);
         this.registerSettle(s, String(f.turn_id));
         const kind = turnAttention(String(f.stopped));
         if (kind) this.deps.attention?.({ kind, key: `turn:${s.key}:${String(f.turn_id)}` });
@@ -1293,12 +1328,49 @@ export class SessionManager {
           s.openIds.set(id, f);
           this.deps.attention?.({ kind: "wait", key: `req:${s.key}:${id}` });
         }
+        if (!s.hasCoreActivity && s.turnId !== null) {
+          const fields = f.fields && typeof f.fields === "object" ? (f.fields as Record<string, unknown>) : null;
+          this.setActivity(s, {
+            turnId: s.turnId,
+            phase: "awaiting_human",
+            step: 0,
+            sinceMs: this.deps.now(),
+            requestId: id,
+            kind: String(f.kind ?? ""),
+            tool: typeof fields?.tool === "string" ? fields.tool : null,
+          });
+        }
         break;
       }
       case "request_closed": {
         const id = String(f.request_id);
         s.open = s.open.filter((o) => o.request_id !== id);
         s.openIds.delete(id);
+        if (s.activity?.phase === "awaiting_human" && s.activity.requestId === id) {
+          if (s.open.length > 0) {
+            const nextReq = s.open[0];
+            const fields = nextReq.fields && typeof nextReq.fields === "object" ? (nextReq.fields as Record<string, unknown>) : null;
+            this.setActivity(s, {
+              turnId: s.turnId ?? s.activity.turnId,
+              phase: "awaiting_human",
+              step: s.activity.step,
+              sinceMs: this.deps.now(),
+              requestId: String(nextReq.request_id),
+              kind: String(nextReq.kind ?? ""),
+              tool: typeof fields?.tool === "string" ? fields.tool : null,
+            });
+          } else if (!s.hasCoreActivity && s.turnId !== null) {
+            if (s.legacyOpenTools.size > 0) {
+              const active = [...s.legacyOpenTools.values()];
+              const earliest = active.reduce((m, t) => Math.min(m, t.startedMs), active[0].startedMs);
+              this.setActivity(s, { turnId: s.turnId, phase: "tools", step: 0, sinceMs: earliest, active });
+            } else {
+              this.setActivity(s, { turnId: s.turnId, phase: "thinking", step: 0, sinceMs: this.deps.now(), hasStream: false });
+            }
+          } else {
+            this.setActivity(s, null);
+          }
+        }
         const rid = ridOf(f);
         const w = rid ? s.answerWaiters.get(rid) : undefined;
         if (rid && w) {
@@ -1355,8 +1427,50 @@ export class SessionManager {
         }
         break;
       }
+      case "thinking_delta": {
+        if (!s.hasCoreActivity && s.turnId !== null) {
+          const sinceMs = s.activity?.phase === "thinking" ? s.activity.sinceMs : this.deps.now();
+          this.setActivity(s, { turnId: s.turnId, phase: "thinking", step: 0, sinceMs, hasStream: true });
+        }
+        break;
+      }
+      case "assistant_delta": {
+        if (!s.hasCoreActivity && s.turnId !== null && s.activity?.phase !== "streaming") {
+          this.setActivity(s, { turnId: s.turnId, phase: "streaming", step: 0, sinceMs: this.deps.now() });
+        }
+        break;
+      }
+      case "tool": {
+        if (!s.hasCoreActivity && s.turnId !== null) {
+          const idx = Number(f.index ?? 0);
+          const now = this.deps.now();
+          if (f.phase === "start") {
+            s.legacyOpenTools.set(idx, {
+              index: idx,
+              name: String(f.name ?? ""),
+              summary: String(f.summary ?? ""),
+              startedMs: now,
+            });
+            const active = [...s.legacyOpenTools.values()];
+            const earliest = active.reduce((m, t) => Math.min(m, t.startedMs), now);
+            this.setActivity(s, { turnId: s.turnId, phase: "tools", step: 0, sinceMs: earliest, active });
+          } else {
+            s.legacyOpenTools.delete(idx);
+            if (s.legacyOpenTools.size > 0) {
+              const active = [...s.legacyOpenTools.values()];
+              const earliest = active.reduce((m, t) => Math.min(m, t.startedMs), now);
+              this.setActivity(s, { turnId: s.turnId, phase: "tools", step: 0, sinceMs: earliest, active });
+            } else {
+              this.setActivity(s, { turnId: s.turnId, phase: "thinking", step: 0, sinceMs: now, hasStream: false });
+            }
+          }
+        }
+        break;
+      }
       case "bye":
         s.phase = "ending";
+        s.legacyOpenTools.clear();
+        if (s.activity !== null) this.setActivity(s, null);
         break;
       default:
         break;
@@ -1399,6 +1513,8 @@ export class SessionManager {
   private finishExit(s: SessionState, code: number | null, signal: string | null): void {
     s.phase = "exited";
     s.turnId = null;
+    s.legacyOpenTools.clear();
+    if (s.activity !== null) this.setActivity(s, null);
     s.endPromise = null;
     s.exitedCode = code;
     s.exitedSignal = signal;
@@ -1452,10 +1568,10 @@ export class SessionManager {
     const isDelta = e.k === "frame" && (e.frame.t === "assistant_delta" || e.frame.t === "thinking_delta");
     if (isDelta) {
       const kind = e.frame.t;
-      const turnId = String(e.frame.turn_id ?? "");
+      const blockId = frameBlockId(e.frame);
       const chunk = String(e.frame.text ?? "");
       const prevBuf = s.buffered[s.buffered.length - 1];
-      if (prevBuf && prevBuf.k === "frame" && prevBuf.frame.t === kind && String(prevBuf.frame.turn_id ?? "") === turnId) {
+      if (prevBuf && prevBuf.k === "frame" && prevBuf.frame.t === kind && frameBlockId(prevBuf.frame) === blockId) {
         s.buffered[s.buffered.length - 1] = {
           ...prevBuf,
           frame: { ...prevBuf.frame, seq: e.frame.seq, text: `${String(prevBuf.frame.text ?? "")}${chunk}` },
@@ -1492,9 +1608,10 @@ export class SessionManager {
       clearTimeout(s.flushTimer);
       s.flushTimer = null;
     }
-    if (s.buffered.length === 0) return;
+    if (s.buffered.length === 0 && !s.activityDirty) return;
     const entries = s.buffered;
     s.buffered = [];
+    s.activityDirty = false;
     s.seq += 1;
     // D157：只有当前 focused 段向 renderer 推送 conv.delta；后台并存段不向同 convKey 串推 delta（切换回来时拉 snapshot 即可）
     if (this.focused.get(s.key) === s.stateKey) {
@@ -1516,10 +1633,11 @@ export class SessionManager {
           keyProblem: s.keyProblem,
           pending: this.pendingOf(s.key),
           sid: s.sid,
+          activity: s.activity,
         },
       });
     }
-    // 纯流式增量（正文 / 思考）不影响侧栏 phase / open / pending 摘要，跳过 20 Hz 无意义全量广播
+    // 纯流式增量（正文 / 思考）与纯运行态 activity 切换不影响侧栏 phase / open / pending 摘要，跳过无意义全量广播
     if (entries.some((e) => !(e.k === "frame" && (e.frame.t === "assistant_delta" || e.frame.t === "thinking_delta")))) {
       this.deps.changed();
     }

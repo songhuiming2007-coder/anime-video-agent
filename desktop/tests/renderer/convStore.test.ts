@@ -124,4 +124,65 @@ describe("D173 thinking_delta 归并与 thinking 原地替换", () => {
     expect(store2.convs["ep:A"].entries.map((e) => (e.k === "frame" ? e.frame.t : e.k))).toEqual(["thinking", "queued"]);
     expect(store2.convs["ep:A"].entries[0]).toMatchObject({ k: "frame", frame: { t: "thinking", text: "完整思考" } });
   });
+
+  it("activity 瞬态槽经 snapshot / delta 同步更新与清零（entries 为空照常更新）", () => {
+    const initial = {
+      ...snap([]),
+      activity: {
+        turnId: "t1",
+        phase: "requesting" as const,
+        step: 1,
+        sinceMs: 1000,
+        payloadBytes: 4096,
+        estTokens: 1200,
+        model: "gemini-4-neon",
+        effort: "high",
+        timeoutS: 300,
+      },
+    };
+    let store = reduceConvs(emptyConvStore, { type: "snapshot", snap: initial }).store;
+    expect(store.convs["ep:A"].activity?.phase).toBe("requesting");
+
+    store = reduceConvs(store, {
+      type: "delta",
+      delta: {
+        convKey: "ep:A",
+        generation: "boot:1",
+        seq: 4,
+        entries: [],
+        phase: "running",
+        turnId: "t1",
+        open: [],
+        keyProblem: null,
+        activity: {
+          turnId: "t1",
+          phase: "retrying",
+          step: 1,
+          sinceMs: 2000,
+          attempt: 1,
+          maxAttempts: 2,
+          delayS: 4,
+          reason: "首包超时",
+          action: "aged_retry",
+        },
+      },
+    }).store;
+    expect(store.convs["ep:A"].activity).toMatchObject({ phase: "retrying", action: "aged_retry", delayS: 4 });
+
+    store = reduceConvs(store, {
+      type: "delta",
+      delta: {
+        convKey: "ep:A",
+        generation: "boot:1",
+        seq: 5,
+        entries: [],
+        phase: "idle",
+        turnId: null,
+        open: [],
+        keyProblem: null,
+        activity: null,
+      },
+    }).store;
+    expect(store.convs["ep:A"].activity).toBeNull();
+  });
 });

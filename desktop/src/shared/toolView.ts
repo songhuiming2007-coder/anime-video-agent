@@ -1,7 +1,8 @@
 // D173（2A / 3A / 4A）：对齐 Pi Agent 1.7.0 的对话流时间线与工具/思考展示模型——纯函数、零 DOM。
 // 核心变化：取消 D80「成功回合结束自动整块折叠」与连续 bash 的二次折叠壳；常规回合（工具 ≤ 6）全量扁平直出；
 // 超长回合（> 6）保留运行中 / 真失败 / 审批卡 / 工单与末尾 4 条工具可见，早期连续成功步骤收拢为带按类计数的摘要折条。
-import type { ConvRow, ToolRow } from "./convFold";
+import { contextText, tokensText, type ContextReading, type ConvRow, type ToolRow } from "./convFold";
+import type { ActiveToolInfo, ConvActivity } from "./convFrames";
 
 /** 工具名 → 中文类别词。18 个名字与 config/agent/tools.json 逐一核对；未登记的原样显示 */
 export const TOOL_CATEGORY: Readonly<Record<string, string>> = {
@@ -289,7 +290,7 @@ function isCollapsibleEarlyRow(row: ConvRow): boolean {
     return row.ok !== null && !isToolFail(row) && row.handoff === null;
   }
   if (row.k === "thinking") {
-    return !row.streaming && !row.unfinalized;
+    return row.state !== "streaming";
   }
   return row.k === "log" || row.k === "injection";
 }
@@ -462,4 +463,220 @@ function finish(rows: readonly ConvRow[], t: { user: number; body: number[]; foo
     startAt: rows[t.user].at,
     endAt: footer !== null ? footer.at : null,
   };
+}
+
+// ---------------- 单一权威运行态格式化与高上下文 /compact 建议（纯函数） ----------------
+
+/** 请求首包超过此秒数后柔和提示超时上限与可随时停止（避免 60s+ 静默焦虑） */
+export const REQUESTING_SLOW_HINT_SECS = 60;
+
+/** 与 Python compact.py Layer 1 工作预算软线对齐（180k / 65% 窗口取 min） */
+export const COMPACT_SUGGEST_TOKENS_CAP = 180_000;
+export const COMPACT_SUGGEST_WINDOW_RATIO = 0.65;
+
+export function formatPayloadBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${String(Math.round(bytes))} B`;
+  const kb = bytes / 1024;
+  if (kb < 10) return `${kb.toFixed(1)} KB`;
+  if (kb < 1024) return `${String(Math.round(kb))} KB`;
+  return `${(kb / 1024).toFixed(2)} MB`;
+}
+
+function truncateText(text: string, maxChars: number): string {
+  const s = text.trim();
+  return s.length > maxChars ? `${s.slice(0, maxChars - 1)}…` : s;
+}
+
+function summarizeActiveTools(active: readonly ActiveToolInfo[]): string {
+  if (active.length === 0) return "正在执行工具";
+  if (active.length === 1) {
+    const t = active[0];
+    const cat = toolCategory(t.name);
+    const sum = truncateText(t.summary, 36);
+    return sum !== "" ? `正在执行 ${cat}（${sum}）` : `正在执行 ${cat}`;
+  }
+  const counts = new Map<string, number>();
+  for (const t of active) {
+    const cat = toolCategory(t.name);
+    counts.set(cat, (counts.get(cat) ?? 0) + 1);
+  }
+  const detail = [...counts.entries()].map(([cat, n]) => `${cat} ×${String(n)}`).join(" · ");
+  return `正在执行 ${String(active.length)} 个工具（${detail}）`;
+}
+
+const RETRY_ACTION_LABEL: Readonly<Record<string, string>> = {
+  aged_retry: "减重重试",
+  no_thoughts_retry: "关闭思维流重试",
+  same_payload: "重试",
+};
+
+const COMPACT_REASON_LABEL: Readonly<Record<string, string>> = {
+  manual: "手动",
+  auto: "自动",
+  overflow: "溢出恢复",
+  micro_age: "回合内瘦身",
+};
+
+export interface ActivityPresentation {
+  what: "tool" | "model";
+  tone: "normal" | "warn";
+  label: string;
+  meta: string | null;
+  sinceMs: number;
+  timerKind: "elapsed" | "countdown";
+  delayS?: number;
+  timeoutS?: number | null;
+}
+
+/**
+ * 将 core 下发的单一权威运行态 `ConvActivity` 投影为可直接渲染的纯展示模型。
+ * `awaiting_human` 返回 null（由审批卡主视图承载，不重复占位）。
+ */
+export function formatActivity(activity: ConvActivity | null): ActivityPresentation | null {
+  if (activity === null || activity.phase === "awaiting_human") return null;
+  switch (activity.phase) {
+    case "requesting": {
+      const metaParts: string[] = [];
+      if (activity.payloadBytes > 0) metaParts.push(formatPayloadBytes(activity.payloadBytes));
+      if (activity.estTokens > 0) metaParts.push(`约 ${tokensText(activity.estTokens)}`);
+      return {
+        what: "model",
+        tone: "normal",
+        label: "等待模型首包",
+        meta: metaParts.length > 0 ? `（${metaParts.join(" · ")}）` : null,
+        sinceMs: activity.sinceMs,
+        timerKind: "elapsed",
+        timeoutS: activity.timeoutS,
+      };
+    }
+    case "thinking":
+      return {
+        what: "model",
+        tone: "normal",
+        // step === 0 仅来自旧脚本兜底（无 core activity）；真实 core（step >= 1）无思维流时如实告知
+        label: activity.hasStream || activity.step === 0 ? "正在思考" : "等待模型推理（当前通道不返回思维流）",
+        meta: null,
+        sinceMs: activity.sinceMs,
+        timerKind: "elapsed",
+      };
+    case "streaming":
+      return {
+        what: "model",
+        tone: "normal",
+        label: "正在输出正文",
+        meta: null,
+        sinceMs: activity.sinceMs,
+        timerKind: "elapsed",
+      };
+    case "tools": {
+      let sinceMs = activity.sinceMs;
+      for (const item of activity.active) {
+        if (item.startedMs > 0 && item.startedMs < sinceMs) sinceMs = item.startedMs;
+      }
+      return {
+        what: "tool",
+        tone: "normal",
+        label: summarizeActiveTools(activity.active),
+        meta: null,
+        sinceMs,
+        timerKind: "elapsed",
+      };
+    }
+    case "retrying": {
+      const actionLabel = RETRY_ACTION_LABEL[activity.action] ?? "重试";
+      const reason = truncateText(activity.reason, 80);
+      const reasonPart = reason !== "" ? `（${reason}）` : "";
+      return {
+        what: "model",
+        tone: "warn",
+        label: `请求失败${reasonPart}，正在第 ${String(activity.attempt)}/${String(activity.maxAttempts)} 次${actionLabel}`,
+        meta: null,
+        sinceMs: activity.sinceMs,
+        timerKind: "countdown",
+        delayS: activity.delayS,
+      };
+    }
+    case "compacting": {
+      const reasonLabel = COMPACT_REASON_LABEL[activity.reason] ?? activity.reason;
+      return {
+        what: "model",
+        tone: "normal",
+        label: reasonLabel !== "" ? `正在压缩上下文（${reasonLabel}）…` : "正在压缩上下文…",
+        meta: null,
+        sinceMs: activity.sinceMs,
+        timerKind: "elapsed",
+      };
+    }
+    case "wrapup":
+      return {
+        what: "model",
+        tone: "normal",
+        label: "正在整理收尾总结…",
+        meta: null,
+        sinceMs: activity.sinceMs,
+        timerKind: "elapsed",
+      };
+  }
+}
+
+export interface CompactSuggestion {
+  kind: "high" | "overflow";
+  /** 当前建议所对应的稳定键（供单次关闭去重，不跨回合吞掉新提醒） */
+  key: string;
+  text: string;
+}
+
+const OVERFLOW_HINT_RE = /(context|上下文|溢出|overflow|超时|timeout|过长|载荷)/i;
+
+/**
+ * D4A：非阻塞 `/compact` 建议判定（保持 `auto_trigger: false`，把压缩决策权交给人）。
+ * - 上一回合因溢出/超时失败结束 → `overflow`；
+ * - 最近一次真实测得的上下文占用达到工作预算软线 `min(ctxWindow * 0.65, 180k)` → `high`。
+ */
+export function compactSuggestion(reading: ContextReading | null, rows: readonly ConvRow[]): CompactSuggestion | null {
+  // 先查末尾回合是否刚因溢出/超时异常中止
+  for (let i = rows.length - 1; i >= 0; i -= 1) {
+    const r = rows[i];
+    if (r.k === "user") break;
+    if (r.k === "footer") {
+      if (r.stopped === "compacted") return null;
+      if (r.stopped === "error") {
+        for (let j = i - 1; j >= 0; j -= 1) {
+          const prev = rows[j];
+          if (prev.k === "user" || prev.k === "footer") break;
+          if (prev.k === "notice" && (prev.code === "context_guard" || prev.code === "turn_failed" || OVERFLOW_HINT_RE.test(prev.text))) {
+            return {
+              kind: "overflow",
+              key: `overflow:${String(r.at)}:${String(i)}`,
+              text: "上一回合因上下文过大或请求超时中断，建议先执行 /compact 压缩早期对话后再继续。",
+            };
+          }
+        }
+      }
+      break;
+    }
+  }
+  if (reading === null || reading.previous) return null;
+  if (reading.tokens !== null) {
+    const soft = reading.ctxWindow
+      ? Math.min(Math.round(reading.ctxWindow * COMPACT_SUGGEST_WINDOW_RATIO), COMPACT_SUGGEST_TOKENS_CAP)
+      : COMPACT_SUGGEST_TOKENS_CAP;
+    if (reading.tokens >= soft) {
+      const label = contextText(reading) ?? tokensText(reading.tokens);
+      return {
+        kind: "high",
+        key: `high:${String(reading.tokens)}:${String(rows.length)}`,
+        text: `${label}，已达到推荐工作上限，建议执行 /compact 压缩以保持响应速度。`,
+      };
+    }
+  } else if (reading.chars !== null && reading.chars >= COMPACT_SUGGEST_TOKENS_CAP) {
+    const label = contextText(reading) ?? "";
+    return {
+      kind: "high",
+      key: `high-chars:${String(reading.chars)}:${String(rows.length)}`,
+      text: `${label}，上下文偏长，建议执行 /compact 压缩以保持响应速度。`,
+    };
+  }
+  return null;
 }

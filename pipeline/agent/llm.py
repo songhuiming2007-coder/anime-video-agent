@@ -54,13 +54,17 @@ from pipeline.agent.compact import (
     COMPACT_KEY,
     FILE_SYNC_KEY,
     STATUS_CARD_KEY,
+    CompactConfig,
     CompactConfigError,
+    WorkingBudget,
     estimate_tokens,
     load_compact_config,
     message_chars,
+    messages_utf8_bytes,
 )
 from pipeline.agent.tools import (
     LOOKUP_KINDS,
+    MAX_BATCH_TOOL_CHARS,
     TOOL_SCHEMAS,
     ToolContext,
     active_script_path,
@@ -69,6 +73,7 @@ from pipeline.agent.tools import (
     execute_tool,
     lookup_kind,
     scrub_restricted,
+    spill_tool_outcome,
 )
 
 # D93：单次请求的超时（秒）——只用来判「连接已死」，不是给模型快慢设门槛。300 = Pi（`httpIdleTimeoutMs`）
@@ -135,6 +140,26 @@ _ON_STREAM_PROGRESS: contextvars.ContextVar[Callable[[], None] | None] = context
 # 同时保持 _PROTOCOL_ADAPTERS 与测试替身固定签名不变）。
 _REQUEST_ROOT: contextvars.ContextVar[Path | None] = contextvars.ContextVar(
     "ava_llm_request_root", default=None
+)
+# Google 原生协议 includeThoughts 覆写：
+# None = 按 compact.json 的 google_include_thoughts 决定（默认 False）；
+# True = 探针强制开启；False = 运行期熔断降级关闭。
+_GOOGLE_THOUGHTS_OVERRIDE: contextvars.ContextVar[bool | None] = contextvars.ContextVar(
+    "ava_llm_google_thoughts_override", default=None
+)
+# 最近一次 chat_complete 发往 Google 原生协议时实际是否附带了 includeThoughts=True，及对应模型名
+_LAST_GOOGLE_INCLUDE_THOUGHTS: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "ava_llm_last_google_include_thoughts", default=False
+)
+_LAST_GOOGLE_THOUGHTS_MODEL: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "ava_llm_last_google_thoughts_model", default=None
+)
+# 统一运行态观测钩子：序列化完请求体发包前 / 收到 SSE 响应头时触发（保持 chat_complete 固定签名不变）
+_ON_REQUEST_SENT: contextvars.ContextVar[Callable[[dict[str, Any]], None] | None] = contextvars.ContextVar(
+    "ava_llm_on_request_sent", default=None
+)
+_ON_RESPONSE_HEADERS: contextvars.ContextVar[Callable[[dict[str, Any]], None] | None] = contextvars.ContextVar(
+    "ava_llm_on_response_headers", default=None
 )
 # 最近一次 load_llm_config() 因已登录凭据异常（如 OAuth 过期且续期失败）而返回 None 时的具体原因
 _LAST_CONFIG_ERROR: contextvars.ContextVar[str | None] = contextvars.ContextVar(
@@ -237,10 +262,43 @@ def purpose_for_scope(scope: str) -> str:
     return SCOPE_PURPOSE.get(scope, "reasoning")
 
 
+ErrorKind = Literal[
+    "ttfb_timeout",
+    "stream_idle_timeout",
+    "timeout",
+    "malformed",
+    "empty_response",
+    "context_overflow",
+    "rate_limit",
+    "http_5xx",
+    "network",
+    "auth",
+    "other",
+]
+
+
+def _infer_error_kind(
+    message: str, status_code: int | None, raw_detail: str | None
+) -> ErrorKind:
+    if status_code == 429:
+        return "rate_limit"
+    if status_code in (401, 403):
+        return "auth"
+    if status_code == 408:
+        return "timeout"
+    if status_code is not None and status_code >= 500:
+        return "http_5xx"
+    combined = f"{message}\n{raw_detail}" if raw_detail else message
+    if not _RATE_LIMIT_RE.search(combined) and _CONTEXT_OVERFLOW_RE.search(combined):
+        return "context_overflow"
+    return "other"
+
+
 class LLMError(RuntimeError):
     """网络/HTTP/协议层失败（领域异常，不是裸 urllib 报错）。
 
     `retryable`（D93）：超时、连不上、408/409/429/5xx 为真，工具循环据此自动重试；默认假。
+    `error_kind`：结构化错误分类，供降级熔断（Google includeThoughts）、大载荷超时减重与前端重试态使用。
     """
 
     def __init__(
@@ -250,11 +308,15 @@ class LLMError(RuntimeError):
         retryable: bool = False,
         status_code: int | None = None,
         raw_detail: str | None = None,
+        error_kind: ErrorKind | None = None,
     ) -> None:
         super().__init__(message)
         self.retryable = retryable
         self.status_code = status_code
         self.raw_detail = raw_detail
+        self.error_kind: ErrorKind = (
+            error_kind if error_kind is not None else _infer_error_kind(message, status_code, raw_detail)
+        )
 
 
 def _warn_once(cfg_file: Path, kind: str, message: str) -> None:
@@ -771,7 +833,13 @@ def _stream_error(err: Any) -> LLMError:
     except (TypeError, ValueError):
         num = None
     retryable = num is not None and (num in _RETRYABLE_HTTP or num >= 500)
-    return LLMError(f"LLM 流式响应报错 {code}: {str(info.get('message', info))[:200]}", retryable=retryable)
+    raw_msg = str(info.get("message", info))[:200]
+    return LLMError(
+        f"LLM 流式响应报错 {code}: {raw_msg}",
+        retryable=retryable,
+        status_code=num,
+        raw_detail=raw_msg,
+    )
 
 
 def _assemble_stream(lines: Iterator[str]) -> tuple[dict[str, Any], dict[str, Any] | None]:
@@ -1548,7 +1616,7 @@ def _completions_request(
         clean = {
             k: v
             for k, v in m.items()
-            if k not in ("thinking_blocks", "reasoning_signature")
+            if k not in ("thinking_blocks", "reasoning_signature", "text_thought_signature", "_ava_text_sig_model")
         }
         if isinstance(clean.get("tool_calls"), list):
             clean["tool_calls"] = [
@@ -1847,16 +1915,108 @@ def _google_vertex_bearer_token(extra_config: dict[str, str]) -> str:
     return access_token
 
 
+_GEMINI_MAJOR_RE = re.compile(r"gemini(?:-live)?-(\d+)", re.IGNORECASE)
+_GOOGLE_LEVEL_MODEL_RE = re.compile(r"(?:gemini-3(?:\.\d+)?-(?:pro|flash)|gemma-?4)", re.IGNORECASE)
+_GOOGLE_MINIMAL_LEVEL_RE = re.compile(
+    r"(?:gemini-3(?:\.1-flash-lite|\.5-flash|\.6-flash|-flash(?:-|$))|gemma-?4)",
+    re.IGNORECASE,
+)
+_GOOGLE_TOOL_ID_SANITIZE_RE = re.compile(r"[^a-zA-Z0-9_-]")
+
+
+def _get_gemini_major_version(model_id: str) -> int | None:
+    m = _GEMINI_MAJOR_RE.search(model_id or "")
+    return int(m.group(1)) if m else None
+
+
+def _uses_google_thinking_level(model_id: str, entry: Any = None) -> bool:
+    """对齐 Pi google-shared.js::usesGoogleThinkingLevel：Gemini 3+/4+ 与 Gemma 4 用 thinkingLevel，Gemini 2.5 用 thinkingBudget。"""
+    if entry is not None and getattr(entry, "google_thinking_mode", None) is not None:
+        return entry.google_thinking_mode == "level"
+    low = (model_id or "").lower()
+    major = _get_gemini_major_version(low)
+    return bool(
+        _GOOGLE_LEVEL_MODEL_RE.search(low)
+        or (major is not None and major >= 4)
+        or low in ("gemini-flash-latest", "gemini-flash-lite-latest")
+    )
+
+
+def _google_level_for_effort(model_id: str, lvl: str, entry: Any = None) -> str | None:
+    """将内部 effort 档映射到 Google thinkingLevel 枚举，并按模型真实支持集就近钳制。"""
+    if lvl == "auto":
+        return None
+    low = (model_id or "").lower()
+    major = _get_gemini_major_version(low)
+    efforts = getattr(entry, "efforts", None) if entry is not None else None
+    if efforts is not None:
+        supports_minimal = "minimal" in efforts
+        supports_xhigh = "xhigh" in efforts
+    else:
+        supports_minimal = bool(
+            _GOOGLE_MINIMAL_LEVEL_RE.search(low)
+            or low in ("gemini-flash-latest", "gemini-flash-lite-latest")
+        )
+        supports_xhigh = bool(
+            major is not None and major >= 4 and ("neon" in low or "hydrogen" in low)
+        )
+    if lvl == "minimal":
+        return "MINIMAL" if supports_minimal else "LOW"
+    if lvl == "low":
+        return "LOW"
+    if lvl == "medium":
+        return "MEDIUM"
+    if lvl == "high":
+        return "HIGH"
+    if lvl in ("xhigh", "max"):
+        return "XHIGH" if supports_xhigh else "HIGH"
+    return "MEDIUM"
+
+
+def _google_requires_tool_call_id(model_id: str) -> bool:
+    """对齐 Pi google-shared.js::requiresToolCallId：Gemini 3+/4+ 与经 Google 协议转发的 Claude/GPT-OSS 须在工具调用/回包带 id。"""
+    low = (model_id or "").lower()
+    major = _get_gemini_major_version(low)
+    return low.startswith(("claude-", "gpt-oss-")) or (major is not None and major >= 3)
+
+
+def _normalize_google_tool_call_id(call_id: str) -> str:
+    return _GOOGLE_TOOL_ID_SANITIZE_RE.sub("_", call_id)[:64]
+
+
+def _google_include_thoughts_enabled(
+    lvl: str | None,
+    thinking_cfg: dict[str, Any] | None,
+    entry: Any,
+    override: bool | None = None,
+) -> bool:
+    if lvl == "none":
+        return False
+    if thinking_cfg is not None and thinking_cfg.get("thinkingBudget") == 0:
+        return False
+    eff = override if override is not None else _GOOGLE_THOUGHTS_OVERRIDE.get()
+    if eff is False:
+        return False
+    if eff is True:
+        return True
+    return bool(entry is not None and getattr(entry, "google_include_thoughts", False))
+
+
 def _google_thinking_config(
-    model_id: str, lvl: str, root: Path | None = None
+    model_id: str,
+    lvl: str | None,
+    root: Path | None = None,
+    *,
+    include_thoughts: bool | None = None,
 ) -> dict[str, Any] | None:
     """按模型能力配置（config/agent/compact.json）解析 Google 原生 thinkingConfig。
 
+    - `lvl is None`：未指定推理档位；仅当模型开启 `google_include_thoughts`（或探针覆写）时返回
+      `{"includeThoughts": True}`，否则省略 `thinkingConfig`。
     - `lvl == "none"`：仅当模型显式声明 `google_none_thinking_budget`（或 `effort_map["none"]`
-      指向 `thinkingBudget` / `thinkingLevel`）时发送对应配置；未声明的模型一律省略 `thinkingConfig`，
-      避免在禁止 0 预算的 `gemini-2.5-pro` 或不支持思考的旧模型上触发 400。
-    - 其余档位：优先采用 `effort_map[lvl]`（当 `param` 为 `thinkingBudget` / `thinkingLevel`），
-      否则沿用 `THINKING_BUDGETS`。
+      指向 `thinkingBudget` / `thinkingLevel`）时发送对应配置；永不附带 `includeThoughts`。
+    - 其余档位：优先采用 `effort_map[lvl]`；否则 Gemini 3+/4+ 发 `thinkingLevel`（对齐 Pi），
+      Gemini 2.5 等预算型模型发 `thinkingBudget`；并在实测准入或探针覆写开启时附带 `includeThoughts: True`。
     """
     entry = None
     effective_root = root if root is not None else _REQUEST_ROOT.get()
@@ -1864,20 +2024,35 @@ def _google_thinking_config(
         entry = load_compact_config(effective_root).window_for(model_id)
     except CompactConfigError:
         entry = None
+
+    cfg_dict: dict[str, Any] | None = None
+    if lvl is None:
+        if _google_include_thoughts_enabled(None, None, entry, include_thoughts):
+            return {"includeThoughts": True}
+        return None
+
     if entry is not None and entry.effort_map is not None and lvl in entry.effort_map:
         spec = entry.effort_map[lvl]
-        if spec.param is None:
-            return None
         if spec.param in ("thinkingBudget", "thinkingLevel") and spec.value is not None:
-            return {spec.param: spec.value}
-    if lvl == "none":
+            cfg_dict = {spec.param: spec.value}
+    elif lvl == "none":
         if entry is not None and entry.google_none_thinking_budget is not None:
             return {"thinkingBudget": entry.google_none_thinking_budget}
         return None
-    from pipeline.agent.compact import THINKING_BUDGETS
+    elif _uses_google_thinking_level(model_id, entry):
+        g_lvl = _google_level_for_effort(model_id, lvl, entry)
+        if g_lvl is not None:
+            cfg_dict = {"thinkingLevel": g_lvl}
+    else:
+        from pipeline.agent.compact import THINKING_BUDGETS
 
-    budget = THINKING_BUDGETS.get(lvl, 8192)
-    return {"thinkingBudget": budget}
+        budget = THINKING_BUDGETS.get(lvl, 8192)
+        cfg_dict = {"thinkingBudget": budget}
+
+    if _google_include_thoughts_enabled(lvl, cfg_dict, entry, include_thoughts):
+        cfg_dict = dict(cfg_dict or {})
+        cfg_dict["includeThoughts"] = True
+    return cfg_dict or None
 
 
 def _google_request(
@@ -1887,9 +2062,12 @@ def _google_request(
     purpose: str | None,
     tool_choice: str | None,
 ) -> tuple[dict[str, Any], dict[str, str]]:
+    model_id = cfg.wire_model_for(purpose)
+    send_call_id = _google_requires_tool_call_id(model_id)
     system_parts: list[dict[str, str]] = []
     contents: list[dict[str, Any]] = []
     call_names: dict[str, str] = {}
+    norm_ids: dict[str, str] = {}
     for msg in wired:
         if not isinstance(msg, dict):
             continue
@@ -1899,30 +2077,48 @@ def _google_request(
             if t:
                 system_parts.append({"text": t})
         elif role == "assistant":
-            model_id = cfg.wire_model_for(purpose)
             parts: list[dict[str, Any]] = []
             for tb in msg.get("thinking_blocks") or []:
                 if isinstance(tb, dict) and tb.get("type") == "thinking":
-                    p: dict[str, Any] = {"thought": True, "text": str(tb.get("thinking") or "")}
                     sig_model = tb.get("_ava_sig_model")
-                    if tb.get("signature") and (not sig_model or sig_model == model_id):
-                        p["thoughtSignature"] = str(tb["signature"])
+                    raw_sig = tb.get("signature")
+                    sig = str(raw_sig) if (raw_sig and (not sig_model or sig_model == model_id)) else None
+                    t_text = str(tb.get("thinking") or "")
+                    if not t_text and not sig:
+                        continue
+                    p: dict[str, Any] = {"thought": True, "text": t_text}
+                    if sig:
+                        p["thoughtSignature"] = sig
                     parts.append(p)
             txt = _content_text(msg.get("content"))
-            if txt:
-                parts.append({"text": txt})
+            text_sig_model = msg.get("_ava_text_sig_model")
+            raw_text_sig = msg.get("text_thought_signature")
+            text_sig = (
+                str(raw_text_sig)
+                if (raw_text_sig and (not text_sig_model or text_sig_model == model_id))
+                else None
+            )
+            # 对齐 Pi google-shared.js:234-245：空文本块只要带 thoughtSignature 也必须原样回传，否则长推理链会断成空 STOP
+            if txt or text_sig:
+                tp: dict[str, Any] = {"text": txt}
+                if text_sig:
+                    tp["thoughtSignature"] = text_sig
+                parts.append(tp)
             for call in msg.get("tool_calls") or []:
                 fn = call.get("function") or {}
                 cid = str(call.get("id") or "")
                 cname = str(fn.get("name") or "")
                 if cid and cname:
                     call_names[cid] = cname
-                fc_part: dict[str, Any] = {
-                    "functionCall": {
-                        "name": cname,
-                        "args": _parse_tool_args(fn.get("arguments")),
-                    }
+                fc_obj: dict[str, Any] = {
+                    "name": cname,
+                    "args": _parse_tool_args(fn.get("arguments")),
                 }
+                if send_call_id and cid:
+                    nid = _normalize_google_tool_call_id(cid)
+                    norm_ids[cid] = nid
+                    fc_obj["id"] = nid
+                fc_part: dict[str, Any] = {"functionCall": fc_obj}
                 sig_model = call.get("_ava_sig_model")
                 if call.get("thoughtSignature") and (not sig_model or sig_model == model_id):
                     fc_part["thoughtSignature"] = str(call["thoughtSignature"])
@@ -1931,16 +2127,13 @@ def _google_request(
         elif role == "tool":
             cid = str(msg.get("tool_call_id") or "")
             cname = str(msg.get("name") or call_names.get(cid) or "tool")
-            _append_google_turn(
-                contents,
-                "user",
-                [{
-                    "functionResponse": {
-                        "name": cname,
-                        "response": {"output": _content_text(msg.get("content"))},
-                    }
-                }],
-            )
+            fr_obj: dict[str, Any] = {
+                "name": cname,
+                "response": {"output": _content_text(msg.get("content"))},
+            }
+            if send_call_id and cid:
+                fr_obj["id"] = norm_ids.get(cid) or _normalize_google_tool_call_id(cid)
+            _append_google_turn(contents, "user", [{"functionResponse": fr_obj}])
         else:
             raw_c = msg.get("content")
             u_parts: list[dict[str, Any]] = []
@@ -1980,13 +2173,12 @@ def _google_request(
             payload["toolConfig"] = {
                 "functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": [str(tool_choice)]}
             }
-    if cfg.reasoning_effort is not None:
-        lvl = model_switch.validate_effort(cfg.reasoning_effort)
-        if lvl:
-            # 不附带 includeThoughts：AVA 不展示思维摘要，且 gemini-4-hydrogen 等模型在长上下文开启 includeThoughts 时易触发 MALFORMED_RESPONSE 空回包
-            thinking_cfg = _google_thinking_config(cfg.wire_model_for(purpose), lvl)
-            if thinking_cfg is not None:
-                payload["generationConfig"] = {"thinkingConfig": thinking_cfg}
+    lvl = model_switch.validate_effort(cfg.reasoning_effort) if cfg.reasoning_effort is not None else None
+    thinking_cfg = _google_thinking_config(model_id, lvl)
+    if thinking_cfg is not None:
+        payload["generationConfig"] = {"thinkingConfig": thinking_cfg}
+    _LAST_GOOGLE_INCLUDE_THOUGHTS.set(bool(thinking_cfg and thinking_cfg.get("includeThoughts")))
+    _LAST_GOOGLE_THOUGHTS_MODEL.set(model_id)
 
     headers: dict[str, str] = {"Content-Type": "application/json"}
     if cfg.api_protocol == "google-vertex" and not cfg.api_key:
@@ -2021,27 +2213,44 @@ def _collect_google_candidate(
     calls: list[dict[str, Any]],
     *,
     emit_delta: bool = False,
+    state: dict[str, Any] | None = None,
 ) -> None:
     content = cand.get("content") or {}
+    last_kind = state.get("last_part_kind") if state is not None else None
     for part in content.get("parts") or []:
         if not isinstance(part, dict):
             continue
         if part.get("text") is not None:
             t_str = str(part["text"])
+            sig = str(part["thoughtSignature"]) if part.get("thoughtSignature") else ""
             if emit_delta and t_str:
                 _mark_stream_progress()
             if part.get("thought"):
                 thinkings.append(t_str)
                 if emit_delta and t_str:
                     _emit_thinking_delta(t_str)
-                tb: dict[str, Any] = {"type": "thinking", "thinking": t_str}
-                if part.get("thoughtSignature"):
-                    tb["signature"] = str(part["thoughtSignature"])
-                thinking_blocks.append(tb)
+                # 对齐 Pi：流式连续 thought chunk 合并到同一个 thinking block 并保留末个非空 thoughtSignature
+                if (
+                    thinking_blocks
+                    and thinking_blocks[-1].get("type") == "thinking"
+                    and last_kind == "thought"
+                ):
+                    thinking_blocks[-1]["thinking"] = str(thinking_blocks[-1].get("thinking") or "") + t_str
+                    if sig:
+                        thinking_blocks[-1]["signature"] = sig
+                else:
+                    tb: dict[str, Any] = {"type": "thinking", "thinking": t_str}
+                    if sig:
+                        tb["signature"] = sig
+                    thinking_blocks.append(tb)
+                last_kind = "thought"
             else:
                 texts.append(t_str)
                 if emit_delta and t_str:
                     _emit_text_delta(t_str)
+                if sig and state is not None:
+                    state["text_signature"] = sig
+                last_kind = "text"
         elif isinstance(part.get("functionCall"), dict):
             if emit_delta:
                 _mark_stream_progress()
@@ -2059,6 +2268,9 @@ def _collect_google_candidate(
             if part.get("thoughtSignature"):
                 tc_item["thoughtSignature"] = str(part["thoughtSignature"])
             calls.append(tc_item)
+            last_kind = "call"
+    if state is not None:
+        state["last_part_kind"] = last_kind
 
 
 _GOOGLE_MALFORMED_FINISH_REASONS = frozenset({
@@ -2086,6 +2298,8 @@ def _new_google_state() -> dict[str, Any]:
         "thinkings": [],
         "thinking_blocks": [],
         "calls": [],
+        "text_signature": None,
+        "last_part_kind": None,
         "usage_raw": None,
         "finish_reason": None,
         "finish_message": None,
@@ -2120,6 +2334,7 @@ def _consume_google_event(
             state["thinking_blocks"],
             state["calls"],
             emit_delta=emit_delta,
+            state=state,
         )
 
 
@@ -2133,25 +2348,35 @@ def _finalize_google_message(state: dict[str, Any]) -> tuple[dict[str, Any], dic
 
     if finish_reason in _GOOGLE_MALFORMED_FINISH_REASONS:
         suffix = f": {finish_msg}" if finish_msg else ""
-        raise LLMError(f"Gemini 返回异常终止 ({finish_reason}){suffix}", retryable=True)
+        raise LLMError(
+            f"Gemini 返回异常终止 ({finish_reason}){suffix}",
+            retryable=True,
+            error_kind="malformed",
+        )
 
     if not content_text and not calls:
         if block_reason:
             suffix = f": {block_msg}" if block_msg else ""
-            raise LLMError(f"Gemini 拒绝请求 ({block_reason}){suffix}", retryable=False)
+            raise LLMError(f"Gemini 拒绝请求 ({block_reason}){suffix}", retryable=False, error_kind="other")
         if finish_reason in _GOOGLE_BLOCKED_FINISH_REASONS:
             suffix = f": {finish_msg}" if finish_msg else ""
-            raise LLMError(f"Gemini 终止输出 ({finish_reason}){suffix}", retryable=False)
+            raise LLMError(f"Gemini 终止输出 ({finish_reason}){suffix}", retryable=False, error_kind="other")
         if finish_reason and finish_reason != "STOP":
             suffix = f": {finish_msg}" if finish_msg else ""
-            raise LLMError(f"Gemini 返回异常终止 ({finish_reason}){suffix}", retryable=True)
-        raise LLMError("Gemini 返回空响应", retryable=True)
+            raise LLMError(
+                f"Gemini 返回异常终止 ({finish_reason}){suffix}",
+                retryable=True,
+                error_kind="empty_response",
+            )
+        raise LLMError("Gemini 返回空响应", retryable=True, error_kind="empty_response")
 
     msg: dict[str, Any] = {"role": "assistant", "content": content_text or None}
     if state["thinkings"]:
         msg["reasoning_content"] = "".join(state["thinkings"]) or None
     if state["thinking_blocks"]:
         msg["thinking_blocks"] = state["thinking_blocks"]
+    if state.get("text_signature"):
+        msg["text_thought_signature"] = state["text_signature"]
     if calls:
         msg["tool_calls"] = calls
     return msg, _normalize_google_usage(state["usage_raw"])
@@ -2179,15 +2404,15 @@ def _assemble_google_stream(lines: Iterator[str]) -> tuple[dict[str, Any], dict[
         try:
             ev = json.loads(data)
         except json.JSONDecodeError as exc:
-            raise LLMError(f"Gemini 流式响应行非 JSON: {exc}") from None
+            raise LLMError(f"Gemini 流式响应行非 JSON: {exc}", error_kind="malformed") from None
         if not isinstance(ev, dict):
             continue
         saw_event = True
         _consume_google_event(ev, state, emit_delta=True)
     if not saw_event:
-        raise LLMError("Gemini 流式响应未收到有效数据", retryable=True)
+        raise LLMError("Gemini 流式响应未收到有效数据", retryable=True, error_kind="empty_response")
     if state["finish_reason"] is None and not state["block_reason"]:
-        raise LLMError("Gemini 流式响应中途断开（缺少 finishReason）", retryable=True)
+        raise LLMError("Gemini 流式响应中途断开（缺少 finishReason）", retryable=True, error_kind="network")
     return _finalize_google_message(state)
 
 
@@ -2566,6 +2791,8 @@ def _stamp_google_sig_model(msg: dict[str, Any], cfg: LLMConfig, purpose: str | 
     for tb in msg.get("thinking_blocks") or []:
         if isinstance(tb, dict) and tb.get("signature"):
             tb["_ava_sig_model"] = model_id
+    if msg.get("text_thought_signature"):
+        msg["_ava_text_sig_model"] = model_id
     return msg
 
 
@@ -2866,6 +3093,7 @@ def _refresh_oauth_if_needed(cfg: LLMConfig, *, root: Path | None = None) -> LLM
         raise LLMError(
             f"认证凭据不可用或续期失败: {exc}（请执行 /login {cfg.provider} 重新登录）",
             retryable=False,
+            error_kind="auth",
         ) from exc
     if cred is None:
         return cfg
@@ -2939,6 +3167,7 @@ def resolve_routed_config(
         raise LLMError(
             f"认证凭据不可用或续期失败: {exc}（请执行 /login {spec.id} 重新登录）",
             retryable=False,
+            error_kind="auth",
         ) from exc
     if resolved is None:
         return cfg
@@ -3011,6 +3240,8 @@ def chat_complete(
         cfg.api_protocol,
         (_completions_request, _assemble_stream, _completions_json_to_message),
     )
+    _LAST_GOOGLE_INCLUDE_THOUGHTS.set(False)
+    _LAST_GOOGLE_THOUGHTS_MODEL.set(None)
     root_tok = _REQUEST_ROOT.set(root) if root is not None else None
     try:
         payload, headers = build_req(cfg, wired, tools, purpose, tool_choice)
@@ -3030,12 +3261,26 @@ def chat_complete(
         headers=headers,
         method="POST",
     )
+    stream_progressed = False
     try:
         effective = timeout if timeout is not None else cfg.request_timeout_s
+        on_req_sent = _ON_REQUEST_SENT.get()
+        if on_req_sent is not None:
+            on_req_sent({
+                "payload_bytes": len(body_bytes),
+                "model": cfg.wire_model_for(purpose),
+                "effort": cfg.reasoning_effort,
+                "timeout_s": effective,
+                "has_thought_stream": bool(_LAST_GOOGLE_INCLUDE_THOUGHTS.get())
+                or (cfg.api_protocol not in ("google-generative-ai", "google-vertex")),
+            })
         with _open_llm_request(request, timeout=effective) as resp:
             resp_headers = getattr(resp, "headers", None)
             ctype = str(resp_headers.get("Content-Type", "") if resp_headers is not None else "").lower()
             if "text/event-stream" in ctype:
+                on_resp_hdr = _ON_RESPONSE_HEADERS.get()
+                if on_resp_hdr is not None:
+                    on_resp_hdr({"is_sse": True})
                 set_idle = getattr(resp, "set_stream_timeout", None)
                 idle_t = (
                     min(effective, STREAM_CHUNK_IDLE_TIMEOUT_S)
@@ -3045,14 +3290,13 @@ def chat_complete(
                 tightened = False
 
                 def _tighten_on_progress() -> None:
-                    nonlocal tightened
+                    nonlocal tightened, stream_progressed
+                    stream_progressed = True
                     if not tightened and set_idle is not None and idle_t is not None:
                         set_idle(idle_t)
                         tightened = True
 
-                progress_tok = _ON_STREAM_PROGRESS.set(
-                    _tighten_on_progress if (set_idle is not None and idle_t is not None) else None
-                )
+                progress_tok = _ON_STREAM_PROGRESS.set(_tighten_on_progress)
                 try:
                     message, usage = parse_stream(
                         raw.decode("utf-8", errors="replace") for raw in resp
@@ -3075,15 +3319,29 @@ def chat_complete(
         ) from None
     except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
         # HTTPException：流读到一半连接被掐（IncompleteRead 等），与超时同属可重试
-        raise LLMError(f"LLM 请求失败: {exc}", retryable=True) from None
+        is_timeout = isinstance(exc, TimeoutError) or (
+            isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, TimeoutError)
+        )
+        if is_timeout:
+            kind: ErrorKind = "stream_idle_timeout" if stream_progressed else "ttfb_timeout"
+            label = "流中途无响应" if stream_progressed else "等待首包超时"
+            raise LLMError(
+                f"LLM 请求失败（{label}）: {exc}",
+                retryable=True,
+                error_kind=kind,
+            ) from None
+        raise LLMError(f"LLM 请求失败: {exc}", retryable=True, error_kind="network") from None
     except json.JSONDecodeError as exc:
-        raise LLMError(f"LLM 响应非 JSON: {exc}") from None
+        raise LLMError(f"LLM 响应非 JSON: {exc}", error_kind="malformed") from None
 
     if not isinstance(body, (dict, list)) or (isinstance(body, dict) is False and cfg.api_protocol not in ("google-generative-ai", "google-vertex")):
         raise LLMError(f"{cfg.api_protocol} 响应不是 JSON 对象")
     msg, usage = parse_json(body)
     _LAST_USAGE.set(usage if isinstance(usage, dict) else None)
     return _stamp_google_sig_model(msg, cfg, purpose)
+
+
+_ORIG_CHAT_COMPLETE = chat_complete
 
 
 def _parse_tool_args(raw: Any) -> dict[str, Any]:
@@ -3193,6 +3451,12 @@ class LoopControl:
     """D172：动态查询因外部大幅编辑或累计漂移超限而需标脏的规范文件路径集合。"""
     on_tool_committed: Callable[[str, dict[str, Any], dict[str, Any]], None] | None = None
     """D172：真实工具结果在主线程落史后的通知 `(name, args, outcome)`，用于同步工作文件基准快照。"""
+    google_thoughts_disabled_models: set[str] | None = None
+    """Google 原生协议本会话已熔断降级关闭 includeThoughts 的模型集合（遇 MALFORMED_RESPONSE / 空包自动锁存）。"""
+    on_thoughts_degraded: Callable[[str], None] | None = None
+    """Google 原生协议运行期自动关闭 includeThoughts 降级重试时的通知回调：(说明文本)。"""
+    on_activity: Callable[[dict[str, Any]], None] | None = None
+    """统一运行态事件回调（单一权威状态源）：接收含 phase / step / since_ms 及对应条件键的字典。"""
 
 
 def dedup_key(name: str, args: dict[str, Any]) -> tuple[str, str]:
@@ -3387,9 +3651,18 @@ def _zero_lookups() -> dict[str, int]:
 
 # ---- 回合内上下文防爆仓护栏 ----
 
+# 与 compact.py DEFAULT_WORKING_SOFT_RATIO / HARD_RATIO 同口径（小窗沿用 75%/95%，大窗受 180k/280k 有效工作上限封顶）
 INTRA_TURN_AGE_RATIO = 0.75
 INTRA_TURN_HARD_RATIO = 0.95
 _EST_TOKENS_PER_IMAGE = 2_000
+
+# Layer 4 大载荷首包超时护栏（2026-12-05 春物事故实证：1.12 MB 载荷连续 3×300s 首包超时空转 17 分钟）：
+# 载荷超过 200 KB（或 10 万字符）且首包 0 字节超时时，绝不原样盲重发 3 次，最多减重重试 1 次（须实测减重 ≥20%），
+# 否则立即诚实失败；触发超时/溢出后的收尾调用强制 k=0 瘦身 + 单次上限 90 s + 0 重试，封堵二次卡死。
+TIMEOUT_SLIM_BYTES = 200_000
+TIMEOUT_SLIM_CHARS = 100_000
+TIMEOUT_SLIM_MIN_REDUCTION_RATIO = 0.20
+WRAPUP_SLIM_TIMEOUT_S = 90.0
 
 _CONTEXT_OVERFLOW_RE = re.compile(
     r"(?:"
@@ -3438,6 +3711,17 @@ def _known_model_window(cfg: LLMConfig, purpose: str, root: Path | None) -> int 
         return None
     window = table.window_for(cfg.model_for(purpose))
     return window.reliable if window is not None else None
+
+
+def _working_budget_for_loop(cfg: LLMConfig, purpose: str, root: Path | None) -> tuple[int | None, WorkingBudget]:
+    """同时取模型可靠窗口与有效工作预算（未知窗口或配置异常时仍启用默认 UTF-8 字节护栏）。"""
+    try:
+        table = load_compact_config(root)
+    except CompactConfigError:
+        table = CompactConfig()
+    model_name = cfg.model_for(purpose)
+    w = table.window_for(model_name)
+    return (w.reliable if w is not None else None), table.working_budget_for(model_name)
 
 
 def run_tool_loop(
@@ -3498,12 +3782,13 @@ def run_tool_loop(
     replies_since_cp = execs_since_cp = 0
     prompt_chars = 0
     sent_message_chars = 0
+    sent_message_bytes = 0
     prompt_tokens: int | None = None  # D56：本回合最后一次请求的输入 token（服务商给的）；拿不到为 None
     cached_tokens: int | None = None  # 最近一次请求的缓存命中输入 token（Google cachedContentTokenCount 等）
     thoughts_tokens: int | None = None  # 本回合累计思考 token（Google thoughtsTokenCount 等；各步非空累加）
     # D62：触发读数提示的基准——最近一次请求时的实测 token、当时历史长度、完整消息字符数与附图数
     usage_anchor: tuple[int, int, int, int] | None = None
-    model_window = _known_model_window(cfg, purpose, effective_root)
+    model_window, working_budget = _working_budget_for_loop(cfg, purpose, effective_root)
     max_pinned_chars = pinned_budget_chars(model_window)
     # 单调老化水位：记录本回合内已老化为占位的 convo 消息下标。已老化下标不会复活，
     # 且未再次越过 safe_tokens 前不再改写新批次，避免每轮重写上一批击穿 KV Cache。
@@ -3512,6 +3797,35 @@ def run_tool_loop(
     pin_released = False
     proactive_notified = False
     proactive_hard_notified = False
+    disabled_thoughts_models: set[str] = (
+        control.google_thoughts_disabled_models  # type: ignore[union-attr]
+        if control.google_thoughts_disabled_models is not None  # type: ignore[union-attr]
+        else set()
+    )
+    current_step = 0
+    active_tools: dict[int, dict[str, Any]] = {}
+
+    def _emit_activity(phase: str, *, step: int | None = None, **fields: Any) -> None:
+        if control.on_activity is None:  # type: ignore[union-attr]
+            return
+        control.on_activity({  # type: ignore[union-attr]
+            "phase": phase,
+            "step": current_step if step is None else step,
+            "since_ms": int(time.time() * 1000),
+            **fields,
+        })
+
+    def _tool_activity_summary(name: str, args: dict[str, Any]) -> str:
+        for key in ("description", "path", "filename", "url", "query", "command", "anime"):
+            val = args.get(key)
+            if isinstance(val, str) and val.strip():
+                s = " ".join(val.split())
+                return s[:60] + ("…" if len(s) > 60 else "")
+        return name
+
+    def _emit_tools_activity() -> None:
+        if active_tools:
+            _emit_activity("tools", active=[active_tools[k] for k in sorted(active_tools)])
     comp: dict[str, Any] = {"compacted": False, "tokens_before": None, "tokens_after": None}
     lookups = _zero_lookups()  # D48 ①：本回合实际执行的查证调用，按类计数
     started = time.monotonic()
@@ -3664,42 +3978,85 @@ def run_tool_loop(
             if n_forced > 0:
                 _record_aged_indices(base, cand)
             return cand
+
         aged = _base_aged(convo, allow_pin=True)
-        if model_window is not None:
-            safe_tokens = int(model_window * INTRA_TURN_AGE_RATIO)
-            hard_tokens = int(model_window * INTRA_TURN_HARD_RATIO)
-            projected = _estimate_projected_tokens(aged)
-            if projected > safe_tokens and not pin_released and _active_pin_paths():
-                # 第一级减重：先释放跨回合保鲜主稿件，尽量不动本回合刚取回的结果
+        projected = _estimate_projected_tokens(aged)
+        aged_bytes = messages_utf8_bytes(aged)
+
+        def _is_over_soft() -> bool:
+            tok_over = working_budget.soft_tokens is not None and projected > working_budget.soft_tokens
+            return tok_over or aged_bytes > working_budget.soft_bytes
+
+        def _is_over_hard() -> bool:
+            tok_over = working_budget.hard_tokens is not None and projected > working_budget.hard_tokens
+            return tok_over or aged_bytes > working_budget.hard_bytes
+
+        def _try_micro_age_to_low() -> int:
+            nonlocal aged, projected, aged_bytes, proactive_notified
+            aged_chars = sum(message_chars(m) for m in aged)
+            target_chars: int | None = None
+            if working_budget.low_tokens is not None and projected > working_budget.low_tokens:
+                excess_chars = math.ceil((projected - working_budget.low_tokens) * CHARS_PER_TOKEN)
+                target_chars = max(0, aged_chars - excess_chars)
+            target_bytes: int | None = (
+                working_budget.low_bytes if aged_bytes > working_budget.low_bytes else None
+            )
+            cand, n_aged = age_current_turn_tool_results(
+                aged,
+                keep_recent_batches=1,
+                target_chars=target_chars,
+                target_bytes=target_bytes,
+            )
+            if n_aged > 0:
+                _record_aged_indices(aged, cand)
+                aged = cand
+                projected = _estimate_projected_tokens(aged)
+                aged_bytes = messages_utf8_bytes(aged)
+                if not proactive_notified:
+                    proactive_notified = True
+                    if control.on_context_guard is not None:  # type: ignore[union-attr]
+                        control.on_context_guard(  # type: ignore[union-attr]
+                            f"本回合上下文超过有效工作预算，已将较早的 {n_aged} 条大体积工具结果"
+                            "老化为结构化占位以保低延迟与前缀缓存（原文仍保留在会话与本地留档中）。"
+                        )
+            return n_aged
+
+        # Layer 3 迟滞微老化：越过 High 水位时先老化较早调研批次降至 Low 水位（尽量保住活跃主稿件与最新 1 批）
+        if _is_over_soft():
+            _try_micro_age_to_low()
+            if _is_over_soft() and not pin_released and _active_pin_paths():
                 cand_unpinned = _base_aged(convo, allow_pin=False)
                 if sum(message_chars(m) for m in cand_unpinned) < sum(message_chars(m) for m in aged):
                     pin_released = True
                     aged = cand_unpinned
                     projected = _estimate_projected_tokens(aged)
-            if projected > safe_tokens:
-                aged_chars = sum(message_chars(m) for m in aged)
-                excess_chars = math.ceil((projected - safe_tokens) * CHARS_PER_TOKEN)
-                target_chars = max(0, aged_chars - excess_chars)
-                cand, n1 = age_current_turn_tool_results(
-                    aged, keep_recent_batches=1, target_chars=target_chars
-                )
-                if n1 > 0:
-                    _record_aged_indices(aged, cand)
-                    aged = cand
+                    aged_bytes = messages_utf8_bytes(aged)
+                    if _is_over_soft():
+                        _try_micro_age_to_low()
+
+        # 硬水位兜底：越过 Hard token / byte 线才允许老化最新 1 批（k=0）
+        if _is_over_hard():
+            if not pin_released and _active_pin_paths():
+                cand_unpinned = _base_aged(convo, allow_pin=False)
+                if sum(message_chars(m) for m in cand_unpinned) < sum(message_chars(m) for m in aged):
+                    pin_released = True
+                    aged = cand_unpinned
                     projected = _estimate_projected_tokens(aged)
-                    if not proactive_notified:
-                        proactive_notified = True
-                        if control.on_context_guard is not None:  # type: ignore[union-attr]
-                            control.on_context_guard(  # type: ignore[union-attr]
-                                f"本回合上下文接近窗口上限，已将本回合较早的 {n1} 条大体积工具结果"
-                                "按占位发送（原文仍保留在会话与 fetch-log 中）。"
-                            )
-            if projected > hard_tokens:
+                    aged_bytes = messages_utf8_bytes(aged)
+            if _is_over_hard():
                 aged_chars = sum(message_chars(m) for m in aged)
-                excess_chars = math.ceil((projected - hard_tokens) * CHARS_PER_TOKEN)
-                target_chars = max(0, aged_chars - excess_chars)
+                target_chars_h: int | None = None
+                if working_budget.hard_tokens is not None and projected > working_budget.hard_tokens:
+                    excess_chars = math.ceil((projected - working_budget.hard_tokens) * CHARS_PER_TOKEN)
+                    target_chars_h = max(0, aged_chars - excess_chars)
+                target_bytes_h: int | None = (
+                    working_budget.hard_bytes if aged_bytes > working_budget.hard_bytes else None
+                )
                 cand0, n0 = age_current_turn_tool_results(
-                    aged, keep_recent_batches=0, target_chars=target_chars
+                    aged,
+                    keep_recent_batches=0,
+                    target_chars=target_chars_h,
+                    target_bytes=target_bytes_h,
                 )
                 if n0 > 0 and sum(message_chars(m) for m in cand0) < aged_chars:
                     _record_aged_indices(aged, cand0)
@@ -3708,28 +4065,75 @@ def run_tool_loop(
                         proactive_hard_notified = True
                         if control.on_context_guard is not None:  # type: ignore[union-attr]
                             control.on_context_guard(  # type: ignore[union-attr]
-                                f"本回合上下文已逼近窗口硬上限，已将本回合含最新批次在内的 {n0} 条大体积工具结果"
-                                "按占位发送以防超限（原文仍保留在会话与 fetch-log 中）。"
+                                f"本回合上下文已逼近工作硬上限，已将本回合含最新批次在内的 {n0} 条大体积工具结果"
+                                "按占位发送以防超限或超时（原文仍保留在会话与本地留档中）。"
                             )
         return aged
 
-    def _chat(tool_choice: str | None = None, *, overflow_wrapup: bool = False) -> dict[str, Any]:
-        """一次模型请求；遇上下文超限 400 自动逐级老化本回合工具结果重发，可重试错误（D93）按 2 / 4 / 8 s 重发。
+    def _chat(
+        tool_choice: str | None = None,
+        *,
+        overflow_wrapup: bool = False,
+        timeout_override: float | None = None,
+        max_retries_override: int | None = None,
+        wrapup_reason: str | None = None,
+    ) -> dict[str, Any]:
+        """一次模型请求；遇 Google 思维流异常自动降级、遇 400 超限逐级老化、遇大载荷首包超时最多减重重试 1 次。
 
         等待用 `_sleep`：人点停止 → SIGINT 打断等待 → KeyboardInterrupt 走调用方现有的中断落点。
         """
         nonlocal llm_retries, pin_released
         attempt = 0
+        max_retries = LLM_MAX_RETRIES if max_retries_override is None else max_retries_override
         local_keep: int | None = 0 if overflow_wrapup else None
+        timeout_slim_used = False
         while True:
             try:
-                return _chat_once(tool_choice, force_keep_batches=local_keep)
+                return _chat_once(
+                    tool_choice,
+                    force_keep_batches=local_keep,
+                    timeout_override=timeout_override,
+                    wrapup_reason=wrapup_reason,
+                )
             except LLMError as exc:
+                if _LAST_GOOGLE_INCLUDE_THOUGHTS.get() and exc.error_kind in (
+                    "malformed",
+                    "empty_response",
+                ):
+                    degraded_model = _LAST_GOOGLE_THOUGHTS_MODEL.get() or cfg.wire_model_for(purpose)
+                    if degraded_model not in disabled_thoughts_models:
+                        disabled_thoughts_models.add(degraded_model)
+                        disabled_thoughts_models.add(cfg.wire_model_for(purpose))
+                        msg = (
+                            "当前模型开启思维流后返回异常空包，已自动关闭实时思维流并重试"
+                            "（不影响思考本身）。"
+                        )
+                        _emit_activity(
+                            "retrying",
+                            attempt=1,
+                            max_attempts=1,
+                            delay_s=0,
+                            reason=str(exc),
+                            action="no_thoughts_retry",
+                        )
+                        if control.on_thoughts_degraded is not None:  # type: ignore[union-attr]
+                            control.on_thoughts_degraded(msg)  # type: ignore[union-attr]
+                        elif control.on_context_guard is not None:  # type: ignore[union-attr]
+                            control.on_context_guard(msg)  # type: ignore[union-attr]
+                        continue
                 if is_context_overflow_error(exc):
                     if not pin_released and _active_pin_paths():
                         unpinned = _base_aged(convo, allow_pin=False)
                         if sum(message_chars(m) for m in unpinned) < sent_message_chars:
                             pin_released = True
+                            _emit_activity(
+                                "retrying",
+                                attempt=1,
+                                max_attempts=1,
+                                delay_s=0,
+                                reason=str(exc),
+                                action="aged_retry",
+                            )
                             if control.on_context_guard is not None:  # type: ignore[union-attr]
                                 control.on_context_guard(  # type: ignore[union-attr]
                                     "请求超出模型上下文上限，已先释放跨回合保鲜的工作稿件占位并自动重试"
@@ -3750,6 +4154,14 @@ def run_tool_loop(
                             pin_released = True
                             local_keep = k
                             _record_aged_indices(base_aged, cand_aged)
+                            _emit_activity(
+                                "retrying",
+                                attempt=1,
+                                max_attempts=1,
+                                delay_s=0,
+                                reason=str(exc),
+                                action="aged_retry",
+                            )
                             if control.on_context_guard is not None:  # type: ignore[union-attr]
                                 mode_label = "较早轮次" if k == 1 else "本回合全部"
                                 control.on_context_guard(  # type: ignore[union-attr]
@@ -3763,19 +4175,112 @@ def run_tool_loop(
                     raise
                 if not exc.retryable:
                     raise
-                if attempt >= LLM_MAX_RETRIES:
-                    raise LLMError(f"{exc}（已自动重试 {LLM_MAX_RETRIES} 次）") from None
+                # Layer 4：大载荷首包超时（ttfb_timeout）不再原样盲重发 3 次，最多减重重试 1 次（须实测减重 ≥20%），否则诚实快失败
+                if exc.error_kind == "ttfb_timeout" and (
+                    timeout_slim_used
+                    or sent_message_bytes > TIMEOUT_SLIM_BYTES
+                    or sent_message_chars > TIMEOUT_SLIM_CHARS
+                ):
+                    if max_retries <= 0:
+                        raise
+                    kb_now = max(1, sent_message_bytes // 1024)
+                    if not timeout_slim_used:
+                        base_unpinned = _base_aged(convo, allow_pin=False)
+                        slim_candidates: list[tuple[int | None, list[dict[str, Any]]]] = []
+                        if not pin_released and _active_pin_paths():
+                            slim_candidates.append((local_keep, base_unpinned))
+                        for k in (
+                            (1, 0) if local_keep is None else ((0,) if local_keep > 0 else ())
+                        ):
+                            cand_k, _ = age_current_turn_tool_results(
+                                base_unpinned, keep_recent_batches=k, target_chars=None
+                            )
+                            slim_candidates.append((k, cand_k))
+                        chosen: tuple[int | None, list[dict[str, Any]], int, float] | None = None
+                        for k_opt, cand_msgs in slim_candidates:
+                            cand_b = messages_utf8_bytes(cand_msgs)
+                            cand_c = sum(message_chars(m) for m in cand_msgs)
+                            b_ratio = (
+                                (sent_message_bytes - cand_b) / sent_message_bytes
+                                if sent_message_bytes > 0
+                                else 0.0
+                            )
+                            c_ratio = (
+                                (sent_message_chars - cand_c) / sent_message_chars
+                                if sent_message_chars > 0
+                                else 0.0
+                            )
+                            best_ratio = max(b_ratio, c_ratio)
+                            if best_ratio >= TIMEOUT_SLIM_MIN_REDUCTION_RATIO:
+                                chosen = (k_opt, cand_msgs, cand_b, best_ratio)
+                                break
+                        if chosen is not None:
+                            k_opt, cand_msgs, cand_b, ratio = chosen
+                            timeout_slim_used = True
+                            pin_released = True
+                            local_keep = k_opt
+                            _record_aged_indices(base_unpinned, cand_msgs)
+                            llm_retries += 1
+                            kb_new = max(1, cand_b // 1024)
+                            pct = int(round(ratio * 100))
+                            _emit_activity(
+                                "retrying",
+                                attempt=1,
+                                max_attempts=1,
+                                delay_s=LLM_RETRY_BASE_S,
+                                reason=str(exc),
+                                action="aged_retry",
+                            )
+                            if control.on_context_guard is not None:  # type: ignore[union-attr]
+                                control.on_context_guard(  # type: ignore[union-attr]
+                                    f"模型首包超时且请求体较大（约 {kb_now} KB），已减重至约 {kb_new} KB"
+                                    f"（降幅 {pct}%）后自动重试 1 次（原文仍保留在本地）。"
+                                )
+                            if control.on_llm_retry is not None:  # type: ignore[union-attr]
+                                control.on_llm_retry(1, 1, LLM_RETRY_BASE_S, str(exc))  # type: ignore[union-attr]
+                            _sleep(LLM_RETRY_BASE_S)
+                            continue
+                        raise LLMError(
+                            f"{exc}（请求体约 {kb_now} KB，无法进一步减重 ≥20%，已停止盲重试；建议执行 /compact 或拆小任务）",
+                            retryable=False,
+                            error_kind="ttfb_timeout",
+                        ) from None
+                    raise LLMError(
+                        f"{exc}（已减重重试 1 次仍首包超时，当前请求体约 {kb_now} KB；建议执行 /compact 或切换模型）",
+                        retryable=False,
+                        error_kind="ttfb_timeout",
+                    ) from None
+                if attempt >= max_retries:
+                    if max_retries <= 0:
+                        raise
+                    raise LLMError(
+                        f"{exc}（已自动重试 {max_retries} 次）",
+                        error_kind=exc.error_kind,
+                    ) from None
                 attempt += 1
                 llm_retries += 1
                 delay = LLM_RETRY_BASE_S * 2 ** (attempt - 1)
+                _emit_activity(
+                    "retrying",
+                    attempt=attempt,
+                    max_attempts=max_retries,
+                    delay_s=delay,
+                    reason=str(exc),
+                    action="same_payload",
+                )
                 if control.on_llm_retry is not None:  # type: ignore[union-attr]
-                    control.on_llm_retry(attempt, LLM_MAX_RETRIES, delay, str(exc))  # type: ignore[union-attr]
+                    control.on_llm_retry(attempt, max_retries, delay, str(exc))  # type: ignore[union-attr]
                 _sleep(delay)
 
     def _chat_once(
-        tool_choice: str | None, *, force_keep_batches: int | None = None
+        tool_choice: str | None,
+        *,
+        force_keep_batches: int | None = None,
+        timeout_override: float | None = None,
+        wrapup_reason: str | None = None,
     ) -> dict[str, Any]:
-        nonlocal prompt_chars, sent_message_chars, prompt_tokens, cached_tokens, thoughts_tokens, usage_anchor
+        nonlocal current_step, prompt_chars, sent_message_chars, sent_message_bytes, prompt_tokens, cached_tokens, thoughts_tokens, usage_anchor
+        current_step = llm_calls + 1
         # D65：发送与字符统计都走老化投影（上一回合及更早的大工具结果换占位串）；
         # convo 与 session.jsonl 一字不动（纯函数投影，日志即事实）
         aged = _project_messages(force_keep_batches)
@@ -3783,25 +4288,137 @@ def run_tool_loop(
             len(str(m.get("content") or "")) for m in aged if isinstance(m, dict)
         )
         sent_message_chars = sum(message_chars(m) for m in aged)
+        sent_message_bytes = messages_utf8_bytes(aged)
         sent_images = vision.count_turn_images(aged)
+        est_tok = _estimate_projected_tokens(aged)
         requested_len = len(convo)
         _LAST_USAGE.set(None)
-        delta_token = _ON_TEXT_DELTA.set(control.on_text_delta)  # type: ignore[union-attr]
-        think_token = _ON_THINKING_DELTA.set(control.on_thinking_delta)  # type: ignore[union-attr]
+        wire_model = cfg.wire_model_for(purpose)
+        thoughts_disabled = wire_model in disabled_thoughts_models
+        pre_inc = False
+        if (
+            not thoughts_disabled
+            and cfg.api_protocol in ("google-generative-ai", "google-vertex")
+        ):
+            eff_lvl = (
+                model_switch.validate_effort(cfg.reasoning_effort)
+                if cfg.reasoning_effort is not None
+                else None
+            )
+            tcfg_preview = _google_thinking_config(wire_model, eff_lvl, effective_root)
+            pre_inc = bool(tcfg_preview and tcfg_preview.get("includeThoughts"))
+        _LAST_GOOGLE_INCLUDE_THOUGHTS.set(pre_inc)
+        _LAST_GOOGLE_THOUGHTS_MODEL.set(wire_model if pre_inc else None)
+
+        eff_timeout: float | None = None
+        if timeout_override is not None:
+            eff_timeout = (
+                min(cfg.request_timeout_s, timeout_override)
+                if cfg.request_timeout_s is not None
+                else timeout_override
+            )
+        req_timeout_val = eff_timeout if eff_timeout is not None else cfg.request_timeout_s
+
+        step_phase: str | None = None
+        expected_thought_stream = pre_inc or (
+            cfg.api_protocol not in ("google-generative-ai", "google-vertex")
+        )
+        if wrapup_reason is not None:
+            _emit_activity("wrapup", reason=wrapup_reason)
+        elif chat_complete is not _ORIG_CHAT_COMPLETE:
+            # 真实 chat_complete 在 assert_egress_boundary 通过后由 _ON_REQUEST_SENT 发唯一一帧 requesting
+            # （带真实序列化字节数且不误报被出网断言拦下的请求）；测试替身绕过原函数时在此补发。
+            _emit_activity(
+                "requesting",
+                payload_bytes=sent_message_bytes,
+                est_tokens=est_tok,
+                model=wire_model,
+                effort=cfg.reasoning_effort,
+                timeout_s=req_timeout_val,
+            )
+
+        def _on_req_sent_hook(info: dict[str, Any]) -> None:
+            nonlocal expected_thought_stream
+            expected_thought_stream = bool(info.get("has_thought_stream", expected_thought_stream))
+            if wrapup_reason is None and step_phase is None:
+                _emit_activity(
+                    "requesting",
+                    payload_bytes=int(info.get("payload_bytes") or sent_message_bytes),
+                    est_tokens=est_tok,
+                    model=str(info.get("model") or wire_model),
+                    effort=info.get("effort"),
+                    timeout_s=info.get("timeout_s"),
+                )
+
+        def _on_resp_headers_hook(_info: dict[str, Any]) -> None:
+            nonlocal step_phase
+            if (
+                step_phase is None
+                and wrapup_reason is None
+                and not expected_thought_stream
+                and cfg.reasoning_effort not in (None, "none")
+            ):
+                step_phase = "thinking_blind"
+                _emit_activity("thinking", has_stream=False)
+
+        def _wrapped_thinking_delta(chunk: str) -> None:
+            nonlocal step_phase
+            if step_phase != "thinking_stream":
+                step_phase = "thinking_stream"
+                _emit_activity("thinking", has_stream=True)
+            if control.on_thinking_delta is not None:  # type: ignore[union-attr]
+                control.on_thinking_delta(chunk)  # type: ignore[union-attr]
+
+        def _wrapped_text_delta(chunk: str) -> None:
+            nonlocal step_phase
+            if step_phase != "streaming":
+                step_phase = "streaming"
+                _emit_activity("streaming")
+            if control.on_text_delta is not None:  # type: ignore[union-attr]
+                control.on_text_delta(chunk)  # type: ignore[union-attr]
+
+        delta_token = _ON_TEXT_DELTA.set(
+            _wrapped_text_delta
+            if (control.on_text_delta is not None or control.on_activity is not None)  # type: ignore[union-attr]
+            else None
+        )
+        think_token = _ON_THINKING_DELTA.set(
+            _wrapped_thinking_delta
+            if (control.on_thinking_delta is not None or control.on_activity is not None)  # type: ignore[union-attr]
+            else None
+        )
+        req_sent_token = _ON_REQUEST_SENT.set(
+            _on_req_sent_hook if control.on_activity is not None else None  # type: ignore[union-attr]
+        )
+        resp_hdr_token = _ON_RESPONSE_HEADERS.set(
+            _on_resp_headers_hook if control.on_activity is not None else None  # type: ignore[union-attr]
+        )
         root_token = _REQUEST_ROOT.set(effective_root)
+        thoughts_token = (
+            _GOOGLE_THOUGHTS_OVERRIDE.set(False) if thoughts_disabled else None
+        )
         try:
+            call_kwargs: dict[str, Any] = {
+                "tools": tools or None,
+                "config": cfg,
+                "scope": context.scope,
+                "purpose": purpose,
+                "tool_choice": tool_choice,
+                "egress_trusted": egress_trusted,
+            }
+            if eff_timeout is not None:
+                call_kwargs["timeout"] = eff_timeout
             reply = chat_complete(
                 # D90：本回合 view_image 的图附在各批工具结果之后（同为请求时投影；字符统计在附图之前算）
                 vision.attach_images(aged),
-                tools=tools or None,
-                config=cfg,
-                scope=context.scope,
-                purpose=purpose,
-                tool_choice=tool_choice,
-                egress_trusted=egress_trusted,
+                **call_kwargs,
             )
         finally:
+            if thoughts_token is not None:
+                _GOOGLE_THOUGHTS_OVERRIDE.reset(thoughts_token)
             _REQUEST_ROOT.reset(root_token)
+            _ON_RESPONSE_HEADERS.reset(resp_hdr_token)
+            _ON_REQUEST_SENT.reset(req_sent_token)
             _ON_THINKING_DELTA.reset(think_token)
             _ON_TEXT_DELTA.reset(delta_token)
         prompt_tokens = _prompt_tokens_of(_LAST_USAGE.get())
@@ -3853,7 +4470,9 @@ def run_tool_loop(
             "已执行的工具结果保留在会话中。"
         )
 
-    def _wrapup(reason: str, *, overflow: bool = False) -> tuple[str, dict[str, Any] | None, str | None, str | None]:
+    def _wrapup(
+        reason: str, *, overflow: bool = False, slim: bool = False
+    ) -> tuple[str, dict[str, Any] | None, str | None, str | None]:
         """收尾调用（§2.3 第 2 条）。返回 (wrapup 状态, final, local_note, error)。"""
         nonlocal llm_calls
         if control.interrupt is not None:  # type: ignore[union-attr]
@@ -3869,8 +4488,15 @@ def run_tool_loop(
             },
             "wrapup_instruction",
         )
+        slim_mode = overflow or slim
         try:
-            reply = _chat(tool_choice="none", overflow_wrapup=overflow)
+            reply = _chat(
+                tool_choice="none",
+                overflow_wrapup=slim_mode,
+                timeout_override=WRAPUP_SLIM_TIMEOUT_S if slim_mode else None,
+                max_retries_override=0 if slim_mode else None,
+                wrapup_reason=reason,
+            )
         except KeyboardInterrupt:
             return "aborted", None, None, None
         except Exception as exc:  # noqa: BLE001 - 收尾失败必须如实降级，不许假装答完
@@ -3950,6 +4576,49 @@ def run_tool_loop(
         _synthesize_rest(rest_start, unexecuted_text)
         live["parallel"] = None
         live["call"] = None
+
+    def _spill_dir() -> Path | None:
+        if context.episode_dir is not None:
+            return Path(context.episode_dir)
+        if context.project_dir is not None:
+            return Path(context.project_dir)
+        return None
+
+    def _apply_parallel_batch_budget(
+        runnable_entries: list[dict[str, Any]],
+        done_outcomes: dict[int, dict[str, Any]],
+        *,
+        total_calls_in_step: int,
+    ) -> int:
+        """Layer 2 Batch Ingestion Guard：多路并发工具返回总量超 MAX_BATCH_TOOL_CHARS 时将超大项落盘至 _agent/tool-outputs/。"""
+        sizes: dict[int, int] = {
+            e["index"]: len(json.dumps(done_outcomes[e["index"]], ensure_ascii=False))
+            for e in runnable_entries
+            if e["index"] in done_outcomes
+        }
+        total_size = sum(sizes.values())
+        if total_size <= MAX_BATCH_TOOL_CHARS or len(sizes) < 2:
+            return total_size
+        fair_share = max(4_000, MAX_BATCH_TOOL_CHARS // max(len(sizes), total_calls_in_step))
+        by_idx = {e["index"]: e for e in runnable_entries}
+        spill_base = _spill_dir()
+        turn_tag = f"{context.session_id or 'turn'}-s{llm_calls}"
+        for idx, sz in sorted(sizes.items(), key=lambda kv: kv[1], reverse=True):
+            if total_size <= MAX_BATCH_TOOL_CHARS or sz <= fair_share:
+                break
+            entry = by_idx[idx]
+            slimmed = spill_tool_outcome(
+                done_outcomes[idx],
+                call_id=str(entry["call"].get("id") or f"p{idx}"),
+                tool_name=str(entry["name"]),
+                spill_dir=spill_base,
+                max_inline_chars=fair_share,
+                turn_id=turn_tag,
+            )
+            new_sz = len(json.dumps(slimmed, ensure_ascii=False))
+            done_outcomes[idx] = slimmed
+            total_size -= sz - new_sz
+        return total_size
 
     def _run_parallel_readonly_batch(
         calls: list[dict[str, Any]], start: int, run_end: int
@@ -4061,7 +4730,17 @@ def run_tool_loop(
                     _trace(control, j, name, args)
                     if control.on_exec_started is not None:  # type: ignore[union-attr]
                         control.on_exec_started(str(call.get("id", "")), name)  # type: ignore[union-attr]
-                    outcome = _exec_parallel_item(name, args, entry["exec_ctx"])
+                    active_tools[j] = {
+                        "index": j,
+                        "name": name,
+                        "summary": _tool_activity_summary(name, args),
+                        "started_ms": int(time.time() * 1000),
+                    }
+                    _emit_tools_activity()
+                    try:
+                        outcome = _exec_parallel_item(name, args, entry["exec_ctx"])
+                    finally:
+                        active_tools.pop(j, None)
                     done_outcomes[j] = outcome
                     _trace(control, j, name, args, content=vision.split_outcome(outcome)[0])
                     with _deferring(control):
@@ -4076,6 +4755,7 @@ def run_tool_loop(
                             committed_set.add(j)
             live["parallel"] = None
         else:
+            now_ms = int(time.time() * 1000)
             for entry in batch_entries:
                 if entry["kind"] == "run":
                     _trace(control, entry["index"], entry["name"], entry["args"])
@@ -4083,6 +4763,13 @@ def run_tool_loop(
                         control.on_exec_started(  # type: ignore[union-attr]
                             str(entry["call"].get("id", "")), entry["name"]
                         )
+                    active_tools[entry["index"]] = {
+                        "index": entry["index"],
+                        "name": entry["name"],
+                        "summary": _tool_activity_summary(entry["name"], entry["args"]),
+                        "started_ms": now_ms,
+                    }
+            _emit_tools_activity()
             workers = min(len(runnable), MAX_PARALLEL_READONLY_TOOLS)
             pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
             fut_to_entry: dict[concurrent.futures.Future[dict[str, Any]], dict[str, Any]] = {}
@@ -4100,17 +4787,26 @@ def run_tool_loop(
                         e = fut_to_entry[fut]
                         outcome = fut.result()
                         done_outcomes[e["index"]] = outcome
+                        active_tools.pop(e["index"], None)
                         _trace(
                             control, e["index"], e["name"], e["args"],
                             content=vision.split_outcome(outcome)[0],
                         )
+                    if completed and active_tools:
+                        _emit_tools_activity()
             except BaseException:
+                for e in runnable:
+                    active_tools.pop(e["index"], None)
                 for fut in fut_to_entry:
                     fut.cancel()
                 pool.shutdown(wait=False, cancel_futures=True)
                 raise
             else:
+                for e in runnable:
+                    active_tools.pop(e["index"], None)
                 pool.shutdown(wait=True)
+
+            _apply_parallel_batch_budget(runnable, done_outcomes, total_calls_in_step=len(calls))
 
             for entry in batch_entries:
                 j = entry["index"]
@@ -4170,7 +4866,17 @@ def run_tool_loop(
             exec_ctx = replace(
                 context, confirmed=True, human_approved=True, bound=tail_decision.bind,
             )
-            live["outcome"] = execute_tool(name, args, exec_ctx)
+            active_tools[j] = {
+                "index": j,
+                "name": name,
+                "summary": _tool_activity_summary(name, args),
+                "started_ms": int(time.time() * 1000),
+            }
+            _emit_tools_activity()
+            try:
+                live["outcome"] = execute_tool(name, args, exec_ctx)
+            finally:
+                active_tools.pop(j, None)
             outcome = live["outcome"]
             live["outcome"] = None
             tool_executions += 1
@@ -4189,7 +4895,13 @@ def run_tool_loop(
             live["rest_from"] = None
         return stop_at
 
-    def _stop(reason: str, *, error: str | None = None, overflow: bool = False):
+    def _stop(
+        reason: str,
+        *,
+        error: str | None = None,
+        overflow: bool = False,
+        slim_wrapup: bool = False,
+    ):
         """非正常停止的收尾闸：本轮一条回复都没拿到 → 回滚；否则收尾。"""
         if getattr(control.interrupt, "skip_wrapup", False):
             # SIGTERM（§2.2 第 5 条）：host 的 SIGKILL 倒计时只有 5 s，收尾最长 60 s → 跳过收尾
@@ -4210,7 +4922,7 @@ def run_tool_loop(
                 cached_tokens=cached_tokens, thoughts_tokens=thoughts_tokens,
                 compaction=comp, llm_retries=llm_retries, elapsed_s=time.monotonic() - started,
             )
-        state, final, note, wrapup_error = _wrapup(reason, overflow=overflow)
+        state, final, note, wrapup_error = _wrapup(reason, overflow=overflow, slim=slim_wrapup)
         return _loop_result(
             convo, final=final, local_note=note, stopped=reason, llm_calls=llm_calls,
             tool_calls_made=tool_calls_made, tool_executions=tool_executions,
@@ -4310,13 +5022,20 @@ def run_tool_loop(
                 )
 
             index = 0
+            step_batch_chars = 0
             while index < len(calls):
                 if _is_parallel_candidate(calls[index]):
                     run_end = index + 1
                     while run_end < len(calls) and _is_parallel_candidate(calls[run_end]):
                         run_end += 1
                     if run_end - index >= 2:
+                        before_len = len(convo)
                         index = _run_parallel_readonly_batch(calls, index, run_end)
+                        step_batch_chars += sum(
+                            len(str(m.get("content") or ""))
+                            for m in convo[before_len:]
+                            if isinstance(m, dict) and m.get("role") == "tool"
+                        )
                         continue
 
                 call = calls[index]
@@ -4381,11 +5100,21 @@ def run_tool_loop(
                         ),
                     ) if (approve is not None or not bare) else context
                 )
-                if control.interrupt is not None and name in control.critical_tools:  # type: ignore[union-attr]
-                    with control.interrupt.defer():  # type: ignore[union-attr]
+                active_tools[index] = {
+                    "index": index,
+                    "name": name,
+                    "summary": _tool_activity_summary(name, args),
+                    "started_ms": int(time.time() * 1000),
+                }
+                _emit_tools_activity()
+                try:
+                    if control.interrupt is not None and name in control.critical_tools:  # type: ignore[union-attr]
+                        with control.interrupt.defer():  # type: ignore[union-attr]
+                            live["outcome"] = execute_tool(name, args, exec_ctx)
+                    else:
                         live["outcome"] = execute_tool(name, args, exec_ctx)
-                else:
-                    live["outcome"] = execute_tool(name, args, exec_ctx)
+                finally:
+                    active_tools.pop(index, None)
                 outcome = live["outcome"]
                 live["outcome"] = None
                 tool_executions += 1
@@ -4403,6 +5132,20 @@ def run_tool_loop(
                         live["outcome"] = getattr(exc, "outcome", None) or outcome
                         raise
                     live["stage"] = "tool"
+                if len(calls) >= 2:
+                    out_len = len(json.dumps(outcome, ensure_ascii=False))
+                    fair_share = max(4_000, MAX_BATCH_TOOL_CHARS // len(calls))
+                    if step_batch_chars + out_len > MAX_BATCH_TOOL_CHARS and out_len > fair_share:
+                        outcome = spill_tool_outcome(
+                            outcome,
+                            call_id=str(call.get("id") or f"s{index}"),
+                            tool_name=name,
+                            spill_dir=_spill_dir(),
+                            max_inline_chars=fair_share,
+                            turn_id=f"{context.session_id or 'turn'}-s{llm_calls}",
+                        )
+                        out_len = len(json.dumps(outcome, ensure_ascii=False))
+                    step_batch_chars += out_len
                 # 人看的工具帧同样不带 view_image 的私有图片键（本机绝对路径 + sha，对人无用）
                 _trace(control, index, name, args, content=vision.split_outcome(outcome)[0])
                 if decision.provenance == "human" or (name == "write_episode_file" and outcome.get("ok")):
@@ -4444,7 +5187,13 @@ def run_tool_loop(
             elif live.get("rest_from") is not None:
                 _synthesize_rest(live["rest_from"], _SYNTH_HUMAN_UNEXECUTED)
                 live["rest_from"] = None
-        return _stop("interrupted")
+        return _stop(
+            "interrupted",
+            slim_wrapup=(
+                live.get("stage") == "model"
+                and (sent_message_bytes > TIMEOUT_SLIM_BYTES or sent_message_chars > TIMEOUT_SLIM_CHARS)
+            ),
+        )
     except PermissionError as exc:
         # 出网断言拒绝（llm.py::assert_egress_boundary）：不做收尾（同一份历史必然再被拒），回滚
         return _loop_result(
@@ -4456,7 +5205,14 @@ def run_tool_loop(
             compaction=comp, llm_retries=llm_retries, elapsed_s=time.monotonic() - started,
         )
     except LLMError as exc:
-        return _stop("error", error=str(exc), overflow=is_context_overflow_error(exc))
+        is_ovf = is_context_overflow_error(exc)
+        is_slim = is_ovf or exc.error_kind in (
+            "ttfb_timeout",
+            "stream_idle_timeout",
+            "timeout",
+            "context_overflow",
+        )
+        return _stop("error", error=str(exc), overflow=is_ovf, slim_wrapup=is_slim)
     except Exception as exc:  # noqa: BLE001 - 意外异常也走「先收尾后停」，不假装无事发生
         if live.get("parallel") is not None:
             with _stopping(control):

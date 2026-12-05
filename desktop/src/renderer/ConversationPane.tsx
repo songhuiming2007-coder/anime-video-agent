@@ -5,14 +5,19 @@
 // 常规回合（工具 ≤ 6）全量扁平直出，超长回合（> 6）仅收拢早期连续成功步骤为按类计数折条；
 // 工具块附带受控结果元信息与紧凑预览，思考块流式展开、定型自动收拢，支持点击与 Ctrl+O / Ctrl+T 全局切换。
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { cardParts, cardPhrase, type ConvRow, type ThinkingRow, type ToolRow } from "../shared/convFold";
+import { cardParts, cardPhrase, type ContextReading, type ConvRow, type ThinkingRow, type ToolRow } from "../shared/convFold";
+import type { ConvActivity } from "../shared/convFrames";
+import type { ConvPhase } from "../shared/protocol";
 import {
   collapsedLabel,
   compactPreview,
+  compactSuggestion,
   durText,
   firstLine,
+  formatActivity,
   handoffTickets,
   mainText,
+  REQUESTING_SLOW_HINT_SECS,
   statusWord,
   subText,
   thinkingCharsText,
@@ -62,9 +67,9 @@ function tailSignature(rows: readonly ConvRow[]): string {
   const last = rows[n - 1];
   switch (last.k) {
     case "assistant":
-      return `${n}:a:${last.text.length}:${last.streaming ? 1 : 0}`;
+      return `${n}:a:${last.text.length}:${last.state === "streaming" ? 1 : 0}`;
     case "thinking":
-      return `${n}:th:${last.id}:${last.text.length}:${last.streaming ? 1 : 0}`;
+      return `${n}:th:${last.id}:${last.text.length}:${last.state === "streaming" ? 1 : 0}`;
     case "tool":
       return `${n}:t:${last.id}:${String(last.ok)}:${last.logs.length}`;
     case "card":
@@ -138,6 +143,53 @@ export function HandoffStrip({ rows }: { rows: ConvRow[] }) {
               </div>
             );
           })}
+        </div>
+      )}
+    </Disclosure>
+  );
+}
+
+/**
+ * D4A：非阻塞 `/compact` 建议条（保持 `auto_trigger: false`，不自动触发破坏性压缩）。
+ * 回合末上下文达到工作预算软线或因溢出/超时中断时浮出，点击只预填 `/compact` 到输入框由人确认发送。
+ */
+export function CompactSuggestStrip({
+  phase,
+  reading,
+  rows,
+  onCompact,
+}: {
+  phase: ConvPhase;
+  reading: ContextReading | null;
+  rows: readonly ConvRow[];
+  onCompact: () => void;
+}) {
+  const [dismissed, setDismissed] = useState<ReadonlySet<string>>(() => new Set());
+  const suggestion = phase === "idle" ? compactSuggestion(reading, rows) : null;
+  const visible = suggestion !== null && !dismissed.has(suggestion.key);
+  const dismiss = (key: string) =>
+    setDismissed((prev) => {
+      const next = new Set(prev);
+      next.add(key);
+      return next;
+    });
+  return (
+    <Disclosure open={visible} keepLastContent>
+      {visible && suggestion !== null && (
+        <div className="conv-compact-suggest ui-card-enter" data-testid="compact-suggest" data-kind={suggestion.kind} role="note">
+          <Icon name="alert" size="sm" />
+          <span className="conv-compact-suggest-text">{suggestion.text}</span>
+          <button type="button" className="ui-btn ui-btn--sm" data-testid="compact-suggest-btn" onClick={onCompact}>
+            填入 /compact
+          </button>
+          <button
+            type="button"
+            className="ui-btn ui-btn--ghost ui-btn--sm ui-btn--icon"
+            aria-label="关闭建议"
+            onClick={() => dismiss(suggestion.key)}
+          >
+            <Icon name="close" size="sm" />
+          </button>
         </div>
       )}
     </Disclosure>
@@ -252,6 +304,7 @@ export function ConversationPane({
   lead,
   cards,
   running = false,
+  activity = null,
   awaiting = false,
   toolsExpanded = false,
   thinkingExpanded = false,
@@ -264,6 +317,8 @@ export function ConversationPane({
   lead?: ReactNode;
   cards?: ReactNode;
   running?: boolean;
+  /** 单一权威运行态（来自 core `t: "activity"`，不靠 rows 末行猜测） */
+  activity?: ConvActivity | null;
   awaiting?: boolean;
   toolsExpanded?: boolean;
   thinkingExpanded?: boolean;
@@ -480,7 +535,7 @@ export function ConversationPane({
   useLayoutEffect(() => {
     const el = ref.current;
     if (el && stick.current && !awaiting && !jumpingRef.current) el.scrollTop = el.scrollHeight;
-  }, [rows, cards, running, awaiting]);
+  }, [rows, cards, running, awaiting, activity]);
 
   const sig = tailSignature(rows);
   useEffect(() => {
@@ -506,7 +561,7 @@ export function ConversationPane({
       return true;
     };
     const segments = turnSegments(rows, running);
-    const showActivity = running && !awaiting;
+    const showActivity = running && !awaiting && activity !== null && activity.phase !== "awaiting_human";
     const activityPlaced = segments.some((s) => s.k === "turn" && s.running);
     return (
       <>
@@ -535,14 +590,14 @@ export function ConversationPane({
               toolsExpanded={toolsExpanded}
               thinkingExpanded={thinkingExpanded}
               onOpenImage={onOpenImage}
-              activity={showActivity && seg.running ? <Activity rows={rows} /> : null}
+              activity={showActivity && seg.running ? <Activity activity={activity} /> : null}
             />
           ),
         )}
-        {showActivity && !activityPlaced && <Activity rows={rows} />}
+        {showActivity && !activityPlaced && <Activity activity={activity} />}
       </>
     );
-  }, [rows, running, awaiting, opened, setOpened, markPlayed, toolsExpanded, thinkingExpanded, onOpenImage]);
+  }, [rows, running, activity, awaiting, opened, setOpened, markPlayed, toolsExpanded, thinkingExpanded, onOpenImage]);
 
   return (
     <div className="conv-stream-wrap">
@@ -669,10 +724,28 @@ function useNow(active: boolean): number {
   return active ? now : Date.now();
 }
 
-function ElapsedSecs({ since }: { since: number }) {
+function ElapsedSecs({ since, slowHintTimeoutS }: { since: number; slowHintTimeoutS?: number | null }) {
   const now = useNow(true);
   const secs = Math.max(0, Math.floor((now - since) / 1000));
-  return <span className="conv-activity-secs">· {secs} 秒</span>;
+  return (
+    <>
+      <span className="conv-activity-secs">· {secs} 秒</span>
+      {slowHintTimeoutS !== undefined && secs >= REQUESTING_SLOW_HINT_SECS && (
+        <span className="conv-activity-hint">
+          {slowHintTimeoutS !== null
+            ? `（首包超时上限 ${String(Math.round(slowHintTimeoutS))} 秒，可随时点击停止）`
+            : "（响应较慢，可随时点击停止）"}
+        </span>
+      )}
+    </>
+  );
+}
+
+/** 对齐 Pi `RetryStatusIndicator`：退避等待期间每秒倒计时，归零后提示正在重发 */
+function RetryCountdown({ since, delayS }: { since: number; delayS: number }) {
+  const now = useNow(true);
+  const remain = Math.max(0, Math.ceil(delayS - (now - since) / 1000));
+  return <span className="conv-activity-secs">{remain > 0 ? `，${String(remain)} 秒后重发…` : "，正在重发…"}</span>;
 }
 
 function Turn({
@@ -853,7 +926,7 @@ const ThinkingBlock = memo(function ThinkingBlock({
     };
   }, [fresh, animKey, markPlayed]);
 
-  const streaming = row.streaming === true;
+  const streaming = row.state === "streaming";
   const headline = thinkingHeadline(row.text);
   const chars = thinkingCharsText(row.text);
 
@@ -1038,19 +1111,24 @@ const ToolLine = memo(function ToolLine({
   );
 });
 
-/** D46 → D80（R3 ②）：回合运行中的指示行。回复流式或整段到达期间靠扫光 + 独立秒表叶组件说明「还在动」。 */
-function Activity({ rows }: { rows: ConvRow[] }) {
-  const last = rows.length > 0 ? rows[rows.length - 1] : null;
-  const fallbackSinceRef = useRef(Date.now());
-  // 已结束的工具行：at 是开始时刻，结束时刻 = at + durationMs（否则工具耗时会被算进「正在思考」）
-  const since = last ? (last.k === "tool" && last.durationMs !== null ? last.at + last.durationMs : last.at) : fallbackSinceRef.current;
-  const toolRunning = last?.k === "tool" && last.ok === null;
-  const streaming = last?.k === "assistant" && last.streaming === true;
-  const label = toolRunning ? "正在执行" : streaming ? "正在输出" : "正在思考";
+/** 单一权威运行态指示行：纯消费 core `t: "activity"`，零 `rows[last]` 猜测。 */
+function Activity({ activity }: { activity: ConvActivity | null }) {
+  const pres = formatActivity(activity);
+  if (pres === null || activity === null) return null;
+  const cls = pres.tone === "warn" ? "conv-activity conv-activity--warn" : "conv-activity";
   return (
-    <div className="conv-activity" data-testid="conv-activity" data-what={toolRunning ? "tool" : "model"} role="status">
-      <span className="conv-shimmer">{label}</span>
-      <ElapsedSecs since={since} />
+    <div className={cls} data-testid="conv-activity" data-what={pres.what} data-phase={activity.phase} role="status">
+      {pres.tone === "warn" && <Icon name="alert" size="sm" />}
+      <span className={pres.tone === "warn" ? "conv-activity-label" : "conv-shimmer"}>{pres.label}</span>
+      {pres.meta !== null && <span className="conv-activity-meta">{pres.meta}</span>}
+      {pres.timerKind === "countdown" ? (
+        <RetryCountdown since={pres.sinceMs} delayS={pres.delayS ?? 0} />
+      ) : (
+        <ElapsedSecs
+          since={pres.sinceMs}
+          slowHintTimeoutS={activity.phase === "requesting" ? pres.timeoutS : undefined}
+        />
+      )}
     </div>
   );
 }
@@ -1095,7 +1173,7 @@ function RowView({
   }
   if (row.k === "thinking") {
     const key = `think:${row.id}`;
-    const open = opens.get(key, row.streaming === true ? true : thinkingExpanded);
+    const open = opens.get(key, row.state === "streaming" ? true : thinkingExpanded);
     const animKey = rowAnimKey(row, index);
     return (
       <ThinkingBlock

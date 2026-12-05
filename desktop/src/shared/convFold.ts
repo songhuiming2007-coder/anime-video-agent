@@ -37,23 +37,38 @@ export type ToolRow = {
   hist?: true;
 };
 
+/** 内容块生命周期状态：streaming = 实时流式输出中；final = 已定型（或历史回放） */
+export type BlockState = "streaming" | "final";
+
 /** D173（4A）：模型思考块（实时流式 thinking_delta / 定型 thinking / 历史 role="thinking" 共用同一行类型） */
 export type ThinkingRow = {
   k: "thinking";
   at: number;
   id: string;
+  /** 回合内稳定内容块标识 `${turnId}:${step}`（有 step 时按步骤精确对齐） */
+  blockId?: string;
   text: string;
   hist?: true;
-  /** true = 仍在流式输出思考内容（4A 实时展开）；正文开始或定型后清掉 */
-  streaming?: true;
-  /** true = 尚未收到定型 thinking 帧（重连/重试时可原地替换或丢弃） */
-  unfinalized?: true;
+  /** "streaming" = 仍在流式输出思考内容（实时展开）；正文开始或定型后转为 "final" */
+  state?: BlockState;
+};
+
+export type AssistantRow = {
+  k: "assistant";
+  at: number;
+  kind: "answer" | "wrapup" | "local_note";
+  /** 回合内稳定内容块标识 `${turnId}:${step}`（有 step 时按步骤精确对齐） */
+  blockId?: string;
+  text: string;
+  label: string | null;
+  hist?: true;
+  state?: BlockState;
 };
 
 export type ConvRow =
   | { k: "user"; at: number; text: string; annotations?: ImageAnnotation[]; hist?: true; steer?: true }
   | ThinkingRow
-  | { k: "assistant"; at: number; kind: "answer" | "wrapup" | "local_note"; text: string; label: string | null; hist?: true; streaming?: true }
+  | AssistantRow
   | ToolRow
   | { k: "log"; at: number; lines: string[] }
   | { k: "card"; at: number; requestId: string; label: string; text: string; status: "open" | "approved" | "rejected" | "voided"; detail?: string }
@@ -416,28 +431,31 @@ export function bashSummary(command: string | null): string {
 }
 
 /**
- * 把一条已校验的帧折进行序列；`lastTool` 是当前回合里最近一个尚未结束的工具行下标（-1 = 无）；
+ * 丢弃当前未定型流式块的通知码：重试、超时减重重试、思维流降级重试、上下文保护、回合失败或出站拦截。
  */
 export const STREAM_DROP_NOTICE_CODES: ReadonlySet<string> = new Set([
   "llm_retry",
+  "timeout_aged_retry",
+  "thoughts_degraded",
   "context_guard",
   "turn_failed",
   "egress_blocked",
 ]);
 
-/** 倒扫替换流式 delta 时允许跨过的非打断型旁路帧（遇 STREAM_DROP_NOTICE_CODES 必停，防止重试因果倒置） */
-const DELTA_SCAN_PASSTHROUGH: ReadonlySet<string> = new Set([
-  "log",
-  "queued",
-  "model_config",
-  "session_title",
-  "stop_points",
-  "command_result",
-]);
+/** 从流式/定型内容帧提取稳定块键 `${turnId}:${step}`（无 step 的旧帧/测试帧回退 `${turnId}`）。 */
+export function frameBlockId(f: OutFrame): string {
+  const turnId = String(f.turn_id ?? "");
+  return typeof f.step === "number" && Number.isSafeInteger(f.step) ? `${turnId}:${String(f.step)}` : turnId;
+}
 
-function isDeltaScanPassthrough(frame: OutFrame): boolean {
-  if (DELTA_SCAN_PASSTHROUGH.has(frame.t)) return true;
-  if (frame.t === "notice") return !STREAM_DROP_NOTICE_CODES.has(String(frame.code ?? ""));
+/** 阻断跨步替换的硬边界条目：工具、审批、用户插话、回合边界、错误或丢弃类通知。 */
+function isStepBoundary(item: ConvEntry): boolean {
+  if (item.k !== "frame") return true;
+  const t = item.frame.t;
+  if (t === "tool" || t === "request" || t === "steer_delivered" || t === "turn_started" || t === "turn_finished" || t === "error" || t === "ready" || t === "bye") {
+    return true;
+  }
+  if (t === "notice") return STREAM_DROP_NOTICE_CODES.has(String(item.frame.code ?? ""));
   return false;
 }
 
@@ -448,18 +466,17 @@ export interface EntryBytesHook {
 }
 
 /**
- * D173（P1-3）：host（sessions.ts）与 renderer（convStore.ts）共用的单一流式条目合并原语。
- * - 相邻同类型同 turn_id 的 delta 合并文本，保留首段到达时刻 `prev.at`（防活动秒表归零）；
- * - 定型 thinking / assistant 原地替换本步骤流式 delta；遇 STREAM_DROP_NOTICE_CODES 立即截断，绝不跨过重试覆写失败流；
- * - 允许跨过 queued / model_config / session_title / stop_points / 非丢弃类 notice，防思考中插话或旁路帧打断替换导致双端分叉。
+ * D173 → Pi 内容块对齐：host（sessions.ts）与 renderer（convStore.ts）共用的单一流式条目合并原语。
+ * - 相邻同类型同 blockId（`${turnId}:${step}`）的 delta 合并文本，保留首段到达时刻 `prev.at`；
+ * - 定型 thinking / assistant 按同 blockId 在当前步骤内原位替换流式 delta，遇硬步骤边界（含 STREAM_DROP_NOTICE_CODES）必停，防跨重试因果倒置。
  */
 export function applyConvEntry(entries: ConvEntry[], e: ConvEntry, hook?: EntryBytesHook): void {
   if (e.k === "frame" && (e.frame.t === "assistant_delta" || e.frame.t === "thinking_delta")) {
     const kind = e.frame.t;
-    const turnId = String(e.frame.turn_id ?? "");
+    const blockId = frameBlockId(e.frame);
     const chunk = String(e.frame.text ?? "");
     const prev = entries[entries.length - 1];
-    if (prev && prev.k === "frame" && prev.frame.t === kind && String(prev.frame.turn_id ?? "") === turnId) {
+    if (prev && prev.k === "frame" && prev.frame.t === kind && frameBlockId(prev.frame) === blockId) {
       const merged: ConvEntry = {
         ...prev,
         frame: { ...prev.frame, seq: e.frame.seq, text: `${String(prev.frame.text ?? "")}${chunk}` },
@@ -473,13 +490,14 @@ export function applyConvEntry(entries: ConvEntry[], e: ConvEntry, hook?: EntryB
     return;
   }
   if (e.k === "frame" && e.frame.t === "thinking") {
-    const turnId = String(e.frame.turn_id ?? "");
+    const blockId = frameBlockId(e.frame);
     let replaceAt = -1;
     let firstAssistantDelta = -1;
     for (let i = entries.length - 1; i >= 0; i -= 1) {
       const item = entries[i];
+      if (isStepBoundary(item)) break;
       if (item.k !== "frame") break;
-      if (item.frame.t === "thinking_delta" && String(item.frame.turn_id ?? "") === turnId) {
+      if (item.frame.t === "thinking_delta" && frameBlockId(item.frame) === blockId) {
         if (replaceAt !== -1) {
           const dup = entries.splice(replaceAt, 1)[0];
           hook?.remove(dup);
@@ -487,12 +505,11 @@ export function applyConvEntry(entries: ConvEntry[], e: ConvEntry, hook?: EntryB
         replaceAt = i;
         continue;
       }
-      if (item.frame.t === "assistant_delta" && String(item.frame.turn_id ?? "") === turnId) {
+      if (item.frame.t === "assistant_delta" && frameBlockId(item.frame) === blockId) {
         firstAssistantDelta = i;
         continue;
       }
-      if (isDeltaScanPassthrough(item.frame)) continue;
-      break;
+      if (item.frame.t === "thinking" || item.frame.t === "assistant") break;
     }
     if (replaceAt !== -1) {
       const old = entries[replaceAt];
@@ -510,12 +527,13 @@ export function applyConvEntry(entries: ConvEntry[], e: ConvEntry, hook?: EntryB
     return;
   }
   if (e.k === "frame" && e.frame.t === "assistant" && String(e.frame.kind ?? "") !== "local_note") {
-    const turnId = String(e.frame.turn_id ?? "");
+    const blockId = frameBlockId(e.frame);
     let replaceAt = -1;
     for (let i = entries.length - 1; i >= 0; i -= 1) {
       const item = entries[i];
+      if (isStepBoundary(item)) break;
       if (item.k !== "frame") break;
-      if (item.frame.t === "assistant_delta" && String(item.frame.turn_id ?? "") === turnId) {
+      if (item.frame.t === "assistant_delta" && frameBlockId(item.frame) === blockId) {
         if (replaceAt !== -1) {
           const dup = entries.splice(replaceAt, 1)[0];
           hook?.remove(dup);
@@ -523,9 +541,7 @@ export function applyConvEntry(entries: ConvEntry[], e: ConvEntry, hook?: EntryB
         replaceAt = i;
         continue;
       }
-      if (item.frame.t === "thinking" && String(item.frame.turn_id ?? "") === turnId) continue;
-      if (isDeltaScanPassthrough(item.frame)) continue;
-      break;
+      if (item.frame.t === "assistant") break;
     }
     if (replaceAt !== -1) {
       const old = entries[replaceAt];
@@ -545,139 +561,96 @@ export function mergeConvEntries(cur: readonly ConvEntry[], incoming: readonly C
   return next;
 }
 
-function settleStreamingAssistant(rows: ConvRow[]): void {
-  for (let i = rows.length - 1; i >= 0; i -= 1) {
-    const r = rows[i];
-    if (r && r.k === "assistant" && r.streaming) {
-      delete r.streaming;
+/** 折叠过程中的活块索引（纯 O(1) 精确查表，彻底替代全表倒扫与 unfinalized 补丁） */
+interface FoldLiveState {
+  /** 尚未收到定型 thinking 帧的流式思考块：blockId → rows 下标 */
+  liveThinking: Map<string, number>;
+  /** 尚未收到定型 assistant 帧的流式正文块：blockId → rows 下标 */
+  liveAssistant: Map<string, number>;
+  /** 尚未结束的并发工具：`${turnId}:${index}` → rows 下标 */
+  openTools: Map<string, number>;
+}
+
+function shiftIndicesAtOrAbove(map: Map<string, number>, fromIdx: number, delta: number): void {
+  for (const [k, v] of map.entries()) {
+    if (v >= fromIdx) map.set(k, v + delta);
+  }
+}
+
+function settleLiveBlocks(rows: ConvRow[], live: FoldLiveState): void {
+  for (const idx of live.liveThinking.values()) {
+    const r = rows[idx];
+    if (r && r.k === "thinking") r.state = "final";
+  }
+  for (const idx of live.liveAssistant.values()) {
+    const r = rows[idx];
+    if (r && r.k === "assistant") r.state = "final";
+  }
+  live.liveThinking.clear();
+  live.liveAssistant.clear();
+}
+
+function dropLiveBlocks(rows: ConvRow[], live: FoldLiveState): void {
+  const toRemove = [...new Set([...live.liveThinking.values(), ...live.liveAssistant.values()])].sort((a, b) => b - a);
+  for (const idx of toRemove) {
+    if (idx >= 0 && idx < rows.length) {
+      rows.splice(idx, 1);
+      shiftIndicesAtOrAbove(live.openTools, idx + 1, -1);
     }
   }
+  live.liveThinking.clear();
+  live.liveAssistant.clear();
 }
 
-function settleStreamingThinking(rows: ConvRow[]): void {
-  for (let i = rows.length - 1; i >= 0; i -= 1) {
-    const r = rows[i];
-    if (r && r.k === "thinking" && r.streaming) {
-      delete r.streaming;
-    }
-  }
-}
-
-function finalizeAllThinking(rows: ConvRow[]): void {
-  for (let i = rows.length - 1; i >= 0; i -= 1) {
-    const r = rows[i];
-    if (r && r.k === "thinking" && (r.streaming || r.unfinalized)) {
-      delete r.streaming;
-      delete r.unfinalized;
-    }
-  }
-}
-
-function findPendingThinkingIdx(rows: ConvRow[]): number {
-  for (let i = rows.length - 1; i >= 0; i -= 1) {
-    const r = rows[i];
-    if (!r) continue;
-    if (r.k === "thinking" && (r.streaming || r.unfinalized)) return i;
-    if (r.k === "notice" && STREAM_DROP_NOTICE_CODES.has(r.code)) break;
-    if ((r.k === "assistant" && r.streaming) || r.k === "notice" || r.k === "log") continue;
-    break;
-  }
-  return -1;
-}
-
-function dropStreamingThinking(rows: ConvRow[]): void {
-  for (let i = rows.length - 1; i >= 0; i -= 1) {
-    const r = rows[i];
-    if (r && r.k === "thinking" && (r.streaming || r.unfinalized)) {
-      rows.splice(i, 1);
-    }
-  }
-}
-
-function findStreamingAssistantIdx(rows: ConvRow[]): number {
-  for (let i = rows.length - 1; i >= 0; i -= 1) {
-    const r = rows[i];
-    if (!r) continue;
-    if (r.k === "assistant" && r.streaming) return i;
-    if (r.k === "notice" && STREAM_DROP_NOTICE_CODES.has(r.code)) break;
-    if (r.k === "notice" || r.k === "log" || r.k === "thinking") continue;
-    break;
-  }
-  return -1;
-}
-
-function dropStreamingAssistant(rows: ConvRow[]): void {
-  for (let i = rows.length - 1; i >= 0; i -= 1) {
-    const r = rows[i];
-    if (r && r.k === "assistant" && r.streaming) {
-      rows.splice(i, 1);
-    }
-  }
-}
-
-function findOpenToolIdx(rows: ConvRow[], id: string): number {
-  for (let i = rows.length - 1; i >= 0; i -= 1) {
-    const r = rows[i];
-    if (r && r.k === "tool" && r.ok === null && r.id === id) return i;
-  }
-  return -1;
-}
-
-function countOpenTools(rows: ConvRow[]): number {
-  let n = 0;
-  for (let i = rows.length - 1; i >= 0; i -= 1) {
-    const r = rows[i];
-    if (r && r.k === "tool" && r.ok === null) n += 1;
-  }
-  return n;
-}
-
-function latestOpenToolIdx(rows: ConvRow[]): number {
-  for (let i = rows.length - 1; i >= 0; i -= 1) {
-    const r = rows[i];
-    if (r && r.k === "tool" && r.ok === null) return i;
-  }
-  return -1;
-}
-
-function foldFrame(rows: ConvRow[], f: OutFrame, at: number, lastTool: { idx: number }): void {
+function foldFrame(rows: ConvRow[], f: OutFrame, at: number, live: FoldLiveState): void {
   switch (f.t) {
     case "thinking_delta": {
       const chunk = String(f.text ?? "");
       if (!chunk) break;
-      const tail = rows[rows.length - 1];
-      if (tail && tail.k === "thinking" && tail.streaming) {
-        tail.text += chunk;
+      const blockId = frameBlockId(f);
+      const existingIdx = live.liveThinking.get(blockId);
+      const existing = existingIdx !== undefined ? rows[existingIdx] : undefined;
+      if (existing && existing.k === "thinking") {
+        existing.text += chunk;
+        existing.state = "streaming";
       } else {
         rows.push({
           k: "thinking",
           at,
-          id: `think:${String(f.turn_id)}:${String(rows.length)}`,
+          id: `think:${blockId}:${String(rows.length)}`,
+          blockId,
           text: chunk,
-          streaming: true,
-          unfinalized: true,
+          state: "streaming",
         });
+        live.liveThinking.set(blockId, rows.length - 1);
       }
       break;
     }
     case "thinking": {
       const text = String(f.text ?? "");
       if (!text) break;
-      const pendingIdx = findPendingThinkingIdx(rows);
-      if (pendingIdx >= 0) {
-        const prev = rows[pendingIdx] as ThinkingRow;
-        rows[pendingIdx] = { k: "thinking", at: prev.at, id: prev.id, text };
+      const blockId = frameBlockId(f);
+      const existingIdx = live.liveThinking.get(blockId);
+      if (existingIdx !== undefined && rows[existingIdx]?.k === "thinking") {
+        const prev = rows[existingIdx] as ThinkingRow;
+        rows[existingIdx] = { k: "thinking", at: prev.at, id: prev.id, blockId, text, state: "final" };
+        live.liveThinking.delete(blockId);
       } else {
         const nextRow: ThinkingRow = {
           k: "thinking",
           at,
-          id: `think:${String(f.turn_id)}:${String(rows.length)}`,
+          id: `think:${blockId}:${String(rows.length)}`,
+          blockId,
           text,
+          state: "final",
         };
-        // 非流式或补发场景：若尾部已有同轮流式助手正文，仍插在其上方以守因果顺序
-        const streamIdx = findStreamingAssistantIdx(rows);
-        if (streamIdx >= 0) {
+        // 非流式或补发场景：若同步骤已有流式助手正文，仍插在其上方以守因果顺序
+        const streamIdx = live.liveAssistant.get(blockId);
+        if (streamIdx !== undefined) {
           rows.splice(streamIdx, 0, nextRow);
+          shiftIndicesAtOrAbove(live.liveThinking, streamIdx, 1);
+          shiftIndicesAtOrAbove(live.liveAssistant, streamIdx, 1);
+          shiftIndicesAtOrAbove(live.openTools, streamIdx, 1);
         } else {
           rows.push(nextRow);
         }
@@ -687,35 +660,52 @@ function foldFrame(rows: ConvRow[], f: OutFrame, at: number, lastTool: { idx: nu
     case "assistant_delta": {
       const chunk = String(f.text ?? "");
       if (!chunk) break;
-      // 4A：正文增量一到，正在流式的思考块立即转为定型收起态（保留 unfinalized 待最终 thinking 帧对账）
-      settleStreamingThinking(rows);
-      const tail = rows[rows.length - 1];
-      if (tail && tail.k === "assistant" && tail.streaming) {
-        tail.text += chunk;
+      const blockId = frameBlockId(f);
+      // 4A：正文增量一到，正在流式的思考块立即转为定型收起态（仍留在 liveThinking 中等定型 thinking 帧原位替换）
+      for (const idx of live.liveThinking.values()) {
+        const r = rows[idx];
+        if (r && r.k === "thinking" && r.state === "streaming") r.state = "final";
+      }
+      const existingIdx = live.liveAssistant.get(blockId);
+      const existing = existingIdx !== undefined ? rows[existingIdx] : undefined;
+      if (existing && existing.k === "assistant") {
+        existing.text += chunk;
       } else {
-        rows.push({ k: "assistant", at, kind: "answer", text: chunk, label: null, streaming: true });
+        rows.push({ k: "assistant", at, kind: "answer", blockId, text: chunk, label: null, state: "streaming" });
+        live.liveAssistant.set(blockId, rows.length - 1);
       }
       break;
     }
     case "assistant": {
-      const nextRow: Extract<ConvRow, { k: "assistant" }> = {
+      const blockId = frameBlockId(f);
+      const nextRow: AssistantRow = {
         k: "assistant",
         at,
         kind: String(f.kind) as "answer" | "wrapup" | "local_note",
+        blockId,
         text: f.text as string,
         label: null,
+        state: "final",
       };
       if (nextRow.kind === "local_note") {
-        dropStreamingThinking(rows);
-        dropStreamingAssistant(rows);
+        dropLiveBlocks(rows, live);
         rows.push(nextRow);
       } else {
-        finalizeAllThinking(rows);
-        const streamIdx = findStreamingAssistantIdx(rows);
-        if (streamIdx >= 0) {
+        for (const idx of live.liveThinking.values()) {
+          const r = rows[idx];
+          if (r && r.k === "thinking") r.state = "final";
+        }
+        live.liveThinking.clear();
+        const streamIdx = live.liveAssistant.get(blockId);
+        if (streamIdx !== undefined && rows[streamIdx]?.k === "assistant") {
           rows[streamIdx] = nextRow;
+          live.liveAssistant.delete(blockId);
         } else {
-          settleStreamingAssistant(rows);
+          for (const idx of live.liveAssistant.values()) {
+            const r = rows[idx];
+            if (r && r.k === "assistant") r.state = "final";
+          }
+          live.liveAssistant.clear();
           rows.push(nextRow);
         }
       }
@@ -724,8 +714,7 @@ function foldFrame(rows: ConvRow[], f: OutFrame, at: number, lastTool: { idx: nu
     case "tool": {
       const id = `${String(f.turn_id)}:${String(f.index)}`;
       if (f.phase === "start") {
-        finalizeAllThinking(rows);
-        settleStreamingAssistant(rows);
+        settleLiveBlocks(rows, live);
         rows.push({
           k: "tool",
           at,
@@ -744,10 +733,10 @@ function foldFrame(rows: ConvRow[], f: OutFrame, at: number, lastTool: { idx: nu
           resultMeta: null,
           resultPreview: null,
         });
-        lastTool.idx = rows.length - 1;
+        live.openTools.set(id, rows.length - 1);
       } else {
-        const idx = findOpenToolIdx(rows, id);
-        const row = idx >= 0 ? rows[idx] : undefined;
+        const idx = live.openTools.get(id);
+        const row = idx !== undefined ? rows[idx] : undefined;
         if (!row || row.k !== "tool" || row.ok !== null) {
           // 孤立 tool{end}（缓冲截头后会遇到）：显式成行，不崩、不吞，也不误改其他并发工具行
           rows.push({
@@ -777,22 +766,21 @@ function foldFrame(rows: ConvRow[], f: OutFrame, at: number, lastTool: { idx: nu
           row.verdict = verdictOf(f);
           row.resultMeta = resultMetaOf(f);
           row.resultPreview = resultPreviewOf(f);
-          lastTool.idx = latestOpenToolIdx(rows);
+          live.openTools.delete(id);
         }
       }
       break;
     }
     case "log": {
       // 仅当恰有 1 条未完成工具时将进程 stdout 归属其私有抽屉；多工具并发时无法区分来源，独立成 log 行
-      const idx = countOpenTools(rows) === 1 ? lastTool.idx : -1;
-      const row = idx >= 0 ? rows[idx] : undefined;
+      const soleIdx = live.openTools.size === 1 ? live.openTools.values().next().value : undefined;
+      const row = soleIdx !== undefined ? rows[soleIdx] : undefined;
       if (row && row.k === "tool" && row.ok === null) row.logs.push(...logText(String(f.text)));
       else rows.push({ k: "log", at, lines: logText(String(f.text)) });
       break;
     }
     case "request": {
-      finalizeAllThinking(rows);
-      settleStreamingAssistant(rows);
+      settleLiveBlocks(rows, live);
       const label = cardLabel(f);
       const detail = typeof f.card_text === "string" && f.card_text.trim() !== "" ? f.card_text : undefined;
       rows.push({ k: "card", at, requestId: String(f.request_id), label, text: cardText(label, "open", null, null), status: "open", ...(detail ? { detail } : {}) });
@@ -808,27 +796,22 @@ function foldFrame(rows: ConvRow[], f: OutFrame, at: number, lastTool: { idx: nu
     }
     case "stop_points": {
       // D159：停机点是状态，不是对话事件——期行徽标（停机 / N 张卡待答）已有承载，流里不再成行。
-      // 停机点变化仍然触发桌面通知（host 侧 attention），只是不再往对话流里塞一行灰字。
       break;
     }
     case "command_result":
-      // D91：输入框模型 / 推理按钮的回执不进对话流——结果就显示在按钮上（失败在按钮旁一行），每点开一次下拉
-      // 就多一行「4 个模型」是噪声。对话框里手打的 /model、/thinking 走 notice，照常成行
       if (MODEL_BUTTON_COMMANDS.has(String(f.name))) break;
       rows.push({ k: "notice", at, level: f.ok ? "info" : "warn", code: `command:${String(f.name)}`, text: String(f.text) });
       break;
     case "notice": {
       const code = String(f.code);
       if (STREAM_DROP_NOTICE_CODES.has(code)) {
-        dropStreamingThinking(rows);
-        dropStreamingAssistant(rows);
+        dropLiveBlocks(rows, live);
       }
       rows.push({ k: "notice", at, level: String(f.level), code, text: String(f.text) });
       break;
     }
     case "error":
-      dropStreamingThinking(rows);
-      dropStreamingAssistant(rows);
+      dropLiveBlocks(rows, live);
       rows.push({ k: "notice", at, level: "error", code: String(f.code), text: String(f.message) });
       break;
     case "turn_finished": {
@@ -838,19 +821,18 @@ function foldFrame(rows: ConvRow[], f: OutFrame, at: number, lastTool: { idx: nu
         || stopped === "blocked"
         || (stopped === "interrupted" && Number(f.llm_calls ?? 0) === 0)
       ) {
-        dropStreamingThinking(rows);
-        dropStreamingAssistant(rows);
+        dropLiveBlocks(rows, live);
       } else {
-        finalizeAllThinking(rows);
-        settleStreamingAssistant(rows);
+        settleLiveBlocks(rows, live);
       }
+      live.openTools.clear();
       // D91：/model、/thinking 的命令回合不进模型，「0 次模型调用」脚注是噪声
       if (stopped === "command") break;
       rows.push(makeFooterRow(f, at, rows));
       break;
     }
     default:
-      break; // ready / turn_started / bye / history 由 foldConv 主循环处理
+      break; // ready / turn_started / bye / history / activity 由外层处理
   }
 }
 
@@ -871,7 +853,7 @@ function findCard(rows: ConvRow[], requestId: string): Extract<ConvRow, { k: "ca
 
 export function foldConv(entries: readonly ConvEntry[]): FoldedConv {
   const rows: ConvRow[] = [];
-  const lastTool = { idx: -1 };
+  const live: FoldLiveState = { liveThinking: new Map(), liveAssistant: new Map(), openTools: new Map() };
   let running = false;
   let turnId: string | null = null;
   let historySeen = false;
@@ -881,8 +863,7 @@ export function foldConv(entries: readonly ConvEntry[]): FoldedConv {
   for (const e of entries) {
     switch (e.k) {
       case "user":
-        finalizeAllThinking(rows);
-        settleStreamingAssistant(rows);
+        settleLiveBlocks(rows, live);
         rows.push({
           k: "user",
           at: e.at,
@@ -912,8 +893,8 @@ export function foldConv(entries: readonly ConvEntry[]): FoldedConv {
         rows.push({ k: "framesLost", at: e.at, count: e.count, reason: e.reason });
         break;
       case "exited":
-        finalizeAllThinking(rows);
-        settleStreamingAssistant(rows);
+        settleLiveBlocks(rows, live);
+        live.openTools.clear();
         rows.push({ k: "exited", at: e.at, code: e.code, signal: e.signal, stderrTail: e.stderrTail });
         // 进程异常或手动退出时，把尚未送达的排队消息退回输入框，避免人打的字无声丢失
         if (queued.length > 0) {
@@ -968,6 +949,7 @@ export function foldConv(entries: readonly ConvEntry[]): FoldedConv {
                   id: `h:think:${String(f.index)}@${String(rows.length)}`,
                   text,
                   hist: true,
+                  state: "final",
                 });
               }
             } else if (role === "turn_end") {
@@ -985,7 +967,7 @@ export function foldConv(entries: readonly ConvEntry[]): FoldedConv {
                 ...(annotations ? { annotations } : {}),
               });
             } else if (role === "assistant") {
-              rows.push({ k: "assistant", at: e.at, kind: "answer", text: String(f.text), label: null, hist: true });
+              rows.push({ k: "assistant", at: e.at, kind: "answer", text: String(f.text), label: null, hist: true, state: "final" });
             } else {
               rows.push({ k: "injection", at: e.at, text: String(f.text) });
             }
@@ -997,8 +979,7 @@ export function foldConv(entries: readonly ConvEntry[]): FoldedConv {
             break;
           }
           case "steer_delivered": {
-            finalizeAllThinking(rows);
-            settleStreamingAssistant(rows);
+            settleLiveBlocks(rows, live);
             // 送达模型的那一刻才进时间线（位置 = 这批工具结果之后），气泡随之消失；
             // 仅当真正于运行中回合内送达（running && turn_id !== ""）时标 steer: true；
             // 回合结束后顺延开下一回合（如 carry / /compact / /model 排队）首条不带 steer，另起新回合
@@ -1036,20 +1017,22 @@ export function foldConv(entries: readonly ConvEntry[]): FoldedConv {
           }
           case "ready":
             queued = []; // 新进程：旧进程的排队不会再有回执
+            settleLiveBlocks(rows, live);
+            live.openTools.clear();
             break;
           case "turn_started":
             running = true;
             turnId = String(f.turn_id);
-            lastTool.idx = -1;
+            settleLiveBlocks(rows, live);
+            live.openTools.clear();
             break;
           case "turn_finished":
             running = false;
             turnId = null;
-            lastTool.idx = -1;
-            foldFrame(rows, f, e.at, lastTool);
+            foldFrame(rows, f, e.at, live);
             break;
           default:
-            foldFrame(rows, f, e.at, lastTool);
+            foldFrame(rows, f, e.at, live);
             break;
         }
         break;

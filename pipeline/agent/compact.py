@@ -45,6 +45,19 @@ CHARS_PER_TOKEN = 1.0
 # 膨胀护栏（§4.5，Gemini 护栏变体）：摘要 ≥ 被压缩区间 × 0.8 → 压缩没意义，本回合交人。
 BLOAT_RATIO = 0.8
 
+# 有效工作上下文预算默认值（全仓 1,105 个真实生产回合实测基线：P50=97k, P75=157k, P90=228k, P95=279k, P99=345k；
+# 2026-12-05 春物事故 375k tokens / 1.12 MB 连续撞 3×300s 首包超时卡死）。
+# 迟滞双水位（High 触发 / Low 目标，迟滞带 80k tok）：老化一次后可供后续 2–3 轮免改前缀保住 KV Cache。
+DEFAULT_WORKING_SOFT_TOKENS = 180_000
+DEFAULT_WORKING_LOW_TOKENS = 100_000
+DEFAULT_WORKING_HARD_TOKENS = 280_000
+DEFAULT_WORKING_SOFT_RATIO = 0.75
+DEFAULT_WORKING_LOW_RATIO = 0.45
+DEFAULT_WORKING_HARD_RATIO = 0.95
+DEFAULT_WORKING_SOFT_BYTES = 400_000   # ~390 KB UTF-8（未知窗口模型同样受字节护栏保护，不裸奔）
+DEFAULT_WORKING_LOW_BYTES = 250_000    # ~244 KB UTF-8（迟滞回落目标）
+DEFAULT_WORKING_HARD_BYTES = 650_000   # ~635 KB UTF-8（物理阻断 1 MB+ 巨包发往上游）
+
 # D168：Pi 档位对应的 token 思考预算（Anthropic Messages / 预算型上游共用）
 THINKING_BUDGETS: dict[str, int] = {
     "minimal": 1024,
@@ -102,6 +115,12 @@ class ModelWindow:
     # 显式 thinkingBudget（如 gemini-4-hydrogen 实测需显式传 0 才关闭动态思考；
     # None = 省略 thinkingConfig，兼容 gemini-2.5-pro 及不支持思考的旧模型）。
     google_none_thinking_budget: int | None = None
+    # Google 原生协议思考参数形态："level"（thinkingLevel，Gemini 3+/4+）或 "budget"（thinkingBudget，Gemini 2.5）；
+    # None = 按模型版本号自动判定（Gemini 3+/4+ 走 level，其余走 budget）。
+    google_thinking_mode: Literal["level", "budget"] | None = None
+    # Google 原生协议是否开启 includeThoughts 流式思维摘要：默认 False（S7：未经探针三项实测不盲开），
+    # 仅由 probe_google_thoughts 实测通过后登记为 True，并配运行期异常降级熔断。
+    google_include_thoughts: bool = False
 
     @property
     def reliable(self) -> int | None:
@@ -121,6 +140,18 @@ class ModelWindow:
 
 
 @dataclass(frozen=True)
+class WorkingBudget:
+    """有效工作上下文预算（区分 API 标称硬上限与低延迟工作区，带迟滞高低水位与 UTF-8 字节双线）。"""
+
+    soft_tokens: int | None
+    low_tokens: int | None
+    hard_tokens: int | None
+    soft_bytes: int
+    low_bytes: int
+    hard_bytes: int
+
+
+@dataclass(frozen=True)
 class CompactConfig:
     trigger_ratio: float = 0.6
     tail_ratio: float = 0.15
@@ -128,6 +159,12 @@ class CompactConfig:
     models: dict[str, ModelWindow] = field(default_factory=dict)
     # 自动双触发（PR3）默认关：人裁决④「自动触发挂 CPA 代理三探针实测」。手动 /compact 不看它
     auto_trigger: bool = False
+    working_soft_tokens: int = DEFAULT_WORKING_SOFT_TOKENS
+    working_low_tokens: int = DEFAULT_WORKING_LOW_TOKENS
+    working_hard_tokens: int = DEFAULT_WORKING_HARD_TOKENS
+    working_soft_bytes: int = DEFAULT_WORKING_SOFT_BYTES
+    working_low_bytes: int = DEFAULT_WORKING_LOW_BYTES
+    working_hard_bytes: int = DEFAULT_WORKING_HARD_BYTES
 
     def window_for(self, model: str) -> ModelWindow | None:
         """表里没有 → None：不自动压缩、不显示分母，**不猜窗口**（人裁决⑤）。
@@ -159,6 +196,30 @@ class CompactConfig:
         w = self.window_for(model)
         return None if w is None or w.reliable is None else int(w.reliable * self.tail_ratio)
 
+    def working_budget_for(self, model: str) -> WorkingBudget:
+        """计算模型的有效工作预算：已知窗口按 `min(reliable × ratio, cap)` 缩放，未知窗口保留字节护栏。"""
+        w = self.window_for(model)
+        if w is None or w.reliable is None:
+            return WorkingBudget(
+                soft_tokens=None,
+                low_tokens=None,
+                hard_tokens=None,
+                soft_bytes=self.working_soft_bytes,
+                low_bytes=self.working_low_bytes,
+                hard_bytes=self.working_hard_bytes,
+            )
+        soft = min(int(w.reliable * DEFAULT_WORKING_SOFT_RATIO), self.working_soft_tokens)
+        low = min(int(w.reliable * DEFAULT_WORKING_LOW_RATIO), self.working_low_tokens, max(1, soft - 1))
+        hard = max(soft, min(int(w.reliable * DEFAULT_WORKING_HARD_RATIO), self.working_hard_tokens))
+        return WorkingBudget(
+            soft_tokens=soft,
+            low_tokens=low,
+            hard_tokens=hard,
+            soft_bytes=self.working_soft_bytes,
+            low_bytes=self.working_low_bytes,
+            hard_bytes=self.working_hard_bytes,
+        )
+
 
 def _ratio(value: Any, name: str, *, upper_open: bool = False) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -167,6 +228,12 @@ def _ratio(value: Any, name: str, *, upper_open: bool = False) -> float:
     if not (0 < v < 1 if upper_open else 0 < v <= 1):
         raise CompactConfigError(f"{name} 越界（需 0 < x {'<' if upper_open else '≤'} 1）: {v}")
     return v
+
+
+def _pos_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise CompactConfigError(f"{name} 必须是正整数: {value!r}")
+    return value
 
 
 def parse_compact_config(data: Any) -> CompactConfig:
@@ -185,6 +252,20 @@ def parse_compact_config(data: Any) -> CompactConfig:
     auto = data.get("auto_trigger", defaults.auto_trigger)
     if not isinstance(auto, bool):
         raise CompactConfigError(f"auto_trigger 必须是 true/false: {auto!r}")
+    w_soft_tok = _pos_int(data.get("working_soft_tokens", defaults.working_soft_tokens), "working_soft_tokens")
+    w_low_tok = _pos_int(data.get("working_low_tokens", defaults.working_low_tokens), "working_low_tokens")
+    w_hard_tok = _pos_int(data.get("working_hard_tokens", defaults.working_hard_tokens), "working_hard_tokens")
+    if not (w_low_tok < w_soft_tok <= w_hard_tok):
+        raise CompactConfigError(
+            f"工作 token 水位需满足 working_low_tokens({w_low_tok}) < working_soft_tokens({w_soft_tok}) <= working_hard_tokens({w_hard_tok})"
+        )
+    w_soft_b = _pos_int(data.get("working_soft_bytes", defaults.working_soft_bytes), "working_soft_bytes")
+    w_low_b = _pos_int(data.get("working_low_bytes", defaults.working_low_bytes), "working_low_bytes")
+    w_hard_b = _pos_int(data.get("working_hard_bytes", defaults.working_hard_bytes), "working_hard_bytes")
+    if not (w_low_b < w_soft_b <= w_hard_b):
+        raise CompactConfigError(
+            f"工作字节水位需满足 working_low_bytes({w_low_b}) < working_soft_bytes({w_soft_b}) <= working_hard_bytes({w_hard_b})"
+        )
     raw_models = data.get("models", {})
     if not isinstance(raw_models, dict):
         raise CompactConfigError("models 必须是对象（模型名 → {window, reliable_ratio}）")
@@ -236,6 +317,16 @@ def parse_compact_config(data: Any) -> CompactConfig:
             raise CompactConfigError(
                 f"models.{name}.google_none_thinking_budget 必须是非负整数或缺省: {raw_g_none!r}"
             )
+        raw_g_mode = entry.get("google_thinking_mode")
+        if raw_g_mode is not None and raw_g_mode not in ("level", "budget"):
+            raise CompactConfigError(
+                f"models.{name}.google_thinking_mode 必须是 'level' / 'budget' 或缺省: {raw_g_mode!r}"
+            )
+        raw_g_thoughts = entry.get("google_include_thoughts", False)
+        if not isinstance(raw_g_thoughts, bool):
+            raise CompactConfigError(
+                f"models.{name}.google_include_thoughts 必须是 true/false: {raw_g_thoughts!r}"
+            )
         models[name] = ModelWindow(
             window=window,
             reliable_ratio=_ratio(entry.get("reliable_ratio", 1.0), f"models.{name}.reliable_ratio"),
@@ -243,10 +334,21 @@ def parse_compact_config(data: Any) -> CompactConfig:
             effort_map=effort_map,
             effort_param=effort_param,
             google_none_thinking_budget=raw_g_none,
+            google_thinking_mode=raw_g_mode,
+            google_include_thoughts=raw_g_thoughts,
         )
     return CompactConfig(
-        trigger_ratio=trigger, tail_ratio=tail, tail_max_messages=max_messages, models=models,
+        trigger_ratio=trigger,
+        tail_ratio=tail,
+        tail_max_messages=max_messages,
+        models=models,
         auto_trigger=auto,
+        working_soft_tokens=w_soft_tok,
+        working_low_tokens=w_low_tok,
+        working_hard_tokens=w_hard_tok,
+        working_soft_bytes=w_soft_b,
+        working_low_bytes=w_low_b,
+        working_hard_bytes=w_hard_b,
     )
 
 
@@ -281,6 +383,11 @@ def message_chars(message: Any) -> int:
 
 def estimate_tokens(messages: list[Any]) -> int:
     return math.ceil(sum(message_chars(m) for m in messages) / CHARS_PER_TOKEN)
+
+
+def messages_utf8_bytes(messages: list[Any]) -> int:
+    """估算待发送消息序列的 UTF-8 序列化字节数（用于未知窗口与中文高字节密度护栏）。"""
+    return len(json.dumps(messages, ensure_ascii=False).encode("utf-8"))
 
 
 @dataclass(frozen=True)

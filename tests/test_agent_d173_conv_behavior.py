@@ -492,7 +492,7 @@ def test_session_thinking_delta_batching_flush_and_discard():
     sess._on_thinking_delta("对稿件")
     assert shown == []
     sess._on_text_delta("正文一" * 20)
-    assert shown[0] == ("thinking_delta", {"turn_id": "turn-1", "text": "先核对稿件"})
+    assert shown[0] == ("thinking_delta", {"turn_id": "turn-1", "step": 0, "text": "先核对稿件"})
     assert shown[1][0] == "assistant_delta"
 
     # 2) 重试时丢弃未冲出的残缺思考缓冲，不泄漏给 UI

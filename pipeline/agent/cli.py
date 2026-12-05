@@ -2027,6 +2027,8 @@ class TtyChannel:
         return sys.stdin.isatty()
 
     def show(self, kind: str, payload: dict[str, Any]) -> None:
+        if kind == "activity":
+            return
         if kind == "stderr":
             print(payload.get("text", ""), file=sys.stderr)
             return

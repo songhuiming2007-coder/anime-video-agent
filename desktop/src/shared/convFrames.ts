@@ -29,9 +29,69 @@ export const OUT_TYPES = [
   "session_title",
   // D91：本会话实际模型与推理强度（ready 之后一帧、每次切换后一帧）；输入框下的模型 / 推理按钮据此显示
   "model_config",
+  // 重构：单一权威运行态事件流（瞬态槽位，不进 entries[] 历史缓冲）
+  "activity",
 ] as const;
 
 export type OutType = (typeof OUT_TYPES)[number];
+
+export const ACTIVITY_PHASES = [
+  "requesting",
+  "thinking",
+  "streaming",
+  "tools",
+  "retrying",
+  "compacting",
+  "awaiting_human",
+  "wrapup",
+] as const;
+
+export type ActivityPhase = (typeof ACTIVITY_PHASES)[number];
+
+export interface ActiveToolInfo {
+  index: number;
+  name: string;
+  summary: string;
+  startedMs: number;
+}
+
+export type ConvActivity =
+  | {
+      turnId: string;
+      phase: "requesting";
+      step: number;
+      sinceMs: number;
+      payloadBytes: number;
+      estTokens: number;
+      model: string;
+      effort: string | null;
+      timeoutS: number | null;
+    }
+  | { turnId: string; phase: "thinking"; step: number; sinceMs: number; hasStream: boolean }
+  | { turnId: string; phase: "streaming"; step: number; sinceMs: number }
+  | { turnId: string; phase: "tools"; step: number; sinceMs: number; active: ActiveToolInfo[] }
+  | {
+      turnId: string;
+      phase: "retrying";
+      step: number;
+      sinceMs: number;
+      attempt: number;
+      maxAttempts: number;
+      delayS: number;
+      reason: string;
+      action: string;
+    }
+  | { turnId: string; phase: "compacting"; step: number; sinceMs: number; reason: string }
+  | {
+      turnId: string;
+      phase: "awaiting_human";
+      step: number;
+      sinceMs: number;
+      requestId: string;
+      kind: string;
+      tool: string | null;
+    }
+  | { turnId: string; phase: "wrapup"; step: number; sinceMs: number; reason: string };
 
 export type OutFrame = { v: 1; t: OutType; seq: number; sid: string | null } & Record<string, unknown>;
 
@@ -126,6 +186,12 @@ export const REQUIRED: Record<OutType, Record<string, readonly Kind[]>> = {
     model_source: ["string"], // "session" = 本会话设置；"default" = 默认配置
     effort_source: ["string"],
   },
+  activity: {
+    turn_id: ["string"],
+    phase: ["string"],
+    step: ["number"],
+    since_ms: ["number"],
+  },
 };
 
 /** history 的 tool 条目多一个必需键 ok（S9-R1）；bash 的 tool 帧与 history 的 bash 条目多一个必需键 command
@@ -193,6 +259,46 @@ export const CONDITIONAL: Partial<Record<OutType, (f: Record<string, unknown>) =
   request: (f) => ("card_summary" in f ? { card_summary: ["string"] } : null),
   // 图片区域批注随排队回执透传；有键才查，必须是数组
   queued: (f) => ("annotations" in f ? { annotations: ["array"] } : null),
+  // 回合内模型调用序号（1-based）；有键才查，必须是数字（按 (turn_id, step) 精确对齐流式与定型内容块）
+  thinking_delta: (f) => ("step" in f ? { step: ["number"] } : null),
+  thinking: (f) => ("step" in f ? { step: ["number"] } : null),
+  assistant_delta: (f) => ("step" in f ? { step: ["number"] } : null),
+  assistant: (f) => ("step" in f ? { step: ["number"] } : null),
+  // 单一权威运行态帧按 phase 精确校验（与 pipeline/agent/protocol.py::_build_activity_frame 逐键对拍，严守 TX-0）
+  activity: (f): Record<string, readonly Kind[]> | null => {
+    switch (f.phase) {
+      case "requesting":
+        return {
+          payload_bytes: ["number"],
+          est_tokens: ["number"],
+          model: ["string"],
+          effort: ["string", "null"],
+          timeout_s: ["number", "null"],
+        };
+      case "thinking":
+        return { has_stream: ["boolean"] };
+      case "streaming":
+        return null;
+      case "tools":
+        return { active: ["array"] };
+      case "retrying":
+        return {
+          attempt: ["number"],
+          max_attempts: ["number"],
+          delay_s: ["number"],
+          reason: ["string"],
+          action: ["string"],
+        };
+      case "compacting":
+        return { reason: ["string"] };
+      case "awaiting_human":
+        return { request_id: ["string"], kind: ["string"], tool: ["string", "null"] };
+      case "wrapup":
+        return { reason: ["string"] };
+      default:
+        return null;
+    }
+  },
 };
 
 function kindOf(v: unknown): Kind {
@@ -221,6 +327,83 @@ function matches(f: Record<string, unknown>, required: Record<string, readonly K
   return true;
 }
 
+function validActiveToolItem(v: unknown): boolean {
+  if (v === null || typeof v !== "object" || Array.isArray(v)) return false;
+  const o = v as Record<string, unknown>;
+  if (typeof o.index !== "number" || !Number.isSafeInteger(o.index)) return false;
+  if (typeof o.name !== "string" || typeof o.summary !== "string") return false;
+  if (typeof o.started_ms !== "number" || !Number.isSafeInteger(o.started_ms)) return false;
+  return true;
+}
+
+export function parseActivityFrame(f: OutFrame): ConvActivity | null {
+  if (f.t !== "activity") return null;
+  const phase = f.phase;
+  if (typeof phase !== "string" || !(ACTIVITY_PHASES as readonly string[]).includes(phase)) return null;
+  const turnId = String(f.turn_id);
+  const step = Number(f.step);
+  const sinceMs = Number(f.since_ms);
+  switch (phase as ActivityPhase) {
+    case "requesting":
+      return {
+        turnId,
+        phase: "requesting",
+        step,
+        sinceMs,
+        payloadBytes: Number(f.payload_bytes),
+        estTokens: Number(f.est_tokens),
+        model: String(f.model),
+        effort: f.effort === null ? null : String(f.effort),
+        timeoutS: f.timeout_s === null ? null : Number(f.timeout_s),
+      };
+    case "thinking":
+      return { turnId, phase: "thinking", step, sinceMs, hasStream: f.has_stream === true };
+    case "streaming":
+      return { turnId, phase: "streaming", step, sinceMs };
+    case "tools": {
+      const raw = Array.isArray(f.active) ? f.active : [];
+      const active: ActiveToolInfo[] = [];
+      for (const item of raw) {
+        if (!validActiveToolItem(item)) continue;
+        const o = item as Record<string, unknown>;
+        active.push({
+          index: Number(o.index),
+          name: String(o.name),
+          summary: String(o.summary),
+          startedMs: Number(o.started_ms),
+        });
+      }
+      return { turnId, phase: "tools", step, sinceMs, active };
+    }
+    case "retrying":
+      return {
+        turnId,
+        phase: "retrying",
+        step,
+        sinceMs,
+        attempt: Number(f.attempt),
+        maxAttempts: Number(f.max_attempts),
+        delayS: Number(f.delay_s),
+        reason: String(f.reason),
+        action: String(f.action),
+      };
+    case "compacting":
+      return { turnId, phase: "compacting", step, sinceMs, reason: String(f.reason) };
+    case "awaiting_human":
+      return {
+        turnId,
+        phase: "awaiting_human",
+        step,
+        sinceMs,
+        requestId: String(f.request_id),
+        kind: String(f.kind),
+        tool: f.tool === null ? null : String(f.tool),
+      };
+    case "wrapup":
+      return { turnId, phase: "wrapup", step, sinceMs, reason: String(f.reason) };
+  }
+}
+
 export function parseOutFrame(line: string): ParseResult {
   let raw: unknown;
   try {
@@ -237,8 +420,18 @@ export function parseOutFrame(line: string): ParseResult {
   if (typeof f.seq !== "number" || !Number.isFinite(f.seq)) return { ok: false, reason: "malformed" };
   if (!(f.sid === null || typeof f.sid === "string")) return { ok: false, reason: "malformed" };
   if (!matches(f, REQUIRED[type])) return { ok: false, reason: "malformed" };
+  if (type === "activity") {
+    if (typeof f.phase !== "string" || !(ACTIVITY_PHASES as readonly string[]).includes(f.phase)) {
+      return { ok: false, reason: "malformed" };
+    }
+  }
   const extra = CONDITIONAL[type]?.(f);
   if (extra && !matches(f, extra)) return { ok: false, reason: "malformed" };
+  if (type === "activity" && f.phase === "tools") {
+    if (!Array.isArray(f.active) || !f.active.every(validActiveToolItem)) {
+      return { ok: false, reason: "malformed" };
+    }
+  }
   if (badInteger(f)) return { ok: false, reason: "malformed" };
   return { ok: true, frame: f as OutFrame };
 }

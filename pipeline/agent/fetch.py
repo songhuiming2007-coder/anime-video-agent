@@ -32,17 +32,31 @@ SYSTEM_REASON = "出处核对：出处页没有抓取留档，系统当场抓取
 
 def keep_record(res: dict[str, Any], kind: str, url: str, *, sid: str | None, root: Path | None,
                 origin: str = "session", caller: str | None = None) -> dict[str, Any]:
-    """D99：抓到的全文留档，返回值换成记录号——全文不进 LLM（它看的仍是截断版 text / markdown）。"""
+    """D99：抓到的全文留档，返回值换成记录号与可读路径指针——全文不进 LLM（它看的仍是截断版 text / markdown）。"""
     full = res.pop("full_text", None)
     # D100：截帽前的完整图片 / 链接列表只进留档，不进 LLM
     full_images = res.pop("full_images", None)
     full_links = res.pop("full_links", None)
+    if isinstance(full_links, list):
+        res.setdefault("links_total", len(full_links))
+    if isinstance(full_images, list):
+        res.setdefault("images_total", len(full_images))
     if isinstance(full, str):
         # 留档失败不连累抓取本身，但要让调用方看见：之后 fact_add 会如实报「这页没有留档」
         try:
-            res["fetch_record"] = fetch_log.record(
+            rid = fetch_log.record(
                 url=url, final_url=res.get("final_url") or res.get("url"), kind=kind, text=full, sid=sid,
                 root=root, images=full_images, links=full_links, origin=origin, caller=caller)
+            res["fetch_record"] = rid
+            has_refs = full_images is not None or full_links is not None
+            try:
+                fetch_file, refs_file = fetch_log.record_paths(rid, has_refs=has_refs)
+            except ValueError:
+                fetch_file, refs_file = None, None
+            if fetch_file:
+                res["fetch_file"] = fetch_file
+            if refs_file:
+                res["refs_file"] = refs_file
         except (ValueError, OSError) as exc:
             res["fetch_record"] = None
             res["fetch_record_error"] = f"抓取留档失败：{exc}"

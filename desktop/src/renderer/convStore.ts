@@ -2,7 +2,7 @@
 // snapshot 整体替换；delta 只在 generation 相同且 seq == last + 1 时追加；否则丢弃或请求 snapshot。
 // `reset-convs`（onConnect）：清空全部会话桶——新 host 的 generation 带新 bootId，旧会话桶不许被拼上（🟡-9）。
 import { foldConv, mergeConvEntries, type FoldedConv } from "../shared/convFold";
-import type { OutFrame } from "../shared/convFrames";
+import type { ConvActivity, OutFrame } from "../shared/convFrames";
 import type { ConvDelta, ConvEntry, ConvKey, ConvPhase, ConvSnapshot } from "../shared/protocol";
 
 export interface ConvState {
@@ -10,12 +10,16 @@ export interface ConvState {
   /** "<hostBootId>:<n>" */
   generation: string;
   seq: number;
+  /** 子进程生命周期（none | starting | idle | running | ending | exited） */
   phase: ConvPhase;
   turnId: string | null;
+  /** 回合内单一权威运行态（core `t: "activity"` 驱动的瞬态槽，不进 entries[]） */
+  activity: ConvActivity | null;
   entries: ConvEntry[];
   open: OutFrame[];
   framesLost: number;
   truncatedHead: boolean;
+  /** Spec 10 §2.7 审批栏自动呼出对账槽（独立于对话运行态，仅用于 turn_finished 后的盘面同步） */
   settlePending: string | null;
   keyProblem: string | null;
   /** D147：会话启动前预选的模型 / 推理强度 / 模式；没有为 undefined */
@@ -43,6 +47,7 @@ export function fromConvSnapshot(snap: ConvSnapshot): ConvState {
     seq: snap.seq,
     phase: snap.phase,
     turnId: snap.turnId,
+    activity: snap.activity ?? null,
     entries: snap.entries,
     open: snap.open,
     framesLost: snap.framesLost,
@@ -70,6 +75,7 @@ export function reduceConvs(store: ConvStore, action: ConvAction): ConvReduceRes
         seq: d.seq,
         phase: d.phase,
         turnId: d.turnId,
+        activity: "activity" in d ? (d.activity ?? null) : cur.activity,
         entries: mergeConvEntries(cur.entries, d.entries),
         open: d.open,
         keyProblem: d.keyProblem,

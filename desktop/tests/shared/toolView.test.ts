@@ -8,9 +8,12 @@ import {
   collapsedLabel,
   COMPACT_PREVIEW_LINES,
   compactPreview,
+  compactSuggestion,
   DUPLICATE_STATUS_WORD,
   durText,
   firstLine,
+  formatActivity,
+  formatPayloadBytes,
   handoffTickets,
   INLINE_TOOL_THRESHOLD,
   isToolFail,
@@ -537,5 +540,111 @@ describe("D82 PR-C 工单号、主文本与提示条", () => {
       { id: "T-20261013T012400Z-bbbbbb", handoff: b },
     ]);
     expect(handoffTickets([tool("bash", true)])).toEqual([]);
+  });
+});
+
+describe("单一权威运行态 formatActivity 与高上下文 /compact 建议", () => {
+  it("formatActivity 精确映射 8 种运行态（并发工具汇总类别、无思维流诚实提示、重试倒计时、awaiting_human 返回 null）", () => {
+    expect(formatActivity(null)).toBeNull();
+    expect(formatActivity({ turnId: "t1", phase: "awaiting_human", step: 1, sinceMs: 1000, requestId: "q1", kind: "tool_call", tool: "bash" })).toBeNull();
+
+    expect(
+      formatActivity({
+        turnId: "t1",
+        phase: "requesting",
+        step: 1,
+        sinceMs: 1000,
+        payloadBytes: 250_880,
+        estTokens: 118_000,
+        model: "gemini-4-neon",
+        effort: "high",
+        timeoutS: 300,
+      }),
+    ).toEqual({
+      what: "model",
+      tone: "normal",
+      label: "等待模型首包",
+      meta: "（245 KB · 约 118.0k token）",
+      sinceMs: 1000,
+      timerKind: "elapsed",
+      timeoutS: 300,
+    });
+
+    expect(formatActivity({ turnId: "t1", phase: "thinking", step: 1, sinceMs: 2000, hasStream: true })?.label).toBe("正在思考");
+    expect(formatActivity({ turnId: "t1", phase: "thinking", step: 1, sinceMs: 2000, hasStream: false })?.label).toBe(
+      "等待模型推理（当前通道不返回思维流）",
+    );
+    expect(formatActivity({ turnId: "t1", phase: "thinking", step: 0, sinceMs: 2000, hasStream: false })?.label).toBe("正在思考");
+    expect(formatActivity({ turnId: "t1", phase: "streaming", step: 1, sinceMs: 3000 })?.label).toBe("正在输出正文");
+
+    // 并发 5 工具：按类别汇总、sinceMs 取最早开始时间、what=tool
+    const multi = formatActivity({
+      turnId: "t1",
+      phase: "tools",
+      step: 1,
+      sinceMs: 5000,
+      active: [
+        { index: 0, name: "web_fetch", summary: "a", startedMs: 4200 },
+        { index: 1, name: "web_fetch", summary: "b", startedMs: 4300 },
+        { index: 2, name: "crawl", summary: "c", startedMs: 4400 },
+        { index: 3, name: "search_notes", summary: "d", startedMs: 4100 },
+        { index: 4, name: "web_search", summary: "e", startedMs: 4500 },
+      ],
+    });
+    expect(multi).toEqual({
+      what: "tool",
+      tone: "normal",
+      label: "正在执行 5 个工具（网页 ×3 · 搜索 ×2）",
+      meta: null,
+      sinceMs: 4100,
+      timerKind: "elapsed",
+    });
+
+    const retry = formatActivity({
+      turnId: "t1",
+      phase: "retrying",
+      step: 1,
+      sinceMs: 6000,
+      attempt: 1,
+      maxAttempts: 2,
+      delayS: 4,
+      reason: "首包超时",
+      action: "aged_retry",
+    });
+    expect(retry).toEqual({
+      what: "model",
+      tone: "warn",
+      label: "请求失败（首包超时），正在第 1/2 次减重重试",
+      meta: null,
+      sinceMs: 6000,
+      timerKind: "countdown",
+      delayS: 4,
+    });
+
+    expect(formatActivity({ turnId: "t1", phase: "compacting", step: 0, sinceMs: 7000, reason: "manual" })?.label).toBe("正在压缩上下文（手动）…");
+    expect(formatActivity({ turnId: "t1", phase: "wrapup", step: 2, sinceMs: 8000, reason: "interrupted" })?.label).toBe("正在整理收尾总结…");
+    expect([formatPayloadBytes(512), formatPayloadBytes(4096), formatPayloadBytes(250_880), formatPayloadBytes(1_200_000)]).toEqual([
+      "512 B",
+      "4.0 KB",
+      "245 KB",
+      "1.14 MB",
+    ]);
+  });
+
+  it("D4A compactSuggestion：1M 窗口按 180k 上限、200k 小窗口按 65%（130k）触发；溢出失败优先给建议；刚压缩过不重复打扰", () => {
+    expect(compactSuggestion({ tokens: 179_000, chars: 200_000, previous: false, ctxWindow: 1_048_576 }, [])).toBeNull();
+    expect(compactSuggestion({ tokens: 185_000, chars: 220_000, previous: false, ctxWindow: 1_048_576 }, [])?.kind).toBe("high");
+    expect(compactSuggestion({ tokens: 132_000, chars: 150_000, previous: false, ctxWindow: 200_000 }, [])?.kind).toBe("high");
+    expect(compactSuggestion({ tokens: 200_000, chars: 220_000, previous: true, ctxWindow: 1_048_576 }, [])).toBeNull();
+
+    const overflowRows: ConvRow[] = [
+      user("写厚笔记"),
+      { k: "notice", at: 1, level: "error", code: "turn_failed", text: "请求首包超时（载荷 420 KB）" },
+      footer("error", 2),
+    ];
+    expect(compactSuggestion({ tokens: 50_000, chars: 60_000, previous: false, ctxWindow: 1_048_576 }, overflowRows)?.kind).toBe("overflow");
+
+    const compactedRows: ConvRow[] = [user("/compact"), answer("已压缩"), footer("compacted", 3)];
+    expect(compactSuggestion({ tokens: 190_000, chars: 200_000, previous: false, ctxWindow: 1_048_576 }, compactedRows)).toBeNull();
   });
 });

@@ -5,6 +5,13 @@
   "trigger_ratio": 0.6,
   "tail_ratio": 0.15,
   "tail_max_messages": 20,
+  "working_soft_tokens": 180000,
+  "working_low_tokens": 100000,
+  "working_hard_tokens": 280000,
+  "working_soft_bytes": 400000,
+  "working_low_bytes": 250000,
+  "working_hard_bytes": 650000,
+  "_working_budget_note": "有效工作上下文预算（2026-12-05 全仓 1,105 个真实生产回合实测 P50=97k / P75=157k / P90=228k / P95=279k / P99=345k；春物事故 375k tokens / 1.12 MB 触发 3×300s 首包超时）。区分 API 标称硬上限（window，UI 分母口径不变）与回合内工作区：已知窗口取 min(reliable×ratio, cap) 迟滞回落（High→Low 保后续 2-3 轮 KV Cache）；未知窗口由字节线兜底。",
   "models": {
     "gpt-4o": {
       "window": 128000,
@@ -132,28 +139,38 @@
     "gemini-4-neon": {
       "window": 1048576,
       "reliable_ratio": 1.0,
-      "_source": "Google AI Studio /v1beta/models 实查 inputTokenLimit=1048576（2026-11-20）；reliable_ratio 1.0 未另打折，余量由 trigger_ratio 与回合内防爆仓老化承担。"
+      "_source": "Google AI Studio /v1beta/models 实查 inputTokenLimit=1048576（2026-11-20）；reliable_ratio 1.0 未另打折，余量由 trigger_ratio 与回合内防爆仓老化承担。probe_google_thoughts 2026-12-05: 三项实测全通过（mode=level；短推理首思 4.14s/3437字；2轮工具签名回放 ok；100k长文high首思 5.7s/总计 11.11s 召回准确）→ 启用 includeThoughts。",
+      "google_thinking_mode": "level",
+      "google_include_thoughts": true
     },
     "gemini-4-argon": {
       "window": 1048576,
       "reliable_ratio": 1.0,
-      "_source": "Google AI Studio /v1beta/models 实查 inputTokenLimit=1048576（2026-11-20）；reliable_ratio 1.0 未另打折，余量由 trigger_ratio 与回合内防爆仓老化承担。"
+      "_source": "Google AI Studio /v1beta/models 实查 inputTokenLimit=1048576（2026-11-20）；reliable_ratio 1.0 未另打折，余量由 trigger_ratio 与回合内防爆仓老化承担。probe_google_thoughts 2026-12-05: 三项实测全通过（mode=level；短推理首思 4.46s/10079字；2轮工具签名回放 ok；100k长文high首思 7.86s/总计 23.77s 召回准确）→ 启用 includeThoughts。",
+      "google_thinking_mode": "level",
+      "google_include_thoughts": true
     },
     "gemini-4-carbon": {
       "window": 1048576,
       "reliable_ratio": 1.0,
-      "_source": "Google AI Studio /v1beta/models 实查 inputTokenLimit=1048576（2026-11-20）；reliable_ratio 1.0 未另打折，余量由 trigger_ratio 与回合内防爆仓老化承担。"
+      "_source": "Google AI Studio /v1beta/models 实查 inputTokenLimit=1048576（2026-11-20）；reliable_ratio 1.0 未另打折，余量由 trigger_ratio 与回合内防爆仓老化承担。probe_google_thoughts 2026-12-05: 三项实测全通过（mode=level；短推理首思 2.86s/12126字；2轮工具签名回放 ok；100k长文high首思 12.18s/总计 30.59s 召回准确）→ 启用 includeThoughts。",
+      "google_thinking_mode": "level",
+      "google_include_thoughts": true
     },
     "gemini-4-hydrogen": {
       "window": 1048576,
       "reliable_ratio": 1.0,
       "google_none_thinking_budget": 0,
-      "_source": "Google AI Studio /v1beta/models 实查 inputTokenLimit=1048576（2026-11-20）；2026-11-24 实测 gemini-4-hydrogen：省略 thinkingConfig 会回退服务端默认高强度动态思考（~2,846 tok / 24.6 s 首字），显式传 thinkingBudget=0 可压至 ~187 tok / 2.56 s 首字（thinkingLevel=MINIMAL 报 400）；仅对实测支持 0 预算的模型在配置中启用，避免误伤 gemini-2.5-pro 及非思考模型。reliable_ratio 1.0 未另打折，余量由 trigger_ratio 与回合内防爆仓老化承担。"
+      "_source": "Google AI Studio /v1beta/models 实查 inputTokenLimit=1048576（2026-11-20）；2026-11-24 实测 gemini-4-hydrogen：省略 thinkingConfig 会回退服务端默认高强度动态思考（~2,846 tok / 24.6 s 首字），显式传 thinkingBudget=0 可压至 ~187 tok / 2.56 s 首字（thinkingLevel=MINIMAL 报 400）；仅对实测支持 0 预算的模型在配置中启用，避免误伤 gemini-2.5-pro 及非思考模型。reliable_ratio 1.0 未另打折，余量由 trigger_ratio 与回合内防爆仓老化承担。probe_google_thoughts 2026-12-05: 三项实测全通过（mode=level；短推理首思 2.25s/4234字；2轮工具签名回放 ok；100k长文high首思 4.0s/总计 6.82s 召回准确）→ 启用 includeThoughts。",
+      "google_thinking_mode": "level",
+      "google_include_thoughts": true
     },
     "gemini-3.8-flash": {
       "window": 1048576,
       "reliable_ratio": 1.0,
-      "_source": "Google AI Studio /v1beta/models 实查 inputTokenLimit=1048576（2026-11-20）；reliable_ratio 1.0 未另打折，余量由 trigger_ratio 与回合内防爆仓老化承担。"
+      "_source": "Google AI Studio /v1beta/models 实查 inputTokenLimit=1048576（2026-11-20）；reliable_ratio 1.0 未另打折，余量由 trigger_ratio 与回合内防爆仓老化承担。probe_google_thoughts 2026-12-05: 三项实测全通过（mode=level；短推理首思 2.76s/39018字；2轮工具签名回放 ok；100k长文high首思 4.48s/总计 10.95s 召回准确）→ 启用 includeThoughts。",
+      "google_thinking_mode": "level",
+      "google_include_thoughts": true
     },
     "gemini-3.5-flash": {
       "window": 1048576,

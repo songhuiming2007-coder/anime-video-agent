@@ -1,8 +1,10 @@
 // renderer ↔ host 的 MessagePort 自有信封（Spec 8 §3.2，v1 冻结）。
 // 方法闭集：新增方法 = 修订 spec。任何方法的参数里都没有文件系统路径字段（红队 R2-M5）。
 import type { ApprovalJson, EpisodeStatusJson, EventJson, Reach, StopType } from "./contracts";
-import type { OutFrame } from "./convFrames";
+import type { ActivityPhase, ActiveToolInfo, ConvActivity, OutFrame } from "./convFrames";
 import type { ImageAnnotation } from "./regionComments";
+
+export type { ActivityPhase, ActiveToolInfo, ConvActivity };
 
 export const PROTOCOL_VERSION = 1 as const;
 
@@ -637,6 +639,8 @@ export interface ConvSnapshot {
   pending?: { model?: string; effort?: string; scope?: "asset" | "auto" };
   /** D157：本快照对应的 sid（多会话并存下区分 convKey 内的段；未起会话为 null） */
   sid?: string | null;
+  /** 回合内单一权威运行态（core `t: "activity"` 驱动的瞬态槽，不进 entries[]）；空闲/未起/已退出为 null */
+  activity?: ConvActivity | null;
 }
 
 export interface ConvDelta {
@@ -652,6 +656,8 @@ export interface ConvDelta {
   pending?: { model?: string; effort?: string; scope?: "asset" | "auto" };
   /** D157：同 ConvSnapshot.sid */
   sid?: string | null;
+  /** 同 ConvSnapshot.activity */
+  activity?: ConvActivity | null;
 }
 
 export type Provenance =

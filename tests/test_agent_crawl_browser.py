@@ -311,7 +311,7 @@ def test_extras_present_exposes_tools(
 
     crawl_params = by_name["crawl"]["parameters"]
     assert crawl_params["required"] == ["url", "reason"]
-    assert set(crawl_params["properties"].keys()) == {"url", "reason", "stealth"}
+    assert set(crawl_params["properties"].keys()) == {"url", "reason", "stealth", "include_refs"}
 
     browser_params = by_name["browser"]["parameters"]
     assert set(browser_params["properties"].keys()) == {"action", "url", "reason", "selector", "text", "expect_text", "name", "scale"}

@@ -1496,6 +1496,10 @@ class AgentSession:
         self._think_buf: list[str] = []
         self._think_buf_chars = 0
         self._think_last_flush = 0.0
+        # Google 原生协议本会话已触发 MALFORMED_RESPONSE / 空包熔断关闭 includeThoughts 的模型集合
+        self._google_thoughts_disabled_models: set[str] = set()
+        # 当前回合内第几次模型调用（1-based，由 llm.py 经 on_activity 推进；供流式/定型内容块精确按 (turn_id, step) 对齐）
+        self._current_step = 0
 
     # ---- 会话记录 ----
 
@@ -1523,7 +1527,10 @@ class AgentSession:
             self._discard_thinking_delta()
             thinking_text = extract_thinking_text(message)
             if thinking_text and self.channel is not None:
-                self.channel.show("thinking", {"turn_id": self._turn_id, "text": thinking_text})
+                self.channel.show(
+                    "thinking",
+                    {"turn_id": self._turn_id, "step": getattr(self, "_current_step", 0), "text": thinking_text},
+                )
             self._flush_text_delta()
         record: dict[str, Any] = {"k": "msg", "message": message}
         if docs:
@@ -1620,6 +1627,7 @@ class AgentSession:
 
         self.messages = messages
         self._turn_id = turn_id or secrets.token_hex(8)
+        self._current_step = 0
         self._draft_writes = 0
         self._tracker = tracker
         self._root = root
@@ -2451,6 +2459,17 @@ class AgentSession:
             except PermissionError as exc:
                 return fail("egress", f"压缩后留下的原文过不了出网断言（{exc}），不压")
         request, input_hits = cp.build_summary_request(summary_region, status_card=status_card)
+        if self.channel is not None:
+            self.channel.show(
+                "activity",
+                {
+                    "turn_id": self._turn_id,
+                    "phase": "compacting",
+                    "step": self._current_step,
+                    "since_ms": int(time.time() * 1000),
+                    "reason": "manual" if manual else "auto",
+                },
+            )
         try:
             reply = llm_module.chat_complete(
                 request, None, config=cfg, root=root, timeout=cp.COMPACT_TIMEOUT_S,
@@ -2693,7 +2712,26 @@ class AgentSession:
             on_thinking_delta=self._on_thinking_delta,
             stale_paths=self._stale_script_paths,
             on_tool_committed=self._on_tool_committed,
+            google_thoughts_disabled_models=self._google_thoughts_disabled_models,
+            on_thoughts_degraded=self._on_thoughts_degraded,
+            on_activity=self._on_activity,
         )
+
+    def _on_activity(self, payload: dict[str, Any]) -> None:
+        """统一运行态转发：同步当前 step、重试时丢弃未定型流式缓冲，并对重试错误做脱敏截断。"""
+        step = payload.get("step")
+        if isinstance(step, int) and not isinstance(step, bool) and step >= 0:
+            self._current_step = step
+        phase = str(payload.get("phase") or "")
+        out = {"turn_id": self._turn_id, **payload}
+        if phase == "retrying":
+            self._discard_thinking_delta()
+            self._discard_text_delta()
+            from pipeline.agent.tools import turn_error_text
+
+            out["reason"] = turn_error_text(str(payload.get("reason") or ""), self._root)
+        if self.channel is not None:
+            self.channel.show("activity", out)
 
     def _on_thinking_delta(self, text: str) -> None:
         if not text:
@@ -2712,7 +2750,10 @@ class AgentSession:
         self._think_buf_chars = 0
         self._think_last_flush = time.monotonic() if now is None else now
         if self.channel is not None:
-            self.channel.show("thinking_delta", {"turn_id": self._turn_id, "text": chunk})
+            self.channel.show(
+                "thinking_delta",
+                {"turn_id": self._turn_id, "step": getattr(self, "_current_step", 0), "text": chunk},
+            )
 
     def _discard_thinking_delta(self) -> None:
         self._think_buf.clear()
@@ -2738,7 +2779,10 @@ class AgentSession:
         self._stream_buf_chars = 0
         self._stream_last_flush = time.monotonic() if now is None else now
         if self.channel is not None:
-            self.channel.show("assistant_delta", {"turn_id": self._turn_id, "text": chunk})
+            self.channel.show(
+                "assistant_delta",
+                {"turn_id": self._turn_id, "step": getattr(self, "_current_step", 0), "text": chunk},
+            )
 
     def _discard_text_delta(self) -> None:
         self._stream_buf.clear()
@@ -2750,6 +2794,12 @@ class AgentSession:
         self._discard_thinking_delta()
         self._discard_text_delta()
         self.channel.show("notice", {"level": "warn", "code": "context_guard", "text": text})
+
+    def _on_thoughts_degraded(self, text: str) -> None:
+        """Google 思维流运行期熔断降级重试时的一次性前端提示。"""
+        self._discard_thinking_delta()
+        self._discard_text_delta()
+        self.channel.show("notice", {"level": "warn", "code": "thoughts_degraded", "text": text})
 
     def _on_llm_retry(self, attempt: int, limit: int, delay: float, error: str) -> None:
         """D93：模型请求遇可重试错误、即将自动重发——上屏一行，人看得到「在重试」而不是干等。"""
@@ -2766,7 +2816,10 @@ class AgentSession:
     def _on_steer(self, ids: list[str], answered: str | None) -> None:
         """D79：排队消息已送达。被续上的答复先上屏，再报送达（协议下发 steer_delivered）。"""
         if answered:
-            self.channel.show("interim_answer", {"turn_id": self._turn_id, "text": answered})
+            self.channel.show(
+                "interim_answer",
+                {"turn_id": self._turn_id, "step": getattr(self, "_current_step", 0), "text": answered},
+            )
         if self.host.on_steer_delivered is not None:
             self.host.on_steer_delivered(ids)
 

@@ -10,8 +10,8 @@ import type { AddressInfo } from "node:net";
 
 export type WireMessage = { role: string; content?: unknown; reasoning_content?: string; tool_calls?: { id: string; function: { name: string; arguments: string } }[]; tool_call_id?: string };
 export type ChatRequest = { model: string; messages: WireMessage[]; tools?: unknown[]; tool_choice?: string; reasoning_effort?: string; stream?: boolean };
-/** 一次回复：助手消息本体；`delayMs` 让这一次响应延迟（TX-4/TX-8 需要「回合在跑」的窗口）；`stream: true` 时在请求带 stream 时以 SSE 流式分片发送。 */
-export type Reply = { message: WireMessage; delayMs?: number; usage?: Record<string, unknown>; stream?: boolean };
+/** 一次回复：助手消息本体；`delayMs` 让这一次响应延迟；`stream: true` 时以 SSE 分片发送；`status` 非 200 时模拟服务端错误（用于测重试倒计时）。 */
+export type Reply = { message: WireMessage; delayMs?: number; usage?: Record<string, unknown>; stream?: boolean; status?: number; errorMessage?: string };
 
 export interface FakeLlm {
   url: string;
@@ -169,10 +169,14 @@ export async function startFakeLlm(): Promise<FakeLlm> {
         res.write("data: [DONE]\n\n");
         res.end();
       };
-      const send = (): void =>
-        reply.stream && body.stream
-          ? sendSse()
-          : answer(200, { choices: [{ message: reply.message }], ...(reply.usage ? { usage: reply.usage } : {}) });
+      const send = (): void => {
+        if (reply.status !== undefined && reply.status !== 200) {
+          answer(reply.status, { error: { message: reply.errorMessage ?? `HTTP ${String(reply.status)}` } });
+          return;
+        }
+        if (reply.stream && body.stream) sendSse();
+        else answer(200, { choices: [{ message: reply.message }], ...(reply.usage ? { usage: reply.usage } : {}) });
+      };
       if (reply.delayMs) setTimeout(send, reply.delayMs);
       else send();
     });

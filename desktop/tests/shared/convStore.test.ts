@@ -110,7 +110,7 @@ describe("流式 assistant_delta 与并发工具折行（convFold）", () => {
     );
     const mid = foldOf(store.convs["ep:A"]).rows.filter((r) => r.k === "assistant");
     expect(mid).toHaveLength(1);
-    expect(mid[0]).toMatchObject({ k: "assistant", text: "你好，世界", streaming: true });
+    expect(mid[0]).toMatchObject({ k: "assistant", text: "你好，世界", state: "streaming" });
 
     const { store: s2 } = apply(store, {
       type: "delta",
@@ -118,8 +118,7 @@ describe("流式 assistant_delta 与并发工具折行（convFold）", () => {
     });
     const fin = foldOf(s2.convs["ep:A"]).rows.filter((r) => r.k === "assistant");
     expect(fin).toHaveLength(1);
-    expect(fin[0]).toMatchObject({ k: "assistant", text: "你好，世界！" });
-    expect((fin[0] as { streaming?: boolean }).streaming).toBeUndefined();
+    expect(fin[0]).toMatchObject({ k: "assistant", text: "你好，世界！", state: "final" });
   });
 
   it("并发多工具乱序结束时按 turn_id:index 精确匹配各自工具行", () => {
@@ -172,10 +171,9 @@ describe("流式 assistant_delta 与并发工具折行（convFold）", () => {
     );
     const retryAssistants = foldOf(sRetry.convs["ep:A"]).rows.filter((r) => r.k === "assistant");
     expect(retryAssistants).toHaveLength(1);
-    expect(retryAssistants[0]).toMatchObject({ text: "正常回复完毕" });
-    expect((retryAssistants[0] as { streaming?: boolean }).streaming).toBeUndefined();
+    expect(retryAssistants[0]).toMatchObject({ text: "正常回复完毕", state: "final" });
 
-    // 2. assistant_delta 后接人审卡 request 时，前言行结算清除 streaming
+    // 2. assistant_delta 后接人审卡 request 时，前言行结算为 final
     const { store: sReq } = apply(
       emptyConvStore,
       { type: "snapshot", snap: snap("ep:A", "b1:1") },
@@ -190,7 +188,7 @@ describe("流式 assistant_delta 与并发工具折行（convFold）", () => {
     );
     const reqAssistants = foldOf(sReq.convs["ep:A"]).rows.filter((r) => r.k === "assistant");
     expect(reqAssistants).toHaveLength(1);
-    expect((reqAssistants[0] as { streaming?: boolean }).streaming).toBeUndefined();
+    expect(reqAssistants[0]).toMatchObject({ state: "final" });
 
     // 3. assistant_delta -> 普通 notice（如 session_log_broken）-> assistant 原地替换不重复成行
     const { store: sNotice } = apply(

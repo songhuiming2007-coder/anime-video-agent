@@ -24,7 +24,7 @@ import { filterEpisodes, groupByStep } from "../shared/episodeView";
 import { filterProject, plainEpisodes, progressSegments, projectBadges, projectTitle, timeline, volumeRows, volumeStage } from "../shared/projectView";
 import { AnswerDock, RequestCards } from "./HumanCards";
 import { clearComposerState, Composer } from "./Composer";
-import { ConversationPane, HandoffStrip } from "./ConversationPane";
+import { CompactSuggestStrip, ConversationPane, HandoffStrip } from "./ConversationPane";
 import { isScriptDirty, ScriptEditor } from "./ScriptEditor";
 import { VoicePanel } from "./VoicePanel";
 import { healthAlerts, ModelControls, modelInfo, readyInfo, SessionHeader, SessionNotes, type ModelOpenReq } from "./SessionHeader";
@@ -973,6 +973,7 @@ function Main() {
               key={`conv:${convKey}`}
               rows={rows}
               running={conv?.phase === "running"}
+              activity={conv?.activity ?? null}
               awaiting={(conv?.open.length ?? 0) > 0}
               toolsExpanded={toolsExpanded}
               thinkingExpanded={thinkingExpanded}
@@ -998,6 +999,13 @@ function Main() {
             />
             <AnswerDock ep={ep && !showIdea ? ep : undefined} health={health} rpc={rpc} treeBump={treeBump} />
             <HandoffStrip key={`handoff:${convKey}`} rows={rows} />
+            <CompactSuggestStrip
+              key={`compact-suggest:${convKey}`}
+              phase={conv?.phase ?? "none"}
+              reading={lastContextReading(conv?.entries ?? [])}
+              rows={rows}
+              onCompact={() => setPrefillReq((p) => ({ text: "/compact", n: (p?.n ?? 0) + 1 }))}
+            />
             <Composer
               rpc={rpc}
               convKey={convKey}

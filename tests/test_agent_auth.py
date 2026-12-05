@@ -1948,7 +1948,9 @@ def test_google_stream_rejects_malformed_blocked_and_empty_responses() -> None:
         reasoning_effort="medium",
     )
     req_payload, _ = llm._google_request(cfg, [{"role": "user", "content": "hi"}], None, None, None)
-    assert req_payload["generationConfig"] == {"thinkingConfig": {"thinkingBudget": 8192}}
+    assert req_payload["generationConfig"] == {
+        "thinkingConfig": {"thinkingLevel": "MEDIUM", "includeThoughts": True}
+    }
 
     with pytest.raises(llm.LLMError, match="MALFORMED_RESPONSE") as exc_mal:
         llm._assemble_google_stream(iter([
