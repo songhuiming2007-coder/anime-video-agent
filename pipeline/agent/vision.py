@@ -44,6 +44,7 @@ FULL_FRAME_SKIP_THRESHOLD = 0.85       # 单框覆盖 ≥85%×85% 且该图已�
 MIN_BOX_NORM = 0.002
 COMMENT_MAX_CHARS = 2000
 REL_MAX_CHARS = 512
+MAX_PATH_SEG_BYTES = 255         # APFS / POSIX 单段文件名上限，提前在纯校验层拒收防 OSError(ENAMETOOLONG)
 _BOX_EPS = 1e-6
 
 _CACHE: dict[tuple[str, str], tuple[str, int, int]] = {}   # (abs, sha) → (data URL, 宽, 高)
@@ -227,6 +228,8 @@ def validate_annotations_payload(raw: Any) -> list[dict[str, Any]]:
         segs = rel.split("/")
         if any(s in ("", ".", "..") for s in segs):
             raise ValueError(f"annotations[{idx}].rel 不允许空段或点段: {rel!r}")
+        if any(len(s.encode("utf-8")) > MAX_PATH_SEG_BYTES for s in segs):
+            raise ValueError(f"annotations[{idx}].rel 路径段超过 {MAX_PATH_SEG_BYTES} 字节上限: {rel!r}")
         if Path(rel).suffix.casefold() not in ALLOWED_SUFFIXES:
             raise ValueError(f"annotations[{idx}].rel 只支持图片 {sorted(ALLOWED_SUFFIXES)}: {rel!r}")
         x, y, w, h = item["x"], item["y"], item["w"], item["h"]
@@ -260,30 +263,66 @@ def validate_annotations_payload(raw: Any) -> list[dict[str, Any]]:
     return cleaned
 
 
+def _decode_verified_rgb_bytes(data: bytes) -> Any:
+    """严格按「图头像素上限 → 全量像素解码 → EXIF 旋正 → RGB」顺序解码图片字节，防解压炸弹与坐标旋转错位。"""
+    from PIL import Image, ImageOps
+
+    with Image.open(io.BytesIO(data)) as img:
+        w, h = img.size
+        if w <= 0 or h <= 0 or w * h > MAX_PIXELS:
+            raise ValueError(f"图片 {w}×{h} 像素非法或超过上限 {MAX_PIXELS}")
+        img.load()
+        transposed = ImageOps.exif_transpose(img)
+        return transposed.convert("RGB")
+
+
+def _file_matches_sha(abs_path: str, sha: str) -> bool:
+    """轻量校验文件仍存在、未超字节上限且 sha256 未变（零 PIL 像素解码，供缓存命中快路径使用）。"""
+    path = Path(abs_path)
+    try:
+        if not path.is_file():
+            return False
+        if path.stat().st_size > MAX_FILE_BYTES:
+            return False
+        return _sha256(path) == sha
+    except (OSError, RuntimeError):
+        return False
+
+
 def resolve_annotations(
     raw: Any,
     *,
     repo_root: Path,
     ep_dir: Path | None,
 ) -> list[dict[str, Any]]:
-    """校验并解析用户提交的图片区域批注（安全路径边界 + 解压炸弹防线 + sha256）。
+    """校验并解析用户提交的图片区域批注（安全路径边界 + 解压炸弹防线 + EXIF 旋正 + sha256）。
 
-    只返回轻量结构化元数据（绝不含 base64 图片字节）；文件不存在/越界/损坏直接抛异常 fail-closed。
+    读域策略（与 view_image / D81 企划同口径）：
+    - `episodes` 根：要求会话绑定具体期或企划（`ep_dir is not None`；`--idea` 拒读期目录，防软链逃逸与跨期越权）。
+      普通期与单卷只允许解析后留在 `ep_dir.resolve()` 内；企划会话额外允许直接一级非隐藏子目录的软链成员卷
+      （D81），但不允许成员卷内部再通过软链逃逸出该卷。
+    - `shots` 根：严格要求解析后留在 `data/library/shots/` 内（`--idea`/期/企划会话均可用）。
+    - 只返回轻量结构化元数据（绝不含 base64 图片字节）；文件不存在/越界/损坏直接抛异常 fail-closed。
     """
-    from PIL import Image
-
     from pipeline.agent.tools import (
+        NO_EPISODE_MESSAGE,
         READ_DENY_BASENAMES,
         READ_DENY_PARTS,
-        _episodes_read_roots,
         deny_dir_hit,
     )
+    from pipeline.project import classify_dir, episode_key, name_key
 
     items = validate_annotations_payload(raw)
     base_root = Path(repo_root)
     episodes_dir = base_root / "data" / "episodes"
-    shots_dir = (base_root / "data" / "library" / "shots").resolve()
-    ep_resolved = Path(ep_dir).resolve() if ep_dir is not None else None
+    try:
+        shots_dir = (base_root / "data" / "library" / "shots").resolve()
+        ep_resolved = Path(ep_dir).resolve() if ep_dir is not None else None
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"批注根目录解析失败: {exc}") from exc
+
+    ep_key = episode_key(ep_dir, base_root) if ep_dir is not None else None
+    is_project = bool(ep_dir is not None and classify_dir(ep_dir, base_root) == "project")
 
     file_cache: dict[Path, tuple[str, int, int]] = {}
     resolved: list[dict[str, Any]] = []
@@ -292,15 +331,43 @@ def resolve_annotations(
         root = item["root"]
         rel = item["rel"]
         rel_path = Path(rel)
+        sub_rel_for_display: str | None = None
         if root == "episodes":
-            allowed_roots = _episodes_read_roots(episodes_dir, rel_path)
-            target = (episodes_dir / rel_path).resolve()
+            if ep_dir is None or ep_resolved is None:
+                raise PermissionError(NO_EPISODE_MESSAGE)
+            allowed_roots: list[Path] = [ep_resolved]
+            if ep_key is not None:
+                if (
+                    len(rel_path.parts) <= len(ep_key)
+                    or tuple(name_key(p) for p in rel_path.parts[: len(ep_key)])
+                    != tuple(name_key(p) for p in ep_key)
+                ):
+                    raise PermissionError(f"越界被拒（批注图片不在当前期/企划目录内）: {rel}")
+                sub_parts = rel_path.parts[len(ep_key) :]
+                sub_rel_for_display = Path(*sub_parts).as_posix()
+                if is_project and len(sub_parts) >= 2:
+                    vol_name = sub_parts[0]
+                    if not vol_name.startswith((".", "_")) and deny_dir_hit(Path(vol_name)) is None:
+                        vol_dir = Path(ep_dir) / vol_name
+                        try:
+                            if vol_dir.is_dir():
+                                allowed_roots.append(vol_dir.resolve())
+                        except (OSError, RuntimeError) as exc:
+                            raise ValueError(f"批注目录不可访问或存在循环软链: {rel}（{exc}）") from exc
+                candidate = Path(ep_dir).joinpath(*sub_parts)
+            else:
+                candidate = episodes_dir / rel_path
+            try:
+                target = candidate.resolve()
+            except (OSError, RuntimeError) as exc:
+                raise ValueError(f"批注图片路径解析失败（可能存在循环软链）: {rel}（{exc}）") from exc
             if not any(target != r and r in target.parents for r in allowed_roots):
-                raise PermissionError(f"越界被拒（resolve 后不在 data/episodes/ 内）: {rel}")
-            if ep_resolved is not None and not (target != ep_resolved and ep_resolved in target.parents):
                 raise PermissionError(f"越界被拒（批注图片不在当前期/企划目录内）: {rel}")
         else:
-            target = (shots_dir / rel_path).resolve()
+            try:
+                target = (shots_dir / rel_path).resolve()
+            except (OSError, RuntimeError) as exc:
+                raise ValueError(f"批注图片路径解析失败（可能存在循环软链）: {rel}（{exc}）") from exc
             if target == shots_dir or shots_dir not in target.parents:
                 raise PermissionError(f"越界被拒（resolve 后不在 data/library/shots/ 内）: {rel}")
 
@@ -316,25 +383,38 @@ def resolve_annotations(
                 raise PermissionError(f"受限文件不可读: {rel}")
 
         if target not in file_cache:
-            if not target.is_file():
+            try:
+                is_f = target.is_file()
+            except (OSError, RuntimeError) as exc:
+                raise ValueError(f"批注图片路径不可访问: {rel}（{exc}）") from exc
+            if not is_f:
                 raise FileNotFoundError(f"批注图片不存在: {rel}")
-            size = target.stat().st_size
+            try:
+                size = target.stat().st_size
+            except OSError as exc:
+                raise ValueError(f"批注图片无法读取属性: {rel}（{exc}）") from exc
             if size > MAX_FILE_BYTES:
                 raise ValueError(f"图片 {size} 字节，超过上限 {MAX_FILE_BYTES}: {rel}")
             try:
-                with Image.open(target) as img:
-                    width, height = img.size
+                data = target.read_bytes()
+            except OSError as exc:
+                raise ValueError(f"批注图片读取失败: {rel}（{exc}）") from exc
+            if len(data) > MAX_FILE_BYTES:
+                raise ValueError(f"图片 {len(data)} 字节，超过上限 {MAX_FILE_BYTES}: {rel}")
+            try:
+                rgb = _decode_verified_rgb_bytes(data)
+            except ValueError as exc:
+                raise ValueError(f"{exc}: {rel}") from exc
             except Exception as exc:
-                raise ValueError(f"图片打不开: {rel}（{exc}）") from exc
-            if width <= 0 or height <= 0 or width * height > MAX_PIXELS:
-                raise ValueError(f"图片 {width}×{height} 像素非法或超过上限 {MAX_PIXELS}: {rel}")
-            file_cache[target] = (_sha256(target), width, height)
+                raise ValueError(f"图片打不开或已损坏: {rel}（{exc}）") from exc
+            width, height = rgb.size
+            file_cache[target] = (hashlib.sha256(data).hexdigest(), width, height)
 
         sha, width, height = file_cache[target]
-        if root == "episodes" and ep_resolved is not None:
+        if root == "episodes" and sub_rel_for_display is not None:
+            display_path = sub_rel_for_display
+        elif root == "episodes" and ep_resolved is not None:
             display_path = target.relative_to(ep_resolved).as_posix()
-        elif root == "episodes":
-            display_path = f"data/episodes/{rel}"
         else:
             display_path = f"data/library/shots/{rel}"
 
@@ -449,47 +529,92 @@ def _is_near_full_frame(item: dict[str, Any]) -> bool:
 
 def _plan_annotation_projection(
     items: list[dict[str, Any]],
+    max_images: int = MAX_ANNOTATION_IMAGES_PER_TURN,
 ) -> tuple[list[tuple[tuple[str, str], list[dict[str, Any]]]], set[tuple[str, str]], set[int]]:
-    """为一批批注规划要附上的「带框总览图」与「带留白局部裁切图」，确保不超过上限且绝不静默丢弃任何批注。
+    """为单条消息的一批批注规划「带框总览图」与「带留白局部裁切图」，确保不超过预算。"""
+    plans = _plan_turn_annotation_projections([{"items": items}], max_images=max_images)
+    return plans[0]
+
+
+def _plan_turn_annotation_projections(
+    metas: list[dict[str, Any]],
+    max_images: int = MAX_ANNOTATION_IMAGES_PER_TURN,
+) -> list[tuple[list[tuple[tuple[str, str], list[dict[str, Any]]]], set[tuple[str, str]], set[int]]]:
+    """跨本回合所有带批注用户消息（首条 + steer）统一规划附图配额，严格封顶 `max_images`。
 
     策略：
-    - 常见多封面场景（如 3 张封面 × 2–4 处 = 9–15 张图 ≤ 16）：每张涉及的图片附 1 张带编号红框总览 +
-      每处非全图选区附 1 张带 15% 上下文留白的局部细节图；
-    - 极端多图场景（例如一次批注 9–12 张不同图片，总览+裁切会超 16）：无条件保留全部局部裁切图（零批注被丢弃），
-      剩余额度按「多区域图片优先、先到先得」分配给总览图，未附总览的单区图在文本中显式说明。
+    - 全回合 `总览 + 非全图局部裁切 <= max_images` 时全部附上（覆盖常见单条 3 封面 × 4 处 = 15 张）；
+    - 超出总预算时（如单条 9–12 张不同图，或回合内叠加多条 steer 批注）：
+      1. 倒序优先（最新 steer 最先保证）为局部裁切分配额度，单条 ≤12 处必 100% 保留全部裁切；
+      2. 剩余额度同样倒序优先、每条内多区域文件优先分配总览图；拿到总览且覆盖 ≥85%×85% 的区域
+         释放冗余裁切槽位并返还预算给下一张总览。
     """
-    groups_map: dict[tuple[str, str], list[dict[str, Any]]] = {}
-    for item in items:
-        key = (str(item.get("abs_path", "")), str(item.get("sha256", "")))
-        groups_map.setdefault(key, []).append(item)
-    groups = list(groups_map.items())
+    per_msg_groups: list[list[tuple[tuple[str, str], list[dict[str, Any]]]]] = []
+    per_msg_all_indices: list[list[int]] = []
+    per_msg_non_full: list[set[int]] = []
+    total_ideal = 0
 
-    non_full_crops = {
-        int(item.get("index") or idx)
-        for idx, item in enumerate(items, start=1)
-        if not _is_near_full_frame(item)
-    }
-    if len(groups) + len(non_full_crops) <= MAX_ANNOTATION_IMAGES_PER_TURN:
-        return groups, {g[0] for g in groups}, non_full_crops
-
-    all_indices = {int(item.get("index") or idx) for idx, item in enumerate(items, start=1)}
-    rem = max(0, MAX_ANNOTATION_IMAGES_PER_TURN - len(all_indices))
-    # 多区域图片更需要总览建立空间对应关系，优先分配总览额度
-    ordered_keys = [k for k, grp in groups if len(grp) >= 2] + [k for k, grp in groups if len(grp) < 2]
-    overview_files = set(ordered_keys[:rem])
-    crop_indices = set(all_indices)
-    for key, grp in groups:
-        if key not in overview_files:
-            continue
-        for idx, item in enumerate(grp, start=1):
+    for meta in metas:
+        raw_items = meta.get("items") if isinstance(meta, dict) else None
+        items = raw_items if isinstance(raw_items, list) else []
+        groups_map: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        all_idx: list[int] = []
+        non_full: set[int] = set()
+        for idx, item in enumerate(items, start=1):
+            key = (str(item.get("abs_path", "")), str(item.get("sha256", "")))
+            groups_map.setdefault(key, []).append(item)
             num = int(item.get("index") or idx)
-            if _is_near_full_frame(item):
-                crop_indices.discard(num)
-    return groups, overview_files, crop_indices
+            all_idx.append(num)
+            if not _is_near_full_frame(item):
+                non_full.add(num)
+        groups = list(groups_map.items())
+        per_msg_groups.append(groups)
+        per_msg_all_indices.append(all_idx)
+        per_msg_non_full.append(non_full)
+        total_ideal += len(groups) + len(non_full)
+
+    if total_ideal <= max_images:
+        return [
+            (groups, {g[0] for g in groups}, set(non_full))
+            for groups, non_full in zip(per_msg_groups, per_msg_non_full)
+        ]
+
+    # 预算不足：第 1 阶段按倒序（最新消息优先）分配局部裁切
+    rem = max(0, max_images)
+    crop_sets: list[set[int]] = [set() for _ in metas]
+    for msg_i in range(len(metas) - 1, -1, -1):
+        for num in per_msg_all_indices[msg_i]:
+            if rem <= 0:
+                break
+            crop_sets[msg_i].add(num)
+            rem -= 1
+
+    # 第 2 阶段：剩余额度倒序优先、每条内多区域图优先分配总览图
+    overview_sets: list[set[tuple[str, str]]] = [set() for _ in metas]
+    for msg_i in range(len(metas) - 1, -1, -1):
+        if rem <= 0:
+            break
+        groups = per_msg_groups[msg_i]
+        ordered = [(k, grp) for k, grp in groups if len(grp) >= 2] + [(k, grp) for k, grp in groups if len(grp) < 2]
+        for key, grp in ordered:
+            if rem <= 0:
+                break
+            overview_sets[msg_i].add(key)
+            rem -= 1
+            for k_idx, item in enumerate(grp, start=1):
+                num = int(item.get("index") or k_idx)
+                if _is_near_full_frame(item) and num in crop_sets[msg_i]:
+                    crop_sets[msg_i].discard(num)
+                    rem += 1
+
+    return [
+        (per_msg_groups[i], overview_sets[i], crop_sets[i])
+        for i in range(len(metas))
+    ]
 
 
 def count_annotation_images(meta: Any) -> int:
-    """估算单条带批注用户消息在本回合实际上网投影的图片张数（零磁盘 I/O）。"""
+    """估算单条带批注用户消息实际上网投影的图片张数（零磁盘 I/O）。"""
     if not isinstance(meta, dict):
         return 0
     items = meta.get("items")
@@ -507,22 +632,18 @@ def _put_annot_cache(key: tuple[Any, ...], val: tuple[str, int, int]) -> tuple[s
 
 
 def _load_verified_rgb(abs_path: str, sha: str) -> Any | None:
-    """读盘并校验 sha256，返回 RGB PIL.Image；文件消失或变更返回 None（绝不拿旧图冒充现状）。"""
+    """读盘并校验字节上限与 sha256，返回 EXIF 旋正后的 RGB PIL.Image；文件消失/变更/超限返回 None。"""
     path = Path(abs_path)
     try:
+        if not path.is_file() or path.stat().st_size > MAX_FILE_BYTES:
+            return None
         data = path.read_bytes()
-    except OSError:
+    except (OSError, RuntimeError):
         return None
-    if hashlib.sha256(data).hexdigest() != sha:
+    if len(data) > MAX_FILE_BYTES or hashlib.sha256(data).hexdigest() != sha:
         return None
-    from PIL import Image
-
     try:
-        with Image.open(io.BytesIO(data)) as img:
-            img.load()
-            if img.size[0] * img.size[1] > MAX_PIXELS:
-                return None
-            return img.convert("RGB")
+        return _decode_verified_rgb_bytes(data)
     except Exception:
         return None
 
@@ -566,15 +687,24 @@ def _encode_jpeg_data_url(rgb: Any) -> str:
     return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
 
 
-def _encode_annotated_overview(
-    abs_path: str, sha: str, items: list[dict[str, Any]], rgb: Any | None = None,
-) -> tuple[str, int, int] | None:
-    """生成带编号红框的全图总览（长边 ≤ 1024px）。"""
+def _overview_cache_key(abs_path: str, sha: str, items: list[dict[str, Any]]) -> tuple[Any, ...]:
     boxes_sig = tuple(
         (int(i.get("index") or k), float(i["x"]), float(i["y"]), float(i["w"]), float(i["h"]))
         for k, i in enumerate(items, start=1)
     )
-    cache_key = ("overview", abs_path, sha, boxes_sig)
+    return ("overview", abs_path, sha, boxes_sig)
+
+
+def _crop_cache_key(abs_path: str, sha: str, item: dict[str, Any]) -> tuple[Any, ...]:
+    num = int(item.get("index") or 1)
+    return ("crop", abs_path, sha, num, float(item["x"]), float(item["y"]), float(item["w"]), float(item["h"]))
+
+
+def _encode_annotated_overview(
+    abs_path: str, sha: str, items: list[dict[str, Any]], rgb: Any | None = None,
+) -> tuple[str, int, int] | None:
+    """生成带编号红框的全图总览（长边 ≤ 1024px）。"""
+    cache_key = _overview_cache_key(abs_path, sha, items)
     if cache_key in _ANNOT_CACHE:
         return _ANNOT_CACHE[cache_key]
     src = rgb if rgb is not None else _load_verified_rgb(abs_path, sha)
@@ -598,7 +728,7 @@ def _encode_region_crop(
 ) -> tuple[str, int, int] | None:
     """按归一化坐标裁切带上下文留白的局部高清图，并在缩放后叠加精确红框标出用户选区。"""
     num = int(item.get("index") or 1)
-    cache_key = ("crop", abs_path, sha, num, float(item["x"]), float(item["y"]), float(item["w"]), float(item["h"]))
+    cache_key = _crop_cache_key(abs_path, sha, item)
     if cache_key in _ANNOT_CACHE:
         return _ANNOT_CACHE[cache_key]
     src = rgb if rgb is not None else _load_verified_rgb(abs_path, sha)
@@ -629,12 +759,18 @@ def _encode_region_crop(
     return _put_annot_cache(cache_key, (_encode_jpeg_data_url(crop), sw, sh))
 
 
-def _project_annotations(meta: dict[str, Any]) -> list[dict[str, Any]]:
-    """将单条 user 消息的 `ANNOTATIONS_KEY` 元数据投影为多模态 content parts（总览 + 局部细节裁切）。"""
+def _project_annotations(
+    meta: dict[str, Any],
+    plan: tuple[list[tuple[tuple[str, str], list[dict[str, Any]]]], set[tuple[str, str]], set[int]] | None = None,
+) -> list[dict[str, Any]]:
+    """将单条 user 消息的 `ANNOTATIONS_KEY` 元数据投影为多模态 content parts（总览 + 局部细节裁切）。
+
+    缓存命中时仅校验文件 sha256 未变更，避免重复触发 PIL 全图解码。
+    """
     items = meta.get("items")
     if not isinstance(items, list) or not items:
         return []
-    groups, overview_files, crop_indices = _plan_annotation_projection(items)
+    groups, overview_files, crop_indices = plan if plan is not None else _plan_annotation_projection(items)
     parts: list[dict[str, Any]] = []
     rgb_cache: dict[tuple[str, str], Any | None] = {}
 
@@ -649,13 +785,31 @@ def _project_annotations(meta: dict[str, Any]) -> list[dict[str, Any]]:
         label = str(grp[0].get("display_path") or grp[0].get("rel") or abs_path)
         nums = ", ".join(f"#{int(i.get('index') or k)}" for k, i in enumerate(grp, start=1))
         has_overview = file_key in overview_files
-        rgb = get_rgb(abs_path, sha)
-        if rgb is None:
+        need_crops = [
+            (int(item.get("index") or k), item)
+            for k, item in enumerate(grp, start=1)
+            if int(item.get("index") or k) in crop_indices
+        ]
+        # 文件存在且 sha256 未变才允许附缓存或重解码（绝不拿旧图冒充已改写文件）
+        if not _file_matches_sha(abs_path, sha):
             parts.append({
                 "type": "text",
                 "text": f"{label}（区域 {nums}）：批注提交后文件已变更或不存在，未附旧图；请先核对文件现状。",
             })
             continue
+        # 只有在存在缓存未命中项时才解码原图（每回合后续工具步 0 次 Image.open）
+        overview_miss = has_overview and _overview_cache_key(abs_path, sha, grp) not in _ANNOT_CACHE
+        crop_miss = any(_crop_cache_key(abs_path, sha, item) not in _ANNOT_CACHE for _, item in need_crops)
+        rgb: Any | None = None
+        if overview_miss or crop_miss:
+            rgb = get_rgb(abs_path, sha)
+            if rgb is None:
+                parts.append({
+                    "type": "text",
+                    "text": f"{label}（区域 {nums}）：批注提交后文件已变更或损坏，未附旧图；请先核对文件现状。",
+                })
+                continue
+
         if has_overview:
             enc = _encode_annotated_overview(abs_path, sha, grp, rgb=rgb)
             if enc is not None:
@@ -665,7 +819,7 @@ def _project_annotations(meta: dict[str, Any]) -> list[dict[str, Any]]:
                     "text": f"[总览图] {label}（已标红框 {nums}，发给你的是 {sw}×{sh}）：",
                 })
                 parts.append({"type": "image_url", "image_url": {"url": url}})
-        else:
+        elif need_crops:
             parts.append({
                 "type": "text",
                 "text": f"[说明] {label}（区域 {nums}）：本轮批注图片较多，省略该图全览、直接附带上下文留白的局部裁切图。",
@@ -674,10 +828,16 @@ def _project_annotations(meta: dict[str, Any]) -> list[dict[str, Any]]:
         for k, item in enumerate(grp, start=1):
             num = int(item.get("index") or k)
             if num not in crop_indices:
-                parts.append({
-                    "type": "text",
-                    "text": f"[局部 #{num}] 选区几乎覆盖整张 {label}，请直接参照上方总览图红框 #{num}（批注：{item['comment']}）。",
-                })
+                if has_overview and _is_near_full_frame(item):
+                    parts.append({
+                        "type": "text",
+                        "text": f"[局部 #{num}] 选区几乎覆盖整张 {label}，请直接参照上方总览图红框 #{num}（批注：{item['comment']}）。",
+                    })
+                else:
+                    parts.append({
+                        "type": "text",
+                        "text": f"[局部 #{num}] 本回合批注附图已达上限（{MAX_ANNOTATION_IMAGES_PER_TURN} 张），较早消息的 {label} 区域 #{num} 省略附图、仅保留批注文字：{item['comment']}",
+                    })
                 continue
             crop_enc = _encode_region_crop(abs_path, sha, item, rgb=rgb)
             if crop_enc is not None:
@@ -691,7 +851,7 @@ def _project_annotations(meta: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def count_turn_images(messages: list[Any]) -> int:
-    """统计当前回合实际上网请求的附图数量（`view_image` + 用户图片批注投影，零磁盘 I/O）。"""
+    """统计当前回合实际上网请求的附图数量（`view_image` + 本回合共享上限的用户图片批注投影，零磁盘 I/O）。"""
     start = _turn_boundary(messages)
     tool_count = sum(
         1
@@ -700,13 +860,17 @@ def count_turn_images(messages: list[Any]) -> int:
         and messages[i].get("role") == "tool"
         and isinstance(messages[i].get(IMAGE_KEY), dict)
     )
-    annot_count = sum(
-        count_annotation_images(messages[i].get(ANNOTATIONS_KEY))
+    annot_metas = [
+        messages[i][ANNOTATIONS_KEY]
         for i in range(start, len(messages))
         if isinstance(messages[i], dict)
         and messages[i].get("role") == "user"
         and isinstance(messages[i].get(ANNOTATIONS_KEY), dict)
-    )
+    ]
+    annot_count = 0
+    if annot_metas:
+        plans = _plan_turn_annotation_projections(annot_metas)
+        annot_count = sum(len(ov) + len(cr) for _, ov, cr in plans)
     return min(tool_count, MAX_IMAGES_PER_TURN) + annot_count
 
 
@@ -714,7 +878,7 @@ def attach_images(messages: list[Any]) -> list[Any]:
     """请求时附图投影。没有本回合的图 → 原样返回同一个列表对象。
 
     覆盖两类本回合视觉来源（绝不修改原 messages / session.jsonl，绝不跨回合携带旧图）：
-    1. 本回合 `role:"user"` 消息上的 `ANNOTATIONS_KEY`：投影为 `[原文字, 带红框总览, 带留白局部裁切]`；
+    1. 本回合所有 `role:"user"` 消息上的 `ANNOTATIONS_KEY`：共享单回合 16 张总配额投影；
     2. 本回合每一批连续 `role:"tool"` 消息上的 `IMAGE_KEY`（`view_image`）：在工具批之后插宿主 user 消息。
     """
     start = _turn_boundary(messages)
@@ -724,21 +888,26 @@ def attach_images(messages: list[Any]) -> list[Any]:
         and messages[i].get("role") == "tool"
         and isinstance(messages[i].get(IMAGE_KEY), dict)
     ]
-    annot_refs = {
+    annot_indices = [
         i for i in range(start, len(messages))
         if isinstance(messages[i], dict)
         and messages[i].get("role") == "user"
         and isinstance(messages[i].get(ANNOTATIONS_KEY), dict)
-    }
-    if not refs and not annot_refs:
+    ]
+    if not refs and not annot_indices:
         return messages
     keep = set(refs[-MAX_IMAGES_PER_TURN:])
+    annot_plans: dict[int, Any] = {}
+    if annot_indices:
+        metas = [messages[i][ANNOTATIONS_KEY] for i in annot_indices]
+        for idx, plan in zip(annot_indices, _plan_turn_annotation_projections(metas)):
+            annot_plans[idx] = plan
 
     out: list[Any] = []
     pending: list[dict[str, Any]] = []
     for i, m in enumerate(messages):
-        if i in annot_refs:
-            parts = _project_annotations(m[ANNOTATIONS_KEY])
+        if i in annot_plans:
+            parts = _project_annotations(m[ANNOTATIONS_KEY], plan=annot_plans[i])
             if parts:
                 projected = {k: v for k, v in m.items() if k != ANNOTATIONS_KEY}
                 projected["content"] = [{"type": "text", "text": str(m.get("content") or "")}, *parts]

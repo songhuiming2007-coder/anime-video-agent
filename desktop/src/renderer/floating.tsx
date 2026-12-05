@@ -221,6 +221,10 @@ const ZERO_RECT: VirtualRect = { top: 0, left: 0, right: 0, bottom: 0, width: 0,
 export interface FloatingAnchorProps {
   open: boolean;
   anchorRect: VirtualRect | null;
+  /** 每次位置重算时实时读取最新视口矩形（配合 autoUpdate 跟随分栏动画、分隔条拖拽与内容重排）。 */
+  getAnchorRect?: () => VirtualRect | null;
+  /** 虚拟锚点所属容器元素，供 Floating UI 判断视口上下文。 */
+  contextElement?: Element | null;
   onOpenChange?: (open: boolean) => void;
   placement?: Placement;
   offsetPx?: number;
@@ -229,6 +233,8 @@ export interface FloatingAnchorProps {
   manageFocus?: boolean;
   initialFocus?: number | RefObject<HTMLElement | null>;
   dismissOnOutsidePress?: boolean;
+  /** 返回 true 时视为非外部点击、不触发 outsidePress 关闭（例如再次点击角标按钮由按钮 onClick 自行 toggle）。 */
+  ignoreOutsidePress?: (event: MouseEvent) => boolean;
   className?: string;
   testId?: string;
   ariaLabel?: string;
@@ -239,6 +245,8 @@ export interface FloatingAnchorProps {
 export function FloatingAnchor({
   open,
   anchorRect,
+  getAnchorRect,
+  contextElement = null,
   onOpenChange,
   placement = "top",
   offsetPx = 8,
@@ -246,33 +254,47 @@ export function FloatingAnchor({
   manageFocus = false,
   initialFocus = 0,
   dismissOnOutsidePress = true,
+  ignoreOutsidePress,
   className,
   testId,
   ariaLabel,
   children,
 }: FloatingAnchorProps) {
+  const effectiveOpen = open && anchorRect !== null;
   const lastRectRef = useRef<VirtualRect>(anchorRect ?? ZERO_RECT);
   if (anchorRect !== null) lastRectRef.current = anchorRect;
+  const getAnchorRectRef = useRef(getAnchorRect);
+  getAnchorRectRef.current = getAnchorRect;
+  const contextElRef = useRef<Element | null>(contextElement);
+  contextElRef.current = contextElement;
+  const ignoreOutsideRef = useRef(ignoreOutsidePress);
+  ignoreOutsideRef.current = ignoreOutsidePress;
 
   const { refs, floatingStyles, context, placement: resolvedPlacement, update } = useFloating({
-    open,
+    open: effectiveOpen,
     onOpenChange,
     placement,
     strategy: "fixed",
+    // 仅在浮层挂载期间启用 animationFrame 跟随，彻底覆盖 ⌘B 240ms 平滑过渡、分隔条拖拽与折叠块重排；关闭即卸载零开销
+    whileElementsMounted: (reference, floating, upd) => autoUpdate(reference, floating, upd, { animationFrame: true }),
     middleware: [offset(offsetPx), flip({ padding: 8 }), shift({ padding: 8 })],
   });
 
   useLayoutEffect(() => {
-    if (!open || anchorRect === null) return;
+    if (!effectiveOpen) return;
     refs.setPositionReference({
       getBoundingClientRect: () => {
+        const live = getAnchorRectRef.current?.() ?? null;
+        if (live !== null) lastRectRef.current = live;
         const r = lastRectRef.current;
         return { ...r, x: r.left, y: r.top };
       },
+      contextElement: contextElRef.current ?? undefined,
     });
     update();
   }, [
-    open,
+    effectiveOpen,
+    contextElement,
     anchorRect?.left,
     anchorRect?.top,
     anchorRect?.width,
@@ -287,8 +309,10 @@ export function FloatingAnchor({
   });
 
   const dismiss = useDismiss(context, {
-    enabled: open,
-    outsidePress: dismissOnOutsidePress,
+    enabled: effectiveOpen,
+    outsidePress: !dismissOnOutsidePress
+      ? false
+      : (event) => !(ignoreOutsideRef.current?.(event) ?? false),
     outsidePressEvent: "mousedown",
     escapeKey: true,
   });
@@ -302,12 +326,12 @@ export function FloatingAnchor({
     <div
       ref={refs.setFloating}
       className={["ui-pop-anim", className].filter(Boolean).join(" ")}
-      data-testid={open ? testId : undefined}
+      data-testid={effectiveOpen ? testId : undefined}
       data-status={status}
       data-side={side}
       data-align={align}
       aria-label={ariaLabel}
-      inert={!open}
+      inert={!effectiveOpen}
       style={floatingStyles}
       {...getFloatingProps()}
     >
@@ -318,7 +342,7 @@ export function FloatingAnchor({
   return (
     <FloatingPortal>
       {manageFocus ? (
-        <FloatingFocusManager context={context} modal={false} disabled={!open} initialFocus={initialFocus} returnFocus={false}>
+        <FloatingFocusManager context={context} modal={false} disabled={!effectiveOpen} initialFocus={initialFocus} returnFocus={false}>
           {content}
         </FloatingFocusManager>
       ) : (

@@ -909,7 +909,7 @@ def main(argv: list[str] | None = None) -> int:
                     _run_command(host, writer, slots, frame, rid,
                                  messages=messages, tracker=tracker, ep_dir=ep_dir)
                 finally:
-                    _release_in_flight(slots, writer)
+                    _release_in_flight(slots, writer, host=host, ep_dir=ep_dir)
     finally:
         slots["ready"] = False
         # D157：释放本进程所占 sid 的 presence（多会话下别的段不受本进程退出影响）；
@@ -1165,48 +1165,288 @@ def _egress_blocked_text(error: str) -> str:
     )
 
 
-def _resolve_steer_items(items: list[dict[str, Any]], *, repo_root: Path, ep_dir: Path | None) -> list[dict[str, Any]]:
-    """把回合中途排队进入的带批注消息在送达模型前解析为元数据；若期间文件失效则显式说明，不崩回合。"""
+_QUOTE_SINGLE_HEADER = "[引用助手原文]"
+_QUOTE_REPLY_HEADER = "[回复]"
+
+
+def _parse_quoted_envelope(raw: str) -> tuple[list[str], str]:
+    """解析桌面端 `quoteFormat.ts` 生成的引用信封；非严格信封原样返回 ([], raw)。"""
+    norm = raw.replace("\r\n", "\n").replace("\r", "\n")
+    lines = norm.split("\n")
+    if len(lines) < 2:
+        return [], raw
+    first = lines[0]
+    if first == _QUOTE_SINGLE_HEADER:
+        multi = False
+    elif first == "[引用助手原文 1]":
+        multi = True
+    else:
+        return [], raw
+
+    quotes: list[str] = []
+    i = 0
+    while i < len(lines):
+        expected = f"[引用助手原文 {len(quotes) + 1}]" if multi else _QUOTE_SINGLE_HEADER
+        if lines[i] != expected:
+            return [], raw
+        i += 1
+        q_lines: list[str] = []
+        while i < len(lines):
+            line = lines[i]
+            if line == ">":
+                q_lines.append("")
+                i += 1
+            elif line.startswith("> "):
+                q_lines.append(line[2:])
+                i += 1
+            else:
+                break
+        if not q_lines:
+            return [], raw
+        quotes.append("\n".join(q_lines))
+        if i == len(lines):
+            return ([], raw) if (multi and len(quotes) < 2) else (quotes, "")
+        if lines[i] != "" or i + 1 >= len(lines):
+            return [], raw
+        i += 1
+        nxt = lines[i]
+        if nxt == _QUOTE_REPLY_HEADER:
+            if multi and len(quotes) < 2:
+                return [], raw
+            body = "\n".join(lines[i + 1 :]) if i + 1 < len(lines) else ""
+            return quotes, body
+        if multi and nxt == f"[引用助手原文 {len(quotes) + 1}]":
+            continue
+        return [], raw
+    return [], raw
+
+
+def _merge_quoted_texts(texts: list[str]) -> str:
+    """将多条排队文本合并为单一文本；若含引用信封则无损合成为标准单一信封，不破坏嵌套与回放。"""
+    non_empty = [t for t in texts if t.strip()]
+    if not non_empty:
+        return ""
+    if len(non_empty) == 1:
+        return non_empty[0]
+    parsed = [_parse_quoted_envelope(t) for t in non_empty]
+    if not any(q for q, _ in parsed):
+        return "\n\n".join(non_empty)
+    all_quotes: list[str] = []
+    all_bodies: list[str] = []
+    for quotes, body in parsed:
+        all_quotes.extend(quotes)
+        cleaned_body = body.replace("\r\n", "\n").replace("\r", "\n").strip("\n")
+        if cleaned_body:
+            all_bodies.append(cleaned_body)
+    blocks: list[str] = []
+    for idx, q in enumerate(all_quotes, start=1):
+        header = _QUOTE_SINGLE_HEADER if len(all_quotes) == 1 else f"[引用助手原文 {idx}]"
+        q_lines = [">" if line == "" else f"> {line}" for line in q.split("\n")]
+        blocks.append(f"{header}\n" + "\n".join(q_lines))
+    merged_body = "\n".join(all_bodies)
+    if not merged_body:
+        return "\n\n".join(blocks)
+    return "\n\n".join(blocks) + f"\n\n{_QUOTE_REPLY_HEADER}\n{merged_body}"
+
+
+def _resolve_steer_items(
+    items: list[dict[str, Any]],
+    *,
+    repo_root: Path,
+    ep_dir: Path | None,
+    writer: FrameWriter | None = None,
+) -> list[dict[str, Any]]:
+    """把回合中途排队进入的带批注消息在送达模型前逐条解析；单张图失效不拖死同批合法图与文字，并显式通知用户。"""
     if not any(i.get("annotations") for i in items):
         return items
     from pipeline.agent import vision
 
     out: list[dict[str, Any]] = []
+    warn_reasons: list[str] = []
     for item in items:
         raw_annots = item.get("annotations")
         if not raw_annots:
             out.append(item)
             continue
         user_text = str(item.get("text") or "")
-        try:
-            resolved = vision.resolve_annotations(raw_annots, repo_root=repo_root, ep_dir=ep_dir)
-            out.append({
-                **item,
-                "formatted_text": vision.format_annotations_text(resolved, user_text),
-                "annotations_meta": vision.make_annotations_meta(resolved, user_text),
-            })
-        except (ValueError, PermissionError, FileNotFoundError) as exc:
-            fallback = f"[图片区域批注校验失败：{exc}]"
+        if not isinstance(raw_annots, list):
+            err_msg = "annotations 格式非法"
+            warn_reasons.append(err_msg)
+            fallback = f"[图片区域批注校验失败：{err_msg}]"
             if user_text.strip():
                 fallback = f"{fallback}\n\n{user_text}"
             out.append({**item, "formatted_text": fallback})
+            continue
+
+        ok_resolved: list[dict[str, Any]] = []
+        bad_entries: list[tuple[int, Any, str]] = []
+        for idx, raw_a in enumerate(raw_annots, start=1):
+            try:
+                one = vision.resolve_annotations([raw_a], repo_root=repo_root, ep_dir=ep_dir)[0]
+                one["index"] = idx
+                ok_resolved.append(one)
+            except (ValueError, PermissionError, FileNotFoundError, OSError, RuntimeError) as exc:
+                bad_entries.append((idx, raw_a, str(exc)))
+                warn_reasons.append(f"#{idx}: {exc}")
+
+        if not bad_entries:
+            out.append({
+                **item,
+                "formatted_text": vision.format_annotations_text(ok_resolved, user_text),
+                "annotations_meta": vision.make_annotations_meta(ok_resolved, user_text),
+            })
+            continue
+
+        # 部分或全部校验失败：保留全部合法图投影 + 完整保留每条失效批注的原文 comment 与 user_text
+        lines = [
+            f"[图片区域批注（共 {len(raw_annots)} 处，其中 {len(bad_entries)} 处图片校验失败未附图）]"
+        ]
+        ok_by_idx = {int(r["index"]): r for r in ok_resolved}
+        bad_by_idx = {idx: (raw_a, reason) for idx, raw_a, reason in bad_entries}
+        for idx in range(1, len(raw_annots) + 1):
+            if idx in ok_by_idx:
+                r = ok_by_idx[idx]
+                label = str(r.get("display_path") or r.get("rel") or "")
+                x, y, w, h = float(r["x"]), float(r["y"]), float(r["w"]), float(r["h"])
+                iw, ih = int(r.get("width") or 0), int(r.get("height") or 0)
+                px_part = ""
+                if iw > 0 and ih > 0:
+                    x0, y0, x1, y1 = vision.clamp_pixel_box(x, y, w, h, iw, ih)
+                    px_part = f"; 像素 ({x0},{y0})→({x1},{y1}) / {iw}×{ih}"
+                lines.append(
+                    f"- #{idx} {label} 选区 (x={x * 100:.1f}%, y={y * 100:.1f}%, "
+                    f"w={w * 100:.1f}%, h={h * 100:.1f}%{px_part}): {r['comment']}"
+                )
+            else:
+                raw_a, reason = bad_by_idx[idx]
+                rel = raw_a.get("rel", "") if isinstance(raw_a, dict) else ""
+                comment = str(raw_a.get("comment") or "").strip() if isinstance(raw_a, dict) else ""
+                rel_part = f"{rel} " if rel else ""
+                comment_part = f"：{comment}" if comment else ""
+                lines.append(f"- #{idx} {rel_part}[图片区域批注校验失败：{reason}，未附图]{comment_part}")
+        extra = user_text.strip()
+        if extra:
+            lines.append("")
+            lines.append("[补充说明]")
+            lines.append(extra)
+        entry: dict[str, Any] = {**item, "formatted_text": "\n".join(lines)}
+        if ok_resolved:
+            entry["annotations_meta"] = vision.make_annotations_meta(ok_resolved, user_text)
+        out.append(entry)
+
+    if warn_reasons and writer is not None:
+        summary = "；".join(warn_reasons[:3])
+        if len(warn_reasons) > 3:
+            summary += f" 等共 {len(warn_reasons)} 处"
+        writer.send({
+            "t": "notice",
+            "level": "warn",
+            "code": "annotations_warn",
+            "text": f"排队送达的图片批注中有 {len(warn_reasons)} 处校验失败（{summary}），已保留批注文字但未附对应图片。",
+        })
     return out
 
 
 def _merge_carry_frame(carry: list[dict[str, Any]]) -> dict[str, Any]:
-    """把回合收尾时遗留的排队消息合成下一回合 user_message 帧，保留全部图片批注（受上限保护）。"""
+    """把回合收尾时遗留的排队消息合成下一回合 user_message 帧，绝不静默截断批注，并保持引用信封合法。"""
     texts = [str(i.get("text") or "") for i in carry if str(i.get("text") or "").strip()]
-    merged: dict[str, Any] = {"text": "\n\n".join(texts)}
+    merged: dict[str, Any] = {"text": _merge_quoted_texts(texts)}
     annots: list[dict[str, Any]] = []
     for item in carry:
         raw = item.get("annotations")
         if isinstance(raw, list):
             annots.extend(raw)
     if annots:
-        from pipeline.agent import vision
-
-        merged["annotations"] = annots[: vision.MAX_REGION_COMMENTS_PER_MESSAGE]
+        merged["annotations"] = annots
     return merged
+
+
+def _dispatch_carry_items(
+    slots: dict[str, Any],
+    writer: FrameWriter,
+    carry: list[dict[str, Any]],
+    *,
+    turn_id: str,
+    host: Any | None = None,
+    ep_dir: Path | None = None,
+) -> None:
+    """在发送 `steer_delivered` 之前预校验并按 12 处上限分批，绝不静默截断，也不在失效后蒸发整批消息。"""
+    if not carry:
+        return
+    from pipeline.agent import vision
+
+    limit = vision.MAX_REGION_COMMENTS_PER_MESSAGE
+    deliver_candidates: list[dict[str, Any]] = []
+    overflow_items: list[dict[str, Any]] = []
+    annot_total = 0
+    for item in carry:
+        raw = item.get("annotations")
+        count = len(raw) if isinstance(raw, list) else 0
+        if overflow_items:
+            overflow_items.append(item)
+            continue
+        if count > 0 and deliver_candidates and annot_total + count > limit:
+            overflow_items.append(item)
+            continue
+        deliver_candidates.append(item)
+        annot_total += count
+
+    ready_items: list[dict[str, Any]] = []
+    failed_items: list[dict[str, Any]] = []
+    fail_reasons: list[str] = []
+    pre_resolved: list[dict[str, Any]] = []
+
+    for item in deliver_candidates:
+        raw = item.get("annotations")
+        if not raw or host is None:
+            ready_items.append(item)
+            continue
+        try:
+            resolved = vision.resolve_annotations(raw, repo_root=host.root, ep_dir=ep_dir)
+        except (ValueError, PermissionError, FileNotFoundError, OSError, RuntimeError) as exc:
+            failed_items.append(item)
+            fail_reasons.append(str(exc))
+            continue
+        for entry in resolved:
+            entry["index"] = len(pre_resolved) + 1
+            pre_resolved.append(entry)
+        ready_items.append(item)
+
+    if failed_items:
+        detail = "；".join(fail_reasons[:2])
+        if len(fail_reasons) > 2:
+            detail += f" 等 {len(fail_reasons)} 条"
+        writer.send({
+            "t": "notice",
+            "level": "warn",
+            "code": "annotations_error",
+            "text": f"排队消息中的图片批注校验失败（{detail}），已原样退回输入框，请检查后重发。",
+        })
+    if overflow_items:
+        total_all = sum(len(i.get("annotations") or []) for i in carry if isinstance(i.get("annotations"), list))
+        writer.send({
+            "t": "notice",
+            "level": "warn",
+            "code": "annotations_split",
+            "text": f"排队消息累计含 {total_all} 处图片批注，超过单轮 {limit} 处上限；超出的排队消息已原样退回输入框，未丢弃。",
+        })
+
+    return_items = [*failed_items, *overflow_items]
+    if return_items:
+        writer.send({"t": "steer_returned", "items": return_items})
+
+    if ready_items:
+        writer.send({"t": "steer_delivered", "turn_id": turn_id, "ids": [i["id"] for i in ready_items]})
+        next_frame = _merge_carry_frame(ready_items)
+        if pre_resolved:
+            next_frame["_pre_resolved"] = pre_resolved
+        slots["out"].put(("user_message", next_frame, None))
+        return
+
+    # 全部候选项都校验失败：没有下一回合可跑，释放 in_flight（若期间又排进新消息则继续递归处理）
+    new_leftovers = _claim_in_flight_leftovers(slots)
+    if new_leftovers:
+        _dispatch_in_flight_leftovers(slots, writer, new_leftovers, host=host, ep_dir=ep_dir)
 
 
 def _run_turn(host, writer, slots, messages, tracker, ep_dir, frame, rid) -> int:
@@ -1217,18 +1457,23 @@ def _run_turn(host, writer, slots, messages, tracker, ep_dir, frame, rid) -> int
     from pipeline.agent.resolver import scope_of
     from pipeline.status import inspect_episode
 
-    resolved_annotations: list[dict[str, Any]] | None = None
-    if frame.get("annotations"):
+    resolved_annotations: list[dict[str, Any]] | None = frame.get("_pre_resolved")
+    if resolved_annotations is None and frame.get("annotations"):
         try:
             resolved_annotations = vision.resolve_annotations(
                 frame["annotations"], repo_root=host.root, ep_dir=ep_dir,
             )
-        except (ValueError, PermissionError, FileNotFoundError) as exc:
-            err_frame: dict[str, Any] = {"t": "error", "code": "E_BAD_REQUEST", "message": str(exc)}
+        except (ValueError, PermissionError, FileNotFoundError, OSError, RuntimeError) as exc:
             if rid:
-                err_frame["rid"] = rid
-            writer.send(err_frame)
-            _release_in_flight(slots, writer)
+                writer.send({"t": "error", "code": "E_BAD_REQUEST", "message": str(exc), "rid": rid})
+            else:
+                writer.send({
+                    "t": "notice",
+                    "level": "warn",
+                    "code": "annotations_error",
+                    "text": f"图片区域批注校验失败：{exc}",
+                })
+            _release_in_flight(slots, writer, host=host, ep_dir=ep_dir)
             return 0
 
     turn_id = secrets.token_hex(8)
@@ -1247,7 +1492,9 @@ def _run_turn(host, writer, slots, messages, tracker, ep_dir, frame, rid) -> int
     # idea 也是主会话、落盘（Spec 18 §3.1）；落盘与否只看 host 有没有租约
     session = host.session(persist=True, scope_mode=scope)
     # D79：本回合的排队消息出口（工具循环在工具批之后取）与送达通知
-    host.steer_source = lambda: _resolve_steer_items(_take_steer(slots), repo_root=host.root, ep_dir=ep_dir)
+    host.steer_source = lambda: _resolve_steer_items(
+        _take_steer(slots), repo_root=host.root, ep_dir=ep_dir, writer=writer,
+    )
     host.on_steer_delivered = lambda ids: writer.send(
         {"t": "steer_delivered", "turn_id": turn_id, "ids": list(ids)}
     )
@@ -1336,9 +1583,8 @@ def _run_turn(host, writer, slots, messages, tracker, ep_dir, frame, rid) -> int
         writer.send({"t": "notice", "level": "info", "code": "interrupt_dropped",
                      "text": "回合已结束，这次中断被丢弃（未带进空闲态）。"})
     if carry:
-        # D79：模型收工那一刻才到的排队消息（工具循环最后一次 drain 之后）——立即作为下一回合的用户消息开跑
-        writer.send({"t": "steer_delivered", "turn_id": turn_id, "ids": [i["id"] for i in carry]})
-        slots["out"].put(("user_message", _merge_carry_frame(carry), None))
+        # D79：模型收工那一刻才到的排队消息（工具循环最后一次 drain 之后）——先校验再送达或退回，不截断不蒸发
+        _dispatch_carry_items(slots, writer, carry, turn_id=turn_id, host=host, ep_dir=ep_dir)
     return 0
 
 
@@ -1395,20 +1641,30 @@ def _claim_in_flight_leftovers(slots: dict[str, Any]) -> list[dict[str, str]]:
 
 
 def _dispatch_in_flight_leftovers(
-    slots: dict[str, Any], writer: FrameWriter, leftovers: list[dict[str, Any]]
+    slots: dict[str, Any],
+    writer: FrameWriter,
+    leftovers: list[dict[str, Any]],
+    *,
+    host: Any | None = None,
+    ep_dir: Path | None = None,
 ) -> None:
     """在当前回合的 turn_finished / stop_points 发完之后再发 steer_delivered 或 steer_returned（与 _run_turn 口径一致）。"""
     if leftovers and not slots.get("shutdown") and not slots.get("eof"):
-        writer.send({"t": "steer_delivered", "turn_id": "", "ids": [i["id"] for i in leftovers]})
-        slots["out"].put(("user_message", _merge_carry_frame(leftovers), None))
+        _dispatch_carry_items(slots, writer, leftovers, turn_id="", host=host, ep_dir=ep_dir)
     elif leftovers:
         writer.send({"t": "steer_returned", "items": leftovers})
 
 
-def _release_in_flight(slots: dict[str, Any], writer: FrameWriter) -> None:
+def _release_in_flight(
+    slots: dict[str, Any],
+    writer: FrameWriter,
+    *,
+    host: Any | None = None,
+    ep_dir: Path | None = None,
+) -> None:
     """命令回合结束（D79）：期间排进来的消息没有工具循环可送达，合成一条新回合消息开跑。"""
     leftovers = _claim_in_flight_leftovers(slots)
-    _dispatch_in_flight_leftovers(slots, writer, leftovers)
+    _dispatch_in_flight_leftovers(slots, writer, leftovers, host=host, ep_dir=ep_dir)
 
 
 def _take_steer(slots: dict[str, Any]) -> list[dict[str, str]]:
@@ -1584,7 +1840,7 @@ def _run_model_command_turn(host, writer, slots, messages, ep_dir, text: str, ri
         else:
             _ensure_pending(ep_dir, status)
             _send_stop_points(writer, ep_dir, turn_id)
-    _dispatch_in_flight_leftovers(slots, writer, leftovers)
+    _dispatch_in_flight_leftovers(slots, writer, leftovers, host=host, ep_dir=ep_dir)
     host.interrupt.clear_dropped()
     return 0
 
@@ -1706,7 +1962,7 @@ def _run_compact_turn(host, writer, slots, messages, tracker, ep_dir, rid) -> in
         else:
             _ensure_pending(ep_dir, status)
             _send_stop_points(writer, ep_dir, turn_id)
-    _dispatch_in_flight_leftovers(slots, writer, leftovers)
+    _dispatch_in_flight_leftovers(slots, writer, leftovers, host=host, ep_dir=ep_dir)
     host.interrupt.clear_dropped()
     return 0
 

@@ -30,9 +30,16 @@ const drafts = new Map<ConvKey, string>();
 /** 按会话记录已回填过的退回消息键，切回时不再重复回填 */
 const seenReturns = new Map<ConvKey, string>();
 
+/** 切换仓库时清空跨仓库草稿与退回游标，避免旧仓库状态污染新仓库同名会话（如 idea） */
+export function clearComposerState(): void {
+  drafts.clear();
+  seenReturns.clear();
+}
+
 export function Composer({
   rpc,
   convKey,
+  repoGen = 0,
   running,
   turnId,
   disabled,
@@ -55,6 +62,8 @@ export function Composer({
 }: {
   rpc: RpcClient;
   convKey: ConvKey;
+  /** 仓库切换代次：切仓后递增，拦截在途失败回调跨仓回灌旧草稿/引文/批注 */
+  repoGen?: number;
   running: boolean;
   turnId: string | null;
   disabled: boolean;
@@ -88,7 +97,10 @@ export function Composer({
   const [stopping, setStopping] = useState(false);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const convKeyRef = useRef(convKey);
-  const canSend = !disabled && (value.trim() !== "" || regionComments.length > 0);
+  const repoGenRef = useRef(repoGen);
+  repoGenRef.current = repoGen;
+  const annotsOverCap = regionComments.length > MAX_REGION_COMMENTS_PER_MESSAGE;
+  const canSend = !disabled && !annotsOverCap && (value.trim() !== "" || regionComments.length > 0);
   const target = convKey === "idea" ? "选题会话" : convKey.startsWith("proj:") ? `企划会话 · ${convKey.slice(5)}` : convKey.slice(3);
 
   const showError = (msg: string) => {
@@ -96,7 +108,7 @@ export function Composer({
     setErrNonce((n) => n + 1);
   };
 
-  // 切换会话时加载该会话草稿并清理瞬时错误 / 停止态
+  // 切换会话或切换仓库时加载该会话草稿并清理瞬时错误 / 停止态
   useEffect(() => {
     convKeyRef.current = convKey;
     setValue(drafts.get(convKey) ?? "");
@@ -107,7 +119,7 @@ export function Composer({
     if (!seenReturns.has(convKey)) {
       seenReturns.set(convKey, returned ? returned.key : "");
     }
-  }, [convKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [convKey, repoGen]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (!running) setStopping(false);
@@ -249,6 +261,11 @@ export function Composer({
               <span className="composer-annots-title">
                 图片批注 · {regionComments.length}/{MAX_REGION_COMMENTS_PER_MESSAGE} 处（{countUniqueImages(regionComments)} 张图）
               </span>
+              {annotsOverCap && (
+                <span className="composer-annots-over" data-testid="composer-annots-over">
+                  超出上限，请删减 {regionComments.length - MAX_REGION_COMMENTS_PER_MESSAGE} 处后再发
+                </span>
+              )}
               <span className="spacer" />
               <button
                 type="button"
@@ -262,17 +279,28 @@ export function Composer({
                 type="button"
                 className="ui-btn ui-btn--primary ui-btn--sm"
                 data-testid="composer-send-annots"
-                disabled={disabled}
+                disabled={disabled || annotsOverCap}
                 onClick={(e) => {
                   if (!e.nativeEvent.isTrusted) return;
                   if (disabled || regionComments.length === 0) return;
+                  if (regionComments.length > MAX_REGION_COMMENTS_PER_MESSAGE) {
+                    showError(`当前有 ${regionComments.length} 处图片批注，超出单次 ${MAX_REGION_COMMENTS_PER_MESSAGE} 处上限，请删减后再发送`);
+                    return;
+                  }
                   const rawText = value;
+                  if (/^\/login\s+\S/i.test(rawText.trim())) {
+                    updateValue("");
+                    onSlash?.("/login");
+                    showError("为防止密钥留在聊天记录中，请直接在登录弹窗内填写凭据");
+                    return;
+                  }
                   const sentQuotes = quotes;
                   const sentAnnots = regionComments;
                   const hasQuotes = sentQuotes.length > 0;
                   const text = formatQuotedMessage(sentQuotes, rawText);
                   const annotations = stripDraftAnnotations(sentAnnots);
                   const targetKey = convKey;
+                  const sendRepoGen = repoGenRef.current;
                   updateValue("");
                   if (hasQuotes) onClearQuotes?.(targetKey);
                   onClearRegionComments?.(targetKey);
@@ -282,9 +310,11 @@ export function Composer({
                     .call("conv.send", { convKey: targetKey, text, annotations })
                     .then(
                       () => {
+                        if (repoGenRef.current !== sendRepoGen) return;
                         if (convKeyRef.current === targetKey) setInFlight((n) => Math.max(0, n - 1));
                       },
                       (err) => {
+                        if (repoGenRef.current !== sendRepoGen) return;
                         const existing = drafts.get(targetKey) ?? "";
                         const restored = rawText === "" ? existing : existing.trim() === "" ? rawText : `${rawText}\n${existing}`;
                         if (restored !== "") drafts.set(targetKey, restored);
@@ -368,10 +398,14 @@ export function Composer({
             setError(null);
             return;
           }
-          if (!hasQuotes && !hasAnnots && /^\/login\s+\S/i.test(bare)) {
+          if (/^\/login\s+\S/i.test(bare)) {
             updateValue("");
             onSlash?.("/login");
             showError("为防止密钥留在聊天记录中，请直接在登录弹窗内填写凭据");
+            return;
+          }
+          if (regionComments.length > MAX_REGION_COMMENTS_PER_MESSAGE) {
+            showError(`当前有 ${regionComments.length} 处图片批注，超出单次 ${MAX_REGION_COMMENTS_PER_MESSAGE} 处上限，请删减后再发送`);
             return;
           }
           const rawText = value;
@@ -382,6 +416,7 @@ export function Composer({
             ? { convKey, text, annotations: stripDraftAnnotations(sentAnnots) }
             : { convKey, text };
           const targetKey = convKey;
+          const sendRepoGen = repoGenRef.current;
           updateValue("");
           if (hasQuotes) onClearQuotes?.(targetKey);
           if (hasAnnots) onClearRegionComments?.(targetKey);
@@ -391,9 +426,11 @@ export function Composer({
             .call("conv.send", payload)
             .then(
               () => {
+                if (repoGenRef.current !== sendRepoGen) return;
                 if (convKeyRef.current === targetKey) setInFlight((n) => Math.max(0, n - 1));
               },
               (err) => {
+                if (repoGenRef.current !== sendRepoGen) return;
                 // 被拒收：无损合并回输入框并恢复引用与批注草稿（不覆盖用户中途新输入的内容）
                 const existing = drafts.get(targetKey) ?? "";
                 const restored = rawText === "" ? existing : existing.trim() === "" ? rawText : `${rawText}\n${existing}`;
@@ -474,16 +511,21 @@ export function Composer({
               setError(null);
               return;
             }
-            if (!hasQuotes && !hasAnnots && /^\/login\s+\S/i.test(bare)) {
+            if (/^\/login\s+\S/i.test(bare)) {
               updateValue("");
               onSlash?.("/login");
               showError("为防止密钥留在聊天记录中，请直接在登录弹窗内填写凭据");
+              return;
+            }
+            if (regionComments.length > MAX_REGION_COMMENTS_PER_MESSAGE) {
+              showError(`当前有 ${regionComments.length} 处图片批注，超出单次 ${MAX_REGION_COMMENTS_PER_MESSAGE} 处上限，请删减后再发送`);
               return;
             }
             const sentQuotes = quotes;
             const sentAnnots = regionComments;
             const text = formatQuotedMessage(sentQuotes, rawText);
             const targetKey = convKey;
+            const sendRepoGen = repoGenRef.current;
             const payload = hasAnnots
               ? { convKey: targetKey, text, annotations: stripDraftAnnotations(sentAnnots) }
               : { convKey: targetKey, text };
@@ -496,9 +538,11 @@ export function Composer({
               .call("conv.send", payload)
               .then(
                 () => {
+                  if (repoGenRef.current !== sendRepoGen) return;
                   if (convKeyRef.current === targetKey) setInFlight((n) => Math.max(0, n - 1));
                 },
                 (err) => {
+                  if (repoGenRef.current !== sendRepoGen) return;
                   const existing = drafts.get(targetKey) ?? "";
                   const restored = rawText === "" ? existing : existing.trim() === "" ? rawText : `${rawText}\n${existing}`;
                   if (restored !== "") drafts.set(targetKey, restored);

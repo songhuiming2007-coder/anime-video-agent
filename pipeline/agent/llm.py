@@ -2301,7 +2301,26 @@ def _bedrock_request(
                 }],
             )
         else:
-            _append_bedrock_msg(bedrock_msgs, "user", [{"text": _content_text(msg.get("content")) or " "}])
+            raw_c = msg.get("content")
+            u_blocks: list[dict[str, Any]] = []
+            if isinstance(raw_c, list):
+                for part in raw_c:
+                    if isinstance(part, dict) and part.get("type") == "image_url":
+                        url = str(((part.get("image_url") or {}).get("url")) or "")
+                        if url.startswith("data:") and ";base64," in url:
+                            head, b64 = url.split(";base64,", 1)
+                            mime = (head[5:] or "image/jpeg").lower().split(";", 1)[0].strip()
+                            fmt = mime.split("/", 1)[1] if "/" in mime else mime
+                            if fmt == "jpg":
+                                fmt = "jpeg"
+                            if fmt not in ("png", "jpeg", "gif", "webp"):
+                                fmt = "jpeg"
+                            u_blocks.append({"image": {"format": fmt, "source": {"bytes": b64}}})
+                    elif isinstance(part, dict) and part.get("text"):
+                        u_blocks.append({"text": str(part["text"])})
+            else:
+                u_blocks.append({"text": _content_text(raw_c) or " "})
+            _append_bedrock_msg(bedrock_msgs, "user", u_blocks or [{"text": " "}])
 
     payload: dict[str, Any] = {"messages": bedrock_msgs}
     if system_blocks:

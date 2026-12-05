@@ -3,10 +3,12 @@ import { describe, expect, it } from "vitest";
 import {
   formatQuotedMessage,
   MAX_QUOTES_PER_MESSAGE,
+  mergeQuotedMessages,
   normalizeQuoteText,
   parseQuotedMessage,
   queuedTextPreview,
   quotePreview,
+  redactLoginSecret,
   restoreQuoteDrafts,
 } from "../../src/shared/quoteFormat";
 
@@ -89,7 +91,44 @@ describe("quoteFormat", () => {
     expect(queuedTextPreview(msg)).toBe("[引用 2 段] 请把这两处都改掉");
   });
 
-  it("restoreQuoteDrafts 将失败消息的引用插回队首、按 id 去重并遵守上限", () => {
+  it("多条引用消息拼接与 mergeQuotedMessages 无损合并，绝不泄漏原始信封头", () => {
+    const q1 = formatQuotedMessage([{ text: "原话 A" }], "回复 1");
+    const q2 = formatQuotedMessage([{ text: "原话 B" }], "回复 2");
+    expect(parseQuotedMessage([q1, q2].join("\n"))).toEqual({
+      quotes: ["原话 A", "原话 B"],
+      body: "回复 1\n回复 2",
+    });
+    expect(parseQuotedMessage([q1, q2].join("\n\n"))).toEqual({
+      quotes: ["原话 A", "原话 B"],
+      body: "回复 1\n回复 2",
+    });
+    // [普通消息, 引用2] 与 [仅引文, 补充] 经 mergeQuotedMessages 合并后均可无损拆回
+    const mix1 = mergeQuotedMessages(["先看普通消息", q2]);
+    expect(parseQuotedMessage(mix1)).toEqual({
+      quotes: ["原话 B"],
+      body: "先看普通消息\n回复 2",
+    });
+    const qOnly = formatQuotedMessage([{ text: "仅引文" }], "");
+    const mix2 = mergeQuotedMessages([qOnly, "补充说明"]);
+    expect(parseQuotedMessage(mix2)).toEqual({
+      quotes: ["仅引文"],
+      body: "补充说明",
+    });
+  });
+
+  it("redactLoginSecret 对纯文本与带引用信封的 /login <凭据> 均脱敏，不影响普通文本", () => {
+    expect(redactLoginSecret("/login sk-secret-123")).toBe("/login [凭据参数已脱敏]");
+    const wrapped = formatQuotedMessage([{ text: "助手原话" }], "/login sk-secret-456");
+    const redacted = redactLoginSecret(wrapped);
+    expect(redacted).not.toContain("sk-secret-456");
+    expect(parseQuotedMessage(redacted)).toEqual({
+      quotes: ["助手原话"],
+      body: "/login [凭据参数已脱敏]",
+    });
+    expect(redactLoginSecret("普通提问 /login 只是提到命令")).toBe("普通提问 /login 只是提到命令");
+  });
+
+  it("restoreQuoteDrafts 将失败消息的引用插回队首、按 id 去重且不静默丢弃", () => {
     const sent = [
       { id: "q-1", text: "旧引用 1" },
       { id: "q-2", text: "旧引用 2" },
@@ -108,6 +147,6 @@ describe("quoteFormat", () => {
       id: `id-${i}`,
       text: `片段 ${i}`,
     }));
-    expect(restoreQuoteDrafts([], many)).toHaveLength(MAX_QUOTES_PER_MESSAGE);
+    expect(restoreQuoteDrafts([], many)).toHaveLength(MAX_QUOTES_PER_MESSAGE + 5);
   });
 });

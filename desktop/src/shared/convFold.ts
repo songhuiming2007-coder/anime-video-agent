@@ -5,7 +5,8 @@
 import type { ConvEntry, ConvSnapshot } from "./protocol";
 import type { OutFrame } from "./convFrames";
 import { LOG_TAIL_LINES } from "./constants";
-import { MAX_REGION_COMMENTS_PER_MESSAGE, parseAnnotationsLoose, type ImageAnnotation } from "./regionComments";
+import { mergeQuotedMessages } from "./quoteFormat";
+import { parseAnnotationsLoose, type ImageAnnotation } from "./regionComments";
 
 export type ToolRow = {
   k: "tool";
@@ -105,7 +106,6 @@ function mergeReturnedAnnotations(items: readonly QueuedMsg[]): ImageAnnotation[
     if (!item.annotations) continue;
     for (const a of item.annotations) {
       out.push(a);
-      if (out.length >= MAX_REGION_COMMENTS_PER_MESSAGE) return out;
     }
   }
   return out.length > 0 ? out : undefined;
@@ -920,7 +920,7 @@ export function foldConv(entries: readonly ConvEntry[]): FoldedConv {
           const retAnnots = mergeReturnedAnnotations(queued);
           returned = {
             key: `exited:${String(e.at)}:${queued.map((q) => q.id).join(",")}`,
-            text: queued.map((q) => q.text).filter((t) => t !== "").join("\n"),
+            text: mergeQuotedMessages(queued.map((q) => q.text)),
             ...(retAnnots ? { annotations: retAnnots } : {}),
           };
         }
@@ -1028,7 +1028,7 @@ export function foldConv(entries: readonly ConvEntry[]): FoldedConv {
               const retAnnots = mergeReturnedAnnotations(items);
               returned = {
                 key: `${String(f.seq)}:${items.map((i) => i.id).join(",")}`,
-                text: items.map((i) => i.text).filter((t) => t !== "").join("\n"),
+                text: mergeQuotedMessages(items.map((i) => i.text)),
                 ...(retAnnots ? { annotations: retAnnots } : {}),
               };
             }

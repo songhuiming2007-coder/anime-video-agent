@@ -13,7 +13,10 @@ export const MIN_BOX_NORM = 0.002;
 export const COMMENT_MAX_CHARS = 2000;
 /** 相对路径字符上限 */
 export const REL_MAX_CHARS = 512;
+/** 单段路径 UTF-8 字节上限（APFS / POSIX 限制，提前拒收防后端 ENAMETOOLONG） */
+export const MAX_PATH_SEG_BYTES = 255;
 
+const UTF8 = new TextEncoder();
 const ALLOWED_IMAGE_EXTS: ReadonlySet<string> = new Set([".png", ".jpg", ".jpeg", ".webp"]);
 const ALLOWED_ANNOTATION_KEYS: ReadonlySet<string> = new Set(["root", "rel", "x", "y", "w", "h", "comment"]);
 const EPS = 1e-6;
@@ -112,6 +115,11 @@ export function validateImageAnnotations(
     const relProb = relPathProblem(rel);
     if (relProb !== null) {
       return { ok: false, error: `annotations[${i}].rel 路径非法（${relProb}）` };
+    }
+    for (const seg of rel.split("/")) {
+      if (UTF8.encode(seg).length > MAX_PATH_SEG_BYTES) {
+        return { ok: false, error: `annotations[${i}].rel 路径段超过 ${MAX_PATH_SEG_BYTES} 字节上限` };
+      }
     }
     if (!ALLOWED_IMAGE_EXTS.has(extOf(rel))) {
       return { ok: false, error: `annotations[${i}].rel 不是受支持的图片格式` };
@@ -250,7 +258,29 @@ export function stripDraftAnnotations(drafts: readonly DraftRegionComment[]): Im
   return out;
 }
 
-/** 发送失败或退回时把批注插回草稿队列前部，按 id 去重并遵守上限。 */
+/** 计算 `#N` 编号角标在可视容器内的位置；当选区框完全滑出可视画布时返回 null（不堆叠贴边遮挡画面）。 */
+export function computePinPlacement(
+  boxRect: DisplayRect,
+  wrapW: number,
+  wrapH: number,
+): { x: number; y: number } | null {
+  if (wrapW <= 0 || wrapH <= 0) return null;
+  const right = boxRect.left + boxRect.width;
+  const bottom = boxRect.top + boxRect.height;
+  if (right <= 0 || boxRect.left >= wrapW || bottom <= 0 || boxRect.top >= wrapH) {
+    return null;
+  }
+  const visLeft = Math.max(0, boxRect.left);
+  const visTop = Math.max(0, boxRect.top);
+  const x = Math.max(4, Math.min(Math.max(4, wrapW - 34), visLeft));
+  const preferAbove = boxRect.top >= 24 && boxRect.top <= wrapH - 4;
+  const y = preferAbove
+    ? boxRect.top - 22
+    : Math.max(4, Math.min(Math.max(4, wrapH - 24), visTop + 4));
+  return { x, y };
+}
+
+/** 发送失败或退回时把批注无损插回草稿队列前部，按 id 去重（绝不静默截断，超限时交由 UI 显式提示删减）。 */
 export function restoreRegionDrafts(
   existing: readonly DraftRegionComment[],
   sent: readonly DraftRegionComment[],
@@ -261,7 +291,6 @@ export function restoreRegionDrafts(
     if (seen.has(item.id)) continue;
     seen.add(item.id);
     out.push(item);
-    if (out.length >= MAX_REGION_COMMENTS_PER_MESSAGE) break;
   }
   return out;
 }

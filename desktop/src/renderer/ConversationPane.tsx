@@ -23,7 +23,7 @@ import {
   type Segment,
   type TimelineItem,
 } from "../shared/toolView";
-import { normalizeQuoteText, parseQuotedMessage } from "../shared/quoteFormat";
+import { MAX_QUOTES_PER_MESSAGE, normalizeQuoteText, parseQuotedMessage } from "../shared/quoteFormat";
 import type { MediaRoot } from "../shared/mediaUrl";
 import { countUniqueImages, formatBoxPercent, shortImageName } from "../shared/regionComments";
 import { CopyButton } from "./copy";
@@ -152,6 +152,12 @@ export function HandoffStrip({ rows }: { rows: ConvRow[] }) {
  */
 const EMPTY_OPENED: Readonly<Record<string, boolean>> = {};
 
+/** 判断当前是否存在非折叠选区（O(1) 零布局读取，供滚动/resize 守卫复用，支持选区滚出再滚回重新浮现）。 */
+function hasNonCollapsedSelection(): boolean {
+  const sel = window.getSelection();
+  return Boolean(sel && !sel.isCollapsed && sel.rangeCount > 0);
+}
+
 /** 读取当前位于单条可引用助手回复内、且在对话流视口可见的文本选区。 */
 function readAssistantSelection(streamEl: HTMLElement): { text: string; rect: VirtualRect } | null {
   const sel = window.getSelection();
@@ -162,18 +168,39 @@ function readAssistantSelection(streamEl: HTMLElement): { text: string; rect: Vi
   if (!startEl || !endEl) return null;
 
   const startBox = startEl.closest('[data-quotable-assistant="1"]');
-  const endBox = endEl.closest('[data-quotable-assistant="1"]');
-  if (!startBox || startBox !== endBox || !streamEl.contains(startBox)) return null;
+  if (!startBox || !streamEl.contains(startBox)) return null;
+  let endBox = endEl.closest('[data-quotable-assistant="1"]');
+  let effectiveRange: Range = range;
+  if (endBox !== startBox) {
+    // Chromium 三击末段 <p> 时常把 range.endContainer 落到下一个兄弟容器 offset 0；
+    // 仅当 endOffset === 0 且 startBox 末尾到 endContainer 之间不含任何文本时，收缩到 startBox 末尾。
+    if (range.endOffset === 0) {
+      try {
+        const tail = document.createRange();
+        tail.setStart(startBox, startBox.childNodes.length);
+        tail.setEnd(range.endContainer, 0);
+        if (tail.toString().trim() === "") {
+          endBox = startBox;
+          const shrunk = range.cloneRange();
+          shrunk.setEnd(startBox, startBox.childNodes.length);
+          effectiveRange = shrunk;
+        }
+      } catch {
+        // range 端点顺序异常时回落拒收
+      }
+    }
+  }
+  if (endBox !== startBox) return null;
 
   const startBtn = startEl.closest("button");
   if (startBtn && startBtn === endEl.closest("button")) return null;
 
-  const text = normalizeQuoteText(sel.toString());
+  const text = normalizeQuoteText(effectiveRange.toString());
   if (text === "") return null;
 
-  let rawRect = range.getBoundingClientRect();
+  let rawRect = effectiveRange.getBoundingClientRect();
   if (rawRect.width === 0 && rawRect.height === 0) {
-    const rects = range.getClientRects();
+    const rects = effectiveRange.getClientRects();
     let found: DOMRect | null = null;
     for (let i = 0; i < rects.length; i += 1) {
       const r = rects[i];
@@ -187,6 +214,7 @@ function readAssistantSelection(streamEl: HTMLElement): { text: string; rect: Vi
   }
 
   const streamRect = streamEl.getBoundingClientRect();
+  if (streamRect.width <= 0 || streamRect.height <= 0) return null;
   // 选区完全滚出对话流可见视口时隐藏浮动操作条，避免飘出容器
   if (rawRect.bottom <= streamRect.top + 4 || rawRect.top >= streamRect.bottom - 4) return null;
   if (rawRect.right <= streamRect.left + 4 || rawRect.left >= streamRect.right - 4) return null;
@@ -212,6 +240,7 @@ export function ConversationPane({
   toolsExpanded = false,
   thinkingExpanded = false,
   sessionGen = "",
+  quoteCount = 0,
   onQuote,
   onOpenImage,
 }: {
@@ -223,6 +252,8 @@ export function ConversationPane({
   toolsExpanded?: boolean;
   thinkingExpanded?: boolean;
   sessionGen?: string;
+  /** 当前会话输入框已挂载的引用段数，用于达到上限时给出明确状态而非静默吞掉 */
+  quoteCount?: number;
   /** 用户在助手回复中选中文本并点击「引用」时回调（只更新输入框引用草稿，不直接发送） */
   onQuote?: (text: string) => void;
   /** 点击用户批注气泡里的图片名时在右侧预览区打开该图片 */
@@ -321,16 +352,29 @@ export function ConversationPane({
       scheduleSyncSelection();
     };
     const onResize = () => {
-      if (quoteSelRef.current !== null) scheduleSyncSelection();
+      if (hasNonCollapsedSelection() || quoteSelRef.current !== null) scheduleSyncSelection();
     };
+    const onResetSelect = () => {
+      if (!selectingRef.current) return;
+      selectingRef.current = false;
+      scheduleSyncSelection();
+    };
+    const streamEl = ref.current;
+    const ro = streamEl ? new ResizeObserver(onResize) : null;
+    if (ro && streamEl) ro.observe(streamEl);
     document.addEventListener("selectionchange", onSelectionChange);
+    document.addEventListener("contextmenu", onResetSelect);
     window.addEventListener("pointerup", onPointerUp);
     window.addEventListener("pointercancel", onPointerUp);
+    window.addEventListener("blur", onResetSelect);
     window.addEventListener("resize", onResize);
     return () => {
+      ro?.disconnect();
       document.removeEventListener("selectionchange", onSelectionChange);
+      document.removeEventListener("contextmenu", onResetSelect);
       window.removeEventListener("pointerup", onPointerUp);
       window.removeEventListener("pointercancel", onPointerUp);
+      window.removeEventListener("blur", onResetSelect);
       window.removeEventListener("resize", onResize);
       if (quoteRafRef.current !== null) {
         window.cancelAnimationFrame(quoteRafRef.current);
@@ -487,9 +531,9 @@ export function ConversationPane({
         data-thinking-expanded={thinkingExpanded ? "1" : "0"}
         ref={ref}
         onWheel={() => cancelJump(true)}
-        onPointerDown={() => {
+        onPointerDown={(e) => {
           cancelJump(true);
-          if (onQuote) {
+          if (onQuote && e.button === 0) {
             selectingRef.current = true;
             if (quoteSelRef.current !== null) setQuoteSel(null);
           }
@@ -514,7 +558,7 @@ export function ConversationPane({
             stick.current = false;
             setShowJump(gap > JUMP_PX);
           }
-          if (onQuote && quoteSelRef.current !== null) scheduleSyncSelection();
+          if (onQuote && (hasNonCollapsedSelection() || quoteSelRef.current !== null)) scheduleSyncSelection();
         }}
       >
         {lead}
@@ -554,6 +598,8 @@ export function ConversationPane({
         <FloatingAnchor
           open={quoteSel !== null}
           anchorRect={quoteSel?.rect ?? null}
+          getAnchorRect={() => (ref.current ? readAssistantSelection(ref.current)?.rect ?? null : null)}
+          contextElement={ref.current}
           onOpenChange={(next) => {
             if (!next) setQuoteSel(null);
           }}
@@ -569,8 +615,11 @@ export function ConversationPane({
             type="button"
             className="ui-btn ui-btn--ghost ui-btn--sm conv-quote-btn"
             data-testid="conv-quote-action"
+            disabled={quoteCount >= MAX_QUOTES_PER_MESSAGE}
+            title={quoteCount >= MAX_QUOTES_PER_MESSAGE ? `单条消息最多挂载 ${MAX_QUOTES_PER_MESSAGE} 段引用` : undefined}
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => {
+              if (quoteCount >= MAX_QUOTES_PER_MESSAGE) return;
               const picked = quoteSelRef.current;
               if (!picked) return;
               onQuote(picked.text);
@@ -579,7 +628,7 @@ export function ConversationPane({
             }}
           >
             <Icon name="quote" size="sm" />
-            引用
+            {quoteCount >= MAX_QUOTES_PER_MESSAGE ? `已达上限 (${MAX_QUOTES_PER_MESSAGE})` : "引用"}
           </button>
         </FloatingAnchor>
       )}
@@ -1197,8 +1246,10 @@ const Row = memo(function Row({
               )}
               {parsed.body !== "" && <div className="conv-user-reply">{parsed.body}</div>}
             </div>
-          ) : (
+          ) : row.text.trim() !== "" ? (
             row.text
+          ) : (
+            <span className="muted">（图片区域批注不可用）</span>
           )}
         </div>
       );

@@ -23,6 +23,7 @@ import { LineSplitter } from "../shared/jsonl";
 import { stringifyLossless } from "../shared/losslessJson";
 import { parseModelSourceInfo, parseModelSources, type ConvEntry, type ConvKey, type ConvPhase, type ConvSnapshot, type Envelope, type ErrCode, type ModelSourceInfo } from "../shared/protocol";
 import type { ImageAnnotation } from "../shared/regionComments";
+import { redactLoginSecret } from "../shared/quoteFormat";
 import type { SessionProc, SessionTemplate } from "./spawner";
 
 export class SessionError extends Error {
@@ -1003,7 +1004,7 @@ export class SessionManager {
         const w = rid ? s.sendWaiters.get(rid) : undefined;
         if (rid && w) {
           s.sendWaiters.delete(rid);
-          const safeText = /^\/login\s+\S/i.test(w.text.trim()) ? "/login [凭据参数已脱敏]" : w.text;
+          const safeText = redactLoginSecret(w.text);
           this.append(s, {
             k: "user",
             at: this.deps.now(),

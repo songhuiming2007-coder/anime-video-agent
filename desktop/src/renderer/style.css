@@ -775,9 +775,9 @@ html[data-theme-transition="1"] .session-head { transition: background-color var
 .image-toolbar-count { color: var(--accent-strong); font-weight: var(--weight-medium); font-variant-numeric: tabular-nums; }
 .image-annot-warn { flex: none; display: flex; align-items: center; gap: var(--space-2); padding: var(--space-1) var(--space-3); border-bottom: 1px solid var(--border); background: var(--warn-surface); color: var(--warn); font-size: var(--text-sm); }
 .image-annot-svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 1; }
-.image-annot-rect { fill: var(--danger-surface); stroke: var(--danger); stroke-width: 2; vector-effect: non-scaling-stroke; }
-.image-annot-rect--active { fill: var(--bg-selected); stroke: var(--accent-strong); stroke-width: 2.5; }
-.image-annot-rect--draft { fill: var(--bg-selected); stroke: var(--accent-strong); stroke-width: 2; stroke-dasharray: 5 3; }
+.image-annot-rect { fill: var(--danger); fill-opacity: 0.12; stroke: var(--danger); stroke-width: 2; vector-effect: non-scaling-stroke; }
+.image-annot-rect--active { fill: var(--accent-strong); fill-opacity: 0.18; stroke: var(--accent-strong); stroke-width: 2.5; }
+.image-annot-rect--draft { fill: var(--accent-strong); fill-opacity: 0.14; stroke: var(--accent-strong); stroke-width: 2; stroke-dasharray: 5 3; }
 .image-annot-pins { position: absolute; inset: 0; pointer-events: none; z-index: 2; }
 .image-annot-pin { position: absolute; top: 0; left: 0; pointer-events: auto; display: inline-flex; align-items: center; justify-content: center; min-width: 24px; height: 20px; padding: 0 5px; border: 1.5px solid var(--danger); border-radius: var(--radius-pill); background: var(--overlay-bg); color: var(--overlay-fg); font-family: var(--font-mono); font-size: var(--text-sm); font-weight: var(--weight-semibold); font-variant-numeric: tabular-nums; line-height: 1; cursor: pointer; box-shadow: var(--shadow-card); }
 .image-annot-pin:hover, .image-annot-pin--active { background: var(--accent); color: var(--fg-on-accent); border-color: var(--accent-border); }
@@ -789,12 +789,15 @@ html[data-theme-transition="1"] .session-head { transition: background-color var
 .image-annot-textarea { width: 100%; min-height: 54px; max-height: 140px; resize: vertical; font-size: var(--text-sm); }
 .image-annot-comment-body { font-size: var(--text-sm); line-height: var(--leading-normal); color: var(--fg); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 140px; overflow-y: auto; }
 .image-annot-pop-actions { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-1); }
+.image-annot-char-count { margin-right: auto; font-size: var(--text-sm); font-variant-numeric: tabular-nums; color: var(--fg-subtle); }
+.image-annot-char-count--over { color: var(--danger); font-weight: var(--weight-medium); }
 .image-annot-del-btn { color: var(--danger); }
 
 .composer-annots { display: flex; flex-direction: column; gap: var(--space-1); padding: var(--space-1) var(--space-2); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--bg-subtle); }
 .composer-annots-head { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-1); font-size: var(--text-sm); }
 .composer-annot-head-icon { flex: none; color: var(--accent-strong); }
 .composer-annots-title { font-weight: var(--weight-medium); color: var(--fg); font-variant-numeric: tabular-nums; }
+.composer-annots-over { color: var(--danger); font-weight: var(--weight-medium); }
 .composer-annot-list { display: flex; flex-direction: column; gap: 3px; max-height: 132px; overflow-y: auto; }
 .composer-annot-item { display: flex; align-items: center; gap: var(--space-1); padding: 2px var(--space-1); border-radius: var(--radius-md); background: var(--bg-card); border: 1px solid var(--border); font-size: var(--text-sm); }
 .composer-annot-num { flex: none; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }

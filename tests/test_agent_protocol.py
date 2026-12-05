@@ -1488,16 +1488,49 @@ def test_region_annotations_e2e_projection_persistence_and_history_restore(world
     proc = Protocol(root, endpoint, tmp=tmp_path / "p1")
     try:
         proc.wait_for_ready()
-        # 1. 非法越界批注被 E_BAD_REQUEST 拒收，不发 turn_started，且不锁死后续正常回合
+        # 1a. 语法非法路径（..）在 FrameReader._validate 层即被 E_BAD_REQUEST 拒收
         proc.send({
             "t": "user_message",
             "text": "",
             "annotations": [{**annots[0], "rel": "../outside.png"}],
-            "rid": "bad-1",
+            "rid": "bad-syntax",
         })
-        err = proc.wait_for("error", timeout=20)
-        assert err["code"] == "E_BAD_REQUEST" and err.get("rid") == "bad-1"
+        err_syn = proc.wait_for("error", timeout=20)
+        assert err_syn["code"] == "E_BAD_REQUEST" and err_syn.get("rid") == "bad-syntax"
+
+        # 1b. 语法合法但磁盘/期目录边界失败的路径（真正进入 _run_turn 且 in_flight 已置 True），
+        #     验证 resolve_annotations 失败后必须释放 in_flight，绝不锁死后续正常回合
+        proc.send({
+            "t": "user_message",
+            "text": "这张图不存在",
+            "annotations": [{**annots[0], "rel": f"{episode.name}/07-cover/missing.png"}],
+            "rid": "bad-runtime",
+        })
+        err_rt = proc.wait_for("error", timeout=20)
+        assert err_rt["code"] == "E_BAD_REQUEST" and err_rt.get("rid") == "bad-runtime"
+        assert "不存在" in err_rt["message"]
         assert not any(f.get("t") == "turn_started" for f in proc.frames)
+
+        # 1c. 超 255 字节路径段与循环软链：拒收不崩长驻进程
+        (episode / "07-cover" / "loop1.png").symlink_to(episode / "07-cover" / "loop2.png")
+        (episode / "07-cover" / "loop2.png").symlink_to(episode / "07-cover" / "loop1.png")
+        proc.send({
+            "t": "user_message",
+            "text": "超长段",
+            "annotations": [{**annots[0], "rel": f"{episode.name}/{'a' * 260}.png"}],
+            "rid": "bad-long",
+        })
+        err_long = proc.wait_for("error", timeout=20)
+        assert err_long["code"] == "E_BAD_REQUEST" and err_long.get("rid") == "bad-long"
+
+        proc.send({
+            "t": "user_message",
+            "text": "循环软链",
+            "annotations": [{**annots[0], "rel": f"{episode.name}/07-cover/loop1.png"}],
+            "rid": "bad-loop",
+        })
+        err_loop = proc.wait_for("error", timeout=20)
+        assert err_loop["code"] == "E_BAD_REQUEST" and err_loop.get("rid") == "bad-loop"
 
         # 2. 合法批注（允许仅发批注、text 为空）→ 模型收到总览 + 2 局部裁切 = 3 张 image_url
         proc.send({"t": "user_message", "text": "", "annotations": annots, "rid": "ok-1"})
@@ -1543,3 +1576,79 @@ def test_region_annotations_e2e_projection_persistence_and_history_restore(world
         assert proc2.finish() == 0
     finally:
         proc2.proc.kill()
+
+
+def test_carry_and_steer_annotations_no_silent_drop_or_evaporation(tmp_path: Path) -> None:
+    """P0-3/P0-4/P0-7/P1-7：carry 超 12 分批退回不截断、失效先退回不蒸发、引用合并无损、steer 单图失效发 notice 保文字。"""
+    import queue
+    from types import SimpleNamespace
+    from PIL import Image
+    from pipeline.agent import protocol
+
+    repo = tmp_path / "repo"
+    ep = repo / "data" / "episodes" / "ep1"
+    (ep / "07-cover").mkdir(parents=True)
+    Image.new("RGB", (100, 100), "#123456").save(ep / "07-cover" / "ok.png", "PNG")
+
+    good_a = {"root": "episodes", "rel": "ep1/07-cover/ok.png", "x": 0.1, "y": 0.1, "w": 0.3, "h": 0.3, "comment": "合法批注"}
+    missing_a = {"root": "episodes", "rel": "ep1/07-cover/gone.png", "x": 0.1, "y": 0.1, "w": 0.3, "h": 0.3, "comment": "缺失批注原文"}
+
+    # 1. _merge_carry_frame 绝不静默截断 >12 批注，且多条带引用文本合并为标准单一信封
+    q1_text = "[引用助手原文]\n> 原话A\n\n[回复]\n回复1"
+    q2_text = "[引用助手原文]\n> 原话B\n\n[回复]\n回复2"
+    merged = protocol._merge_carry_frame([
+        {"id": "q1", "text": q1_text, "annotations": [good_a] * 8},
+        {"id": "q2", "text": q2_text, "annotations": [good_a] * 6},
+    ])
+    assert len(merged["annotations"]) == 14
+    assert "[引用助手原文 1]" in merged["text"] and "[引用助手原文 2]" in merged["text"]
+    assert merged["text"].endswith("[回复]\n回复1\n回复2")
+
+    # 2. _dispatch_carry_items：8 + 6 = 14 处 → 前 8 处送达，后 6 处经 steer_returned + notice 退回，绝不静默丢弃
+    sent_frames: list[dict] = []
+
+    class _FakeWriter:
+        def send(self, frame: dict) -> None:
+            sent_frames.append(frame)
+
+    out_q: queue.Queue = queue.Queue()
+    slots = {"out": out_q, "steer": [], "in_flight": True, "shutdown": False, "eof": False}
+    host = SimpleNamespace(root=repo)
+    protocol._dispatch_carry_items(
+        slots, _FakeWriter(),
+        [
+            {"id": "q1", "text": "批1", "annotations": [good_a] * 8},
+            {"id": "q2", "text": "批2", "annotations": [good_a] * 6},
+        ],
+        turn_id="t1", host=host, ep_dir=ep,
+    )
+    assert any(f["t"] == "notice" and f["code"] == "annotations_split" for f in sent_frames)
+    ret_frames = [f for f in sent_frames if f["t"] == "steer_returned"]
+    assert len(ret_frames) == 1 and [i["id"] for i in ret_frames[0]["items"]] == ["q2"]
+    deliv = [f for f in sent_frames if f["t"] == "steer_delivered"]
+    assert len(deliv) == 1 and deliv[0]["ids"] == ["q1"]
+    assert out_q.qsize() == 1
+
+    # 3. _dispatch_carry_items：全部含失效图片 → 绝不发 steer_delivered，必须发 steer_returned + notice 并释放 in_flight
+    sent_frames.clear()
+    slots2 = {"out": queue.Queue(), "steer": [], "in_flight": True, "shutdown": False, "eof": False}
+    protocol._dispatch_carry_items(
+        slots2, _FakeWriter(),
+        [{"id": "q-bad", "text": "请修改", "annotations": [missing_a]}],
+        turn_id="t2", host=host, ep_dir=ep,
+    )
+    assert not any(f["t"] == "steer_delivered" for f in sent_frames)
+    assert any(f["t"] == "steer_returned" and f["items"][0]["id"] == "q-bad" for f in sent_frames)
+    assert any(f["t"] == "notice" and f["code"] == "annotations_error" for f in sent_frames)
+    assert slots2["in_flight"] is False and slots2["out"].empty()
+
+    # 4. _resolve_steer_items：单图失效不拖死同批合法图与全部 comment，且发 notice 告知用户
+    sent_frames.clear()
+    resolved_steer = protocol._resolve_steer_items(
+        [{"id": "q-mix", "text": "补充说明", "annotations": [good_a, missing_a]}],
+        repo_root=repo, ep_dir=ep, writer=_FakeWriter(),
+    )
+    assert len(resolved_steer[0]["annotations_meta"]["items"]) == 1
+    fmt = resolved_steer[0]["formatted_text"]
+    assert "合法批注" in fmt and "缺失批注原文" in fmt and "校验失败" in fmt and "补充说明" in fmt
+    assert any(f["t"] == "notice" and f["code"] == "annotations_warn" for f in sent_frames)

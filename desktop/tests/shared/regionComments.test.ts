@@ -5,11 +5,13 @@ import {
   clampNormalizedBox,
   clientToNormalized,
   COMMENT_MAX_CHARS,
+  computePinPlacement,
   containRect,
   countUniqueImages,
   draftsFromAnnotations,
   formatBoxPercent,
   imageDisplayRect,
+  MAX_PATH_SEG_BYTES,
   MAX_REGION_COMMENTS_PER_MESSAGE,
   MIN_BOX_NORM,
   normBoxToDisplayRect,
@@ -48,33 +50,48 @@ describe("regionComments 坐标与几何映射", () => {
     expect(containRect(800, 600, 1200, 1600)).toEqual({ left: 175, top: 0, width: 450, height: 600 });
   });
 
-  it("窗口缩放、缩放倍率与平移变换下，归一化坐标往返映射零偏移", () => {
+  it("窗口缩放、缩放倍率与平移变换下，几何映射与精确像素数值一致（非恒等式自证）", () => {
     const view = { x: 42, y: -28, z: 2.5 };
     const imgRect = imageDisplayRect(640, 480, 1920, 1080, view);
+    // 手算精确期望值：contain(640,480,1920,1080) = 640×360；×2.5 → 1600×900；
+    // left = 320 + 42 - 800 = -438；top = 240 - 28 - 450 = -238
+    expect(imgRect).toEqual({ left: -438, top: -238, width: 1600, height: 900 });
+
     const wrapRect = { left: 320, top: 80 };
     const box = { x: 0.125, y: 0.35, w: 0.4, h: 0.22 };
     const display = normBoxToDisplayRect(box, imgRect);
-    const tl = clientToNormalized(wrapRect.left + display.left, wrapRect.top + display.top, wrapRect, imgRect);
-    const br = clientToNormalized(
-      wrapRect.left + display.left + display.width,
-      wrapRect.top + display.top + display.height,
-      wrapRect,
-      imgRect,
-    );
-    expect(tl).not.toBeNull();
-    expect(br).not.toBeNull();
-    expect(tl!.nx).toBeCloseTo(box.x, 6);
-    expect(tl!.ny).toBeCloseTo(box.y, 6);
-    expect(br!.nx - tl!.nx).toBeCloseTo(box.w, 6);
-    expect(br!.ny - tl!.ny).toBeCloseTo(box.h, 6);
+    expect(display.left).toBeCloseTo(-238, 6);
+    expect(display.top).toBeCloseTo(77, 6);
+    expect(display.width).toBeCloseTo(640, 6);
+    expect(display.height).toBeCloseTo(198, 6);
 
-    // 换一组窗口尺寸（模拟拖拽分隔条调宽）后，同一归一化框仍映射在图片同比例位置
+    // 独立给定视口坐标验证 clientToNormalized 精确结果：
+    // clientX = 320 + (-238) = 82 → localX = -238 → (-238 - (-438)) / 1600 = 0.125
+    // clientY = 80 + 77 = 157 → localY = 77 → (77 - (-238)) / 900 = 0.35
+    expect(clientToNormalized(82, 157, wrapRect, imgRect)).toEqual({ nx: 0.125, ny: 0.35 });
+    expect(clientToNormalized(722, 355, wrapRect, imgRect)).toEqual({ nx: 0.525, ny: 0.57 });
+
+    // 换一组窗口尺寸（模拟拖拽分隔条调宽）后，精确核对显示矩形与归一化框映射
     const resizedImgRect = imageDisplayRect(420, 720, 1920, 1080, { x: 0, y: 0, z: 1 });
+    expect(resizedImgRect.left).toBeCloseTo(0, 6);
+    expect(resizedImgRect.top).toBeCloseTo(241.875, 6);
+    expect(resizedImgRect.width).toBeCloseTo(420, 6);
+    expect(resizedImgRect.height).toBeCloseTo(236.25, 6);
     const resizedBox = normBoxToDisplayRect(box, resizedImgRect);
-    expect((resizedBox.left - resizedImgRect.left) / resizedImgRect.width).toBeCloseTo(box.x, 6);
-    expect((resizedBox.top - resizedImgRect.top) / resizedImgRect.height).toBeCloseTo(box.y, 6);
-    expect(resizedBox.width / resizedImgRect.width).toBeCloseTo(box.w, 6);
-    expect(resizedBox.height / resizedImgRect.height).toBeCloseTo(box.h, 6);
+    expect(resizedBox.left).toBeCloseTo(52.5, 6);
+    expect(resizedBox.top).toBeCloseTo(324.5625, 6);
+  });
+
+  it("computePinPlacement 对移出可视画布的框返回 null，避免角标贴边堆叠", () => {
+    // 完整在画布内：角标贴在框上方
+    expect(computePinPlacement({ left: 100, top: 80, width: 120, height: 60 }, 640, 480)).toEqual({ x: 100, y: 58 });
+    // 完全移出顶部 / 底部 / 左侧 / 右侧 → 不渲染角标
+    expect(computePinPlacement({ left: 100, top: -120, width: 80, height: 60 }, 640, 480)).toBeNull();
+    expect(computePinPlacement({ left: 100, top: 500, width: 80, height: 60 }, 640, 480)).toBeNull();
+    expect(computePinPlacement({ left: -200, top: 100, width: 80, height: 60 }, 640, 480)).toBeNull();
+    expect(computePinPlacement({ left: 660, top: 100, width: 80, height: 60 }, 640, 480)).toBeNull();
+    // 部分越出顶边但仍有交集：夹在可视顶部内侧
+    expect(computePinPlacement({ left: 100, top: -20, width: 120, height: 80 }, 640, 480)).toEqual({ x: 100, y: 4 });
   });
 });
 
@@ -109,6 +126,7 @@ describe("regionComments 协议校验与边界防线", () => {
     expect(validateImageAnnotations([{ ...sample, root: "other" }]).ok).toBe(false);
     expect(validateImageAnnotations([{ ...sample, rel: "../secret.png" }]).ok).toBe(false);
     expect(validateImageAnnotations([{ ...sample, rel: "/abs/path.png" }]).ok).toBe(false);
+    expect(validateImageAnnotations([{ ...sample, rel: `ep1/${"a".repeat(MAX_PATH_SEG_BYTES + 1)}.png` }]).ok).toBe(false);
     expect(validateImageAnnotations([{ ...sample, rel: "2026-ep1/02-script.md" }]).ok).toBe(false);
     expect(validateImageAnnotations([{ ...sample, x: -0.1 }]).ok).toBe(false);
     expect(validateImageAnnotations([{ ...sample, x: 0.8, w: 0.3 }]).ok).toBe(false);
@@ -128,5 +146,10 @@ describe("regionComments 协议校验与边界防线", () => {
 
     const restored = restoreRegionDrafts([drafts[1]], [drafts[0], drafts[1]]);
     expect(restored.map((x) => x.id)).toEqual(["d:0", "d:1"]);
+
+    // 退回 + 既有草稿超过 12 处时绝不静默截断，完整保留给 UI 显式提示删减
+    const ten = draftsFromAnnotations(Array.from({ length: 10 }, () => sample), "s");
+    const five = draftsFromAnnotations(Array.from({ length: 5 }, () => sample), "e");
+    expect(restoreRegionDrafts(five, ten)).toHaveLength(15);
   });
 });

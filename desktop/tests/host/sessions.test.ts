@@ -3,6 +3,7 @@ import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import type { ConvSnapshot, Envelope, SnapshotStatus } from "../../src/shared/protocol";
+import { formatQuotedMessage } from "../../src/shared/quoteFormat";
 import { HostService, type HostDeps } from "../../src/host/service";
 import { childEnv, runCore, spawnLog } from "../../src/host/spawner";
 import { cleanup, mkEpisode, treeManifest } from "../helpers";
@@ -2005,5 +2006,35 @@ describe("D149 运行中切换", () => {
     expect(b.svc.humanTimers.closed()).toBe(0);
     b.svc.resetRenderer();
     expect(b.svc.humanTimers.closed()).toBe(1);
+  });
+
+  it("conv.send 仅发合法图片区域批注（text 为空）写进 stdin user_message 且 turn_started 后条目保留 annotations；带引用 /login 凭据脱敏", async () => {
+    const b = await boot();
+    sessionScript(b.repo, b.epKey, [
+      READY(b.epKey),
+      { op: "serve", on_turn: [TURN_STARTED, TURN_ENDED, STOP_POINTS], on_shutdown: "exit" },
+    ]);
+    const annotations = [
+      { root: "episodes" as const, rel: `${b.epKey}/07-cover/edit-16x9.png`, x: 0.1, y: 0.2, w: 0.3, h: 0.25, comment: "放大标题" },
+    ];
+    const r1 = (await b.svc.dispatch("conv.send", { convKey: b.key, text: "", annotations })) as { turnId: string };
+    expect(r1.turnId).toBe("t1");
+    const first = JSON.parse(stdinLines(b.repo, b.epKey)[0]) as Record<string, unknown>;
+    expect(first).toMatchObject({ v: 1, t: "user_message", text: "", annotations });
+
+    await waitFor(async () => (await snapOf(b.svc, b.key)).phase === "idle");
+    const snap1 = await snapOf(b.svc, b.key);
+    const userEntries1 = snap1.entries.filter((e) => e.k === "user");
+    expect(userEntries1).toHaveLength(1);
+    expect(userEntries1[0]).toMatchObject({ k: "user", text: "", annotations });
+
+    // 第二轮发送带引用封装的 /login sk-secret：时间线条目必须完成脱敏
+    const wrappedLogin = formatQuotedMessage([{ text: "请先登录" }], "/login sk-secret-top");
+    await b.svc.dispatch("conv.send", { convKey: b.key, text: wrappedLogin });
+    await waitFor(async () => (await snapOf(b.svc, b.key)).phase === "idle");
+    const snap2 = await snapOf(b.svc, b.key);
+    const lastUser = snap2.entries.filter((e) => e.k === "user").at(-1);
+    expect(lastUser?.k === "user" ? lastUser.text : "").not.toContain("sk-secret-top");
+    expect(lastUser?.k === "user" ? lastUser.text : "").toContain("[凭据参数已脱敏]");
   });
 });

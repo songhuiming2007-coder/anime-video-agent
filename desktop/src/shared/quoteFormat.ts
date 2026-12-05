@@ -59,31 +59,36 @@ export function formatQuotedMessage(quotes: readonly { text: string }[], body: s
   return `${blocks.join("\n\n")}\n\n${REPLY_HEADER}\n${reply}`;
 }
 
-/**
- * 解析由 `formatQuotedMessage` 生成的消息。
- * 对所有不符合严格信封格式的历史/普通消息，原样返回 `{ quotes: [], body: raw }`，绝不误伤用户手写文本。
- */
-export function parseQuotedMessage(raw: string): ParsedQuotedMessage {
-  const norm = raw.replace(/\r\n?/g, "\n");
-  const lines = norm.split("\n");
-  if (lines.length < 2) return { quotes: [], body: raw };
+function isEnvelopeStart(lines: readonly string[], idx: number): boolean {
+  if (idx + 1 >= lines.length) return false;
+  const h = lines[idx];
+  if (h !== SINGLE_HEADER && h !== "[引用助手原文 1]") return false;
+  const next = lines[idx + 1];
+  return next === ">" || next.startsWith("> ");
+}
 
-  const first = lines[0];
+/** 从指定行号起解析单个严格引用信封（头部 + 引文块 + 可选 `[回复]` 及后续正文直至下个合法信封或文末）。 */
+function parseEnvelopeFrom(
+  lines: readonly string[],
+  start: number,
+): { quotes: string[]; bodies: string[] } | null {
+  if (start + 1 >= lines.length) return null;
+  const first = lines[start];
   let multiMode = false;
   if (first === SINGLE_HEADER) {
     multiMode = false;
   } else if (first === "[引用助手原文 1]") {
     multiMode = true;
   } else {
-    return { quotes: [], body: raw };
+    return null;
   }
 
   const quotes: string[] = [];
-  let i = 0;
+  let i = start;
 
   while (i < lines.length) {
     const expectedHeader = multiMode ? `[引用助手原文 ${quotes.length + 1}]` : SINGLE_HEADER;
-    if (lines[i] !== expectedHeader) return { quotes: [], body: raw };
+    if (lines[i] !== expectedHeader) return null;
     i += 1;
 
     const qLines: string[] = [];
@@ -99,31 +104,111 @@ export function parseQuotedMessage(raw: string): ParsedQuotedMessage {
         break;
       }
     }
-    if (qLines.length === 0) return { quotes: [], body: raw };
+    if (qLines.length === 0) return null;
     quotes.push(qLines.join("\n"));
 
+    const finishSelf = (bodies: string[]) =>
+      multiMode && quotes.length < 2 ? null : { quotes, bodies };
+
     if (i === lines.length) {
-      return { quotes, body: "" };
+      return finishSelf([]);
+    }
+    // 紧接另一个被 `\n` 拼接的纯引文信封（如退回/合并的仅引文消息）
+    if (isEnvelopeStart(lines, i)) {
+      if (multiMode && quotes.length < 2) return null;
+      const rest = parseEnvelopeFrom(lines, i);
+      if (rest !== null) {
+        return { quotes: [...quotes, ...rest.quotes], bodies: rest.bodies };
+      }
+      return null;
     }
     // 区块之间必须恰有一行空行分隔
     if (lines[i] !== "" || i + 1 >= lines.length) {
-      return { quotes: [], body: raw };
+      return null;
     }
     i += 1;
 
     const nextHeader = lines[i];
     if (nextHeader === REPLY_HEADER) {
-      // `[回复]` 后接正文；允许末尾空回复
-      const body = i + 1 < lines.length ? lines.slice(i + 1).join("\n") : "";
-      return { quotes, body };
+      if (multiMode && quotes.length < 2) return null;
+      const bodyStart = i + 1;
+      // 扫描回复正文：仅当遇到独立信封头且其后整段构成合法信封序列时，才识别为拼接的下一条引用消息
+      for (let j = bodyStart; j < lines.length; j += 1) {
+        if (!isEnvelopeStart(lines, j)) continue;
+        const rest = parseEnvelopeFrom(lines, j);
+        if (rest !== null) {
+          let bodyEnd = j;
+          // 剥掉拼接两条信封时插入的单行空分隔符（`\n\n`）
+          if (bodyEnd > bodyStart && lines[bodyEnd - 1] === "") bodyEnd -= 1;
+          const ownBody = lines.slice(bodyStart, bodyEnd).join("\n");
+          const bodies = ownBody === "" ? rest.bodies : [ownBody, ...rest.bodies];
+          return { quotes: [...quotes, ...rest.quotes], bodies };
+        }
+      }
+      const body = bodyStart < lines.length ? lines.slice(bodyStart).join("\n") : "";
+      return { quotes, bodies: body === "" ? [] : [body] };
     }
     if (multiMode && nextHeader === `[引用助手原文 ${quotes.length + 1}]`) {
       continue;
     }
-    return { quotes: [], body: raw };
+    // 空行后紧接另一条独立信封（如 `[q1无回复, q2].join("\n\n")`）
+    if (isEnvelopeStart(lines, i)) {
+      if (multiMode && quotes.length < 2) return null;
+      const rest = parseEnvelopeFrom(lines, i);
+      if (rest !== null) {
+        return { quotes: [...quotes, ...rest.quotes], bodies: rest.bodies };
+      }
+    }
+    return null;
   }
 
-  return { quotes: [], body: raw };
+  return null;
+}
+
+/**
+ * 解析由 `formatQuotedMessage` 生成的消息（并兼容多条拼接的严格信封）。
+ * 对所有不符合严格信封格式的历史/普通消息，原样返回 `{ quotes: [], body: raw }`，绝不误伤用户手写文本。
+ */
+export function parseQuotedMessage(raw: string): ParsedQuotedMessage {
+  const norm = raw.replace(/\r\n?/g, "\n");
+  const lines = norm.split("\n");
+  const parsed = parseEnvelopeFrom(lines, 0);
+  if (parsed === null) return { quotes: [], body: raw };
+  return { quotes: parsed.quotes, body: parsed.bodies.join("\n") };
+}
+
+/** 将多条消息（如排队退回/退出退回）无损合并为单条规范文本；若任意一条含引用信封，统一合成标准单一信封。 */
+export function mergeQuotedMessages(messages: readonly string[]): string {
+  const nonEmpty = messages.filter((m) => m !== "");
+  if (nonEmpty.length === 0) return "";
+  if (nonEmpty.length === 1) return nonEmpty[0];
+  const parsedList = nonEmpty.map((m) => parseQuotedMessage(m));
+  if (!parsedList.some((p) => p.quotes.length > 0)) {
+    return nonEmpty.join("\n");
+  }
+  const allQuotes: { text: string }[] = [];
+  const allBodies: string[] = [];
+  for (const p of parsedList) {
+    for (const q of p.quotes) allQuotes.push({ text: q });
+    const cleaned = p.body.replace(/\r\n?/g, "\n").replace(/^\n+|\n+$/g, "");
+    if (cleaned !== "") allBodies.push(cleaned);
+  }
+  return formatQuotedMessage(allQuotes, allBodies.join("\n"));
+}
+
+/** 脱敏用户消息中的 `/login <凭据>` 参数（含纯文本与带引用信封的回复体），防止密钥进时间线。 */
+export function redactLoginSecret(raw: string): string {
+  if (/^\/login\s+\S/i.test(raw.trim())) {
+    return "/login [凭据参数已脱敏]";
+  }
+  const parsed = parseQuotedMessage(raw);
+  if (parsed.quotes.length > 0 && /^\/login\s+\S/i.test(parsed.body.trim())) {
+    return formatQuotedMessage(
+      parsed.quotes.map((text) => ({ text })),
+      "/login [凭据参数已脱敏]",
+    );
+  }
+  return raw;
 }
 
 /** 排队中消息的紧凑预览：避免原始引用信封的多行 `>` 铺满排队条。 */
@@ -135,7 +220,7 @@ export function queuedTextPreview(raw: string): string {
   return `${tag} ${summary}`;
 }
 
-/** 发送失败时把已发出的引用无损插回当前草稿列表前部，按 id 去重并维持上限。 */
+/** 发送失败或退回时把引文无损插回当前草稿列表前部，按 id 去重（绝不静默丢弃用户引文）。 */
 export function restoreQuoteDrafts(
   existing: readonly QuoteDraft[],
   sent: readonly QuoteDraft[],
@@ -146,7 +231,6 @@ export function restoreQuoteDrafts(
     if (seen.has(item.id)) continue;
     seen.add(item.id);
     out.push(item);
-    if (out.length >= MAX_QUOTES_PER_MESSAGE) break;
   }
   return out;
 }

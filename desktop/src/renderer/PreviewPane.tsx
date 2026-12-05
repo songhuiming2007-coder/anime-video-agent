@@ -10,6 +10,8 @@ import { formatMediaTime, naturalAudioQueue, previewKind, type PreviewKind } fro
 import {
   clampNormalizedBox,
   clientToNormalized,
+  COMMENT_MAX_CHARS,
+  computePinPlacement,
   countUniqueImages,
   formatBoxPercent,
   imageDisplayRect,
@@ -105,6 +107,7 @@ export function PreviewPane({
   target,
   head = true,
   hasEpisode = false,
+  visible = true,
   onPickFile,
   annotations = [],
   onAddAnnotation,
@@ -115,6 +118,8 @@ export function PreviewPane({
   target: PreviewTarget | null;
   head?: boolean;
   hasEpisode?: boolean;
+  /** 预览面板当前是否处于可见展开态（⌘J 收起时不卸载，用于收起批注浮层并禁用 Space 平移接管） */
+  visible?: boolean;
   onPickFile?: (dirRel: string, fileName: string) => void;
   annotations?: readonly DraftRegionComment[];
   onAddAnnotation?: (item: ImageAnnotation) => string | null;
@@ -168,6 +173,7 @@ export function PreviewPane({
           key={url}
           url={url}
           target={{ root: target.root, rel: target.rel }}
+          visible={visible}
           annotations={annotations}
           onAddAnnotation={onAddAnnotation}
           onUpdateAnnotation={onUpdateAnnotation}
@@ -438,10 +444,11 @@ function AudioQueue({ root, dir, files, single }: { root: MediaRoot; dir: string
   );
 }
 
-/** 将容器内局部矩形转为视口矩形并裁切到容器可视范围，避免缩放/平移后批注气泡飘出预览窗 */
+/** 将容器内局部矩形转为视口矩形并裁切到容器可视范围，避免缩放/平移后批注气泡飘出预览窗；容器不可见时返回 null */
 function toClampedVirtualRect(box: NormalizedBox, imgRect: DisplayRect, wrapEl: HTMLElement | null): VirtualRect | null {
   if (!wrapEl || imgRect.width <= 0 || imgRect.height <= 0) return null;
   const wrap = wrapEl.getBoundingClientRect();
+  if (wrap.width <= 0 || wrap.height <= 0) return null;
   const r = normBoxToDisplayRect(box, imgRect);
   const rawLeft = wrap.left + r.left;
   const rawTop = wrap.top + r.top;
@@ -460,6 +467,10 @@ function isEditableTarget(target: EventTarget | null): boolean {
   return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
 }
 
+function isPinElement(event: MouseEvent): boolean {
+  return event.target instanceof Element && event.target.closest(".image-annot-pin") !== null;
+}
+
 /** 框选最小拖拽距离（CSS 像素）：防轻点误触发批注弹窗 */
 const MIN_DRAW_DRAG_PX = 8;
 
@@ -467,6 +478,7 @@ const MIN_DRAW_DRAG_PX = 8;
 function ImagePreview({
   url,
   target,
+  visible = true,
   annotations = [],
   onAddAnnotation,
   onUpdateAnnotation,
@@ -475,6 +487,7 @@ function ImagePreview({
 }: {
   url: string;
   target?: { root: MediaRoot; rel: string };
+  visible?: boolean;
   annotations?: readonly DraftRegionComment[];
   onAddAnnotation?: (item: ImageAnnotation) => string | null;
   onUpdateAnnotation?: (id: string, comment: string) => void;
@@ -482,9 +495,12 @@ function ImagePreview({
   onFocusComposer?: () => void;
 }) {
   const canAnnotate = Boolean(target && onAddAnnotation);
+  const stageRef = useRef<HTMLDivElement | null>(null);
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const draftInputRef = useRef<HTMLTextAreaElement | null>(null);
   const editInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const pointerInWrapRef = useRef(false);
+  const spacePanActiveRef = useRef(false);
   const [view, setView] = useState({ z: 1, x: 0, y: 0 });
   const [mode, setMode] = useState<"annotate" | "pan">(() => (canAnnotate ? "annotate" : "pan"));
   const [spacePan, setSpacePan] = useState(false);
@@ -500,6 +516,18 @@ function ImagePreview({
   const [editingPin, setEditingPin] = useState(false);
   const [editText, setEditText] = useState("");
   const [capWarn, setCapWarn] = useState<string | null>(null);
+
+  // ⌘J 收起预览栏时不卸载组件：必须立即关闭 Portal 浮层与 Space 平移态，防止浮层悬空残留
+  useEffect(() => {
+    if (visible) return;
+    pointerInWrapRef.current = false;
+    spacePanActiveRef.current = false;
+    setSpacePan(false);
+    setDrawBox(null);
+    setDraftPopover(null);
+    setActivePinId(null);
+    setEditingPin(false);
+  }, [visible]);
 
   const drag = useRef<
     | { kind: "pan"; id: number; sx: number; sy: number; ox: number; oy: number }
@@ -535,18 +563,33 @@ function ImagePreview({
     return () => ro.disconnect();
   }, [imgErr]);
 
-  // 框选模式下按住 Space 临时切平移，松手恢复框选
+  // 框选模式下按住 Space 临时切平移，松手恢复框选；仅在预览可见且指针/焦点位于图片预览区内时接管，
+  // 并在 keydown + keyup 双双 preventDefault 阻止聚焦按钮误触发 click 与中栏误滚屏
   useEffect(() => {
-    if (!canAnnotate) return;
+    if (!canAnnotate || !visible) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.code === "Space" && !e.repeat && !isEditableTarget(e.target)) {
+      if (e.code !== "Space" || isEditableTarget(e.target)) return;
+      if (document.querySelector(".ui-modal-backdrop")) return;
+      const stageEl = stageRef.current;
+      const inStage = stageEl !== null && e.target instanceof Node && stageEl.contains(e.target);
+      if (!pointerInWrapRef.current && !inStage) return;
+      e.preventDefault();
+      if (!e.repeat) {
+        spacePanActiveRef.current = true;
         setSpacePan(true);
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
-      if (e.code === "Space") setSpacePan(false);
+      if (e.code !== "Space") return;
+      if (!spacePanActiveRef.current) return;
+      e.preventDefault();
+      spacePanActiveRef.current = false;
+      setSpacePan(false);
     };
-    const onBlur = () => setSpacePan(false);
+    const onBlur = () => {
+      spacePanActiveRef.current = false;
+      setSpacePan(false);
+    };
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
     window.addEventListener("blur", onBlur);
@@ -555,7 +598,7 @@ function ImagePreview({
       window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("blur", onBlur);
     };
-  }, [canAnnotate]);
+  }, [canAnnotate, visible]);
 
   // 非 passive 滚轮监听：按 deltaY 比例缩放并以鼠标光标位置为缩放锚点
   useEffect(() => {
@@ -654,11 +697,11 @@ function ImagePreview({
     setDrawBox(clampNormalizedBox(d.startNx, d.startNy, pt.nx, pt.ny));
   };
 
-  const stopDrag = (e: PointerEvent<HTMLDivElement>) => {
+  const finishDrag = (e: PointerEvent<HTMLDivElement>) => {
     const d = drag.current;
     if (!d || d.id !== e.pointerId) return;
-    if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
     drag.current = null;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
     setDragging(false);
     if (d.kind !== "draw") return;
     const dist = Math.hypot(e.clientX - d.sx, e.clientY - d.sy);
@@ -675,10 +718,24 @@ function ImagePreview({
     setDraftPopover({ box, text: "" });
   };
 
+  /** pointercancel / lostpointercapture 属于被系统手势或切窗中断：只清理临时态，绝不误弹批注窗 */
+  const cancelDrag = (e: PointerEvent<HTMLDivElement>) => {
+    const d = drag.current;
+    if (!d || d.id !== e.pointerId) return;
+    drag.current = null;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
+    setDragging(false);
+    setDrawBox(null);
+  };
+
   const saveDraft = () => {
     if (!draftPopover || !target || !onAddAnnotation) return;
     const comment = draftPopover.text.trim();
     if (!comment) return;
+    if (comment.length > COMMENT_MAX_CHARS) {
+      setCapWarn(`单条批注不能超过 ${COMMENT_MAX_CHARS} 字（当前 ${comment.length} 字）。`);
+      return;
+    }
     const err = onAddAnnotation({
       root: target.root,
       rel: target.rel,
@@ -695,8 +752,8 @@ function ImagePreview({
 
   const moved = Math.abs(view.z - 1) > 0.005 || Math.abs(view.x) > 0.5 || Math.abs(view.y) > 0.5;
   const pill = usePresence(moved, 140);
-  const draftAnchorRect = draftPopover ? toClampedVirtualRect(draftPopover.box, imgRect, wrapRef.current) : null;
-  const activePinAnchorRect = activePin ? toClampedVirtualRect(activePin.item, imgRect, wrapRef.current) : null;
+  const draftAnchorRect = visible && draftPopover ? toClampedVirtualRect(draftPopover.box, imgRect, wrapRef.current) : null;
+  const activePinAnchorRect = visible && activePin ? toClampedVirtualRect(activePin.item, imgRect, wrapRef.current) : null;
   const previewDrawBox = drawBox ?? draftPopover?.box ?? null;
 
   if (imgErr) {
@@ -704,7 +761,7 @@ function ImagePreview({
   }
 
   return (
-    <div className="image-stage">
+    <div ref={stageRef} className="image-stage">
       {canAnnotate && (
         <div className="image-toolbar" data-testid="image-annot-toolbar">
           <div className="ui-seg" role="group" aria-label="图片交互模式">
@@ -773,11 +830,17 @@ function ImagePreview({
         data-mode={effectivePan ? "pan" : "annotate"}
         data-dragging={dragging ? "1" : "0"}
         data-resetting={resetting ? "1" : "0"}
+        onPointerEnter={() => {
+          pointerInWrapRef.current = true;
+        }}
+        onPointerLeave={() => {
+          pointerInWrapRef.current = false;
+        }}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
-        onPointerUp={stopDrag}
-        onPointerCancel={stopDrag}
-        onLostPointerCapture={stopDrag}
+        onPointerUp={finishDrag}
+        onPointerCancel={cancelDrag}
+        onLostPointerCapture={cancelDrag}
         onDoubleClick={() => {
           if (effectivePan) reset();
         }}
@@ -828,8 +891,8 @@ function ImagePreview({
           <div className="image-annot-pins">
             {currentItems.map(({ item, globalIdx }) => {
               const r = normBoxToDisplayRect(item, imgRect);
-              const pinX = Math.max(4, Math.min(Math.max(4, wrapSize.w - 34), r.left));
-              const pinY = r.top >= 24 ? r.top - 22 : Math.max(4, Math.min(Math.max(4, wrapSize.h - 24), r.top + 4));
+              const pos = computePinPlacement(r, wrapSize.w, wrapSize.h);
+              if (!pos) return null;
               const active = activePinId === item.id;
               return (
                 <button
@@ -839,7 +902,7 @@ function ImagePreview({
                   data-testid="image-annot-pin"
                   data-index={String(globalIdx)}
                   title={`#${globalIdx} ${item.comment}`}
-                  style={{ transform: `translate(${pinX}px, ${pinY}px)` }}
+                  style={{ transform: `translate(${pos.x}px, ${pos.y}px)` }}
                   onClick={() => {
                     setDraftPopover(null);
                     setEditingPin(false);
@@ -870,8 +933,10 @@ function ImagePreview({
 
       {canAnnotate && (
         <FloatingAnchor
-          open={draftPopover !== null}
+          open={visible && draftPopover !== null}
           anchorRect={draftAnchorRect}
+          getAnchorRect={() => (visible && draftPopover ? toClampedVirtualRect(draftPopover.box, imgRect, wrapRef.current) : null)}
+          contextElement={wrapRef.current}
           onOpenChange={(next) => {
             if (!next) setDraftPopover(null);
           }}
@@ -894,6 +959,7 @@ function ImagePreview({
                 className="ui-textarea image-annot-textarea"
                 data-testid="image-annot-input"
                 rows={2}
+                maxLength={COMMENT_MAX_CHARS}
                 placeholder="写下这一区域的修改意见（Enter 保存，Shift+Enter 换行）"
                 value={draftPopover.text}
                 onChange={(e) => setDraftPopover((cur) => (cur ? { ...cur, text: e.target.value } : null))}
@@ -905,6 +971,13 @@ function ImagePreview({
                 }}
               />
               <div className="image-annot-pop-actions">
+                {draftPopover.text.length >= COMMENT_MAX_CHARS - 200 && (
+                  <span
+                    className={`image-annot-char-count${draftPopover.text.length > COMMENT_MAX_CHARS ? " image-annot-char-count--over" : ""}`}
+                  >
+                    {draftPopover.text.length}/{COMMENT_MAX_CHARS}
+                  </span>
+                )}
                 <button type="button" className="ui-btn ui-btn--ghost ui-btn--sm" onClick={() => setDraftPopover(null)}>
                   取消
                 </button>
@@ -912,7 +985,7 @@ function ImagePreview({
                   type="button"
                   className="ui-btn ui-btn--primary ui-btn--sm"
                   data-testid="image-annot-save"
-                  disabled={draftPopover.text.trim() === ""}
+                  disabled={draftPopover.text.trim() === "" || draftPopover.text.trim().length > COMMENT_MAX_CHARS}
                   onClick={saveDraft}
                 >
                   保存批注
@@ -925,8 +998,11 @@ function ImagePreview({
 
       {canAnnotate && (
         <FloatingAnchor
-          open={activePin !== null}
+          open={visible && activePin !== null}
           anchorRect={activePinAnchorRect}
+          getAnchorRect={() => (visible && activePin ? toClampedVirtualRect(activePin.item, imgRect, wrapRef.current) : null)}
+          contextElement={wrapRef.current}
+          ignoreOutsidePress={isPinElement}
           onOpenChange={(next) => {
             if (!next) {
               setActivePinId(null);
@@ -954,13 +1030,14 @@ function ImagePreview({
                     className="ui-textarea image-annot-textarea"
                     data-testid="image-annot-edit-input"
                     rows={2}
+                    maxLength={COMMENT_MAX_CHARS}
                     value={editText}
                     onChange={(e) => setEditText(e.target.value)}
                     onKeyDown={(e) => {
                       if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
                         e.preventDefault();
                         const next = editText.trim();
-                        if (next) {
+                        if (next && next.length <= COMMENT_MAX_CHARS) {
                           onUpdateAnnotation?.(activePin.item.id, next);
                           setEditingPin(false);
                         }
@@ -968,6 +1045,13 @@ function ImagePreview({
                     }}
                   />
                   <div className="image-annot-pop-actions">
+                    {editText.length >= COMMENT_MAX_CHARS - 200 && (
+                      <span
+                        className={`image-annot-char-count${editText.length > COMMENT_MAX_CHARS ? " image-annot-char-count--over" : ""}`}
+                      >
+                        {editText.length}/{COMMENT_MAX_CHARS}
+                      </span>
+                    )}
                     <button
                       type="button"
                       className="ui-btn ui-btn--ghost ui-btn--sm"
@@ -982,10 +1066,10 @@ function ImagePreview({
                       type="button"
                       className="ui-btn ui-btn--primary ui-btn--sm"
                       data-testid="image-annot-edit-save"
-                      disabled={editText.trim() === ""}
+                      disabled={editText.trim() === "" || editText.trim().length > COMMENT_MAX_CHARS}
                       onClick={() => {
                         const next = editText.trim();
-                        if (!next) return;
+                        if (!next || next.length > COMMENT_MAX_CHARS) return;
                         onUpdateAnnotation?.(activePin.item.id, next);
                         setEditingPin(false);
                       }}

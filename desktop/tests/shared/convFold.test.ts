@@ -2,6 +2,7 @@
 import { describe, expect, it } from "vitest";
 import type { OutFrame } from "../../src/shared/convFrames";
 import { bashSummary, cardParts, cardPhrase, charsText, claimWords, contextText, foldConv, lastContextReading, lookupsText, tokensText } from "../../src/shared/convFold";
+import { formatQuotedMessage, parseQuotedMessage } from "../../src/shared/quoteFormat";
 import { turnSegments } from "../../src/shared/toolView";
 import type { ConvEntry } from "../../src/shared/protocol";
 
@@ -761,5 +762,45 @@ describe("图片区域批注折叠：实时、历史回放、排队送达与退�
       { k: "frame", at: 3, frame: F("steer_returned", { items: [{ id: "q1", text: "补充", annotations }] }, 3) },
     ]);
     expect(ret.returned).toMatchObject({ text: "补充", annotations });
+  });
+
+  it("多条带引用/批注的排队消息在 steer_returned 或 exited 退回时不截断批注且无损合并引用信封", () => {
+    const q1Text = formatQuotedMessage([{ text: "助手原话 A" }], "追问 A");
+    const q2Text = formatQuotedMessage([{ text: "助手原话 B" }], "追问 B");
+    const eight = Array.from({ length: 8 }, (_, i) => ({ ...annotations[0], comment: `a${i}` }));
+    const six = Array.from({ length: 6 }, (_, i) => ({ ...annotations[0], comment: `b${i}` }));
+
+    const ret = foldConv([
+      { k: "frame", at: 1, frame: F("turn_started", { turn_id: "t1" }, 1) },
+      { k: "frame", at: 2, frame: F("queued", { id: "q1", text: q1Text, annotations: eight }, 2) },
+      { k: "frame", at: 3, frame: F("queued", { id: "q2", text: q2Text, annotations: six }, 3) },
+      {
+        k: "frame",
+        at: 4,
+        frame: F("steer_returned", {
+          items: [
+            { id: "q1", text: q1Text, annotations: eight },
+            { id: "q2", text: q2Text, annotations: six },
+          ],
+        }, 4),
+      },
+    ]);
+    expect(ret.returned?.annotations).toHaveLength(14);
+    expect(parseQuotedMessage(ret.returned!.text)).toEqual({
+      quotes: ["助手原话 A", "助手原话 B"],
+      body: "追问 A\n追问 B",
+    });
+
+    const exited = foldConv([
+      { k: "frame", at: 1, frame: F("turn_started", { turn_id: "t1" }, 1) },
+      { k: "frame", at: 2, frame: F("queued", { id: "q1", text: "普通排队", annotations: eight }, 2) },
+      { k: "frame", at: 3, frame: F("queued", { id: "q2", text: q2Text, annotations: six }, 3) },
+      { k: "exited", at: 4, code: 1, signal: null, stderrTail: "" },
+    ]);
+    expect(exited.returned?.annotations).toHaveLength(14);
+    expect(parseQuotedMessage(exited.returned!.text)).toEqual({
+      quotes: ["助手原话 B"],
+      body: "普通排队\n追问 B",
+    });
   });
 });

@@ -539,3 +539,134 @@ def test_aging_and_compact_compatible_with_annotated_user_messages(tmp_path: Pat
     transcript = compact.render_transcript(msgs[1:])
     assert "07-cover/edit-16x9.png" in transcript and "主标题偏左" in transcript and "帮我改下封面" in transcript
     assert "base64" not in transcript
+
+
+def test_resolve_annotations_idea_isolation_and_project_symlink_volume(tmp_path: Path) -> None:
+    """P0-1/P0-2：--idea 拒读 episodes（含软链逃逸）；企划会话放行 D81 软链成员卷且仍拒卷内二次软链逃逸。"""
+    repo = tmp_path / "repo"
+    ep1 = repo / "data" / "episodes" / "ep1"
+    (ep1 / "07-cover").mkdir(parents=True)
+    _png(ep1 / "07-cover" / "a.png")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _png(outside / "secret.png")
+    (ep1 / "ext").symlink_to(outside)
+
+    # --idea（ep_dir=None）严禁读 episodes（无论是否软链），但仍允许 shots
+    with pytest.raises(PermissionError):
+        vision.resolve_annotations(
+            [{"root": "episodes", "rel": "ep1/ext/secret.png", "x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2, "comment": "逃逸"}],
+            repo_root=repo, ep_dir=None,
+        )
+    with pytest.raises(PermissionError):
+        vision.resolve_annotations(
+            [{"root": "episodes", "rel": "ep1/07-cover/a.png", "x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2, "comment": "跨读"}],
+            repo_root=repo, ep_dir=None,
+        )
+    _png(repo / "data" / "library" / "shots" / "anime-a" / "s1.png")
+    shots_ok = vision.resolve_annotations(
+        [{"root": "shots", "rel": "anime-a/s1.png", "x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2, "comment": "镜头库"}],
+        repo_root=repo, ep_dir=None,
+    )
+    assert shots_ok[0]["display_path"] == "data/library/shots/anime-a/s1.png"
+
+    # 企划会话（D81）：放行直接一级软链成员卷，正确算 display_path；成员卷内部再放软链指向卷外必须被拒
+    proj = repo / "data" / "episodes" / "P"
+    proj.mkdir()
+    (proj / "00-project.md").write_text("企划: P\n", encoding="utf-8")
+    ext_vol = tmp_path / "ext_vol"
+    (ext_vol / "07-cover").mkdir(parents=True)
+    _png(ext_vol / "07-cover" / "v.png")
+    (ext_vol / "07-cover" / "escape.png").symlink_to(outside / "secret.png")
+    (proj / "vol1").symlink_to(ext_vol)
+
+    ok_proj = vision.resolve_annotations(
+        [{"root": "episodes", "rel": "P/vol1/07-cover/v.png", "x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2, "comment": "软链卷"}],
+        repo_root=repo, ep_dir=proj,
+    )
+    assert ok_proj[0]["display_path"] == "vol1/07-cover/v.png"
+
+    with pytest.raises(PermissionError, match="越界"):
+        vision.resolve_annotations(
+            [{"root": "episodes", "rel": "P/vol1/07-cover/escape.png", "x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2, "comment": "卷内逃逸"}],
+            repo_root=repo, ep_dir=proj,
+        )
+
+
+def test_turn_annotation_cap_across_steer_exif_cache_bad_file_and_bedrock(tmp_path: Path, monkeypatch) -> None:
+    """P1-5/P1-6/P1-8：首条+steer 共享 16 张上限；缓存命中零重复 Image.open；截断坏图早报错；EXIF 旋正；Bedrock 不丢图。"""
+    repo = tmp_path / "repo"
+    ep1 = repo / "data" / "episodes" / "ep1"
+    (ep1 / "07-cover").mkdir(parents=True)
+    batch = []
+    for i in range(12):
+        _png(ep1 / "07-cover" / f"c{i}.png", size=(120, 120), color=(i * 20, 60, 100))
+        batch.append({"root": "episodes", "rel": f"ep1/07-cover/c{i}.png", "x": 0.1, "y": 0.1, "w": 0.3, "h": 0.3, "comment": f"m{i}"})
+    r1 = vision.resolve_annotations(batch, repo_root=repo, ep_dir=ep1)
+    r2 = vision.resolve_annotations(batch, repo_root=repo, ep_dir=ep1)
+    msgs = [
+        {"role": "system", "content": "s"},
+        {"role": "user", "content": vision.format_annotations_text(r1), vision.ANNOTATIONS_KEY: vision.make_annotations_meta(r1, "")},
+        {"role": "user", "content": vision.format_annotations_text(r2), llm_mod.STEER_KEY: True, vision.ANNOTATIONS_KEY: vision.make_annotations_meta(r2, "")},
+    ]
+    assert vision.count_turn_images(msgs) == vision.MAX_ANNOTATION_IMAGES_PER_TURN
+    vision._ANNOT_CACHE.clear()
+    attached = vision.attach_images(msgs)
+    total_urls = sum(len(_images(m)) for m in attached if m.get("role") == "user")
+    assert total_urls == vision.MAX_ANNOTATION_IMAGES_PER_TURN
+    # 最新 steer 的 12 处裁切全部保留，较早消息超出的裁切给出显式省略说明
+    assert len(_images(attached[2])) >= 12
+    assert "已达上限" in _texts(attached[1])
+
+    # P1-6: 同一回合二次 attach_images 命中缓存时不再触发 Image.open 全图解码
+    open_calls = 0
+    real_open = Image.open
+
+    def counted_open(*args, **kwargs):
+        nonlocal open_calls
+        open_calls += 1
+        return real_open(*args, **kwargs)
+
+    monkeypatch.setattr(Image, "open", counted_open)
+    vision.attach_images(msgs)
+    assert open_calls == 0, f"缓存命中不应重新解码原图，实际 Image.open={open_calls}"
+    monkeypatch.setattr(Image, "open", real_open)
+
+    # P1-6: 截断坏图必须在 resolve_annotations 阶段直接报 ValueError，不放过再误报文件变更
+    good_bytes = (ep1 / "07-cover" / "c0.png").read_bytes()
+    (ep1 / "07-cover" / "truncated.png").write_bytes(good_bytes[: max(24, len(good_bytes) // 3)])
+    with pytest.raises(ValueError, match="损坏|打不开"):
+        vision.resolve_annotations(
+            [{"root": "episodes", "rel": "ep1/07-cover/truncated.png", "x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2, "comment": "坏图"}],
+            repo_root=repo, ep_dir=ep1,
+        )
+
+    # P1-8a: EXIF Orientation=6（原始 200×100，浏览器显示 100×200）必须旋正对齐
+    img_ex = Image.new("RGB", (200, 100), "white")
+    exif = img_ex.getexif()
+    exif[274] = 6
+    img_ex.save(ep1 / "07-cover" / "exif.jpg", "JPEG", exif=exif)
+    r_ex = vision.resolve_annotations(
+        [{"root": "episodes", "rel": "ep1/07-cover/exif.jpg", "x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2, "comment": "旋正"}],
+        repo_root=repo, ep_dir=ep1,
+    )
+    assert (r_ex[0]["width"], r_ex[0]["height"]) == (100, 200)
+
+    # P1-8b: Bedrock Converse 适配器保留全部多模态 image block（含 format 与 base64 bytes）
+    b_cfg = llm_mod.LLMConfig(
+        base_url="https://example.invalid",
+        model="anthropic.claude-3-5-sonnet",
+        api_key="k",
+        api_protocol="bedrock-converse-stream",
+    )
+    b_payload, _ = llm_mod._bedrock_request(
+        b_cfg,
+        llm_mod._wire_messages(vision.attach_images(msgs[:2]), "reasoning"),
+        None,
+        "reasoning",
+        None,
+    )
+    user_blocks = b_payload["messages"][0]["content"]
+    img_blocks = [b for b in user_blocks if isinstance(b, dict) and "image" in b]
+    assert len(img_blocks) == vision.count_turn_images(msgs[:2])
+    assert all(b["image"]["format"] == "jpeg" and len(b["image"]["source"]["bytes"]) > 100 for b in img_blocks)

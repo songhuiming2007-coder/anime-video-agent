@@ -23,7 +23,7 @@ import { formatRelTime } from "../shared/relTime";
 import { filterEpisodes, groupByStep } from "../shared/episodeView";
 import { filterProject, plainEpisodes, progressSegments, projectBadges, projectTitle, timeline, volumeRows, volumeStage } from "../shared/projectView";
 import { AnswerDock, RequestCards } from "./HumanCards";
-import { Composer } from "./Composer";
+import { clearComposerState, Composer } from "./Composer";
 import { ConversationPane, HandoffStrip } from "./ConversationPane";
 import { isScriptDirty, ScriptEditor } from "./ScriptEditor";
 import { VoicePanel } from "./VoicePanel";
@@ -160,6 +160,8 @@ function Main() {
   /** D81：正在企划会话里的企划（projKey）；与 active（某卷 / 普通期）、showIdea 三者互斥——打开任一处即清另两处 */
   const [activeProject, setActiveProject] = useState<string | null>(null);
   const [linked, setLinked] = useState(false);
+  /** 仓库切换代次：切仓时递增，通知 Composer 丢弃旧仓库在途请求的失败回灌 */
+  const [repoGen, setRepoGen] = useState(0);
   /** 激活 / 刷新在途（载入含 heal 与 status），供界面与 e2e 判断载入是否结束 */
   const [loading, setLoading] = useState(0);
   const [preview, setPreview] = useState<PreviewTarget | null>(null);
@@ -510,6 +512,8 @@ function Main() {
       if (r.problem) setError(`仓库未切换：${r.problem}`);
       if (!r.changed) return;
       ideaReqGenRef.current += 1;
+      setRepoGen((n) => n + 1);
+      clearComposerState();
       setShowIdea(true);
       setActive(null);
       setActiveProject(null);
@@ -973,6 +977,7 @@ function Main() {
               toolsExpanded={toolsExpanded}
               thinkingExpanded={thinkingExpanded}
               sessionGen={conv?.generation ?? ""}
+              quoteCount={(quotesByConv[convKey] ?? EMPTY_QUOTES).length}
               onQuote={addQuote}
               onOpenImage={jumpToImage}
               lead={<SessionNotes info={readyInfo(conv?.entries ?? [])} keyProblem={conv?.keyProblem ?? null} onOpenLogin={openLogin} />}
@@ -996,6 +1001,7 @@ function Main() {
             <Composer
               rpc={rpc}
               convKey={convKey}
+              repoGen={repoGen}
               running={conv?.phase === "running"}
               turnId={conv?.turnId ?? null}
               queued={folded.queued}
@@ -1131,6 +1137,7 @@ function Main() {
                       target={preview}
                       hasEpisode={Boolean(ep && !showIdea && active !== null)}
                       head={!(ep && !showIdea && active !== null)}
+                      visible={layout.previewOpen && previewState === "open"}
                       annotations={regionCommentsByConv[convKey] ?? EMPTY_REGION_COMMENTS}
                       onAddAnnotation={addRegionComment}
                       onUpdateAnnotation={updateRegionComment}
