@@ -714,4 +714,18 @@ describe("D174 重复调用防重拦截：实时帧与历史回放一致还原 d
     expect(histTools[0]).toMatchObject({ k: "tool", ok: false, duplicate: true, observation: dupObs, verdict: null, hist: true });
     expect(histTools[1]).toMatchObject({ k: "tool", ok: false, duplicate: false, observation: "real err", verdict: null, hist: true });
   });
+
+  it("仅收到 tool{start, duplicate:true}（尚无 end）与孤立 tool{end, duplicate:true}（无 start）均准确保留 duplicate 标记", () => {
+    const startOnly = foldConv([
+      { k: "frame", at: 1, frame: F("tool", { turn_id: "t1", phase: "start", index: 0, name: "read_artifact", summary: "facts.jsonl", ok: null, observation: null, duplicate: true }, 1) },
+    ]);
+    expect(startOnly.rows).toHaveLength(1);
+    expect(startOnly.rows[0]).toMatchObject({ k: "tool", ok: null, duplicate: true, observation: null, verdict: null });
+
+    const endOnly = foldConv([
+      { k: "frame", at: 1, frame: toolEnd("read_artifact", 0, false, 1, dupObs, true) },
+    ]);
+    expect(endOnly.rows).toHaveLength(1);
+    expect(endOnly.rows[0]).toMatchObject({ k: "tool", ok: false, duplicate: true, observation: dupObs, verdict: null });
+  });
 });

@@ -791,10 +791,10 @@ def is_duplicate_tool_result(origin: str, content: Any) -> bool:
     """
     if origin != "synthetic_tool":
         return False
-    text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
     try:
+        text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
         parsed = json.loads(text)
-    except (TypeError, json.JSONDecodeError):
+    except (TypeError, ValueError):
         return False
     if not isinstance(parsed, dict) or parsed.get("ok") is not False:
         return False

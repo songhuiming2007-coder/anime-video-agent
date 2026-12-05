@@ -2104,6 +2104,9 @@ def test_d174_is_duplicate_tool_result_distinguishes_origin_and_payload() -> Non
     assert is_duplicate_tool_result("synthetic_tool", human_rej) is False
     assert is_duplicate_tool_result("synthetic_tool", json.dumps({"ok": True, "error": "重复调用：x"})) is False
     assert is_duplicate_tool_result("synthetic_tool", "not json") is False
+    # P2-3：传入不可 JSON 序列化对象时返回 False 而非抛 TypeError
+    assert is_duplicate_tool_result("synthetic_tool", object()) is False
+    assert is_duplicate_tool_result("synthetic_tool", {"ok": False, "error": object()}) is False
 
 
 def test_d174_send_history_emits_duplicate_key_only_for_synthetic_duplicates() -> None:

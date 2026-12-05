@@ -61,6 +61,7 @@ from pipeline.agent.compact import (
 )
 from pipeline.agent.tools import (
     LOOKUP_KINDS,
+    TOOL_SCHEMAS,
     ToolContext,
     active_script_path,
     assert_egress_boundary,
@@ -3268,11 +3269,9 @@ def run_tool_loop(
         aged_exhausted.clear()
 
     def _reconcile_dedup_after_compaction() -> None:
-        """D175：回合内自动压缩原地改写 convo 后，重映射保留在 tail 的工具下标并释放已压进摘要的键。"""
-        # 压缩已重置上下文水位：此前因超限老化耗尽配额的键一并释放，允许在更宽裕的窗口下重读
-        for key in list(aged_exhausted):
-            dedup.pop(key, None)
-            aged_releases.pop(key, None)
+        """D175：回合内自动压缩原地改写 convo 后，重置老化重读配额、重映射保留在 tail 的只读下标并释放已压进摘要的键。"""
+        # 压缩已重置上下文水位：无论之前老化过 1–2 次还是已耗尽配额，均统一清零重读计数
+        aged_releases.clear()
         aged_exhausted.clear()
         if not dedup_index_to_entry:
             return
@@ -3285,7 +3284,10 @@ def run_tool_loop(
                 if cid:
                     call_id_to_idx[cid] = new_idx
         remapped: dict[int, tuple[tuple[str, str], dict[str, Any]]] = {}
-        for old_idx, (key, msg_obj) in dedup_index_to_entry.items():
+        surviving_latest: dict[tuple[str, str], int] = {}
+        tracked_keys: set[tuple[str, str]] = set()
+        for _old_idx, (key, msg_obj) in sorted(dedup_index_to_entry.items()):
+            tracked_keys.add(key)
             new_idx = msg_id_to_idx.get(id(msg_obj))
             if new_idx is None:
                 cid = str(msg_obj.get("tool_call_id") or "")
@@ -3293,12 +3295,15 @@ def run_tool_loop(
                     new_idx = call_id_to_idx.get(cid)
             if new_idx is not None:
                 remapped[new_idx] = (key, convo[new_idx])
-                if dedup.get(key) == old_idx:
-                    dedup[key] = new_idx
-            elif dedup.get(key) == old_idx:
+                surviving_latest[key] = new_idx
+        for key, new_idx in surviving_latest.items():
+            # 调用前已清空 intra_turn_aged_indices：留在 tail 的只读消息在下轮以完整原文重现，恢复 dedup 保护；
+            # 若该键后续已被人拒（dedup[key] is None），保留 None 哨兵不降级。
+            if key not in dedup or dedup[key] is not None:
+                dedup[key] = new_idx
+        for key in tracked_keys - set(surviving_latest):
+            if dedup.get(key) is not None:
                 dedup.pop(key, None)
-                aged_releases.pop(key, None)
-                aged_exhausted.discard(key)
         dedup_index_to_entry.clear()
         dedup_index_to_entry.update(remapped)
 
@@ -3313,7 +3318,9 @@ def run_tool_loop(
             and convo[-1].get("tool_call_id") == msg.get("tool_call_id")
         ):
             key = dedup_key(name, args)
-            if key in dedup:
+            # 仅对无副作用只读工具（fail-closed，与 session.py 同口径）登记老化/压缩可释放映射；
+            # bash / run_pipeline / fact_add / write_* 等有副作用工具保持 dedup[key]=None，兑现 aging.py 禁止重放契约。
+            if key in dedup and TOOL_SCHEMAS.get(name, {}).get("side_effect") is False:
                 idx = len(convo) - 1
                 dedup_index_to_entry[idx] = (key, convo[idx])
                 dedup[key] = idx
@@ -3323,8 +3330,12 @@ def run_tool_loop(
     def _record_aged_indices(base: list[dict[str, Any]], cand: list[dict[str, Any]]) -> None:
         for idx, (old_m, new_m) in enumerate(zip(base, cand)):
             if old_m is not new_m and isinstance(new_m, dict) and new_m.get("role") == "tool":
+                if idx in intra_turn_aged_indices:
+                    continue
                 intra_turn_aged_indices.add(idx)
-                entry = dedup_index_to_entry.pop(idx, None)
+                # 保留 dedup_index_to_entry 中的只读消息引用至 _clear_dedup 或压缩对账，
+                # 以便压缩保留在 tail 的已老化消息复活完整原文时能准确恢复 dedup 保护。
+                entry = dedup_index_to_entry.get(idx)
                 if entry is not None:
                     key = entry[0]
                     if dedup.get(key) == idx:

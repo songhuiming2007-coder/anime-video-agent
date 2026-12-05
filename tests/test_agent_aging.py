@@ -872,11 +872,13 @@ def test_24_d175_proactive_aging_releases_only_aged_dedup_keys(root: Path, monke
 
 
 def test_25_d175_400_overflow_retry_releases_aged_dedup_keys(root: Path, monkeypatch) -> None:  # noqa: F811
-    """D175：400 超限重试触发逐级老化（k=1 与 k=0）后，对应被老化的工具键释放重读，未老化键仍拦重。"""
+    """D175：400 超限重试触发逐级老化（k=1 与 k=1→k=0）后，对应被老化的工具键释放重读，未老化键仍拦重。"""
     monkeypatch.setenv("AVA_TEST_KEY", "k")
     unknown_cfg = llm_mod.LLMConfig(base_url=LOOP_CFG.base_url, model="unlisted-model", api_key="k")
     r1 = "FIRST-" + "填" * 10_000
     r2 = "SECOND-" + "填" * 10_000
+
+    # 1) k=1 即降至上限以下：仅 p1 被老化释放，最新批 p2 留在上下文仍判重
     executed: list[str] = []
 
     def fake_exec(name: str, args: dict, ctx) -> dict:
@@ -889,7 +891,7 @@ def test_25_d175_400_overflow_retry_releases_aged_dedup_keys(root: Path, monkeyp
     step = 0
     k1_tripped = False
 
-    def fake_chat(messages, tools=None, **kw):
+    def fake_chat_k1(messages, tools=None, **kw):
         nonlocal step, k1_tripped
         tool_chars = sum(len(str(m.get("content") or "")) for m in messages if m.get("role") == "tool")
         if step == 0:
@@ -914,7 +916,7 @@ def test_25_d175_400_overflow_retry_releases_aged_dedup_keys(root: Path, monkeyp
             }
         return {"role": "assistant", "content": "完成"}
 
-    monkeypatch.setattr(llm_mod, "chat_complete", fake_chat)
+    monkeypatch.setattr(llm_mod, "chat_complete", fake_chat_k1)
     convo: list[dict] = [{"role": "system", "content": "S"}, _user("开工")]
     out = run_tool_loop(convo, ctx=ToolContext(scope="creative", root=root), config=unknown_cfg, control=build_control(convo))
 
@@ -924,6 +926,54 @@ def test_25_d175_400_overflow_retry_releases_aged_dedup_keys(root: Path, monkeyp
     by_cid = {m["tool_call_id"]: json.loads(m["content"]) for m in convo if m.get("role") == "tool"}
     assert by_cid["c1_retry"]["ok"] is True
     assert by_cid["c2_dup"]["ok"] is False and "重复调用" in by_cid["c2_dup"]["error"]
+
+    # 2) k=1 仍触发 400、继续降级到 k=0：连最新批 p2 也老化释放，重读 p1 与 p2 均放行
+    executed2: list[str] = []
+
+    def fake_exec2(name: str, args: dict, ctx) -> dict:
+        p = str(args.get("path", ""))
+        executed2.append(p)
+        return {"ok": True, "result": {"data": r1 if p == "p1.md" else r2}}
+
+    patch_execute(monkeypatch, fake_exec2)
+    step2 = 0
+    overflow_hits = 0
+    k0_seen_tools: list[str] = []
+
+    def fake_chat_k0(messages, tools=None, **kw):
+        nonlocal step2, overflow_hits, k0_seen_tools
+        tool_contents = [str(m.get("content") or "") for m in messages if m.get("role") == "tool"]
+        tool_chars = sum(len(t) for t in tool_contents)
+        if step2 == 0:
+            step2 = 1
+            return _call("k0_c1", path="p1.md")
+        if step2 == 1:
+            step2 = 2
+            return _call("k0_c2", path="p2.md")
+        if step2 == 2:
+            # 5,000 逼迫先过 k=1（~10.4k，再 400）再跌到 k=0（~900，放行）
+            if tool_chars > 5_000:
+                overflow_hits += 1
+                raise llm_mod.LLMError("LLM HTTP 400: maximum context length exceeded", status_code=400)
+            k0_seen_tools = tool_contents
+            step2 = 3
+            return {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "k0_c1_retry", "type": "function", "function": {"name": "read_artifact", "arguments": json.dumps({"path": "p1.md"})}},
+                    {"id": "k0_c2_retry", "type": "function", "function": {"name": "read_artifact", "arguments": json.dumps({"path": "p2.md"})}},
+                ],
+            }
+        return {"role": "assistant", "content": "完成"}
+
+    monkeypatch.setattr(llm_mod, "chat_complete", fake_chat_k0)
+    convo2: list[dict] = [{"role": "system", "content": "S"}, _user("极限超限")]
+    out2 = run_tool_loop(convo2, ctx=ToolContext(scope="creative", root=root), config=unknown_cfg, control=build_control(convo2))
+    assert out2["stopped"] == "done" and overflow_hits == 2
+    assert len(k0_seen_tools) == 2 and all(t.startswith("[工具结果已老化｜") for t in k0_seen_tools)
+    assert executed2 == ["p1.md", "p2.md", "p1.md", "p2.md"]
+    assert out2["duplicates_rejected"] == 0
 
 
 def test_26_d175_aged_reread_cap_stops_infinite_loop_and_resets_on_write(root: Path, monkeypatch) -> None:  # noqa: F811
@@ -992,12 +1042,18 @@ def test_26_d175_aged_reread_cap_stops_infinite_loop_and_resets_on_write(root: P
 
 
 def test_27_d175_mid_turn_compaction_reconciles_dedup_indices(root: Path, monkeypatch) -> None:  # noqa: F811
-    """D175：回合内自动压缩原地截断 convo 后，压进摘要的键立即释放，保留在 tail 的键随新下标继续防重且后续老化仍可准确释放。"""
+    """D175：回合内自动压缩原地截断 convo 后：
+    1) 压进摘要的只读键释放，留在 tail（含浅拷贝按 tool_call_id 回落）的键随新下标继续防重且后续老化仍释放；
+    2) 压缩前仅老化 1–2 次、尚未耗尽的键在压缩后配额清零（不跨压缩泄漏）；
+    3) 压缩前已老化（含已入 aged_exhausted 与仅老化 1 次）但消息留在 tail 复活完整原文的键恢复 dedup 保护；
+    4) 压缩前曾人拒的键（None 哨兵）即使更早读本留在 tail 也不被降级为可释放。"""
     monkeypatch.setenv("AVA_TEST_KEY", "k")
-    _compact_cfg(root, window=10_000, auto=False)  # safe_tokens = 7,500
+    _compact_cfg(root, window=10_000, auto=False)  # safe_tokens = 7,500, hard_tokens = 9,500
     r1 = "C1-" + "填" * 5_000
     r2 = "C2-" + "填" * 5_000
     r3 = "C3-" + "填" * 5_000
+
+    # ---- 1) 基础重映射 + 浅拷贝 tool_call_id 回落 ----
     executed: list[str] = []
 
     def fake_exec(name: str, args: dict, ctx) -> dict:
@@ -1012,18 +1068,18 @@ def test_27_d175_mid_turn_compaction_reconciles_dedup_indices(root: Path, monkey
 
     def fake_compact(msgs: list[dict], _hint: int | None):
         nonlocal compacted_once
-        # 在拿到 p1 和 p2 后（此时 convo 含 sys, user, a1, t1, a2, t2）原地压掉 a1/t1，仅保留 a2/t2 并插摘要
+        # 在拿到 p1 和 p2 后（此时 convo 含 sys, user, a1, t1, a2, t2）原地压掉 a1/t1，
+        # 仅保留 a2/t2 并对 t2 做浅拷贝以覆盖 tool_call_id 回落匹配
         tool_ids = [m.get("tool_call_id") for m in msgs if m.get("role") == "tool"]
         if not compacted_once and tool_ids == ["c1", "c2"]:
             compacted_once = True
-            msgs[:] = [msgs[0], {"role": "user", "content": "[对话摘要] 含 p1"}, msgs[4], msgs[5]]
+            msgs[:] = [msgs[0], {"role": "user", "content": "[对话摘要] 含 p1"}, msgs[4], dict(msgs[5])]
             return {"ok": True, "tokens_before": 9000, "tokens_after": 5200}
         return None
 
     script = LoopScript([
         _call("c1", path="p1.md"),
         _call("c2", path="p2.md"),
-        # 压缩后：p1 已压进摘要应放行；p2 仍在 tail 应判重；p3 拉入后触发下轮将新下标处的 p2 老化
         {
             "role": "assistant",
             "content": None,
@@ -1033,7 +1089,6 @@ def test_27_d175_mid_turn_compaction_reconciles_dedup_indices(root: Path, monkey
                 {"id": "c3", "type": "function", "function": {"name": "read_artifact", "arguments": json.dumps({"path": "p3.md"})}},
             ],
         },
-        # 此时 p2（位于压缩后平移的新下标）已被主动老化 → 重读 p2 放行
         _call("c2_after_age", path="p2.md"),
         {"role": "assistant", "content": "完成"},
     ])
@@ -1051,11 +1106,206 @@ def test_27_d175_mid_turn_compaction_reconciles_dedup_indices(root: Path, monkey
     assert by_cid["c2_still_in_tail"]["ok"] is False and "上次结果见上文" in by_cid["c2_still_in_tail"]["error"]
     assert by_cid["c2_after_age"]["ok"] is True
 
+    # ---- 2) P1-1 漏洞 1：压缩前老化 2 次（未入 aged_exhausted）→ 压缩后配额清零，获满额重读 ----
+    huge = "H-" + "填" * 12_000
+    ex2: list[str] = []
+
+    def fake_exec2(name: str, args: dict, ctx) -> dict:
+        p = str(args.get("path", ""))
+        ex2.append(p)
+        return {"ok": True, "result": {"data": "ok" if p == "s.md" else huge}}
+
+    patch_execute(monkeypatch, fake_exec2)
+    cmp2_done = False
+
+    def fake_compact2(msgs: list[dict], _hint: int | None):
+        nonlocal cmp2_done
+        tool_ids = [m.get("tool_call_id") for m in msgs if m.get("role") == "tool"]
+        if not cmp2_done and tool_ids == ["h1", "h2", "s1"]:
+            cmp2_done = True
+            msgs[:] = [msgs[0], {"role": "user", "content": "[摘要]"}, msgs[-2], msgs[-1]]
+            return {"ok": True, "tokens_before": 9000, "tokens_after": 1000}
+        return None
+
+    script2 = LoopScript([
+        _call("h1", path="huge.md"),  # 老化 → aged_releases=1
+        _call("h2", path="huge.md"),  # 老化 → aged_releases=2（未入 aged_exhausted）
+        _call("s1", path="s.md"),     # 触发压缩，把 h1/h2 压进摘要并重置 aged_releases
+        _call("h3", path="huge.md"),  # 压缩后第 1 读，老化 → aged_releases=1
+        _call("h4", path="huge.md"),  # 压缩后第 2 读，老化 → aged_releases=2
+        _call("h5", path="huge.md"),  # 压缩后第 3 读仍放行
+        {"role": "assistant", "content": "完成"},
+    ])
+    monkeypatch.setattr(llm_mod, "chat_complete", script2)
+    convo2: list[dict] = [{"role": "system", "content": "S"}, _user("测配额重置")]
+    ctrl2 = build_control(convo2)
+    ctrl2.compact = fake_compact2
+    out2 = run_tool_loop(convo2, ctx=ToolContext(scope="creative", root=root), config=LOOP_CFG, control=ctrl2)
+    assert out2["stopped"] == "done" and cmp2_done is True
+    assert out2["duplicates_rejected"] == 0 and ex2.count("huge.md") == 5
+
+    # ---- 3a) P1-1 漏洞 2（exhausted 尾部复活）：a3 入 aged_exhausted 后留在 tail，复活原文并恢复 dedup ----
+    big_a = "A-" + "填" * 6_000
+    big_b = "B-" + "填" * 6_000
+    big_c = "C-" + "填" * 6_000
+    ex3: list[str] = []
+
+    def fake_exec3(name: str, args: dict, ctx) -> dict:
+        p = str(args.get("path", ""))
+        ex3.append(p)
+        data = {"a.md": big_a, "b.md": big_b, "c.md": big_c, "tiny.md": "TINY"}[p]
+        return {"ok": True, "result": {"data": data}}
+
+    patch_execute(monkeypatch, fake_exec3)
+    cmp3_done = False
+
+    def fake_compact3(msgs: list[dict], _hint: int | None):
+        nonlocal cmp3_done
+        tool_ids = [m.get("tool_call_id") for m in msgs if m.get("role") == "tool"]
+        # b3 后的请求先把 a3 老化入 aged_exhausted 并返回 t1；t1 落史后压缩，保留浅拷贝 a3 + t1 在 tail
+        if not cmp3_done and tool_ids and tool_ids[-1] == "t1":
+            cmp3_done = True
+            idx_a3 = next(i for i, m in enumerate(msgs) if m.get("tool_call_id") == "a3")
+            msgs[:] = [
+                msgs[0],
+                {"role": "user", "content": "[对话摘要] 含 a1/b1/a2/b2/b3"},
+                msgs[idx_a3 - 1],
+                dict(msgs[idx_a3]),
+                msgs[-2],
+                msgs[-1],
+            ]
+            return {"ok": True, "tokens_before": 9000, "tokens_after": 6200}
+        return None
+
+    script3 = LoopScript([
+        _call("a1", path="a.md"),
+        _call("b1", path="b.md"),  # 老化 a1 (rel=1)
+        _call("a2", path="a.md"),  # 老化 b1 (rel=1)
+        _call("b2", path="b.md"),  # 老化 a2 (rel=2)
+        _call("a3", path="a.md"),  # 老化 b2 (rel=2)
+        _call("b3", path="b.md"),  # 下轮请求前老化 a3 → a.md 入 aged_exhausted
+        _call("t1", path="tiny.md"),
+        # 压缩后 a3 原文复活在 tail：重调 a.md 须按「上次结果见上文」拦重；拉入 c1 再次把新下标的 a3 老化
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": "a_dup_in_tail", "type": "function", "function": {"name": "read_artifact", "arguments": json.dumps({"path": "a.md"})}},
+                {"id": "c1", "type": "function", "function": {"name": "read_artifact", "arguments": json.dumps({"path": "c.md"})}},
+            ],
+        },
+        # 再次老化新下标 a3 后（配额已清零），重读 a.md 应再次放行
+        _call("a_after_reage", path="a.md"),
+        {"role": "assistant", "content": "完成"},
+    ])
+    monkeypatch.setattr(llm_mod, "chat_complete", script3)
+    convo3: list[dict] = [{"role": "system", "content": "S"}, _user("测尾部复活")]
+    ctrl3 = build_control(convo3)
+    ctrl3.compact = fake_compact3
+    out3 = run_tool_loop(convo3, ctx=ToolContext(scope="creative", root=root), config=LOOP_CFG, control=ctrl3)
+    assert out3["stopped"] == "done" and cmp3_done is True
+    # Req 7（索引 7）是压缩后的首请求：a3 须以完整原文复活
+    req_after_cmp_tools = [m["content"] for m in script3.requests[7]["messages"] if m.get("role") == "tool"]
+    assert big_a in req_after_cmp_tools[0], "压缩清掉 intra_turn_aged_indices 后 tail 里的 a3 应完整原文复活"
+    assert out3["duplicates_rejected"] == 1
+    by_cid3 = {m["tool_call_id"]: json.loads(m["content"]) for m in convo3 if m.get("role") == "tool"}
+    assert by_cid3["a_dup_in_tail"]["ok"] is False and "上次结果见上文" in by_cid3["a_dup_in_tail"]["error"]
+    assert "老化移出" not in by_cid3["a_dup_in_tail"]["error"]
+    assert by_cid3["a_after_reage"]["ok"] is True
+    assert ex3.count("a.md") == 4
+
+    # ---- 3b) P1-1 漏洞 2（仅老化 1 次、已从 dedup 弹出的消息留在 tail 复活）----
+    ex3b: list[str] = []
+
+    def fake_exec3b(name: str, args: dict, ctx) -> dict:
+        p = str(args.get("path", ""))
+        ex3b.append(p)
+        return {"ok": True, "result": {"data": {"a.md": big_a, "b.md": big_b, "tiny.md": "TINY"}[p]}}
+
+    patch_execute(monkeypatch, fake_exec3b)
+    cmp3b_done = False
+
+    def fake_compact3b(msgs: list[dict], _hint: int | None):
+        nonlocal cmp3b_done
+        tool_ids = [m.get("tool_call_id") for m in msgs if m.get("role") == "tool"]
+        if not cmp3b_done and tool_ids == ["a1", "b1", "t1"]:
+            cmp3b_done = True
+            idx_a1 = next(i for i, m in enumerate(msgs) if m.get("tool_call_id") == "a1")
+            msgs[:] = [msgs[0], {"role": "user", "content": "[摘要] 含 b1"}, msgs[idx_a1 - 1], msgs[idx_a1], msgs[-2], msgs[-1]]
+            return {"ok": True, "tokens_before": 9000, "tokens_after": 6200}
+        return None
+
+    script3b = LoopScript([
+        _call("a1", path="a.md"),
+        _call("b1", path="b.md"),  # 下轮请求前老化 a1 并从 dedup 弹出
+        _call("t1", path="tiny.md"),
+        _call("a_dup_revived", path="a.md"),  # 压缩后 a1 复活在 tail → 必须重新拦重
+        {"role": "assistant", "content": "ok"},
+    ])
+    monkeypatch.setattr(llm_mod, "chat_complete", script3b)
+    convo3b: list[dict] = [{"role": "system", "content": "S"}, _user("测一次老化复活")]
+    ctrl3b = build_control(convo3b)
+    ctrl3b.compact = fake_compact3b
+    out3b = run_tool_loop(convo3b, ctx=ToolContext(scope="creative", root=root), config=LOOP_CFG, control=ctrl3b)
+    assert out3b["stopped"] == "done" and cmp3b_done is True
+    req_revived = [m["content"] for m in script3b.requests[3]["messages"] if m.get("role") == "tool"]
+    assert big_a in req_revived[0]
+    assert out3b["duplicates_rejected"] == 1 and ex3b == ["a.md", "b.md", "tiny.md"]
+
+    # ---- 4) 人拒哨兵（None）在压缩后不因旧成功副本留在 tail 而被降级为可释放 ----
+    review_a_count = 0
+
+    def reject_second_a(name: str, args: dict) -> llm_mod.Decision:
+        nonlocal review_a_count
+        if name == "read_artifact" and args.get("path") == "a.md":
+            review_a_count += 1
+            if review_a_count >= 2:
+                return llm_mod.Decision(ok=False, provenance="human", reason="禁止再次读取 a.md")
+        return llm_mod.Decision(ok=True, provenance="card_free")
+
+    ex4: list[str] = []
+
+    def fake_exec4(name: str, args: dict, ctx) -> dict:
+        p = str(args.get("path", ""))
+        ex4.append(p)
+        return {"ok": True, "result": {"data": {"a.md": big_a, "b.md": big_b, "c.md": big_c}[p]}}
+
+    patch_execute(monkeypatch, fake_exec4)
+    cmp4_done = False
+
+    def fake_compact4(msgs: list[dict], _hint: int | None):
+        nonlocal cmp4_done
+        tool_ids = [m.get("tool_call_id") for m in msgs if m.get("role") == "tool"]
+        if not cmp4_done and tool_ids == ["a1", "b1", "a_rej"]:
+            cmp4_done = True
+            idx_a1 = next(i for i, m in enumerate(msgs) if m.get("tool_call_id") == "a1")
+            msgs[:] = [msgs[0], {"role": "user", "content": "[摘要] 含 b1"}, msgs[idx_a1 - 1], msgs[idx_a1], msgs[-2], msgs[-1]]
+            return {"ok": True, "tokens_before": 9000, "tokens_after": 6200}
+        return None
+
+    script4 = LoopScript([
+        _call("a1", path="a.md"),
+        _call("b1", path="b.md"),     # 老化 a1 释放 dedup[a]
+        _call("a_rej", path="a.md"),  # 第 2 次被 review 拒绝 → dedup[a] = None
+        _call("c1", path="c.md"),     # 压缩把 a1 留在 tail；拉入 c1 再次把 a1 老化
+        _call("a_must_stay_blocked", path="a.md"),
+        {"role": "assistant", "content": "ok"},
+    ])
+    monkeypatch.setattr(llm_mod, "chat_complete", script4)
+    convo4: list[dict] = [{"role": "system", "content": "S"}, _user("测人拒哨兵保底")]
+    ctrl4 = build_control(convo4)
+    ctrl4.review = reject_second_a
+    ctrl4.compact = fake_compact4
+    out4 = run_tool_loop(convo4, ctx=ToolContext(scope="creative", root=root), config=LOOP_CFG, control=ctrl4)
+    assert out4["stopped"] == "done" and cmp4_done is True
+    assert review_a_count == 2, "人拒后即使旧读本留在 tail 并再被老化，也不得释放 dedup 二次触发 review"
+    assert out4["duplicates_rejected"] == 1 and ex4 == ["a.md", "b.md", "c.md"]
+
 
 def test_28_d175_clear_dedup_prevents_stale_index_release_and_rejection_stays_blocked(
     root: Path, monkeypatch,
 ) -> None:  # noqa: F811
-    """D175：write_episode_file 清空 dedup 同步清理旧下标映射（旧副本随后被老化不误释新副本）；
+    """D175：write_episode_file 清空 dedup 同步清理旧下标映射（旧副本老化或压缩留 tail 均不干扰新周期）；
     被拒绝调用不记入老化释放映射（即使报错正文超 4000 字被老化，仍保持防重不二次弹卡）。"""
     monkeypatch.setenv("AVA_TEST_KEY", "k")
     _compact_cfg(root, window=10_000, auto=False)  # safe_tokens = 7,500
@@ -1071,7 +1321,7 @@ def test_28_d175_clear_dedup_prevents_stale_index_release_and_rejection_stays_bl
 
     patch_execute(monkeypatch, fake_exec)
 
-    # 1) 读 p1(旧 idx) → 写草稿(清 dedup 与映射) → 再读 p1(新 idx，属最新批未老化) → 老化只替换旧 idx，新 p1 仍在上下文应继续拦重
+    # 1a) 读 p1(旧 idx) → 写草稿(清 dedup 与映射) → 再读 p1(新 idx，属最新批未老化) → 老化只替换旧 idx，新 p1 仍在上下文应继续拦重
     script1 = LoopScript([
         _call("p1_old", path="p1.md"),
         {
@@ -1094,11 +1344,9 @@ def test_28_d175_clear_dedup_prevents_stale_index_release_and_rejection_stays_bl
     out1 = run_tool_loop(convo1, ctx=ToolContext(scope="creative", root=root), config=LOOP_CFG, control=build_control(convo1))
 
     assert out1["stopped"] == "done"
-    # 第 4 次请求中 p1_old 已被老化、p1_new 仍保持原文
     req4_tools = [m["content"] for m in script1.requests[3]["messages"] if m.get("role") == "tool"]
     assert req4_tools[0].startswith("[工具结果已老化｜")
     assert big_p1 in req4_tools[2]
-    # p1_dup_should_block 必须仍被拦重（不能因 p1_old 老化而误删 p1_new 的 dedup 键）
     assert executed == [
         ("read_artifact", "p1.md"),
         ("write_episode_file", "02-script.draft.md"),
@@ -1106,7 +1354,61 @@ def test_28_d175_clear_dedup_prevents_stale_index_release_and_rejection_stays_bl
     ]
     assert out1["duplicates_rejected"] == 1
 
+    # 1b) 读 p1(写前旧本) → write_episode_file（必须同步清 dedup_index_to_entry）→ 压缩仍将 p1_old 留在 tail →
+    # 压缩后重读 p1.md 必须放行（不能因残留旧映射把写前读本复活成 dedup 拦住写后重读）
+    executed1b: list[tuple[str, str]] = []
+
+    def fake_exec1b(name: str, args: dict, ctx) -> dict:
+        if name == "write_episode_file":
+            executed1b.append((name, str(args.get("filename", ""))))
+            return {"ok": True, "result": {"bytes": 8}}
+        executed1b.append((name, str(args.get("path", ""))))
+        return {"ok": True, "result": {"data": "SMALL"}}
+
+    patch_execute(monkeypatch, fake_exec1b)
+    cmp1b_done = False
+
+    def fake_compact1b(msgs: list[dict], _hint: int | None):
+        nonlocal cmp1b_done
+        tool_ids = [m.get("tool_call_id") for m in msgs if m.get("role") == "tool"]
+        if not cmp1b_done and tool_ids == ["p1_pre_write", "w1b"]:
+            cmp1b_done = True
+            # 模拟压缩把写前旧 p1_pre_write 与 w1b 一并留在 tail
+            msgs[:] = [msgs[0], {"role": "user", "content": "[摘要]"}, *msgs[2:]]
+            return {"ok": True, "tokens_before": 5000, "tokens_after": 2000}
+        return None
+
+    script1b = LoopScript([
+        _call("p1_pre_write", path="p1.md"),
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "w1b",
+                    "type": "function",
+                    "function": {"name": "write_episode_file", "arguments": json.dumps({"filename": "02-script.draft.md", "content": "v3"})},
+                }
+            ],
+        },
+        _call("p1_post_write_after_cmp", path="p1.md"),
+        {"role": "assistant", "content": "ok"},
+    ])
+    monkeypatch.setattr(llm_mod, "chat_complete", script1b)
+    convo1b: list[dict] = [{"role": "system", "content": "S"}, _user("写后压缩再读")]
+    ctrl1b = build_control(convo1b)
+    ctrl1b.compact = fake_compact1b
+    out1b = run_tool_loop(convo1b, ctx=ToolContext(scope="creative", root=root), config=LOOP_CFG, control=ctrl1b)
+    assert out1b["stopped"] == "done" and cmp1b_done is True
+    assert out1b["duplicates_rejected"] == 0
+    assert executed1b == [
+        ("read_artifact", "p1.md"),
+        ("write_episode_file", "02-script.draft.md"),
+        ("read_artifact", "p1.md"),
+    ]
+
     # 2) 人拒调用即使拒因超过 4000 字被老化，再次同参调用仍判重、绝不二次问人
+    patch_execute(monkeypatch, fake_exec)
     review_calls: list[str] = []
 
     def reject_big(name: str, args: dict) -> llm_mod.Decision:
@@ -1139,5 +1441,246 @@ def test_28_d175_clear_dedup_prevents_stale_index_release_and_rejection_stays_bl
     ctrl2.review = reject_big
     out2 = run_tool_loop(convo2, ctx=ToolContext(scope="creative", root=root), config=LOOP_CFG, control=ctrl2)
     assert out2["stopped"] == "done"
+    req3_rej_tools = [m["content"] for m in script2.requests[2]["messages"] if m.get("role") == "tool"]
+    assert req3_rej_tools[0].startswith("[工具结果已老化｜"), "前置条件：超长拒因 rej1 确实已被老化"
     assert review_calls == ["write_note", "read_artifact"], "被拒调用老化后仍判重，不得再次触发 review"
     assert out2["duplicates_rejected"] == 1
+
+
+def test_29_d175_side_effect_tools_stay_dedup_blocked_after_aging_and_compaction(
+    root: Path, monkeypatch,
+) -> None:  # noqa: F811
+    """D175（P0-1）：有副作用工具（bash / run_pipeline / fact_add）即使输出超 4000 字被老化或被压缩进摘要，
+    也绝不释放 dedup（兑现 aging.py「不要重放原命令」契约），仅只读工具（side_effect=False）允许释放。"""
+    monkeypatch.setenv("AVA_TEST_KEY", "k")
+    _compact_cfg(root, window=10_000, auto=False)  # safe_tokens = 7,500
+    big_out = "OUT-" + "x" * 6_000
+
+    # 1) 本回合老化后，bash / run_pipeline / fact_add 仍保持防重拦截，绝不静默重放
+    exec_names: list[str] = []
+
+    def fake_exec(name: str, args: dict, ctx) -> dict:
+        exec_names.append(name)
+        return {"ok": True, "result": {"ok": True, "stdout": big_out}}
+
+    patch_execute(monkeypatch, fake_exec)
+
+    def tc(cid: str, name: str, args: dict) -> dict:
+        return {"id": cid, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+
+    se_calls = [
+        tc("b1", "bash", {"command": "echo row >> out.csv", "description": "追加记录"}),
+        tc("rp1", "run_pipeline", {"module": "tts", "args": ["data/episodes/E1"]}),
+        tc("fa1", "fact_add", {"anime": "A", "facts": [{"claim": "x"}]}),
+    ]
+    se_retries = [
+        tc("b2", "bash", {"command": "echo row >> out.csv", "description": "追加记录"}),
+        tc("rp2", "run_pipeline", {"module": "tts", "args": ["data/episodes/E1"]}),
+        tc("fa2", "fact_add", {"anime": "A", "facts": [{"claim": "x"}]}),
+    ]
+    script1 = LoopScript([
+        {"role": "assistant", "content": None, "tool_calls": se_calls},
+        _call("r1", path="big.md"),
+        {"role": "assistant", "content": None, "tool_calls": se_retries},
+        {"role": "assistant", "content": "done"},
+    ])
+    monkeypatch.setattr(llm_mod, "chat_complete", script1)
+    convo1: list[dict] = [{"role": "system", "content": "S"}, _user("执行副作用工具")]
+    out1 = run_tool_loop(convo1, ctx=ToolContext(scope="creative", root=root), config=LOOP_CFG, control=build_control(convo1))
+    assert out1["stopped"] == "done"
+    req3_tools = [m["content"] for m in script1.requests[2]["messages"] if m.get("role") == "tool"]
+    assert all(req3_tools[i].startswith("[工具结果已老化｜") for i in range(3)), "前置条件：3 条副作用工具结果均已老化"
+    assert exec_names == ["bash", "run_pipeline", "fact_add", "read_artifact"]
+    assert out1["duplicates_rejected"] == 3
+
+    # 2) 回合内自动压缩压掉更早批次：只读 read_artifact 释放，有副作用 bash / fact_add 仍保持拦重
+    exec_names2: list[str] = []
+
+    def fake_exec2(name: str, args: dict, ctx) -> dict:
+        exec_names2.append(name)
+        return {"ok": True, "result": {"ok": True, "data": "SMALL"}}
+
+    patch_execute(monkeypatch, fake_exec2)
+    cmp_done = False
+
+    def fake_compact(msgs: list[dict], _hint: int | None):
+        nonlocal cmp_done
+        tool_ids = [m.get("tool_call_id") for m in msgs if m.get("role") == "tool"]
+        if not cmp_done and tool_ids == ["b_c1", "fa_c1", "ro_c1", "tail_c2"]:
+            cmp_done = True
+            msgs[:] = [msgs[0], {"role": "user", "content": "[对话摘要]"}, msgs[-2], msgs[-1]]
+            return {"ok": True, "tokens_before": 9000, "tokens_after": 1200}
+        return None
+
+    script2 = LoopScript([
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                tc("b_c1", "bash", {"command": "echo 1 >> log", "description": "写日志"}),
+                tc("fa_c1", "fact_add", {"anime": "A", "facts": [{"claim": "y"}]}),
+                tc("ro_c1", "read_artifact", {"path": "p1.md"}),
+            ],
+        },
+        _call("tail_c2", path="p2.md"),
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                tc("b_c2", "bash", {"command": "echo 1 >> log", "description": "写日志"}),
+                tc("fa_c2", "fact_add", {"anime": "A", "facts": [{"claim": "y"}]}),
+                tc("ro_c2", "read_artifact", {"path": "p1.md"}),
+            ],
+        },
+        {"role": "assistant", "content": "done"},
+    ])
+    monkeypatch.setattr(llm_mod, "chat_complete", script2)
+    convo2: list[dict] = [{"role": "system", "content": "S"}, _user("压缩副作用隔离")]
+    ctrl2 = build_control(convo2)
+    ctrl2.compact = fake_compact
+    out2 = run_tool_loop(convo2, ctx=ToolContext(scope="creative", root=root), config=LOOP_CFG, control=ctrl2)
+    assert out2["stopped"] == "done" and cmp_done is True
+    assert exec_names2 == ["bash", "fact_add", "read_artifact", "read_artifact", "read_artifact"]
+    assert out2["duplicates_rejected"] == 2
+    by_cid2 = {m["tool_call_id"]: json.loads(m["content"]) for m in convo2 if m.get("role") == "tool"}
+    assert by_cid2["b_c2"]["ok"] is False and by_cid2["fa_c2"]["ok"] is False
+    assert by_cid2["ro_c2"]["ok"] is True
+
+
+def test_30_d175_parallel_readonly_aged_exhausted_abort_and_human_tail(
+    root: Path, monkeypatch,
+) -> None:  # noqa: F811
+    """D175（P1-2）：覆盖 PARALLEL_READONLY_TOOLS（web_fetch）全部并发路径：
+    1) len(runnable)<=1 与 len(runnable)>1 的 aged_exhausted 透传及非 read_artifact 提示文案；
+    2) 并发批中断走 _drain_parallel_abort 仍保留 aged_exhausted 诚实文案；
+    3) human_tail 走 _clear_dedup() 同步清零 aged_releases / aged_exhausted。"""
+    monkeypatch.setenv("AVA_TEST_KEY", "k")
+    _compact_cfg(root, window=10_000, auto=False)  # hard_tokens = 9,500
+    huge = "WEB-" + "填" * 12_000
+
+    def wf(cid: str, url: str) -> dict:
+        return {"id": cid, "type": "function", "function": {"name": "web_fetch", "arguments": json.dumps({"url": url})}}
+
+    def single_wf(cid: str, url: str) -> dict:
+        return {"role": "assistant", "content": None, "tool_calls": [wf(cid, url)]}
+
+    u1 = "https://example.test/huge"
+
+    # ---- 1) len(runnable)<=1 + len(runnable)>1 + 非 read_artifact 文案 ----
+    fetched1: list[str] = []
+
+    def fake_exec1(name: str, args: dict, ctx) -> dict:
+        url = str(args.get("url", ""))
+        fetched1.append(url)
+        return {"ok": True, "result": {"text": huge if url == u1 else "OK"}}
+
+    patch_execute(monkeypatch, fake_exec1)
+    script1 = LoopScript([
+        single_wf("f1", u1),
+        single_wf("f2", u1),
+        single_wf("f3", u1),  # 下轮请求前老化 → u1 入 aged_exhausted
+        # 并发批 A：1 duplicate + 1 runnable（len(runnable) == 1 分支）
+        {"role": "assistant", "content": None, "tool_calls": [wf("dup_le1", u1), wf("ok_u2", "https://example.test/2")]},
+        # 并发批 B：1 duplicate + 2 runnable（len(runnable) == 2 分支）
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                wf("dup_gt1", u1),
+                wf("ok_u3", "https://example.test/3"),
+                wf("ok_u4", "https://example.test/4"),
+            ],
+        },
+        {"role": "assistant", "content": "ok"},
+    ])
+    monkeypatch.setattr(llm_mod, "chat_complete", script1)
+    convo1: list[dict] = [{"role": "system", "content": "S"}, _user("并发查网页")]
+    out1 = run_tool_loop(convo1, ctx=ToolContext(scope="creative", root=root), config=LOOP_CFG, control=build_control(convo1))
+    assert out1["stopped"] == "done"
+    assert out1["duplicates_rejected"] == 2
+    assert fetched1.count(u1) == 3
+    by_cid1 = {m["tool_call_id"]: json.loads(m["content"]) for m in convo1 if m.get("role") == "tool"}
+    for cid in ("dup_le1", "dup_gt1"):
+        err = by_cid1[cid]["error"]
+        assert by_cid1[cid]["ok"] is False
+        assert err.startswith(llm_mod.DUPLICATE_ERROR_PREFIX)
+        assert "老化移出" in err and "缩小单次查询/读取范围" in err
+        assert "segments" not in err and "上次结果见上文" not in err
+    assert by_cid1["ok_u2"]["ok"] is True and by_cid1["ok_u3"]["ok"] is True and by_cid1["ok_u4"]["ok"] is True
+
+    # ---- 2) _drain_parallel_abort 保留 aged_exhausted 诚实文案 ----
+    patch_execute(monkeypatch, fake_exec1)
+    script2 = LoopScript([
+        single_wf("a_f1", u1),
+        single_wf("a_f2", u1),
+        single_wf("a_f3", u1),
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                wf("dup_abort", u1),
+                wf("abort_r1", "https://example.test/r1"),
+                wf("abort_r2", "https://example.test/r2"),
+            ],
+        },
+        {"role": "assistant", "content": "已按中断收尾"},
+    ])
+    monkeypatch.setattr(llm_mod, "chat_complete", script2)
+    convo2: list[dict] = [{"role": "system", "content": "S"}, _user("并发中途停止")]
+    ctrl2 = build_control(convo2)
+
+    def interrupt_on_r1(call_id: str, name: str) -> None:
+        if call_id == "abort_r1":
+            raise KeyboardInterrupt
+
+    ctrl2.on_exec_started = interrupt_on_r1
+    out2 = run_tool_loop(convo2, ctx=ToolContext(scope="creative", root=root), config=LOOP_CFG, control=ctrl2)
+    assert out2["stopped"] == "interrupted"
+    by_cid2 = {m["tool_call_id"]: json.loads(m["content"]) for m in convo2 if m.get("role") == "tool"}
+    err_abort = by_cid2["dup_abort"]["error"]
+    assert by_cid2["dup_abort"]["ok"] is False
+    assert "老化移出" in err_abort and "缩小单次查询/读取范围" in err_abort and "上次结果见上文" not in err_abort
+
+    # ---- 3) human_tail 走 _clear_dedup() 清零 aged_releases 与 aged_exhausted ----
+    fetched3: list[str] = []
+
+    def fake_exec3(name: str, args: dict, ctx) -> dict:
+        url = str(args.get("url", ""))
+        fetched3.append(url)
+        return {"ok": True, "result": {"text": huge if url == u1 else "OK"}}
+
+    patch_execute(monkeypatch, fake_exec3)
+    script3 = LoopScript([
+        single_wf("h_f1", u1),
+        single_wf("h_f2", u1),
+        single_wf("h_f3", u1),  # u1 入 aged_exhausted（aged_releases[u1] == 2）
+        # 并发批尾部命中人批 → human_tail 触发 _clear_dedup()
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                wf("ht_ok", "https://example.test/ok"),
+                wf("ht_human", "https://example.test/human"),
+            ],
+        },
+        # 若 line 3885 仅做 dedup.clear() 未清 aged_releases，h_after_1 老化后会立即锁死，h_after_2 被判重失败
+        single_wf("h_after_1", u1),
+        single_wf("h_after_2", u1),
+        {"role": "assistant", "content": "完成"},
+    ])
+    monkeypatch.setattr(llm_mod, "chat_complete", script3)
+    convo3: list[dict] = [{"role": "system", "content": "S"}, _user("人批清配额")]
+    ctrl3 = build_control(convo3)
+
+    def review_human_tail(name: str, args: dict) -> llm_mod.Decision:
+        if args.get("url") == "https://example.test/human":
+            return llm_mod.Decision(ok=True, provenance="human")
+        return llm_mod.Decision(ok=True, provenance="card_free")
+
+    ctrl3.review = review_human_tail
+    out3 = run_tool_loop(convo3, ctx=ToolContext(scope="creative", root=root), config=LOOP_CFG, control=ctrl3)
+    assert out3["stopped"] == "done"
+    assert out3["duplicates_rejected"] == 0
+    assert fetched3.count(u1) == 5
+    by_cid3 = {m["tool_call_id"]: json.loads(m["content"]) for m in convo3 if m.get("role") == "tool"}
+    assert by_cid3["h_after_1"]["ok"] is True and by_cid3["h_after_2"]["ok"] is True

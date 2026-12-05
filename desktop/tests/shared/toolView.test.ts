@@ -171,6 +171,19 @@ describe("D174 重复调用防重拦截：中性 note 态、不摊报错、不�
       expect(collapsedLabel(collapsed[0])).toBe("已收起早期 24 个步骤（读取 24）");
     }
   });
+
+  it("未结束的重复调用（ok=null, duplicate=true）保持 run/stopped 态、不判失败且不被早期收拢吞掉", () => {
+    const pendingDup = tool("read_artifact", null, { duplicate: true });
+    expect(toolStatus(pendingDup, true)).toBe("run");
+    expect(toolStatus(pendingDup, false)).toBe("stopped");
+    expect(isToolFail(pendingDup)).toBe(false);
+
+    const rows: ConvRow[] = Array.from({ length: 7 }, (_, i) =>
+      i === 1 ? tool("read_artifact", null, { duplicate: true }) : tool("read_artifact", true),
+    );
+    const items = buildTimeline(rows, rows.map((_, i) => i), false);
+    expect(items.some((it) => it.k === "row" && it.index === 1)).toBe(true);
+  });
 });
 
 describe("R2 ② 状态词", () => {
