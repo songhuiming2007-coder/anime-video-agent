@@ -337,6 +337,20 @@ def test_bash_danger_tags_allows_normal_file_moves_in_episode(cmd: str, tmp_path
     assert "[移动/重命名期目录]" not in tags
 
 
+def test_bash_danger_tags_str_replace_no_catastrophic_backtracking(tmp_path: Path) -> None:
+    import time
+
+    ep_dir = tmp_path / "data" / "episodes" / "ep1"
+    ep_dir.mkdir(parents=True)
+    long_arg = "a" * 2000
+    cmd = f'python3 -c "print(s.replace(\'{long_arg}\', \'b\'))"'
+    t0 = time.perf_counter()
+    tags = status_card.bash_danger_tags(cmd, episode_dir=ep_dir)
+    elapsed = time.perf_counter() - t0
+    assert tags == []
+    assert elapsed < 0.05
+
+
 def test_review_tool_call_blocks_session_allow_for_episode_move(tmp_path: Path) -> None:
     ep_dir = tmp_path / "data" / "episodes" / "ep1"
     ep_dir.mkdir(parents=True)

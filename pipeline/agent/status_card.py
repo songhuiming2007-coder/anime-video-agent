@@ -373,7 +373,7 @@ _EPISODE_VOL_DIR = re.compile(r"(?:^|/)episodes/([^/]+)/([^/]+)$")
 _PY_RENAME_OP = re.compile(
     r"\b(?:os\.rename|os\.replace|shutil\.move)\s*\("
     r"|\.\s*rename\s*\("
-    r"|\.\s*replace\s*\(\s*(?:[^,()]+|\([^()]*\))+\s*\)"
+    r"|\.\s*replace\s*\(\s*(?:[^,()\s]|\([^()]*\))(?:[^,()]|\([^()]*\))*\)"
     r"|\bfrom\s+(?:os|shutil)\s+import\s+[^;\n]*\b(?:rename|replace|move)\b"
 )
 _PY_EPISODE_TOP_LITERAL = re.compile(
