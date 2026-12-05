@@ -9,6 +9,7 @@ import type { CoreResult, Template, TemplateArgs } from "./spawner";
 export type RunCore = <T extends Template>(t: T, args: TemplateArgs[T], ctx: { repoRoot: string }) => Promise<CoreResult>;
 
 export type KeyProblemReason =
+  | "probe_error"
   | "missing_config"
   | "invalid_env_name"
   | "missing_keychain"
@@ -26,7 +27,10 @@ function setupHint(name: string): string {
 export async function resolveLlmKey(run: RunCore, repoRoot: string): Promise<KeyResolution> {
   const probe = await run("PROBE_KEY_ENV", {}, { repoRoot });
   const name = probe.stdoutTail.trim();
-  if (probe.code !== 0 || name === "") {
+  if (probe.code !== 0) {
+    return { problem: `未能读取 config/agent*.json 的 api_key_env（${OPT_OUT}）`, reason: "probe_error" };
+  }
+  if (name === "") {
     return { problem: `未能读取 config/agent*.json 的 api_key_env（${OPT_OUT}）`, reason: "missing_config" };
   }
   if (!validKeyEnvName(name)) {

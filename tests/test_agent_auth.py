@@ -2931,7 +2931,7 @@ def test_match_stored_provider_disambiguation_and_no_hijack(
     ) is None
     fb_cfg = llm.load_llm_config(root2)
     assert fb_cfg is not None
-    assert fb_cfg.credential_source == "auth_fallback"
+    assert fb_cfg.credential_source == "auth_fallback_unmatched"
     assert "127.0.0.1:8317" not in fb_cfg.base_url
 
     # 3) 同时登录 cliproxyapi（同 base_url）和 anthropic，代理自定义名 anthropic/claude-custom-proxy-9 不被 anthropic 劫持
@@ -3126,5 +3126,498 @@ def test_background_modules_and_run_pipeline_work_with_auth_store_and_keep_isola
         assert "GEMINI_API_KEY" not in drop_adv
         assert "AVA_AUTH_PATH" not in drop_non_llm and "AVA_AUTH_PATH" not in drop_adv
         assert secret_key not in tools.scrub_secrets(f"err leaked {secret_key}", root=tmp_path)
+    finally:
+        srv.shutdown()
+
+
+def test_review_red_paths_endpoint_safety_env_guards_gateways_and_variants(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """回归覆盖全部 P0-1~P0-4、P1-1~P1-3 红路径：防陌生中转泄 Key、env 防劫持、精确网关表、共享变体不串线。"""
+    for k in (
+        "GEMINI_API_KEY",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "OPENROUTER_API_KEY",
+        "GROQ_API_KEY",
+        "OPENCODE_API_KEY",
+        "MOONSHOT_API_KEY",
+        "CLOUDFLARE_API_KEY",
+        "QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY",
+        "QWEN_TOKEN_PLAN_TEAM_API_KEY",
+        "QWEN_TOKEN_PLAN_API_KEY",
+        "CPA_API_KEY",
+        "ONEAPI_KEY",
+        "XAI_API_KEY",
+    ):
+        monkeypatch.delenv(k, raising=False)
+
+    # ---- P0-1：陌生第三方中转绝不拿到官方 API Key（P1/P2/P4） ----
+    r_leak = tmp_path / "p0_1"
+    monkeypatch.setenv("AVA_AUTH_PATH", str(r_leak / "config" / "auth.local.json"))
+    auth.complete_auth_flow("google", {"mode": "api_key", "api_key": "AIza-OFFICIAL-SECRET", "skip_probe": True}, root=r_leak)
+    # P2: 陌生中转 + GEMINI_API_KEY → 不匹配官方 google，绝不外泄
+    (r_leak / "config" / "agent.local.json").write_text(
+        json.dumps({"base_url": "https://my-relay.example.com/v1", "model": "gemini-2.5-pro", "api_key_env": "GEMINI_API_KEY"}),
+        encoding="utf-8",
+    )
+    assert auth.match_stored_provider_credential(
+        r_leak, api_key_env="GEMINI_API_KEY", model="gemini-2.5-pro", base_url="https://my-relay.example.com/v1"
+    ) is None
+    c_p2 = llm.load_llm_config(r_leak)
+    assert c_p2 is not None and c_p2.credential_source == "auth_fallback_unmatched"
+    assert "my-relay.example.com" not in c_p2.base_url
+
+    # P4: 陌生中转 + 省略 api_key_env + google-generative-ai → 同样不匹配
+    (r_leak / "config" / "agent.local.json").write_text(
+        json.dumps({"base_url": "https://my-relay.example.com/v1beta", "api_protocol": "google-generative-ai", "model": "gemini-2.5-pro"}),
+        encoding="utf-8",
+    )
+    assert auth.match_stored_provider_credential(
+        r_leak, model="gemini-2.5-pro", base_url="https://my-relay.example.com/v1beta", api_protocol="google-generative-ai"
+    ) is None
+
+    # P1: 陌生中转 + 显式 google/ 前缀 → 强制走 Google 官方端点与协议，绝不把官方 Key 发到陌生中转
+    (r_leak / "config" / "agent.local.json").write_text(
+        json.dumps({"base_url": "https://my-relay.example.com/v1", "model": "google/gemini-4-hydrogen"}),
+        encoding="utf-8",
+    )
+    c_p1 = llm.load_llm_config(r_leak)
+    assert c_p1 is not None and c_p1.provider == "google"
+    assert "my-relay.example.com" not in c_p1.base_url
+    assert "generativelanguage.googleapis.com" in c_p1.base_url
+    assert c_p1.api_protocol == "google-generative-ai"
+
+    # ---- P0-2：env 模式防劫持 + 前后台一致（OpenRouter / CLIProxyAPI / OneAPI / 本地反代 Google） ----
+    r_env = tmp_path / "p0_2"
+    monkeypatch.setenv("AVA_AUTH_PATH", str(r_env / "config" / "auth.local.json"))
+    auth.complete_auth_flow("anthropic", {"mode": "api_key", "api_key": "sk-ant-AUTH", "skip_probe": True}, root=r_env)
+    auth.complete_auth_flow("google", {"mode": "api_key", "api_key": "AIza-AUTH", "skip_probe": True}, root=r_env)
+
+    # 1) env OpenRouter 不被 anthropic 劫持
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-ENV")
+    (r_env / "config" / "agent.local.json").write_text(
+        json.dumps({"base_url": "https://openrouter.ai/api/v1", "model": "anthropic/claude-opus-4-6", "api_key_env": "OPENROUTER_API_KEY"}),
+        encoding="utf-8",
+    )
+    or_base = llm.load_llm_config(r_env)
+    assert or_base is not None
+    for got in (
+        model_switch.effective_config(or_base, model_switch.Override(), root=r_env),
+        llm._resolve_config_for_purpose(or_base, None, root=r_env),
+    ):
+        assert got is not None and "openrouter.ai" in got.base_url and got.api_key == "sk-or-ENV"
+        assert got.wire_model_for(None) == "anthropic/claude-opus-4-6"
+    monkeypatch.delenv("OPENROUTER_API_KEY")
+
+    # 2) env CLIProxyAPI 不被 anthropic 劫持
+    monkeypatch.setenv("CPA_API_KEY", "cpa-ENV")
+    (r_env / "config" / "agent.local.json").write_text(
+        json.dumps({"base_url": "http://127.0.0.1:8317/v1", "model": "anthropic/claude-opus-4-6", "api_key_env": "CPA_API_KEY"}),
+        encoding="utf-8",
+    )
+    cpa_base = llm.load_llm_config(r_env)
+    assert cpa_base is not None
+    for got in (
+        model_switch.effective_config(cpa_base, model_switch.Override(), root=r_env),
+        llm._resolve_config_for_purpose(cpa_base, None, root=r_env),
+    ):
+        assert got is not None and "127.0.0.1:8317" in got.base_url and got.api_key == "cpa-ENV"
+    monkeypatch.delenv("CPA_API_KEY")
+
+    # 3) env 自建 OneAPI（不在 PROVIDERS）主模型与分档均不被劫持
+    monkeypatch.setenv("ONEAPI_KEY", "sk-oneapi-ENV")
+    (r_env / "config" / "agent.local.json").write_text(
+        json.dumps({
+            "base_url": "https://oneapi.company.com/v1",
+            "model": "anthropic/claude-opus-4-6",
+            "models": {"light": "google/gemini-2.5-flash"},
+            "api_key_env": "ONEAPI_KEY",
+        }),
+        encoding="utf-8",
+    )
+    one_base = llm.load_llm_config(r_env)
+    assert one_base is not None
+    for got in (
+        model_switch.effective_config(one_base, model_switch.Override(), root=r_env),
+        llm._resolve_config_for_purpose(one_base, None, root=r_env),
+        llm._resolve_config_for_purpose(one_base, "light", root=r_env),
+    ):
+        assert got is not None and "oneapi.company.com" in got.base_url and got.api_key == "sk-oneapi-ENV"
+    monkeypatch.delenv("ONEAPI_KEY")
+
+    # 4) env 本地反代 Google 不被 auth.local.json 覆写钥匙串密钥与地址
+    monkeypatch.setenv("GEMINI_API_KEY", "AIza-ENV-LOCAL")
+    (r_env / "config" / "agent.local.json").write_text(
+        json.dumps({
+            "base_url": "http://127.0.0.1:9999/v1beta",
+            "api_protocol": "google-generative-ai",
+            "model": "google/gemini-2.5-pro",
+            "api_key_env": "GEMINI_API_KEY",
+        }),
+        encoding="utf-8",
+    )
+    loc_g = llm.load_llm_config(r_env)
+    assert loc_g is not None
+    for got in (
+        model_switch.effective_config(loc_g, model_switch.Override(), root=r_env),
+        llm._resolve_config_for_purpose(loc_g, None, root=r_env),
+    ):
+        assert got is not None and "127.0.0.1:9999" in got.base_url and got.api_key == "AIza-ENV-LOCAL"
+        assert got.wire_model_for(None) == "gemini-2.5-pro"
+    monkeypatch.delenv("GEMINI_API_KEY")
+
+    # ---- P0-3：多厂商网关精确白名单（Groq/Ollama 允许跨服务商分档；Groq/NVIDIA 原生带斜杠模型不误劫持不误剥） ----
+    r_gw = tmp_path / "p0_3"
+    monkeypatch.setenv("AVA_AUTH_PATH", str(r_gw / "config" / "auth.local.json"))
+    auth.complete_auth_flow("groq", {"mode": "api_key", "api_key": "gsk-GROQ", "skip_probe": True}, root=r_gw)
+    auth.complete_auth_flow("anthropic", {"mode": "api_key", "api_key": "sk-ant-GW", "skip_probe": True}, root=r_gw)
+    auth.complete_auth_flow("openai", {"mode": "api_key", "api_key": "sk-oai-GW", "skip_probe": True}, root=r_gw)
+    auth.complete_auth_flow("google", {"mode": "api_key", "api_key": "AIza-GW", "skip_probe": True}, root=r_gw)
+    auth.complete_auth_flow("ollama", {"mode": "proxy", "base_url": "http://127.0.0.1:11434/v1", "api_key": "", "skip_probe": True, "models": ["qwen2.5:14b"]}, root=r_gw)
+
+    (r_gw / "config" / "agent.local.json").write_text(
+        json.dumps({
+            "base_url": "https://api.groq.com/openai/v1",
+            "model": "llama-3.3-70b-versatile",
+            "models": {"light": "anthropic/claude-sonnet-4-6", "reasoning": "openai/gpt-oss-120b"},
+            "api_key_env": "GROQ_API_KEY",
+        }),
+        encoding="utf-8",
+    )
+    groq_cfg = llm.load_llm_config(r_gw)
+    assert groq_cfg is not None and groq_cfg.provider == "groq"
+    groq_light = llm._resolve_config_for_purpose(groq_cfg, "light", root=r_gw)
+    assert groq_light.provider == "anthropic" and groq_light.wire_model_for("light") == "claude-sonnet-4-6"
+    # Groq 自己的原生带斜杠模型 openai/gpt-oss-120b 不被 openai 劫持
+    groq_native = llm._resolve_config_for_purpose(groq_cfg, "reasoning", root=r_gw)
+    assert groq_native.provider == "groq" and groq_native.wire_model_for("reasoning") == "openai/gpt-oss-120b"
+
+    # Ollama 跨服务商分档到 google
+    (r_gw / "config" / "agent.local.json").write_text(
+        json.dumps({
+            "base_url": "http://127.0.0.1:11434/v1",
+            "model": "qwen2.5:14b",
+            "models": {"reasoning": "google/gemini-2.5-pro"},
+        }),
+        encoding="utf-8",
+    )
+    oll_cfg = llm.load_llm_config(r_gw)
+    assert oll_cfg is not None and oll_cfg.provider == "ollama"
+    oll_r = llm._resolve_config_for_purpose(oll_cfg, "reasoning", root=r_gw)
+    assert oll_r.provider == "google" and oll_r.wire_model_for("reasoning") == "gemini-2.5-pro"
+
+    # NVIDIA 单层原生模型不误剥，双层前缀剥一层
+    nv_single = llm.LLMConfig(
+        base_url="https://integrate.api.nvidia.com/v1",
+        model="nvidia/llama-3.3-nemotron-super-49b-v1",
+        api_key="nv-k",
+        provider="nvidia",
+    )
+    assert nv_single.wire_model_for(None) == "nvidia/llama-3.3-nemotron-super-49b-v1"
+    nv_double = llm.LLMConfig(
+        base_url="https://integrate.api.nvidia.com/v1",
+        model="nvidia/nvidia/llama-3.3-nemotron-super-49b-v1",
+        api_key="nv-k",
+        provider="nvidia",
+    )
+    assert nv_double.wire_model_for(None) == "nvidia/llama-3.3-nemotron-super-49b-v1"
+
+    # ---- P0-4：env 模式 openai/xai 走默认 openai-completions + 非默认预览模型正常剥前缀且不改写协议 ----
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-oai-ENV")
+    (r_gw / "config" / "agent.local.json").write_text(
+        json.dumps({"base_url": "https://api.openai.com/v1", "model": "openai/gpt-5.4-mini", "api_key_env": "OPENAI_API_KEY"}),
+        encoding="utf-8",
+    )
+    oai_cfg = llm.load_llm_config(r_gw)
+    assert oai_cfg is not None
+    for got in (
+        model_switch.effective_config(oai_cfg, model_switch.Override(), root=r_gw),
+        llm._resolve_config_for_purpose(oai_cfg, None, root=r_gw),
+    ):
+        assert got is not None and got.api_protocol == "openai-completions" and got.api_key == "sk-oai-ENV"
+        assert got.wire_model_for(None) == "gpt-5.4-mini"
+    monkeypatch.delenv("OPENAI_API_KEY")
+
+    # ---- P1-1：共享 env_vars / host 变体绝不串线 ----
+    r_var = tmp_path / "p1_1"
+    monkeypatch.setenv("AVA_AUTH_PATH", str(r_var / "config" / "auth.local.json"))
+    auth.complete_auth_flow("opencode", {"mode": "api_key", "api_key": "sk-oc-ZEN", "skip_probe": True}, root=r_var)
+    auth.complete_auth_flow("qwen-token-plan", {"mode": "api_key", "api_key": "sk-qwen-TEAM", "skip_probe": True}, root=r_var)
+    auth.complete_auth_flow("moonshotai", {"mode": "api_key", "api_key": "sk-ms-GLOBAL", "skip_probe": True}, root=r_var)
+    auth.complete_auth_flow(
+        "cloudflare-workers-ai",
+        {"mode": "api_key", "api_key": "cf-workers", "extra_config": {"account_id": "acc1234567890"}, "skip_probe": True},
+        root=r_var,
+    )
+    assert auth.match_stored_provider_credential(
+        r_var, api_key_env="OPENCODE_API_KEY", model="claude-sonnet-4.6", base_url="https://opencode.ai/zen/go/v1"
+    ) is None
+    assert auth.match_stored_provider_credential(
+        r_var,
+        api_key_env="QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY",
+        model="qwen3-max",
+        base_url="https://token-plan.maas.qwencloudapi.com/compatible-mode/v1",
+    ) is None
+    assert auth.match_stored_provider_credential(
+        r_var, api_key_env="MOONSHOT_API_KEY", model="kimi-k2.5", base_url="https://api.moonshot.cn/v1"
+    ) is None
+    assert auth.match_stored_provider_credential(
+        r_var,
+        api_key_env="CLOUDFLARE_API_KEY",
+        model="anthropic/claude-sonnet-4-6",
+        base_url="https://gateway.ai.cloudflare.com/v1/acc/gw/compat",
+    ) is None
+
+    # ---- P1-2：代理写完整端点 URL（含 /chat/completions）在 P1 中识别 host_match 不被 anthropic 劫持 ----
+    r_full = tmp_path / "p1_2"
+    monkeypatch.setenv("AVA_AUTH_PATH", str(r_full / "config" / "auth.local.json"))
+    auth.complete_auth_flow(
+        "cliproxyapi",
+        {"mode": "proxy", "base_url": "http://127.0.0.1:8317/v1", "api_key": "cpa-full", "skip_probe": True, "models": ["anthropic/claude-opus-4-6"]},
+        root=r_full,
+    )
+    auth.complete_auth_flow("anthropic", {"mode": "api_key", "api_key": "sk-ant-DIRECT", "skip_probe": True}, root=r_full)
+    (r_full / "config" / "agent.local.json").write_text(
+        json.dumps({
+            "base_url": "http://127.0.0.1:8317/v1/chat/completions",
+            "model": "anthropic/claude-opus-4-6",
+            "api_key_env": "CPA_API_KEY",
+        }),
+        encoding="utf-8",
+    )
+    cpa_full = llm.load_llm_config(r_full)
+    assert cpa_full is not None and cpa_full.provider == "cliproxyapi" and cpa_full.api_key == "cpa-full"
+
+    # ---- P1-3：env 模式跨服务商分档指向非默认预览模型对称路由 ----
+    monkeypatch.setenv("AVA_AUTH_PATH", str(r_env / "config" / "auth.local.json"))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-ENV")
+    (r_env / "config" / "agent.local.json").write_text(
+        json.dumps({
+            "base_url": "https://api.anthropic.com",
+            "api_protocol": "anthropic-messages",
+            "model": "anthropic/claude-opus-4-8",
+            "models": {"light": "google/gemini-3.8-flash"},
+            "api_key_env": "ANTHROPIC_API_KEY",
+        }),
+        encoding="utf-8",
+    )
+    ant_env = llm.load_llm_config(r_env)
+    assert ant_env is not None and ant_env.credential_source == "env"
+    ant_light = llm._resolve_config_for_purpose(ant_env, "light", root=r_env)
+    assert ant_light.provider == "google" and ant_light.api_key == "AIza-AUTH"
+    assert ant_light.wire_model_for("light") == "gemini-3.8-flash"
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
+
+
+def test_session_titles_root_oauth_errors_and_intraturn_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """回归覆盖 P1-4（session_titles 透传 root）、P1-5（OAuth 过期报错/已切换模型不锁死/长回合内续期）与 P2-1 真子进程冒烟。"""
+    import subprocess
+    import sys
+    from pipeline.agent import session as session_mod
+    from pipeline.agent import session_titles
+    from pipeline.agent.assembly import SessionContextTracker
+
+    for k in ("AVA_AUTH_PATH", "GEMINI_API_KEY", "ANTHROPIC_API_KEY"):
+        monkeypatch.delenv(k, raising=False)
+
+    captured: list[dict[str, Any]] = []
+
+    def handler(req: BaseHTTPRequestHandler, method: str, body: bytes) -> None:
+        captured.append({
+            "path": req.path,
+            "headers": {k.lower(): v for k, v in req.headers.items()},
+            "body": json.loads(body.decode("utf-8")),
+        })
+        if req.path.endswith("/messages"):
+            _send_sse(req, [
+                'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text"}}\n\n',
+                'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"跨服务商标题"}}\n\n',
+                'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+            ])
+            return
+        if ":streamGenerateContent" in req.path:
+            ans = json.dumps({"items": [{"id": "F001", "verdict": "支持", "reason": "一致", "quote": "原文证据一二三"}]}, ensure_ascii=False)
+            _send_sse(req, [
+                f'data: {json.dumps({"candidates": [{"content": {"role": "model", "parts": [{"text": ans}]}, "finishReason": "STOP"}]}, ensure_ascii=False)}\n\n',
+            ])
+            return
+        _send_json(req, {}, 404)
+
+    srv, base = _make_mock_server(handler)
+    try:
+        # ---- P1-4：不 patch paths.ROOT 也不设 AVA_AUTH_PATH，session_titles 跨服务商轻档正确透传 custom root ----
+        r_title = tmp_path / "custom_root"
+        auth.complete_auth_flow("google", {"mode": "api_key", "api_key": "AIza-t-main", "base_url": f"{base}/v1beta", "skip_probe": True}, root=r_title)
+        auth.complete_auth_flow("anthropic", {"mode": "api_key", "api_key": "sk-ant-t-light", "base_url": f"{base}/anth", "skip_probe": True}, root=r_title)
+        (r_title / "config" / "agent.local.json").write_text(
+            json.dumps({
+                "base_url": "https://generativelanguage.googleapis.com/v1beta",
+                "api_protocol": "google-generative-ai",
+                "model": "google/gemini-4-hydrogen",
+                "models": {"light": "anthropic/claude-haiku-4-5-20251001"},
+                "api_key_env": "GEMINI_API_KEY",
+            }),
+            encoding="utf-8",
+        )
+        title = session_titles.generate("写一段脚本", "已完成", r_title, "creative")
+        assert title == "跨服务商标题"
+        assert captured[-1]["path"] == "/anth/v1/messages"
+        assert captured[-1]["headers"]["x-api-key"] == "sk-ant-t-light"
+
+        # ---- P1-5a & b：默认 OAuth 过期报 /login 提示，已切到可用服务商的会话不被锁死 ----
+        r_oa = tmp_path / "oauth_err"
+        monkeypatch.setenv("AVA_AUTH_PATH", str(r_oa / "config" / "auth.local.json"))
+        auth._save_provider_entry(
+            auth.auth_path(r_oa),
+            auth.PROVIDER_MAP["anthropic"],
+            {
+                "type": "oauth",
+                "access_token": "expired-ant-tok",
+                "refresh_token": "",
+                "expires_at_ms": 1,
+                "base_url": f"{base}/anth",
+                "api_protocol": "anthropic-messages",
+                "models": list(auth.PROVIDER_MAP["anthropic"].default_models),
+            },
+        )
+        auth.complete_auth_flow("google", {"mode": "api_key", "api_key": "AIza-alive", "base_url": f"{base}/v1beta", "skip_probe": True}, root=r_oa)
+        (r_oa / "config" / "agent.local.json").write_text(
+            json.dumps({
+                "base_url": "https://api.anthropic.com",
+                "api_protocol": "anthropic-messages",
+                "model": "claude-opus-4-8",
+                "api_key_env": "ANTHROPIC_API_KEY",
+            }),
+            encoding="utf-8",
+        )
+        assert llm.load_llm_config(r_oa) is None
+        err = llm.last_llm_config_error()
+        assert err is not None and "/login anthropic" in err
+
+        # AgentSession._assemble 在无 override 时透出真实 /login anthropic 提示
+        (r_oa / "config" / "agent" / "scopes").mkdir(parents=True, exist_ok=True)
+        for name in ("director.md", "creative.md"):
+            (r_oa / "config" / "agent" / "scopes" / name).write_text("规则", encoding="utf-8")
+        class _DummyChannel:
+            name = "tty"
+            def show(self, kind: str, payload: dict[str, Any]) -> None:
+                pass
+            def ask(self, request: Any) -> Any:
+                raise AssertionError("unexpected ask")
+
+        host = session_mod.SessionHost(ep_dir=None, root=r_oa, channel=_DummyChannel(), ephemeral=True)  # type: ignore[arg-type]
+        sess = session_mod.AgentSession(host=host, scope_mode="creative", persist=False)
+        deg = sess._assemble([], SessionContextTracker(), None, "creative", "你好", root=r_oa)
+        assert deg is not None and "/login anthropic" in str(deg.get("content", ""))
+
+        # 已 /model google/gemini-2.5-pro 切到可用服务商后，_assemble 不再锁死
+        host.set_model_override(model_switch.Override(model="google/gemini-2.5-pro"))
+        eff_switched = host.effective_llm_config(r_oa)
+        assert eff_switched is not None and eff_switched.provider == "google" and eff_switched.api_key == "AIza-alive"
+        not_deg = sess._assemble([], SessionContextTracker(), None, "creative", "继续", root=r_oa)
+        assert not_deg is None
+
+        # ---- P1-5c：长回合内复用同一 cfg 时，OAuth 令牌中途过期自动续期 ----
+        r_intra = tmp_path / "oauth_intra"
+        monkeypatch.setenv("AVA_AUTH_PATH", str(r_intra / "config" / "auth.local.json"))
+        auth._save_provider_entry(
+            auth.auth_path(r_intra),
+            auth.PROVIDER_MAP["anthropic"],
+            {
+                "type": "oauth",
+                "access_token": "tok-step-1",
+                "refresh_token": "rt-intra",
+                "expires_at_ms": auth._now_ms() + 3600_000,
+                "base_url": f"{base}/anth",
+                "api_protocol": "anthropic-messages",
+                "models": list(auth.PROVIDER_MAP["anthropic"].default_models),
+            },
+        )
+        (r_intra / "config" / "agent.local.json").write_text(
+            json.dumps({
+                "base_url": "https://api.anthropic.com",
+                "api_protocol": "anthropic-messages",
+                "model": "claude-opus-4-8",
+                "api_key_env": "ANTHROPIC_API_KEY",
+            }),
+            encoding="utf-8",
+        )
+        intra_cfg = llm.load_llm_config(r_intra)
+        assert intra_cfg is not None and intra_cfg.api_key == "tok-step-1"
+        # 模拟长回合中途 token 过期
+        auth._save_provider_entry(
+            auth.auth_path(r_intra),
+            auth.PROVIDER_MAP["anthropic"],
+            {
+                "type": "oauth",
+                "access_token": "tok-step-1",
+                "refresh_token": "rt-intra",
+                "expires_at_ms": auth._now_ms() - 10_000,
+                "base_url": f"{base}/anth",
+                "api_protocol": "anthropic-messages",
+                "models": list(auth.PROVIDER_MAP["anthropic"].default_models),
+            },
+        )
+        monkeypatch.setattr(
+            auth,
+            "_refresh_oauth_token",
+            lambda spec, entry: {
+                **entry,
+                "access_token": "tok-step-2-refreshed",
+                "expires_at_ms": auth._now_ms() + 3600_000,
+            },
+        )
+        reply = llm.chat_complete([{"role": "user", "content": "step2"}], config=intra_cfg, root=r_intra)
+        assert reply["content"] == "跨服务商标题"
+        assert captured[-1]["headers"].get("authorization") == "Bearer tok-step-2-refreshed"
+
+        # ---- P2-1：真实子进程无 env 密钥运行 fact_review，经 auth.local.json 端到端通过 ----
+        from pipeline import facts
+        from pipeline.agent import fetch_log
+
+        ep = r_title / "data" / "episodes" / "01-ep"
+        ep.mkdir(parents=True)
+        fetch_log.record(
+            url="https://example.com/i",
+            final_url=None,
+            kind="fetch",
+            text="原文证据一二三四五六七八九十",
+            sid="s",
+            root=r_title,
+        )
+        facts.add(
+            [{
+                "claim": "原文提到一二三",
+                "url": "https://example.com/i",
+                "excerpts": ["原文证据一二三"],
+                "proposed_level": "一手",
+                "topic": "测试",
+            }],
+            target=ep,
+            sid="s",
+            root=r_title,
+        )
+        facts.promote(ep, level="一手", ids=["F001"], root=r_title)
+        sub_env = {k: v for k, v in os.environ.items() if k not in ("GEMINI_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "AVA_AUTH_PATH")}
+        sub_env["AVA_AUTH_PATH"] = str(r_title / "config" / "auth.local.json")
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "from pathlib import Path; from pipeline import fact_review; "
+                    f"md, res = fact_review.review(Path({str(ep)!r}), root=Path({str(r_title)!r})); "
+                    "assert '事实库独立核对' in md and res['demoted'] == []"
+                ),
+            ],
+            env=sub_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
     finally:
         srv.shutdown()

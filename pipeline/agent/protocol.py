@@ -619,7 +619,7 @@ def main(argv: list[str] | None = None) -> int:
     from pipeline.agent.assembly import SessionContextTracker, assemble_resident_prompt
     from pipeline import project as project_mod
     from pipeline.agent.cli import check_code_freeze, explain_episode_target
-    from pipeline.agent.llm import load_llm_config
+    from pipeline.agent.llm import LLMError, last_llm_config_error
     from pipeline.agent.session import SessionHost, prepare_resume, resume_idea
     from pipeline.agent.session_log import (
         DataUnreachable,
@@ -775,7 +775,14 @@ def main(argv: list[str] | None = None) -> int:
     writer.sid_source = lambda: host.sid
 
     # ⑦ ready
-    config = load_llm_config(paths.ROOT)
+    config_err: str | None = None
+    try:
+        config = host.effective_llm_config(paths.ROOT)
+    except LLMError as exc:
+        config = None
+        config_err = str(exc)
+    if config is None and config_err is None:
+        config_err = last_llm_config_error()
     is_project = host.session_kind == "project"
     status = inspect_episode(ep_dir) if ep_dir is not None and not is_project else None
     freeze_ok = check_code_freeze()
@@ -788,7 +795,7 @@ def main(argv: list[str] | None = None) -> int:
         "scope": "auto",
         "continue_status": continue_status,
         "llm": "ok" if config is not None else "degraded",
-        "degrade_reason": None if config is not None else "缺少 config/agent.json 或环境变量密钥",
+        "degrade_reason": None if config is not None else (config_err or "缺少 config/agent.json 或环境变量密钥"),
         "code_freeze_ok": bool(freeze_ok),
         "history_count": len(resume_state["messages"]) if resume_state else 0,
         "session_bytes": len(lease.read()) if lease is not None else 0,
@@ -1818,7 +1825,10 @@ def _model_info(host, ep_dir, status) -> dict[str, Any]:
 
     purpose = llm.purpose_for_scope(_session_scope(host, ep_dir, status))
     try:
-        return model_switch.describe(llm.load_llm_config(paths.ROOT), host.model_override, purpose)
+        base_cfg = llm.load_llm_config(paths.ROOT)
+        if base_cfg is None and host.model_override.model:
+            base_cfg = host.effective_llm_config(paths.ROOT)
+        return model_switch.describe(base_cfg, host.model_override, purpose)
     except Exception:  # 显示用的旁路：取不到就如实给空
         return {"model": None, "reasoning_effort": None, "model_source": "default", "effort_source": "default"}
 

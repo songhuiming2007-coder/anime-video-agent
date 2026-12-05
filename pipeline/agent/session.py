@@ -1837,7 +1837,7 @@ class AgentSession:
             trusted_texts_of_resident,
         )
         from pipeline.agent.compact import STATUS_CARD_KEY
-        from pipeline.agent.llm import load_llm_config, local_directive_message
+        from pipeline.agent.llm import last_llm_config_error, local_directive_message
         from pipeline.agent.status_card import build_idea_card
 
         if tracker.active_scope != scope or not tracker.resident_prompt:
@@ -1909,8 +1909,8 @@ class AgentSession:
                     "injection",
                 )
 
-        if load_llm_config(root) is None:
-            return local_directive_message(scope, "缺少 config/agent.json 或环境变量密钥")
+        if self.host.effective_llm_config(root) is None:
+            return local_directive_message(scope, last_llm_config_error() or "缺少 config/agent.json 或环境变量密钥")
         # P1-5：仅在确定进入正常回合（非 degraded）后才同步外部改稿，避免降级时落盘孤立 _ava_file_sync
         self._sync_active_script(messages, tracker)
         if annotations:

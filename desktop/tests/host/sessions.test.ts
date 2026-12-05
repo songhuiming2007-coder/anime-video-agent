@@ -358,15 +358,57 @@ describe("TH-7 密钥缺失与不合规", () => {
     expect(snap.keyProblem).toBeNull();
   });
 
+  it("无 agent*.json 且 core ready 报 credential_source=auth_fallback → 清空 keyProblem", async () => {
+    const b = await boot({ realCore: true, realKey: true });
+    for (const f of ["config/agent.local.json", "config/agent.json"]) {
+      rmSync(join(b.repo.root, f), { force: true });
+    }
+    const readyAuth = { op: "emit", frame: { ...READY(b.epKey).frame, credential_source: "auth_fallback" } };
+    sessionScript(b.repo, b.epKey, [readyAuth, { op: "serve", on_turn: [TURN_STARTED, TURN_ENDED, STOP_POINTS], on_shutdown: "exit" }]);
+    await b.svc.dispatch("conv.send", { convKey: b.key, text: "hi" });
+    const snap = await snapOf(b.svc, b.key);
+    expect(snap.keyProblem).toBeNull();
+  });
+
+  it("agent.local.json 省略 api_key_env 且 core ready 报 credential_source=auth_match → 清空 keyProblem", async () => {
+    const b = await boot({ realCore: true, realKey: true });
+    fixtureWrite(b.repo.root, "config/agent.local.json", JSON.stringify({ base_url: "http://127.0.0.1:9/v1", model: "fake", api_key_env: "" }));
+    const readyAuth = { op: "emit", frame: { ...READY(b.epKey).frame, credential_source: "auth_match" } };
+    sessionScript(b.repo, b.epKey, [readyAuth, { op: "serve", on_turn: [TURN_STARTED, TURN_ENDED, STOP_POINTS], on_shutdown: "exit" }]);
+    await b.svc.dispatch("conv.send", { convKey: b.key, text: "hi" });
+    const snap = await snapOf(b.svc, b.key);
+    expect(snap.keyProblem).toBeNull();
+  });
+
+  it("agent.local.json JSON 损坏且 core ready 报 credential_source=auth_fallback_unmatched → 照旧保留 keyProblem", async () => {
+    const b = await boot({ realCore: true, realKey: true });
+    fixtureWrite(b.repo.root, "config/agent.local.json", "{broken json");
+    const readyUnmatched = { op: "emit", frame: { ...READY(b.epKey).frame, credential_source: "auth_fallback_unmatched" } };
+    sessionScript(b.repo, b.epKey, [readyUnmatched, { op: "serve", on_turn: [TURN_STARTED, TURN_ENDED, STOP_POINTS], on_shutdown: "exit" }]);
+    await b.svc.dispatch("conv.send", { convKey: b.key, text: "hi" });
+    const snap = await snapOf(b.svc, b.key);
+    expect(snap.keyProblem).toContain("未能读取 config/agent*.json 的 api_key_env");
+  });
+
   for (const credSource of ["auth_match", "auth_fallback"] as const) {
-    it(`PROBE 输出空串且 core ready 报 credential_source=${credSource} → 清空 keyProblem`, async () => {
-      const b = await boot({ realCore: true, realKey: true });
-      fixtureWrite(b.repo.root, "config/agent.local.json", JSON.stringify({ base_url: "http://127.0.0.1:9/v1", model: "fake", api_key_env: "" }));
+    it(`PROBE_KEY_ENV 非零退出（probe_error）即使 ready 报 credential_source=${credSource} 也照旧保留 keyProblem`, async () => {
+      const b = await boot({
+        realCore: true,
+        realKey: true,
+        overrides: {
+          runCore: (async (t: string, args: unknown, ctx: unknown) => {
+            if (t === "PROBE_KEY_ENV") {
+              return { code: 2, signal: null, stdoutTail: "", stderrTail: "boom", timedOut: false, stdoutFull: null, stdoutOverflow: false };
+            }
+            return (runCore as (...a: unknown[]) => unknown)(t, args, ctx);
+          }) as HostDeps["runCore"],
+        },
+      });
       const readyAuth = { op: "emit", frame: { ...READY(b.epKey).frame, credential_source: credSource } };
       sessionScript(b.repo, b.epKey, [readyAuth, { op: "serve", on_turn: [TURN_STARTED, TURN_ENDED, STOP_POINTS], on_shutdown: "exit" }]);
       await b.svc.dispatch("conv.send", { convKey: b.key, text: "hi" });
       const snap = await snapOf(b.svc, b.key);
-      expect(snap.keyProblem).toBeNull();
+      expect(snap.keyProblem).toContain("未能读取 config/agent*.json 的 api_key_env");
     });
   }
 

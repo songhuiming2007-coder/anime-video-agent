@@ -71,6 +71,10 @@ _ERR_SECRET_KV_RE = re.compile(
 class AuthError(RuntimeError):
     """D170 认证/续期/回调解析错误（可直接展示给用户）。"""
 
+    def __init__(self, message: str, *, provider: str | None = None) -> None:
+        super().__init__(message)
+        self.provider = provider
+
 
 @dataclass(frozen=True)
 class ExtraFieldSpec:
@@ -115,6 +119,7 @@ class ProviderSpec:
     optional_key_in_proxy: bool = False
     aliases: tuple[str, ...] = ()
     oauth_label: str = ""
+    multi_vendor_gateway: bool = False
 
 
 _COPILOT_HEADERS: dict[str, str] = {
@@ -257,6 +262,7 @@ PROVIDERS: tuple[ProviderSpec, ...] = (
         category="oauth",
         env_vars=("OPENROUTER_API_KEY",),
         oauth_label="OpenRouter OAuth",
+        multi_vendor_gateway=True,
         oauth={
             "authorize_url": "https://openrouter.ai/auth",
             "token_url": "https://openrouter.ai/api/v1/auth/keys",
@@ -652,6 +658,7 @@ PROVIDERS: tuple[ProviderSpec, ...] = (
         default_models=("anthropic/claude-sonnet-4-6", "openai/gpt-5.4"),
         category="cloud",
         env_vars=("CLOUDFLARE_API_KEY",),
+        multi_vendor_gateway=True,
         extra_fields=(
             ExtraFieldSpec(
                 key="account_id",
@@ -699,6 +706,7 @@ PROVIDERS: tuple[ProviderSpec, ...] = (
         default_models=("anthropic/claude-opus-4.6", "anthropic/claude-sonnet-4.6"),
         category="cloud",
         env_vars=("AI_GATEWAY_API_KEY",),
+        multi_vendor_gateway=True,
     ),
     ProviderSpec(
         id="groq",
@@ -811,6 +819,7 @@ PROVIDERS: tuple[ProviderSpec, ...] = (
         sync_models_on_connect=True,
         optional_key_in_proxy=True,
         category="local",
+        multi_vendor_gateway=True,
     ),
     ProviderSpec(
         id="ollama",
@@ -3158,8 +3167,55 @@ _EXCLUSIVE_API_PROTOCOLS: frozenset[str] = frozenset({
 
 
 def _accepts_slashed_wire_models(spec: ProviderSpec) -> bool:
-    """多厂商聚合网关与本地代理（OpenRouter / Vercel AI Gateway / CLIProxyAPI 等）：真实 wire 模型名天然带 `<vendor>/`。"""
-    return spec.category == "local" or any("/" in m for m in spec.default_models)
+    """多厂商聚合网关与本地代理（OpenRouter / Cloudflare AI Gateway / Vercel AI Gateway / CLIProxyAPI）：真实 wire 模型名透传 `<vendor>/<model>`。"""
+    return spec.multi_vendor_gateway
+
+
+def _url_belongs_to_other_provider(want_url: str, spec: ProviderSpec, own_urls: set[str]) -> bool:
+    """want_url 明确指向 PROVIDERS 中别家服务商的端点（含同 host 不同路径，如 opencode vs opencode-go）。"""
+    if not want_url or want_url in own_urls:
+        return False
+    for sp in PROVIDERS:
+        if sp.id == spec.id:
+            continue
+        other = _norm_base_url(sp.default_base_url)
+        if not other or "{" in other or other in own_urls:
+            continue
+        if want_url == other or want_url.startswith(other + "/"):
+            if any(
+                (want_url == own or want_url.startswith(own + "/")) and len(own) >= len(other)
+                for own in own_urls
+            ):
+                continue
+            return True
+    return False
+
+
+def _env_belongs_to_other_provider(env_clean: str, spec: ProviderSpec) -> bool:
+    """env_clean 明确属于 PROVIDERS 中别家服务商的 env_vars 且不在当前 spec.env_vars 内（防同 URL 变体串线）。"""
+    if not env_clean or not spec.env_vars or env_clean in spec.env_vars:
+        return False
+    return any(sp.id != spec.id and env_clean in sp.env_vars for sp in PROVIDERS)
+
+
+def _known_providers_for_base_url(base_url: str) -> list[ProviderSpec]:
+    """识别 base_url 对应的已知 PROVIDERS 条目（精确路径前缀优先，其次同 host）。"""
+    want_url = _norm_base_url(base_url)
+    want_host = _norm_host(base_url)
+    if not want_url or not want_host:
+        return []
+    exact: list[ProviderSpec] = []
+    by_host: list[ProviderSpec] = []
+    for sp in PROVIDERS:
+        sp_url = _norm_base_url(sp.default_base_url)
+        sp_host = _norm_host(sp.default_base_url)
+        if not sp_host or "{" in sp_host:
+            continue
+        if sp_url and "{" not in sp_url and (want_url == sp_url or want_url.startswith(sp_url + "/")):
+            exact.append(sp)
+        elif sp_host == want_host:
+            by_host.append(sp)
+    return exact or by_host
 
 
 def _norm_base_url(url: str | None) -> str:
@@ -3249,10 +3305,13 @@ def match_stored_provider_credential(
     want_url = _norm_base_url(base_clean)
     want_host = _norm_host(base_clean)
 
+    known_urls_by_id: dict[str, set[str]] = {}
+
     def _entry_signals(spec: ProviderSpec, entry: dict[str, Any]) -> tuple[bool, bool, bool, bool]:
         entry_base = str(entry.get("base_url") or spec.default_base_url)
         entry_proto = str(entry.get("api_protocol") or spec.api_protocol)
         known_urls = {_norm_base_url(entry_base), _norm_base_url(spec.default_base_url)} - {""}
+        known_urls_by_id[spec.id] = known_urls
         known_hosts = {_norm_host(entry_base), _norm_host(spec.default_base_url)} - {None}
         url_exact = bool(want_url and want_url in known_urls)
         host_match = bool(want_host and want_host in known_hosts)
@@ -3264,6 +3323,9 @@ def match_stored_provider_credential(
         spec.id: _entry_signals(spec, entry) for spec, entry in connected
     }
 
+    def _host_valid_for(sp: ProviderSpec) -> bool:
+        return signals[sp.id][1] and not _url_belongs_to_other_provider(want_url, sp, known_urls_by_id[sp.id])
+
     chosen: ProviderSpec | None = None
 
     # P1: model 显式带 `<provider>/`（含兼容别名）前缀
@@ -3272,35 +3334,42 @@ def match_stored_provider_credential(
         pref_spec = PROVIDER_MAP.get(prefix)
         wire = rest.strip()
         if pref_spec is not None and wire and pref_spec.id in connected_by_id:
-            pref_explicit = signals[pref_spec.id][0] or signals[pref_spec.id][2]
+            pref_explicit = signals[pref_spec.id][0] or _host_valid_for(pref_spec) or signals[pref_spec.id][2]
             slashed_peer_explicit = any(
                 sp.id != pref_spec.id
                 and _accepts_slashed_wire_models(sp)
-                and (signals[sp.id][0] or signals[sp.id][2])
+                and (signals[sp.id][0] or _host_valid_for(sp) or signals[sp.id][2])
                 for sp, _ in connected
             )
-            if not (slashed_peer_explicit and not pref_explicit):
+            native_peer_explicit = any(
+                sp.id != pref_spec.id
+                and model_clean in sp.default_models
+                and (signals[sp.id][0] or _host_valid_for(sp) or signals[sp.id][2])
+                for sp, _ in connected
+            )
+            if not ((slashed_peer_explicit or native_peer_explicit) and not pref_explicit):
                 chosen = pref_spec
 
-    # P2: api_key_env 命中 spec.env_vars（多变体按 url_exact > host_match > proto_match 消歧）
+    # P2: api_key_env 命中 spec.env_vars（多变体按 url_exact > host_match > proto_match 消歧；
+    # 若指定了 base_url，则必须命中该候选自己的域名且不指向别家路径，防止陌生中转或跨区误绑）
     if chosen is None and env_clean:
         env_cands = [spec for spec, _ in connected if signals[spec.id][2]]
+        if want_host:
+            env_cands = [spec for spec in env_cands if _host_valid_for(spec)]
         if env_cands:
-            other_url_exact = any(
-                spec not in env_cands and signals[spec.id][0]
-                for spec, _ in connected
+            env_cands.sort(
+                key=lambda sp: (signals[sp.id][0], signals[sp.id][1], signals[sp.id][3]),
+                reverse=True,
             )
-            any_env_host = any(signals[spec.id][1] for spec in env_cands)
-            if not (want_url and not any_env_host and other_url_exact):
-                env_cands.sort(
-                    key=lambda sp: (signals[sp.id][0], signals[sp.id][1], signals[sp.id][3]),
-                    reverse=True,
-                )
-                chosen = env_cands[0]
+            chosen = env_cands[0]
 
-    # P3: base_url 归一化精确匹配或同 host 匹配
+    # P3: base_url 归一化精确匹配或同 host 匹配（拒绝 env_clean 明确指名别家专属变量的跨变体串线）
     if chosen is None and want_url:
-        exact_cands = [spec for spec, _ in connected if signals[spec.id][0]]
+        exact_cands = [
+            spec
+            for spec, _ in connected
+            if signals[spec.id][0] and not _env_belongs_to_other_provider(env_clean, spec)
+        ]
         if exact_cands:
             exact_cands.sort(
                 key=lambda sp: (signals[sp.id][2], signals[sp.id][3]),
@@ -3308,7 +3377,11 @@ def match_stored_provider_credential(
             )
             chosen = exact_cands[0]
         elif want_host:
-            host_cands = [spec for spec, _ in connected if signals[spec.id][1]]
+            host_cands = [
+                spec
+                for spec, _ in connected
+                if _host_valid_for(spec) and not _env_belongs_to_other_provider(env_clean, spec)
+            ]
             if host_cands:
                 host_cands.sort(
                     key=lambda sp: (signals[sp.id][2], signals[sp.id][3]),
@@ -3316,15 +3389,26 @@ def match_stored_provider_credential(
                 )
                 chosen = host_cands[0]
 
-    # P4: 专属原生 api_protocol 唯一匹配
+    # P4: 专属原生 api_protocol 唯一匹配（指定了 base_url 时同样要求命中该候选域名，防陌生中转泄 Key）
     if chosen is None and proto_clean and proto_clean in _EXCLUSIVE_API_PROTOCOLS:
-        proto_cands = [spec for spec, _ in connected if signals[spec.id][3]]
+        proto_cands = [
+            spec
+            for spec, _ in connected
+            if signals[spec.id][3]
+            and not _env_belongs_to_other_provider(env_clean, spec)
+            and (not want_host or _host_valid_for(spec))
+        ]
         if len(proto_cands) == 1:
             chosen = proto_cands[0]
 
     if chosen is None:
         return None
-    cred = resolve_provider_credential(chosen.id, root=root, allow_env=False)
+    try:
+        cred = resolve_provider_credential(chosen.id, root=root, allow_env=False)
+    except AuthError as exc:
+        if not exc.provider:
+            exc.provider = chosen.id
+        raise
     if cred is None:
         return None
     return chosen, cred

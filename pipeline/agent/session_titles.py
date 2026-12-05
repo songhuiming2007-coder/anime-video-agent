@@ -151,7 +151,9 @@ def generate(first_user: str, answer: str, root: Path | None, scope: str, config
         {"role": "user", "content": f"用户：{first_user[:EXCERPT_CHARS]}\n\n助手：{answer[:EXCERPT_CHARS]}"},
     ]
     try:
-        reply = llm_mod.chat_complete(messages, config=cfg, timeout=TITLE_TIMEOUT_S, scope=scope, purpose="light")
+        reply = llm_mod.chat_complete(
+            messages, config=cfg, root=root, timeout=TITLE_TIMEOUT_S, scope=scope, purpose="light"
+        )
     except Exception:  # noqa: BLE001 —— 后台起名是锦上添花：出网断言、网络、协议，什么错都只意味着「没有新名」
         return None
     return validate(reply.get("content") if isinstance(reply, dict) else None)

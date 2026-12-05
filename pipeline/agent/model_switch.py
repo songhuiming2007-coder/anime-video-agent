@@ -64,9 +64,38 @@ def effective_config(cfg: LLMConfig | None, override: Override, *, root: Path | 
 
     换模型时把分档表清空：推理档与轻量档都用这个模型（会话里说「用 kimi-k3」就是全用它，
     不让起标题、压缩之类的轻量请求悄悄留在旧模型上）。
-    D170：有效模型带已登录 `<provider>/` 前缀时，自动路由至该服务商的 base_url / api_key / api_protocol / extra_headers。
+    D170：有效模型带已登录 `<provider>/` 前缀时，经统一路由守卫切至对应服务商，不劫持 env 直连与多厂商网关。
     """
+    from pipeline.agent import auth
+    from pipeline.agent.llm import LLMConfig, LLMError, resolve_routed_config
+
     if cfg is None:
+        if override.model is not None and "/" in override.model:
+            raw_pid = override.model.split("/", 1)[0]
+            spec = auth.PROVIDER_MAP.get(raw_pid)
+            try:
+                resolved = auth.resolve_model_provider(override.model, root=root)
+            except auth.AuthError as exc:
+                pid_hint = spec.id if spec is not None else raw_pid
+                raise LLMError(
+                    f"认证凭据不可用或续期失败: {exc}（请执行 /login {pid_hint} 重新登录）",
+                    retryable=False,
+                ) from exc
+            if resolved is not None:
+                _pid, wire_model, cred = resolved
+                return LLMConfig(
+                    base_url=str(cred["base_url"]),
+                    model=wire_model,
+                    api_key=str(cred.get("api_key") or ""),
+                    models={},
+                    reasoning_effort=override.reasoning_effort,
+                    api_protocol=str(cred.get("api_protocol") or "openai-completions"),
+                    extra_headers=dict(cred.get("extra_headers") or {}),
+                    extra_config=dict(cred.get("extra_config") or {}),
+                    auth_type=cred.get("auth_type"),
+                    provider=_pid,
+                    credential_source="env" if cred.get("auth_type") == "env" else "auth_match",
+                )
         return None
     out = cfg
     if not override.empty:
@@ -75,41 +104,14 @@ def effective_config(cfg: LLMConfig | None, override: Override, *, root: Path | 
         if override.reasoning_effort is not None:
             out = replace(out, reasoning_effort=override.reasoning_effort)
     if "/" in out.model:
-        from pipeline.agent import auth
-
-        raw_pid = out.model.split("/", 1)[0]
-        spec = auth.PROVIDER_MAP.get(raw_pid)
-        if override.model is None and out.provider:
-            out_spec = auth.PROVIDER_MAP.get(out.provider)
-            if (spec is not None and spec.id == out.provider) or (
-                out_spec is not None and auth._accepts_slashed_wire_models(out_spec)
-            ):
-                return out
-        try:
-            resolved = auth.resolve_model_provider(out.model, root=root)
-        except auth.AuthError as exc:
-            from pipeline.agent.llm import LLMError
-
-            pid_hint = spec.id if spec is not None else raw_pid
-            raise LLMError(
-                f"认证凭据不可用或续期失败: {exc}（请执行 /login {pid_hint} 重新登录）",
-                retryable=False,
-            ) from exc
-        if resolved is not None:
-            _pid, wire_model, cred = resolved
-            out = replace(
-                out,
-                base_url=str(cred["base_url"]),
-                model=wire_model,
-                api_key=str(cred.get("api_key") or ""),
-                models={} if override.model is not None else out.models,
-                api_protocol=str(cred.get("api_protocol") or "openai-completions"),
-                extra_headers=dict(cred.get("extra_headers") or {}),
-                extra_config=dict(cred.get("extra_config") or {}),
-                auth_type=cred.get("auth_type"),
-                provider=_pid,
-                credential_source="env" if cred.get("auth_type") == "env" else "auth_match",
-            )
+        out = resolve_routed_config(
+            out,
+            out.model,
+            explicit_override=override.model is not None,
+            preserve_models=override.model is None,
+            is_tier_model=False,
+            root=root,
+        )
     return out
 
 

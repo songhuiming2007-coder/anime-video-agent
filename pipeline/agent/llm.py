@@ -136,6 +136,15 @@ _ON_STREAM_PROGRESS: contextvars.ContextVar[Callable[[], None] | None] = context
 _REQUEST_ROOT: contextvars.ContextVar[Path | None] = contextvars.ContextVar(
     "ava_llm_request_root", default=None
 )
+# 最近一次 load_llm_config() 因已登录凭据异常（如 OAuth 过期且续期失败）而返回 None 时的具体原因
+_LAST_CONFIG_ERROR: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "ava_llm_last_config_error", default=None
+)
+
+
+def last_llm_config_error() -> str | None:
+    """最近一次 `load_llm_config()` 因认证凭据异常而返回 None 时的原因；常规缺配置/缺密钥为 None。"""
+    return _LAST_CONFIG_ERROR.get()
 
 
 def _emit_text_delta(text: str) -> None:
@@ -271,12 +280,12 @@ class LLMConfig:
     extra_headers: dict[str, str] = field(default_factory=dict)
     extra_config: dict[str, str] = field(default_factory=dict)
     auth_type: str | None = None
-    # 已匹配/归属的服务商规范 ID 与凭据来源（env | auth_match | auth_fallback）
+    # 已匹配/归属的服务商规范 ID 与凭据来源（env | auth_match | auth_fallback | auth_fallback_unmatched）
     provider: str | None = None
-    credential_source: Literal["env", "auth_match", "auth_fallback"] = "env"
+    credential_source: Literal["env", "auth_match", "auth_fallback", "auth_fallback_unmatched"] = "env"
 
     def wire_model_for(self, purpose: str | None) -> str:
-        """发往上游协议层的真实模型 ID：剥离已归属服务商的单层 `<provider>/` 前缀，不误剥二层 vendor 前缀。"""
+        """发往上游协议层的真实模型 ID：剥离已归属服务商的单层 `<provider>/` 前缀，不误剥二层 vendor 或原生带斜杠模型。"""
         raw = self.model_for(purpose)
         if "/" not in raw:
             return raw
@@ -289,14 +298,14 @@ class LLMConfig:
         spec = auth.PROVIDER_MAP.get(prefix)
         if spec is None:
             return raw
+        if raw in spec.default_models:
+            return raw
         if self.provider:
             return wire if spec.id == self.provider else raw
-        if spec.api_protocol != self.api_protocol:
-            return raw
-        if self.api_protocol in auth._EXCLUSIVE_API_PROTOCOLS:
+        base_specs = auth._known_providers_for_base_url(self.base_url)
+        if any(sp.id == spec.id for sp in base_specs):
             return wire
-        host = auth._norm_host(self.base_url)
-        if host is not None and host == auth._norm_host(spec.default_base_url):
+        if spec.api_protocol == self.api_protocol and self.api_protocol in auth._EXCLUSIVE_API_PROTOCOLS:
             return wire
         return raw
 
@@ -472,11 +481,18 @@ def api_key_env_name(root: Path | None = None) -> str | None:
     return _env_name_of(loaded[0])
 
 
+def _has_agent_cfg_file(root: Path | None) -> bool:
+    """仓库中是否存在 `config/agent.local.json` 或 `config/agent.json`（含损坏或字段不全情形）。"""
+    cfg_dir = Path(root or paths.ROOT) / "config"
+    return (cfg_dir / "agent.local.json").exists() or (cfg_dir / "agent.json").exists()
+
+
 def _load_auth_fallback_cfg(
     root: Path | None,
     *,
     reasoning_effort: str | None = None,
     request_timeout_s: float | None = DEFAULT_REQUEST_TIMEOUT_S,
+    unmatched_config: bool = False,
 ) -> LLMConfig | None:
     """D170：`agent*.json` 未就绪时，回落到 `config/auth.local.json` 的首个已登录服务商。"""
     from pipeline.agent import auth
@@ -484,7 +500,9 @@ def _load_auth_fallback_cfg(
     try:
         cred = auth.first_authenticated_config(root)
     except auth.AuthError as exc:
-        print(f"[WARN] 读取已登录凭据失败（已回落降级模式）：{exc}", file=sys.stderr)
+        msg = f"读取已登录凭据失败：{exc}"
+        _LAST_CONFIG_ERROR.set(msg)
+        print(f"[WARN] {msg}（已回落降级模式）", file=sys.stderr)
         return None
     if cred is None:
         return None
@@ -500,7 +518,7 @@ def _load_auth_fallback_cfg(
         extra_config=dict(cred.get("extra_config") or {}),
         auth_type=cred.get("auth_type"),
         provider=str(cred["provider"]) if cred.get("provider") else None,
-        credential_source="auth_fallback",
+        credential_source="auth_fallback_unmatched" if unmatched_config else "auth_fallback",
     )
 
 
@@ -524,9 +542,10 @@ def load_llm_config(root: Path | None = None) -> LLMConfig | None:
     无配置 / JSON 损坏 / 字段不全 / 密钥空 → 先尝试按配置匹配 `auth.local.json`（保留 model/models/effort/timeout），
     未命中再回落 `auth.local.json` 首个已登录服务商；均不可用 → None。没有 models 段时行为与单模型完全一致。
     """
+    _LAST_CONFIG_ERROR.set(None)
     loaded = _load_agent_cfg(root)
     if loaded is None:
-        return _load_auth_fallback_cfg(root)
+        return _load_auth_fallback_cfg(root, unmatched_config=_has_agent_cfg_file(root))
     data, cfg_file, using_local, local_cfg = loaded
     cfg_dir = cfg_file.parent
     effort = _parse_effort(data, cfg_file)
@@ -563,7 +582,11 @@ def load_llm_config(root: Path | None = None) -> LLMConfig | None:
                 api_protocol=raw_protocol,
             )
         except auth.AuthError as exc:
-            print(f"[WARN] 读取已登录凭据失败（已回落降级模式）：{exc}", file=sys.stderr)
+            pid = getattr(exc, "provider", None)
+            hint = f"（请执行 /login {pid} 重新登录）" if pid else ""
+            msg = f"认证凭据不可用或续期失败: {exc}{hint}"
+            _LAST_CONFIG_ERROR.set(msg)
+            print(f"[WARN] {msg}", file=sys.stderr)
             return None
         if matched is not None:
             spec, cred = matched
@@ -575,20 +598,16 @@ def load_llm_config(root: Path | None = None) -> LLMConfig | None:
             norm_cred = auth._norm_base_url(cred_base)
             want_host = auth._norm_host(base_url)
             spec_hosts = {auth._norm_host(spec.default_base_url), auth._norm_host(cred_base)} - {None}
-            other_provider_host = bool(
-                want_host
-                and want_host not in spec_hosts
-                and any(
-                    sp.id != spec.id and auth._norm_host(sp.default_base_url) == want_host
-                    for sp in auth.PROVIDERS
-                )
-            )
+            spec_urls = {norm_default, norm_cred} - {""}
+            foreign_host = bool(want_host and want_host not in spec_hosts)
+            other_provider_url = auth._url_belongs_to_other_provider(norm_base, spec, spec_urls)
             other_provider_env = bool(raw_env_name and raw_env_name not in spec.env_vars)
-            # 非 api_key 凭据（OAuth/ADC/SigV4）或 agent*.json 的 base_url/api_key_env 属于别家服务商时，
-            # 强制走目标服务商自身端点与协议，避免跨服务商泄露密钥或误发错协议
+            # 非 api_key 凭据（OAuth/ADC/SigV4）或 agent*.json 的 base_url/api_key_env 未登记在该服务商下时，
+            # 强制走目标服务商自身端点与协议，绝不向陌生中转或别家服务商泄露凭据
             force_cred_endpoint = (
                 cred.get("auth_type") != "api_key"
-                or other_provider_host
+                or foreign_host
+                or other_provider_url
                 or other_provider_env
             )
             if force_cred_endpoint or not base_url or (norm_default and norm_base == norm_default):
@@ -619,7 +638,9 @@ def load_llm_config(root: Path | None = None) -> LLMConfig | None:
                 credential_source="auth_match",
             )
 
-    return _load_auth_fallback_cfg(root, reasoning_effort=effort, request_timeout_s=timeout)
+    return _load_auth_fallback_cfg(
+        root, reasoning_effort=effort, request_timeout_s=timeout, unmatched_config=True
+    )
 
 
 def _parse_timeout(data: dict[str, Any], cfg_file: Path) -> float | None:
@@ -2829,14 +2850,41 @@ def _open_llm_request(request: urllib.request.Request, *, timeout: float | None)
     return urllib.request.urlopen(request, timeout=timeout)
 
 
-def _resolve_config_for_purpose(
+def _refresh_oauth_if_needed(cfg: LLMConfig, *, root: Path | None = None) -> LLMConfig:
+    """长回合多次工具循环复用同一 cfg 时，检查 OAuth 凭据到期并自动续期（未过期不发网络请求）。"""
+    if not cfg.provider or cfg.auth_type != "oauth" or cfg.credential_source == "env":
+        return cfg
+    from pipeline.agent import auth
+
+    if not auth.auth_path(root).exists():
+        return cfg
+    try:
+        cred = auth.resolve_provider_credential(cfg.provider, root=root, allow_env=False)
+    except auth.AuthError as exc:
+        raise LLMError(
+            f"认证凭据不可用或续期失败: {exc}（请执行 /login {cfg.provider} 重新登录）",
+            retryable=False,
+        ) from exc
+    if cred is None:
+        return cfg
+    new_key = str(cred.get("api_key") or "")
+    new_headers = dict(cred.get("extra_headers") or {})
+    new_extra = dict(cred.get("extra_config") or {})
+    if new_key == cfg.api_key and new_headers == cfg.extra_headers and new_extra == cfg.extra_config:
+        return cfg
+    return replace(cfg, api_key=new_key, extra_headers=new_headers, extra_config=new_extra)
+
+
+def resolve_routed_config(
     cfg: LLMConfig,
-    purpose: str | None,
+    target: str,
     *,
+    explicit_override: bool = False,
+    preserve_models: bool = False,
+    is_tier_model: bool = False,
     root: Path | None = None,
 ) -> LLMConfig:
-    """发请求前解析当前 purpose 目标模型的 `<provider>/` 路由（覆盖后台模块直调与跨服务商分档）。"""
-    target = cfg.model_for(purpose)
+    """统一的 `<provider>/<wire>` 跨服务商路由解析（供 `model_switch.effective_config` 与 `_resolve_config_for_purpose` 共用）。"""
     if "/" not in target:
         return cfg
     prefix, rest = target.split("/", 1)
@@ -2848,37 +2896,40 @@ def _resolve_config_for_purpose(
     spec = auth.PROVIDER_MAP.get(prefix)
     if spec is None:
         return cfg
-    if cfg.provider:
-        if spec.id == cfg.provider:
-            return cfg
-        cfg_spec = auth.PROVIDER_MAP.get(cfg.provider)
-        if cfg_spec is not None and auth._accepts_slashed_wire_models(cfg_spec):
-            return cfg
-    else:
-        cfg_host = auth._norm_host(cfg.base_url)
-        if cfg_host and any(
-            sp.id != spec.id
-            and auth._accepts_slashed_wire_models(sp)
-            and auth._norm_host(sp.default_base_url) == cfg_host
-            for sp in auth.PROVIDERS
+
+    if not explicit_override:
+        if cfg.provider:
+            if spec.id == cfg.provider:
+                return cfg
+            cfg_spec = auth.PROVIDER_MAP.get(cfg.provider)
+            if cfg_spec is not None and (
+                auth._accepts_slashed_wire_models(cfg_spec) or target in cfg_spec.default_models
+            ):
+                return cfg
+        else:
+            base_specs = auth._known_providers_for_base_url(cfg.base_url)
+            if base_specs:
+                if any(
+                    sp.id == spec.id
+                    or auth._accepts_slashed_wire_models(sp)
+                    or target in sp.default_models
+                    for sp in base_specs
+                ):
+                    return cfg
+            elif cfg.credential_source == "env":
+                # 未知第三方域名 / 本地 mock + env 密钥：主模型或自带前缀的多厂商中转分档均留在原配置
+                if not is_tier_model or "/" in cfg.model:
+                    return cfg
+        if (
+            cfg.credential_source == "env"
+            and spec.api_protocol == cfg.api_protocol
+            and cfg.api_protocol in auth._EXCLUSIVE_API_PROTOCOLS
         ):
             return cfg
-    # 已是该服务商的 env 直连端点时走原配置（由 wire_model_for 剥前缀），避免被 auth.local.json 覆盖或误打远端
-    if (
-        cfg.credential_source == "env"
-        and spec.api_protocol == cfg.api_protocol
-        and (
-            cfg.api_protocol in auth._EXCLUSIVE_API_PROTOCOLS
-            or (
-                auth._norm_host(cfg.base_url) is not None
-                and auth._norm_host(cfg.base_url) == auth._norm_host(spec.default_base_url)
-            )
-        )
-    ):
-        return cfg
+
     try:
         resolved = auth.resolve_model_provider(target, root=root)
-        if resolved is None and cfg.credential_source != "env":
+        if resolved is None and not explicit_override and (cfg.credential_source != "env" or is_tier_model):
             cred = auth.resolve_provider_credential(spec.id, root=root, allow_env=False)
             if cred is not None:
                 resolved = (spec.id, wire, cred)
@@ -2895,7 +2946,7 @@ def _resolve_config_for_purpose(
         base_url=str(cred["base_url"]),
         model=wire_model,
         api_key=str(cred.get("api_key") or ""),
-        models={},
+        models=cfg.models if preserve_models else {},
         api_protocol=str(cred.get("api_protocol") or "openai-completions"),
         extra_headers=dict(cred.get("extra_headers") or {}),
         extra_config=dict(cred.get("extra_config") or {}),
@@ -2903,6 +2954,28 @@ def _resolve_config_for_purpose(
         provider=pid,
         credential_source="env" if cred.get("auth_type") == "env" else "auth_match",
     )
+
+
+def _resolve_config_for_purpose(
+    cfg: LLMConfig,
+    purpose: str | None,
+    *,
+    root: Path | None = None,
+) -> LLMConfig:
+    """发请求前解析当前 purpose 目标模型的 `<provider>/` 路由，并按需续期临期 OAuth 凭据。"""
+    target = cfg.model_for(purpose)
+    is_tier = purpose is not None and target != cfg.model
+    routed = resolve_routed_config(
+        cfg,
+        target,
+        explicit_override=False,
+        preserve_models=False,
+        is_tier_model=is_tier,
+        root=root,
+    )
+    if routed is cfg:
+        return _refresh_oauth_if_needed(cfg, root=root)
+    return routed
 
 
 def chat_complete(

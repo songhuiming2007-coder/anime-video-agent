@@ -1831,3 +1831,75 @@ def test_ready_frame_credential_source_contract(world, endpoint, tmp_path: Path)
         proc_fb.shutdown()
     finally:
         assert proc_fb.finish() == 0
+
+    # 4) agent.local.json JSON 损坏 + auth.local.json 有可用服务商 → auth_fallback_unmatched（桌面端不静默清 keyProblem）
+    (root / "config" / "agent.local.json").write_text("{broken json", encoding="utf-8")
+    proc_broken = Protocol(
+        root,
+        endpoint,
+        tmp=tmp_path / "broken",
+        env={"AVA_TEST_KEY": "", "GEMINI_API_KEY": "", "AVA_AUTH_PATH": str(auth_file)},
+    )
+    try:
+        ready_broken = proc_broken.wait_for_ready()
+        assert ready_broken["llm"] == "ok"
+        assert ready_broken.get("credential_source") == "auth_fallback_unmatched"
+        proc_broken.shutdown()
+    finally:
+        assert proc_broken.finish() == 0
+
+    # 5) 降级启动（无 agent*.json 且无 auth.local.json）：llm=degraded，不带 credential_source，保留标准文案
+    (root / "config" / "agent.local.json").unlink()
+    proc_deg = Protocol(
+        root,
+        endpoint,
+        tmp=tmp_path / "deg",
+        env={"AVA_TEST_KEY": "", "GEMINI_API_KEY": "", "AVA_AUTH_PATH": str(tmp_path / "nonexistent.auth.json")},
+    )
+    try:
+        ready_deg = proc_deg.wait_for_ready()
+        assert ready_deg["llm"] == "degraded"
+        assert "credential_source" not in ready_deg
+        assert ready_deg["degrade_reason"] == "缺少 config/agent.json 或环境变量密钥"
+        proc_deg.shutdown()
+    finally:
+        assert proc_deg.finish() == 0
+
+    # 6) OAuth 过期且无 refresh_token → llm=degraded，不带 credential_source，degrade_reason 提示 /login anthropic
+    exp_auth = tmp_path / "expired.auth.json"
+    auth._save_provider_entry(
+        exp_auth,
+        auth.PROVIDER_MAP["anthropic"],
+        {
+            "type": "oauth",
+            "access_token": "expired-tok",
+            "refresh_token": "",
+            "expires_at_ms": 1,
+            "base_url": endpoint.url,
+            "api_protocol": "anthropic-messages",
+            "models": list(auth.PROVIDER_MAP["anthropic"].default_models),
+        },
+    )
+    (root / "config" / "agent.local.json").write_text(
+        json.dumps({
+            "base_url": "https://api.anthropic.com",
+            "api_protocol": "anthropic-messages",
+            "model": "claude-opus-4-8",
+            "api_key_env": "ANTHROPIC_API_KEY",
+        }),
+        encoding="utf-8",
+    )
+    proc_exp = Protocol(
+        root,
+        endpoint,
+        tmp=tmp_path / "exp",
+        env={"AVA_TEST_KEY": "", "ANTHROPIC_API_KEY": "", "AVA_AUTH_PATH": str(exp_auth)},
+    )
+    try:
+        ready_exp = proc_exp.wait_for_ready()
+        assert ready_exp["llm"] == "degraded"
+        assert "credential_source" not in ready_exp
+        assert "/login anthropic" in str(ready_exp["degrade_reason"])
+        proc_exp.shutdown()
+    finally:
+        assert proc_exp.finish() == 0
