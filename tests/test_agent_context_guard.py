@@ -842,3 +842,158 @@ def test_aging_target_bytes_accounts_for_json_escaping() -> None:
     projected, n_aged = aging_mod.age_current_turn_tool_results(msgs, keep_recent_batches=1, target_bytes=target_b)
     assert n_aged == 1
     assert projected[4]["content"] == escaped_body
+
+
+# ---------------------------------------------------------------------------
+# 二轮审查 P1-1 / P2-1 / P2-3 回归：无损落盘、分隔符断行、单 runnable 与 human_tail 预算闭环
+# ---------------------------------------------------------------------------
+
+
+def test_spill_lossless_for_bash_stderr_structured_fields_and_boundary_keyword(tmp_path: Path) -> None:
+    """二轮 P1-1 & P2-3：bash stderr_tail/returncode、结构化 images/links 无损落盘，且 1,000 字边界关键词不被劈断。"""
+    ep = tmp_path / "data" / "episodes" / "01-ep"
+    ep.mkdir(parents=True)
+    ctx = ToolContext(scope="creative", episode_dir=ep, root=tmp_path)
+
+    # 1) bash 失败：短 stdout_tail + 14k stderr_tail + returncode=1 + ok=False 必须完整落盘且元数据不伪装成功
+    bash_out = {
+        "ok": True,
+        "result": {
+            "ok": False,
+            "cwd": str(ep),
+            "returncode": 1,
+            "duration_s": 1.2,
+            "stdout_tail": "starting task...\n",
+            "stderr_tail": ("E" * 14_000) + "\nFATAL_ROOT_CAUSE_42\n",
+            "truncated": False,
+        },
+    }
+    slim_bash = tools_mod.spill_tool_outcome(
+        bash_out, call_id="b1", tool_name="bash", spill_dir=ep, max_inline_chars=4_000, turn_id="t1"
+    )
+    assert slim_bash["result"]["returncode"] == 1
+    assert slim_bash["result"]["command_ok"] is False
+    disk_bash = (ep / slim_bash["result"]["spill_path"]).read_text(encoding="utf-8")
+    assert '"ok": false' in disk_bash.splitlines()[0]
+    r_bash = tools_mod.execute_tool("read_artifact", {"path": slim_bash["result"]["spill_path"], "query": "FATAL_ROOT_CAUSE_42"}, ctx)
+    assert r_bash["ok"] and "FATAL_ROOT_CAUSE_42" in r_bash["result"]["text"]
+
+    # 2) browser 短 text + 80 张 images 结构化列表：完整落盘并可被 query 检索
+    asset_out = {
+        "ok": True,
+        "result": {
+            "url": "https://example.com",
+            "text": "Gallery",
+            "images": [{"url": f"https://cdn.example.com/img_{i}.png", "alt": "x" * 200} for i in range(80)],
+        },
+    }
+    slim_asset = tools_mod.spill_tool_outcome(
+        asset_out, call_id="b2", tool_name="browser", spill_dir=ep, max_inline_chars=4_000, turn_id="t1"
+    )
+    r_img = tools_mod.execute_tool("read_artifact", {"path": slim_asset["result"]["spill_path"], "query": "img_79.png"}, ctx)
+    assert r_img["ok"] and "img_79.png" in r_img["result"]["text"]
+
+    # 3) P2-3：关键词恰好跨越 1,000 字符边界（pos 995..1017），断行应在前面空格处切分不劈断关键词
+    boundary_text = ("word " * 199) + "CROSS_BOUNDARY_KEY_999 " + ("tail " * 1500)
+    slim_kw = tools_mod.spill_tool_outcome(
+        {"ok": True, "result": {"path": "x.txt", "text": boundary_text}},
+        call_id="b3",
+        tool_name="read_artifact",
+        spill_dir=ep,
+        max_inline_chars=4_000,
+        turn_id="t1",
+    )
+    r_kw = tools_mod.execute_tool("read_artifact", {"path": slim_kw["result"]["spill_path"], "query": "CROSS_BOUNDARY_KEY_999"}, ctx)
+    assert r_kw["ok"] and "CROSS_BOUNDARY_KEY_999" in r_kw["result"]["text"]
+
+
+def test_parallel_single_runnable_and_human_tail_respect_batch_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """二轮 P2-1：并行批 len(runnable)==1 与 human_tail 两个分支均严守单步 MAX_BATCH_TOOL_CHARS。"""
+    root = make_agent_root(tmp_path / "repo", ROOT_URL)
+    ep = root / "data" / "episodes" / "2026-12-05-b"
+    ep.mkdir(parents=True)
+    _write_compact(root, {"models": {"gemini-4-neon": {"window": 1048576, "reliable_ratio": 1.0}}})
+
+    # 场景 1：len(runnable)==1（[read_artifact(42k), web_fetch(dup), web_fetch(42k)]）
+    def fake_exec1(name: str, args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+        if name == "read_artifact":
+            return {"ok": True, "result": {"path": str(ep / "a.txt"), "text": "R" * 42_000}}
+        if args.get("url") == "https://a.test":
+            return {"ok": True, "result": {"url": "https://a.test", "text": "short"}}
+        return {"ok": True, "result": {"url": "https://b.test", "text": "B" * 42_000}}
+
+    patch_execute(monkeypatch, fake_exec1)
+    st1 = {"i": 0}
+
+    def fake_chat1(msgs, tools=None, **kw):
+        st1["i"] += 1
+        if st1["i"] == 1:
+            return {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "c0", "type": "function", "function": {"name": "web_fetch", "arguments": '{"url":"https://a.test"}'}},
+                ],
+            }
+        if st1["i"] == 2:
+            return {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "read_artifact", "arguments": '{"path":"a.txt"}'}},
+                    {"id": "c2", "type": "function", "function": {"name": "web_fetch", "arguments": '{"url":"https://a.test"}'}},
+                    {"id": "c3", "type": "function", "function": {"name": "web_fetch", "arguments": '{"url":"https://b.test"}'}},
+                ],
+            }
+        return {"role": "assistant", "content": "done"}
+
+    monkeypatch.setattr(llm_mod, "chat_complete", fake_chat1)
+    convo1: list[dict[str, Any]] = [{"role": "user", "content": "go"}]
+    llm_mod.run_tool_loop(
+        convo1,
+        ctx=ToolContext(scope="creative", episode_dir=ep, root=root, session_id="p1"),
+        config=CFG_1M,
+        control=build_control(convo1),
+    )
+    s1 = sum(len(str(m.get("content") or "")) for m in convo1 if m.get("role") == "tool" and m.get("tool_call_id") in {"c1", "c2", "c3"})
+    assert s1 <= llm_mod.MAX_BATCH_TOOL_CHARS, f"single-runnable bypass: {s1}"
+
+    # 场景 2：human_tail（[web_fetch(35k), web_fetch(35k), crawl(human_approved, 35k)]）
+    def fake_exec2(name: str, args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+        return {"ok": True, "result": {"url": args.get("url", "https://c.test"), "text": "C" * 35_000}}
+
+    patch_execute(monkeypatch, fake_exec2)
+    st2 = {"i": 0}
+
+    def fake_chat2(msgs, tools=None, **kw):
+        st2["i"] += 1
+        if st2["i"] == 1:
+            return {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "h1", "type": "function", "function": {"name": "web_fetch", "arguments": '{"url":"https://1.test"}'}},
+                    {"id": "h2", "type": "function", "function": {"name": "web_fetch", "arguments": '{"url":"https://2.test"}'}},
+                    {"id": "h3", "type": "function", "function": {"name": "crawl", "arguments": '{"url":"https://3.test"}'}},
+                ],
+            }
+        return {"role": "assistant", "content": "done"}
+
+    monkeypatch.setattr(llm_mod, "chat_complete", fake_chat2)
+    convo2: list[dict[str, Any]] = [{"role": "user", "content": "go2"}]
+    ctrl2 = build_control(convo2)
+    ctrl2.review = lambda name, args: llm_mod.Decision(
+        ok=True, provenance="human" if name == "crawl" else "auto"
+    )
+    llm_mod.run_tool_loop(
+        convo2,
+        ctx=ToolContext(scope="creative", episode_dir=ep, root=root, session_id="p2"),
+        config=CFG_1M,
+        control=ctrl2,
+    )
+    h_msgs = {m["tool_call_id"]: m for m in convo2 if m.get("role") == "tool" and m.get("tool_call_id") in {"h1", "h2", "h3"}}
+    s2 = sum(len(str(m.get("content") or "")) for m in h_msgs.values())
+    assert s2 <= llm_mod.MAX_BATCH_TOOL_CHARS, f"human_tail bypass: {s2}"
+    assert json.loads(h_msgs["h3"]["content"])["result"].get("spilled") is True

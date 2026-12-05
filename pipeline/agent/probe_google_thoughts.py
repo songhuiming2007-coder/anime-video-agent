@@ -158,6 +158,20 @@ def _make_google_cfg(cred: dict[str, Any], model: str, effort: str) -> llm.LLMCo
     )
 
 
+_CASE1_FINAL_RE = re.compile(
+    r"FINAL\s*[:：]\s*1\D{0,3}丁\D{0,3}2\D{0,3}甲\D{0,3}3\D{0,3}乙\D{0,3}4\D{0,3}丙",
+    re.IGNORECASE,
+)
+_CASE1_COMPACT_RE = re.compile(
+    r"1\s*[号.、:：]?\s*丁[\s,，、→-]{0,4}2\s*[号.、:：]?\s*甲[\s,，、→-]{0,4}3\s*[号.、:：]?\s*乙[\s,，、→-]{0,4}4\s*[号.、:：]?\s*丙"
+)
+
+
+def _is_case1_solved(reply: str) -> bool:
+    """严格校验 Case 1 唯一合法排列（1丁 2甲 3乙 4丙），拒绝复述条件触发跨篇假阳性。"""
+    return bool(_CASE1_FINAL_RE.search(reply) or _CASE1_COMPACT_RE.search(reply))
+
+
 def probe_model(cred: dict[str, Any], model: str, *, timeout: float = 180.0) -> dict[str, Any]:
     out: dict[str, Any] = {
         "model": model,
@@ -166,7 +180,7 @@ def probe_model(cred: dict[str, Any], model: str, *, timeout: float = 180.0) -> 
         "passed": False,
     }
 
-    # Case 1: 短推理流式（唯一合法排列：1丁 2甲 3乙 4丙，触发真实思考摘要并校验答案）
+    # Case 1: 短推理流式（唯一合法排列：1丁 2甲 3乙 4丙，要求固定末行 FINAL 格式防跨篇复述条件假阳性）
     try:
         cfg1 = _make_google_cfg(cred, model, "high")
         msg1, m1 = _call_with_metrics(
@@ -175,13 +189,14 @@ def probe_model(cred: dict[str, Any], model: str, *, timeout: float = 180.0) -> 
                 "role": "user",
                 "content": (
                     "四人排成一排（1到4号）：甲不在1号位且不在4号位；乙紧挨着丙的左边；"
-                    "丁不在4号位；甲和丁相邻。请列出唯一合法排列（1到4号）并简述关键排除步骤。"
+                    "丁不在4号位；甲和丁相邻。请简述关键排除步骤，并在最后一行严格按格式"
+                    " `FINAL: 1X 2X 3X 4X` 输出唯一合法排列（将 X 替换为对应人名）。"
                 ),
             }],
             timeout=timeout,
         )
         reply1 = str(msg1.get("content") or "")
-        solved1 = bool(re.search(r"丁.*甲.*乙.*丙", reply1, re.S))
+        solved1 = _is_case1_solved(reply1)
         has_think1 = (m1.get("think_chars") or 0) > 0 or (m1.get("thoughts_tokens") or 0) > 0
         ok1 = bool(reply1.strip() and solved1 and has_think1)
         out["cases"]["case1_short_stream"] = {

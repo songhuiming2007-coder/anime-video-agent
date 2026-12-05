@@ -657,6 +657,7 @@ function foldFrame(rows: ConvRow[], f: OutFrame, at: number, live: FoldLiveState
       const text = String(f.text ?? "");
       if (!text) break;
       const blockId = frameBlockId(f);
+      dropOtherStepLiveBlocks(rows, live, blockId);
       const existingIdx = live.liveThinking.get(blockId);
       if (existingIdx !== undefined && rows[existingIdx]?.k === "thinking") {
         const prev = rows[existingIdx] as ThinkingRow;

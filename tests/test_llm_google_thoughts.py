@@ -616,3 +616,13 @@ def test_probe_google_thoughts_write_safety(tmp_path: Path) -> None:
     neon_src = data["models"]["gemini-4-neon"]["_source"]
     assert neon_src.count("probe_google_thoughts") == 1
     assert "旧记录" not in neon_src
+
+
+def test_probe_case1_answer_regex_rejects_false_positive() -> None:
+    """二轮 P2-2：复述条件提及四人但给出错误排列时不得误判为答对。"""
+    from pipeline.agent import probe_google_thoughts as pgt
+
+    wrong = "条件分析：丁不在4号位，甲不在两端，乙在丙左边。因此唯一排列是：1丙 2乙 3甲 4丁。"
+    assert pgt._is_case1_solved(wrong) is False
+    assert pgt._is_case1_solved("排除后得唯一排列：\nFINAL: 1丁 2甲 3乙 4丙") is True
+    assert pgt._is_case1_solved("唯一合法排列为 1号丁、2号甲、3号乙、4号丙。") is True

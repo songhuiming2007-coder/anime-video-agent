@@ -1821,18 +1821,61 @@ def _truncated_file_outline(target: Path, size: int) -> tuple[int | None, list[s
 
 
 _SPILL_MAX_LINE_CHARS = 1_000
+_SPILL_WRAP_SEARCH_WINDOW = 120
+_SPILL_BREAK_CHARS = frozenset(" \t,;、。，；：|/\")]}>")
 
 
 def _wrap_spill_lines(text: str, max_line_chars: int = _SPILL_MAX_LINE_CHARS) -> str:
-    """将无换行超长单行安全折行，确保 >64 KB 落盘文件的任意行都可被 read_artifact(start_line/query) 命中而不被 ±2 行上下文截断。"""
+    """将无换行超长单行安全折行，确保 >64 KB 落盘文件的任意行都可被 read_artifact(start_line/query) 命中。
+
+    在 `[max_line_chars - 120, max_line_chars]` 区间优先寻找空白/标点/JSON 分隔符断行，
+    避免把跨 1,000 字边界的检索关键词一刀劈断；区间内无分隔符时再按上限硬切。
+    """
     out: list[str] = []
     for line in text.replace("\r\n", "\n").split("\n"):
-        if len(line) <= max_line_chars:
+        n = len(line)
+        if n <= max_line_chars:
             out.append(line)
-        else:
-            for start in range(0, len(line), max_line_chars):
-                out.append(line[start : start + max_line_chars])
+            continue
+        start = 0
+        while start < n:
+            end = start + max_line_chars
+            if end >= n:
+                out.append(line[start:])
+                break
+            lo = max(start + 1, end - _SPILL_WRAP_SEARCH_WINDOW)
+            cut = -1
+            for pos in range(end, lo - 1, -1):
+                if line[pos - 1] in _SPILL_BREAK_CHARS:
+                    cut = pos
+                    break
+            if cut <= start:
+                cut = end
+            out.append(line[start:cut])
+            start = cut
     return "\n".join(out)
+
+
+_SPILL_META_KEYS: tuple[str, ...] = (
+    "url",
+    "final_url",
+    "title",
+    "path",
+    "cwd",
+    "returncode",
+    "duration_s",
+    "message",
+    "fetch_record",
+    "fetch_file",
+    "refs_file",
+    "source",
+    "animes",
+    "episode",
+    "query",
+    "truncated",
+    "links_total",
+    "images_total",
+)
 
 
 def spill_tool_outcome(
@@ -1844,7 +1887,7 @@ def spill_tool_outcome(
     max_inline_chars: int,
     turn_id: str = "",
 ) -> dict[str, Any]:
-    """Batch Ingestion Guard：把超额工具结果全文原子落盘至 `_agent/tool-outputs/`，向上下文返回结构化头尾摘要与重读路径。"""
+    """Batch Ingestion Guard：把超额工具结果无损原子落盘至 `_agent/tool-outputs/`，向上下文返回结构化头尾摘要与重读路径。"""
     raw_json = json.dumps(outcome, ensure_ascii=False)
     orig_chars = len(raw_json)
     if orig_chars <= max_inline_chars:
@@ -1853,32 +1896,41 @@ def spill_tool_outcome(
     ok_flag = outcome.get("ok") is True
     res = outcome.get("result") if ok_flag else None
     meta: dict[str, Any] = {}
-    body_text = ""
+    body_sections: list[tuple[str, str]] = []
+    consumed_keys: set[str] = set()
+    extra_fields: dict[str, Any] = {}
+
     if ok_flag and isinstance(res, dict):
-        for k in (
-            "url",
-            "final_url",
-            "title",
-            "path",
-            "fetch_record",
-            "fetch_file",
-            "refs_file",
-            "source",
-            "animes",
-            "episode",
-            "query",
-            "truncated",
-            "links_total",
-            "images_total",
-        ):
+        for k in _SPILL_META_KEYS:
             if k in res and res[k] is not None:
                 meta[k] = res[k]
-        for body_key in ("text", "markdown", "transcript", "stdout", "stdout_tail"):
-            if isinstance(res.get(body_key), str) and res[body_key]:
-                body_text = res[body_key]
-                break
+                consumed_keys.add(k)
+        # bash / run_pipeline 等工具内层带 `ok: False`，必须如实保留，绝不在 header/摘要中伪装成功
+        if "ok" in res and isinstance(res.get("ok"), bool):
+            meta["command_ok"] = res["ok"]
+            consumed_keys.add("ok")
+        # 完整收集全部文本主干（含 stderr_tail），绝不因命中 stdout_tail 就丢弃 stderr_tail
+        for body_key in ("text", "markdown", "transcript", "stdout", "stdout_tail", "stderr_tail", "stderr"):
+            val = res.get(body_key)
+            if isinstance(val, str) and val:
+                body_sections.append((body_key, val))
+                consumed_keys.add(body_key)
+        for k, v in res.items():
+            if k in consumed_keys or v is None or v == "" or v == [] or v == {}:
+                continue
+            extra_fields[k] = v
     elif not ok_flag:
-        body_text = str(outcome.get("error") or "")
+        err_val = str(outcome.get("error") or "")
+        if err_val:
+            body_sections.append(("error", err_val))
+
+    # 拼装用于预览的文本：命令失败且含 stderr_tail 时把 stderr 放末尾，确保 preview_tail 露出真正报错
+    if len(body_sections) == 1:
+        body_text = body_sections[0][1]
+    elif body_sections:
+        body_text = "\n\n".join(f"=== {k} ===\n{v}" for k, v in body_sections)
+    else:
+        body_text = ""
 
     spill_rel: str | None = None
     if spill_dir is not None:
@@ -1893,13 +1945,23 @@ def spill_tool_outcome(
                 uniq = secrets.token_hex(4)
                 fname = f"{t_part}-{c_part}-{uniq}.txt"
                 target = out_dir / fname
-                # 落盘真实多行可读文本（带单行元数据头 + 超长单行折行），确保 >64 KB 尾部可被 read_artifact(start_line/query) 检索
-                if body_text:
-                    header_meta = {"tool": tool_name, "ok": ok_flag, **meta}
-                    disk_text = (
-                        f"# spill_meta: {json.dumps(header_meta, ensure_ascii=False)}\n\n"
-                        f"{_wrap_spill_lines(body_text)}\n"
-                    )
+                # 无损多行落盘：单行元数据头 + 全部正文字段（保留真实换行）+ 全部剩余结构化字段（如 images/links）
+                if body_sections or extra_fields:
+                    header_meta: dict[str, Any] = {
+                        "tool": tool_name,
+                        "ok": ok_flag if meta.get("command_ok") is not False else False,
+                        **meta,
+                    }
+                    parts: list[str] = [f"# spill_meta: {json.dumps(header_meta, ensure_ascii=False)}"]
+                    if len(body_sections) == 1 and not extra_fields:
+                        parts.append(_wrap_spill_lines(body_sections[0][1]))
+                    else:
+                        for sec_key, sec_val in body_sections:
+                            parts.append(f"=== {sec_key} ===\n{_wrap_spill_lines(sec_val)}")
+                        if extra_fields:
+                            extra_json = json.dumps(extra_fields, ensure_ascii=False, indent=2)
+                            parts.append(f"=== extra_fields ===\n{_wrap_spill_lines(extra_json)}")
+                    disk_text = "\n\n".join(parts) + "\n"
                 else:
                     disk_text = _wrap_spill_lines(json.dumps(outcome, ensure_ascii=False, indent=2)) + "\n"
                 paths.atomic_write(target, disk_text)
@@ -1919,11 +1981,13 @@ def spill_tool_outcome(
             out["spill_path"] = spill_rel
         return out
 
-    if not body_text:
-        body_text = raw_json
+    preview_source = body_text
+    if extra_fields:
+        extra_brief = json.dumps(extra_fields, ensure_ascii=False)
+        preview_source = f"{body_text}\n\n{extra_brief}" if body_text else extra_brief
+    if not preview_source:
+        preview_source = raw_json
 
-    preview_head = body_text[:head_n]
-    preview_tail = body_text[-tail_n:] if len(body_text) > head_n + tail_n else ""
     if spill_rel:
         hint = (
             f"本批并发工具返回总量超限（>{MAX_BATCH_TOOL_CHARS} 字），"
@@ -1940,16 +2004,31 @@ def spill_tool_outcome(
             f"本批并发工具返回总量超限（>{MAX_BATCH_TOOL_CHARS} 字），此条已精简为头尾预览；"
             f"如需全文请缩小单次范围单独调用 {tool_name}"
         )
-    slim_res: dict[str, Any] = {
-        **meta,
-        "spilled": True,
-        "orig_chars": orig_chars,
-        "preview_head": preview_head,
-        **({"preview_tail": preview_tail} if preview_tail else {}),
-        **({"spill_path": spill_rel} if spill_rel else {}),
-        "hint": hint,
-    }
-    return {"ok": True, "result": slim_res}
+
+    def _build_slim(h_n: int, t_n: int) -> dict[str, Any]:
+        p_head = preview_source[:h_n]
+        p_tail = preview_source[-t_n:] if len(preview_source) > h_n + t_n else ""
+        slim_r: dict[str, Any] = {
+            **meta,
+            "spilled": True,
+            "orig_chars": orig_chars,
+            "preview_head": p_head,
+            **({"preview_tail": p_tail} if p_tail else {}),
+            **({"spill_path": spill_rel} if spill_rel else {}),
+            "hint": hint,
+        }
+        return {"ok": True, "result": slim_r}
+
+    wrapped = _build_slim(head_n, tail_n)
+    # 精确拟合序列化长度：避免 meta/hint 开销或 JSON 转义导致返回值越过 max_inline_chars
+    wrapped_len = len(json.dumps(wrapped, ensure_ascii=False))
+    if wrapped_len > max_inline_chars:
+        overshoot = wrapped_len - max_inline_chars + 64
+        shrink_budget = max(200, (head_n + tail_n) - overshoot)
+        new_head = max(120, int(shrink_budget * 0.7))
+        new_tail = max(80, shrink_budget - new_head)
+        wrapped = _build_slim(new_head, new_tail)
+    return wrapped
 
 
 def _tool_read_artifact(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:

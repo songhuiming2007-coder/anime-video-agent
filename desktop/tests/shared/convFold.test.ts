@@ -545,6 +545,25 @@ describe("D173 思考块流式与定型、结果摘要、0 工具页脚透明度
     expect(folded.rows[1]).toMatchObject({ k: "assistant", kind: "wrapup", blockId: "t1:3", text: "收尾总结完毕。", state: "final" });
   });
 
+  it("二轮 P1-2：非流式定型 thinking 切入新 step 时同样清理上一步废弃流式块，不因后续 aborted 固化泄漏", () => {
+    const folded = foldConv([
+      { k: "user", at: 1, text: "hi" },
+      { k: "frame", at: 2, frame: F("turn_started", { turn_id: "t1" }, 1) },
+      { k: "frame", at: 3, frame: F("thinking_delta", { turn_id: "t1", step: 2, text: "dead step2 think" }, 2) },
+      { k: "frame", at: 4, frame: F("assistant_delta", { turn_id: "t1", step: 2, text: "dead step2 answer" }, 3) },
+      { k: "frame", at: 5, frame: F("thinking", { turn_id: "t1", step: 3, text: "step3 think" }, 4) },
+      {
+        k: "frame",
+        at: 6,
+        frame: TURN_FINISHED({ stopped: "interrupted", llm_calls: 2, wrapup: "aborted" }),
+      },
+    ]);
+    const leaked = folded.rows.filter((r) => (r.k === "thinking" || r.k === "assistant") && r.blockId === "t1:2");
+    expect(leaked).toEqual([]);
+    expect(folded.rows.map((r) => r.k)).toEqual(["user", "thinking", "footer"]);
+    expect(folded.rows[1]).toMatchObject({ k: "thinking", blockId: "t1:3", text: "step3 think", state: "final" });
+  });
+
   it("thinking_delta 在 llm_retry / error 场景下丢弃，避免残留残缺思考块", () => {
     const retried = foldConv([
       { k: "user", at: 1, text: "问" },

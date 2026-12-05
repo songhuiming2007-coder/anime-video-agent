@@ -4665,6 +4665,33 @@ def run_tool_loop(
             return Path(context.project_dir)
         return None
 
+    def _maybe_spill_single_outcome(
+        outcome: dict[str, Any],
+        *,
+        call_id: str,
+        name: str,
+        total_calls_in_step: int,
+        used_chars: int,
+    ) -> tuple[dict[str, Any], int]:
+        """Layer 2 单条步内预算守卫（串行 / len(runnable)==1 / human_tail 共用）：严控单步累计不超 MAX_BATCH_TOOL_CHARS。"""
+        out_len = len(json.dumps(outcome, ensure_ascii=False))
+        if total_calls_in_step < 2 or used_chars + out_len <= MAX_BATCH_TOOL_CHARS:
+            return outcome, out_len
+        fair_share = max(4_000, MAX_BATCH_TOOL_CHARS // total_calls_in_step)
+        remaining = max(4_000, MAX_BATCH_TOOL_CHARS - used_chars)
+        cap = min(fair_share, remaining)
+        if out_len <= cap:
+            return outcome, out_len
+        slimmed = spill_tool_outcome(
+            outcome,
+            call_id=call_id,
+            tool_name=name,
+            spill_dir=_spill_dir(),
+            max_inline_chars=cap,
+            turn_id=f"{loop_spill_tag}-s{llm_calls}",
+        )
+        return slimmed, len(json.dumps(slimmed, ensure_ascii=False))
+
     def _apply_parallel_batch_budget(
         runnable_entries: list[dict[str, Any]],
         done_outcomes: dict[int, dict[str, Any]],
@@ -4686,15 +4713,19 @@ def run_tool_loop(
         spill_base = _spill_dir()
         turn_tag = f"{loop_spill_tag}-s{llm_calls}"
         for idx, sz in sorted(sizes.items(), key=lambda kv: kv[1], reverse=True):
-            if prior_batch_chars + total_size <= MAX_BATCH_TOOL_CHARS or sz <= fair_share:
+            if prior_batch_chars + total_size <= MAX_BATCH_TOOL_CHARS:
                 break
+            other_chars = prior_batch_chars + (total_size - sz)
+            cap = min(fair_share, max(4_000, MAX_BATCH_TOOL_CHARS - other_chars))
+            if sz <= cap:
+                continue
             entry = by_idx[idx]
             slimmed = spill_tool_outcome(
                 done_outcomes[idx],
                 call_id=str(entry["call"].get("id") or f"p{idx}"),
                 tool_name=str(entry["name"]),
                 spill_dir=spill_base,
-                max_inline_chars=fair_share,
+                max_inline_chars=cap,
                 turn_id=turn_tag,
             )
             new_sz = len(json.dumps(slimmed, ensure_ascii=False))
@@ -4778,6 +4809,7 @@ def run_tool_loop(
         par_state["started"] = True
         par_state["next_index"] = stop_at if human_tail is None else human_tail["index"]
 
+        batch_used_chars = prior_batch_chars
         if len(runnable) <= 1:
             for entry in batch_entries:
                 j = entry["index"]
@@ -4796,6 +4828,7 @@ def run_tool_loop(
                             )
                         finally:
                             committed_set.add(j)
+                    batch_used_chars += len(json.dumps(dup_out, ensure_ascii=False))
                     _trace(control, j, name, args, content=dup_out, duplicate=True)
                 elif entry["kind"] == "rejected":
                     rejected = _reject_outcome(entry["decision"])
@@ -4807,6 +4840,7 @@ def run_tool_loop(
                             )
                         finally:
                             committed_set.add(j)
+                    batch_used_chars += len(json.dumps(rejected, ensure_ascii=False))
                     _trace(control, j, name, args, content=rejected)
                 else:
                     _trace(control, j, name, args)
@@ -4823,8 +4857,16 @@ def run_tool_loop(
                         outcome = _exec_parallel_item(name, args, entry["exec_ctx"])
                     finally:
                         active_tools.pop(j, None)
-                    done_outcomes[j] = outcome
                     _trace(control, j, name, args, content=vision.split_outcome(outcome)[0])
+                    outcome, out_len = _maybe_spill_single_outcome(
+                        outcome,
+                        call_id=str(call.get("id") or f"p{j}"),
+                        name=name,
+                        total_calls_in_step=len(calls),
+                        used_chars=batch_used_chars,
+                    )
+                    batch_used_chars += out_len
+                    done_outcomes[j] = outcome
                     with _deferring(control):
                         tool_executions += 1
                         execs_since_cp = execs_since_cp + 1
@@ -4888,7 +4930,7 @@ def run_tool_loop(
                     active_tools.pop(e["index"], None)
                 pool.shutdown(wait=True)
 
-            _apply_parallel_batch_budget(
+            batch_used_chars += _apply_parallel_batch_budget(
                 runnable,
                 done_outcomes,
                 total_calls_in_step=len(calls),
@@ -4910,6 +4952,7 @@ def run_tool_loop(
                             )
                         finally:
                             committed_set.add(j)
+                    batch_used_chars += len(json.dumps(dup_out, ensure_ascii=False))
                     _trace(control, j, name, args, content=dup_out, duplicate=True)
                 elif entry["kind"] == "rejected":
                     rejected = _reject_outcome(entry["decision"])
@@ -4921,6 +4964,7 @@ def run_tool_loop(
                             )
                         finally:
                             committed_set.add(j)
+                    batch_used_chars += len(json.dumps(rejected, ensure_ascii=False))
                     _trace(control, j, name, args, content=rejected)
                 else:
                     outcome = done_outcomes[j]
@@ -4972,6 +5016,14 @@ def run_tool_loop(
             if kind is not None:
                 lookups[kind] += 1
             _trace(control, j, name, args, content=vision.split_outcome(outcome)[0])
+            outcome, tail_len = _maybe_spill_single_outcome(
+                outcome,
+                call_id=str(call.get("id") or f"h{j}"),
+                name=name,
+                total_calls_in_step=len(calls),
+                used_chars=batch_used_chars,
+            )
+            batch_used_chars += tail_len
             _clear_dedup()
             with _deferring(control):
                 try:
@@ -5225,20 +5277,14 @@ def run_tool_loop(
                     live["stage"] = "tool"
                 # 人看的工具帧同样不带 view_image 的私有图片键，且在批溢出落盘前预览（与并行批同口径，避免渲染 0 B）
                 _trace(control, index, name, args, content=vision.split_outcome(outcome)[0])
-                if len(calls) >= 2:
-                    out_len = len(json.dumps(outcome, ensure_ascii=False))
-                    fair_share = max(4_000, MAX_BATCH_TOOL_CHARS // len(calls))
-                    if step_batch_chars + out_len > MAX_BATCH_TOOL_CHARS and out_len > fair_share:
-                        outcome = spill_tool_outcome(
-                            outcome,
-                            call_id=str(call.get("id") or f"s{index}"),
-                            tool_name=name,
-                            spill_dir=_spill_dir(),
-                            max_inline_chars=fair_share,
-                            turn_id=f"{loop_spill_tag}-s{llm_calls}",
-                        )
-                        out_len = len(json.dumps(outcome, ensure_ascii=False))
-                    step_batch_chars += out_len
+                outcome, out_len = _maybe_spill_single_outcome(
+                    outcome,
+                    call_id=str(call.get("id") or f"s{index}"),
+                    name=name,
+                    total_calls_in_step=len(calls),
+                    used_chars=step_batch_chars,
+                )
+                step_batch_chars += out_len
                 if decision.provenance == "human" or (name == "write_episode_file" and outcome.get("ok")):
                     # 经人批准的执行完成后清空（§2.3 第 5 条）。D48：成功写期文件后也清——D44 让草稿写入免卡后，
                     # 「改完再跑同一条 check_script」被判重复，模型换着写路径绕过去。只清写入后：只读检查免卡执行不清，
