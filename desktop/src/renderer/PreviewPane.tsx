@@ -3,11 +3,25 @@
 // Spec 14 PR2：预览区加文件头（D6：图标 + 相对路径 + 类型徽标）、空/错/载三态统一为 StateView、
 // 折叠三角与音频队列项改为原生 <button>（VS-8，键盘可达）。
 import MarkdownIt from "markdown-it";
-import { memo, useEffect, useMemo, useRef, useState, type PointerEvent, type ReactNode } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent, type ReactNode } from "react";
 import { TEXT_PREVIEW_MAX_BYTES } from "../shared/constants";
 import { encodeMediaUrl, type MediaRoot } from "../shared/mediaUrl";
 import { formatMediaTime, naturalAudioQueue, previewKind, type PreviewKind } from "../shared/previewKind";
+import {
+  clampNormalizedBox,
+  clientToNormalized,
+  countUniqueImages,
+  formatBoxPercent,
+  imageDisplayRect,
+  MAX_REGION_COMMENTS_PER_MESSAGE,
+  normBoxToDisplayRect,
+  type DisplayRect,
+  type DraftRegionComment,
+  type ImageAnnotation,
+  type NormalizedBox,
+} from "../shared/regionComments";
 import { copyText, useCodeCopyButtons } from "./copy";
+import { FloatingAnchor, type VirtualRect } from "./floating";
 import { Icon, type IconName } from "./icons";
 import { Disclosure, IconSwap, prefersReducedMotion, usePresence } from "./motion";
 import { Badge, StateView } from "./ui";
@@ -92,11 +106,21 @@ export function PreviewPane({
   head = true,
   hasEpisode = false,
   onPickFile,
+  annotations = [],
+  onAddAnnotation,
+  onUpdateAnnotation,
+  onDeleteAnnotation,
+  onFocusComposer,
 }: {
   target: PreviewTarget | null;
   head?: boolean;
   hasEpisode?: boolean;
   onPickFile?: (dirRel: string, fileName: string) => void;
+  annotations?: readonly DraftRegionComment[];
+  onAddAnnotation?: (item: ImageAnnotation) => string | null;
+  onUpdateAnnotation?: (id: string, comment: string) => void;
+  onDeleteAnnotation?: (id: string) => void;
+  onFocusComposer?: () => void;
 }) {
   if (!target) {
     return (
@@ -139,7 +163,18 @@ export function PreviewPane({
       body = <AudioQueue key={url} root={target.root} dir="" files={[]} single={url} />;
       break;
     case "image":
-      body = <ImagePreview key={url} url={url} />;
+      body = (
+        <ImagePreview
+          key={url}
+          url={url}
+          target={{ root: target.root, rel: target.rel }}
+          annotations={annotations}
+          onAddAnnotation={onAddAnnotation}
+          onUpdateAnnotation={onUpdateAnnotation}
+          onDeleteAnnotation={onDeleteAnnotation}
+          onFocusComposer={onFocusComposer}
+        />
+      );
       break;
     case "markdown":
     case "json":
@@ -403,14 +438,74 @@ function AudioQueue({ root, dir, files, single }: { root: MediaRoot; dir: string
   );
 }
 
-// ---- 图片：光标锚定比例缩放 + 指针捕获直接跟手平移 + 仅复位时弹性过渡 ----
-function ImagePreview({ url }: { url: string }) {
+/** 将容器内局部矩形转为视口矩形并裁切到容器可视范围，避免缩放/平移后批注气泡飘出预览窗 */
+function toClampedVirtualRect(box: NormalizedBox, imgRect: DisplayRect, wrapEl: HTMLElement | null): VirtualRect | null {
+  if (!wrapEl || imgRect.width <= 0 || imgRect.height <= 0) return null;
+  const wrap = wrapEl.getBoundingClientRect();
+  const r = normBoxToDisplayRect(box, imgRect);
+  const rawLeft = wrap.left + r.left;
+  const rawTop = wrap.top + r.top;
+  const rawRight = rawLeft + r.width;
+  const rawBottom = rawTop + r.height;
+  const left = Math.max(wrap.left + 4, Math.min(wrap.right - 4, rawLeft));
+  const right = Math.max(left, Math.min(wrap.right - 4, rawRight));
+  const top = Math.max(wrap.top + 4, Math.min(wrap.bottom - 4, rawTop));
+  const bottom = Math.max(top, Math.min(wrap.bottom - 4, rawBottom));
+  return { left, top, right, bottom, width: Math.max(1, right - left), height: Math.max(1, bottom - top) };
+}
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
+}
+
+/** 框选最小拖拽距离（CSS 像素）：防轻点误触发批注弹窗 */
+const MIN_DRAW_DRAG_PX = 8;
+
+// ---- 图片：光标锚定比例缩放 + 指针捕获直接跟手平移 + 归一化坐标框选批注 ----
+function ImagePreview({
+  url,
+  target,
+  annotations = [],
+  onAddAnnotation,
+  onUpdateAnnotation,
+  onDeleteAnnotation,
+  onFocusComposer,
+}: {
+  url: string;
+  target?: { root: MediaRoot; rel: string };
+  annotations?: readonly DraftRegionComment[];
+  onAddAnnotation?: (item: ImageAnnotation) => string | null;
+  onUpdateAnnotation?: (id: string, comment: string) => void;
+  onDeleteAnnotation?: (id: string) => void;
+  onFocusComposer?: () => void;
+}) {
+  const canAnnotate = Boolean(target && onAddAnnotation);
   const wrapRef = useRef<HTMLDivElement | null>(null);
+  const draftInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const editInputRef = useRef<HTMLTextAreaElement | null>(null);
   const [view, setView] = useState({ z: 1, x: 0, y: 0 });
+  const [mode, setMode] = useState<"annotate" | "pan">(() => (canAnnotate ? "annotate" : "pan"));
+  const [spacePan, setSpacePan] = useState(false);
+  const [showBoxes, setShowBoxes] = useState(true);
   const [dragging, setDragging] = useState(false);
   const [resetting, setResetting] = useState(false);
   const [imgErr, setImgErr] = useState(false);
-  const drag = useRef<{ id: number; sx: number; sy: number; ox: number; oy: number } | null>(null);
+  const [wrapSize, setWrapSize] = useState({ w: 0, h: 0 });
+  const [natSize, setNatSize] = useState({ w: 0, h: 0 });
+  const [drawBox, setDrawBox] = useState<NormalizedBox | null>(null);
+  const [draftPopover, setDraftPopover] = useState<{ box: NormalizedBox; text: string } | null>(null);
+  const [activePinId, setActivePinId] = useState<string | null>(null);
+  const [editingPin, setEditingPin] = useState(false);
+  const [editText, setEditText] = useState("");
+  const [capWarn, setCapWarn] = useState<string | null>(null);
+
+  const drag = useRef<
+    | { kind: "pan"; id: number; sx: number; sy: number; ox: number; oy: number }
+    | { kind: "draw"; id: number; sx: number; sy: number; startNx: number; startNy: number }
+    | null
+  >(null);
   const resetTimer = useRef<number | null>(null);
 
   const reset = () => {
@@ -428,6 +523,39 @@ function ImagePreview({ url }: { url: string }) {
       if (resetTimer.current !== null) window.clearTimeout(resetTimer.current);
     };
   }, []);
+
+  // 追踪预览容器尺寸：窗口缩放、分隔条拖拽时 SVG 选区与角标同步贴合图片，零偏移
+  useLayoutEffect(() => {
+    const el = wrapRef.current;
+    if (!el) return;
+    const sync = () => setWrapSize({ w: el.clientWidth, h: el.clientHeight });
+    sync();
+    const ro = new ResizeObserver(sync);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [imgErr]);
+
+  // 框选模式下按住 Space 临时切平移，松手恢复框选
+  useEffect(() => {
+    if (!canAnnotate) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code === "Space" && !e.repeat && !isEditableTarget(e.target)) {
+        setSpacePan(true);
+      }
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === "Space") setSpacePan(false);
+    };
+    const onBlur = () => setSpacePan(false);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, [canAnnotate]);
 
   // 非 passive 滚轮监听：按 deltaY 比例缩放并以鼠标光标位置为缩放锚点
   useEffect(() => {
@@ -455,67 +583,453 @@ function ImagePreview({ url }: { url: string }) {
     return () => el.removeEventListener("wheel", onWheel);
   }, []);
 
+  const imgRect = useMemo(
+    () => imageDisplayRect(wrapSize.w, wrapSize.h, natSize.w, natSize.h, view),
+    [wrapSize.w, wrapSize.h, natSize.w, natSize.h, view],
+  );
+
+  const currentItems = useMemo(() => {
+    if (!target) return [] as { item: DraftRegionComment; globalIdx: number }[];
+    const out: { item: DraftRegionComment; globalIdx: number }[] = [];
+    for (let i = 0; i < annotations.length; i += 1) {
+      const a = annotations[i];
+      if (a.root === target.root && a.rel === target.rel) {
+        out.push({ item: a, globalIdx: i + 1 });
+      }
+    }
+    return out;
+  }, [annotations, target]);
+
+  const activePin = useMemo(
+    () => (activePinId ? currentItems.find((x) => x.item.id === activePinId) ?? null : null),
+    [activePinId, currentItems],
+  );
+
+  useEffect(() => {
+    if (activePinId && !activePin) {
+      setActivePinId(null);
+      setEditingPin(false);
+    }
+  }, [activePin, activePinId]);
+
+  const effectivePan = !canAnnotate || mode === "pan" || spacePan;
+
   const onPointerDown = (e: PointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0 || (e.target as HTMLElement).closest("button")) return;
+    if ((e.target as HTMLElement).closest("button")) return;
+    const wantPan = e.button === 1 || (e.button === 0 && effectivePan);
+    if (wantPan) {
+      setResetting(false);
+      e.currentTarget.setPointerCapture(e.pointerId);
+      drag.current = { kind: "pan", id: e.pointerId, sx: e.clientX, sy: e.clientY, ox: view.x, oy: view.y };
+      setDragging(true);
+      return;
+    }
+    if (e.button !== 0 || !canAnnotate || imgRect.width <= 0 || imgRect.height <= 0) return;
+    const wrapEl = wrapRef.current;
+    if (!wrapEl) return;
+    const pt = clientToNormalized(e.clientX, e.clientY, wrapEl.getBoundingClientRect(), imgRect);
+    if (!pt) return;
     setResetting(false);
+    setActivePinId(null);
+    setEditingPin(false);
+    setDraftPopover(null);
+    setCapWarn(null);
     e.currentTarget.setPointerCapture(e.pointerId);
-    drag.current = { id: e.pointerId, sx: e.clientX, sy: e.clientY, ox: view.x, oy: view.y };
+    drag.current = { kind: "draw", id: e.pointerId, sx: e.clientX, sy: e.clientY, startNx: pt.nx, startNy: pt.ny };
     setDragging(true);
+    setDrawBox(null);
   };
 
   const onPointerMove = (e: PointerEvent<HTMLDivElement>) => {
     const d = drag.current;
     if (!d || d.id !== e.pointerId) return;
-    setView((v) => ({ ...v, x: d.ox + (e.clientX - d.sx), y: d.oy + (e.clientY - d.sy) }));
+    if (d.kind === "pan") {
+      setView((v) => ({ ...v, x: d.ox + (e.clientX - d.sx), y: d.oy + (e.clientY - d.sy) }));
+      return;
+    }
+    const wrapEl = wrapRef.current;
+    if (!wrapEl) return;
+    const pt = clientToNormalized(e.clientX, e.clientY, wrapEl.getBoundingClientRect(), imgRect);
+    if (!pt) return;
+    setDrawBox(clampNormalizedBox(d.startNx, d.startNy, pt.nx, pt.ny));
   };
 
   const stopDrag = (e: PointerEvent<HTMLDivElement>) => {
-    if (drag.current?.id !== e.pointerId) return;
+    const d = drag.current;
+    if (!d || d.id !== e.pointerId) return;
     if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
     drag.current = null;
     setDragging(false);
+    if (d.kind !== "draw") return;
+    const dist = Math.hypot(e.clientX - d.sx, e.clientY - d.sy);
+    const wrapEl = wrapRef.current;
+    const pt = wrapEl ? clientToNormalized(e.clientX, e.clientY, wrapEl.getBoundingClientRect(), imgRect) : null;
+    const box = pt && dist >= MIN_DRAW_DRAG_PX ? clampNormalizedBox(d.startNx, d.startNy, pt.nx, pt.ny) : null;
+    setDrawBox(null);
+    if (!box) return;
+    if (annotations.length >= MAX_REGION_COMMENTS_PER_MESSAGE) {
+      setCapWarn(`单次最多附 ${MAX_REGION_COMMENTS_PER_MESSAGE} 处区域批注，请先发送或删减后再标。`);
+      return;
+    }
+    setShowBoxes(true);
+    setDraftPopover({ box, text: "" });
+  };
+
+  const saveDraft = () => {
+    if (!draftPopover || !target || !onAddAnnotation) return;
+    const comment = draftPopover.text.trim();
+    if (!comment) return;
+    const err = onAddAnnotation({
+      root: target.root,
+      rel: target.rel,
+      ...draftPopover.box,
+      comment,
+    });
+    if (err) {
+      setCapWarn(err);
+      return;
+    }
+    setDraftPopover(null);
+    setCapWarn(null);
   };
 
   const moved = Math.abs(view.z - 1) > 0.005 || Math.abs(view.x) > 0.5 || Math.abs(view.y) > 0.5;
   const pill = usePresence(moved, 140);
+  const draftAnchorRect = draftPopover ? toClampedVirtualRect(draftPopover.box, imgRect, wrapRef.current) : null;
+  const activePinAnchorRect = activePin ? toClampedVirtualRect(activePin.item, imgRect, wrapRef.current) : null;
+  const previewDrawBox = drawBox ?? draftPopover?.box ?? null;
 
   if (imgErr) {
     return <StateView kind="error" title="图片无法加载" detail="请确认文件存在且格式受支持（PNG / JPEG / WebP）。" />;
   }
 
   return (
-    <div
-      ref={wrapRef}
-      className="image-wrap"
-      data-dragging={dragging ? "1" : "0"}
-      data-resetting={resetting ? "1" : "0"}
-      onPointerDown={onPointerDown}
-      onPointerMove={onPointerMove}
-      onPointerUp={stopDrag}
-      onPointerCancel={stopDrag}
-      onLostPointerCapture={stopDrag}
-      onDoubleClick={reset}
-    >
-      <img
-        src={url}
-        alt=""
-        draggable={false}
-        data-testid="image"
-        onError={() => setImgErr(true)}
-        style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.z})` }}
-      />
-      {pill.mounted && (
-        <button
-          ref={pill.ref}
-          type="button"
-          className="image-zoom-pill"
-          data-status={pill.status}
-          data-testid="image-zoom-reset"
-          title="点击复位缩放与位置（也可双击画面复位）"
-          onClick={reset}
+    <div className="image-stage">
+      {canAnnotate && (
+        <div className="image-toolbar" data-testid="image-annot-toolbar">
+          <div className="ui-seg" role="group" aria-label="图片交互模式">
+            <button
+              type="button"
+              aria-pressed={mode === "annotate"}
+              data-testid="image-mode-annotate"
+              onClick={() => setMode("annotate")}
+            >
+              <Icon name="crop" size="sm" />
+              框选批注
+            </button>
+            <button
+              type="button"
+              aria-pressed={mode === "pan"}
+              data-testid="image-mode-pan"
+              onClick={() => setMode("pan")}
+            >
+              <Icon name="hand" size="sm" />
+              平移
+            </button>
+          </div>
+          <span className="image-toolbar-hint">
+            {mode === "annotate" ? "拖拽框选 · 按住空格平移 · 滚轮缩放" : "拖拽平移 · 双击复位 · 滚轮缩放"}
+          </span>
+          <span className="spacer" />
+          {currentItems.length > 0 && (
+            <button
+              type="button"
+              className="ui-btn ui-btn--ghost ui-btn--sm"
+              aria-pressed={showBoxes}
+              data-testid="image-toggle-boxes"
+              title={showBoxes ? "暂时隐藏框选标记" : "显示框选标记"}
+              onClick={() => setShowBoxes((v) => !v)}
+            >
+              <Icon name={showBoxes ? "eye" : "eye-off"} size="sm" />
+              本图 {currentItems.length} 处
+            </button>
+          )}
+          {annotations.length > 0 && (
+            <button
+              type="button"
+              className="ui-btn ui-btn--ghost ui-btn--sm image-toolbar-count"
+              data-testid="image-annot-summary-btn"
+              title="跳转到输入框查看并发送全部图片批注"
+              onClick={() => onFocusComposer?.()}
+            >
+              待发 {annotations.length}/{MAX_REGION_COMMENTS_PER_MESSAGE}（{countUniqueImages(annotations)} 图）
+            </button>
+          )}
+        </div>
+      )}
+      {capWarn && (
+        <div className="image-annot-warn" role="alert" data-testid="image-annot-warn">
+          <Icon name="alert" size="sm" />
+          <span>{capWarn}</span>
+          <span className="spacer" />
+          <button type="button" className="ui-btn ui-btn--ghost ui-btn--sm ui-btn--icon" aria-label="关闭提示" onClick={() => setCapWarn(null)}>
+            <Icon name="close" size="sm" />
+          </button>
+        </div>
+      )}
+      <div
+        ref={wrapRef}
+        className="image-wrap"
+        data-mode={effectivePan ? "pan" : "annotate"}
+        data-dragging={dragging ? "1" : "0"}
+        data-resetting={resetting ? "1" : "0"}
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={stopDrag}
+        onPointerCancel={stopDrag}
+        onLostPointerCapture={stopDrag}
+        onDoubleClick={() => {
+          if (effectivePan) reset();
+        }}
+      >
+        <img
+          src={url}
+          alt=""
+          draggable={false}
+          data-testid="image"
+          onLoad={(e) => setNatSize({ w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight })}
+          onError={() => setImgErr(true)}
+          style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.z})` }}
+        />
+        {canAnnotate && imgRect.width > 0 && imgRect.height > 0 && (showBoxes || previewDrawBox !== null) && (
+          <svg className="image-annot-svg" aria-hidden="true" data-testid="image-annot-svg">
+            {showBoxes &&
+              currentItems.map(({ item }) => {
+                const r = normBoxToDisplayRect(item, imgRect);
+                const active = activePinId === item.id;
+                return (
+                  <rect
+                    key={item.id}
+                    x={r.left}
+                    y={r.top}
+                    width={Math.max(1, r.width)}
+                    height={Math.max(1, r.height)}
+                    rx={3}
+                    className={active ? "image-annot-rect image-annot-rect--active" : "image-annot-rect"}
+                  />
+                );
+              })}
+            {previewDrawBox && (() => {
+              const r = normBoxToDisplayRect(previewDrawBox, imgRect);
+              return (
+                <rect
+                  x={r.left}
+                  y={r.top}
+                  width={Math.max(1, r.width)}
+                  height={Math.max(1, r.height)}
+                  rx={3}
+                  className="image-annot-rect image-annot-rect--draft"
+                />
+              );
+            })()}
+          </svg>
+        )}
+        {canAnnotate && showBoxes && imgRect.width > 0 && imgRect.height > 0 && (
+          <div className="image-annot-pins">
+            {currentItems.map(({ item, globalIdx }) => {
+              const r = normBoxToDisplayRect(item, imgRect);
+              const pinX = Math.max(4, Math.min(Math.max(4, wrapSize.w - 34), r.left));
+              const pinY = r.top >= 24 ? r.top - 22 : Math.max(4, Math.min(Math.max(4, wrapSize.h - 24), r.top + 4));
+              const active = activePinId === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={`image-annot-pin${active ? " image-annot-pin--active" : ""}`}
+                  data-testid="image-annot-pin"
+                  data-index={String(globalIdx)}
+                  title={`#${globalIdx} ${item.comment}`}
+                  style={{ transform: `translate(${pinX}px, ${pinY}px)` }}
+                  onClick={() => {
+                    setDraftPopover(null);
+                    setEditingPin(false);
+                    setEditText(item.comment);
+                    setActivePinId((cur) => (cur === item.id ? null : item.id));
+                  }}
+                >
+                  #{globalIdx}
+                </button>
+              );
+            })}
+          </div>
+        )}
+        {pill.mounted && (
+          <button
+            ref={pill.ref}
+            type="button"
+            className="image-zoom-pill"
+            data-status={pill.status}
+            data-testid="image-zoom-reset"
+            title="点击复位缩放与位置"
+            onClick={reset}
+          >
+            {Math.round(view.z * 100)}% · 复位
+          </button>
+        )}
+      </div>
+
+      {canAnnotate && (
+        <FloatingAnchor
+          open={draftPopover !== null}
+          anchorRect={draftAnchorRect}
+          onOpenChange={(next) => {
+            if (!next) setDraftPopover(null);
+          }}
+          placement="bottom-start"
+          offsetPx={8}
+          manageFocus={true}
+          initialFocus={draftInputRef}
+          className="ui-popover image-annot-pop"
+          testId="image-annot-draft-pop"
+          ariaLabel="添加图片区域批注"
         >
-          {Math.round(view.z * 100)}% · 复位
-        </button>
+          {draftPopover && (
+            <div className="image-annot-form">
+              <div className="image-annot-pop-head">
+                <span className="image-annot-pop-title">区域批注 #{annotations.length + 1}</span>
+                <span className="muted image-annot-coords">{formatBoxPercent(draftPopover.box)}</span>
+              </div>
+              <textarea
+                ref={draftInputRef}
+                className="ui-textarea image-annot-textarea"
+                data-testid="image-annot-input"
+                rows={2}
+                placeholder="写下这一区域的修改意见（Enter 保存，Shift+Enter 换行）"
+                value={draftPopover.text}
+                onChange={(e) => setDraftPopover((cur) => (cur ? { ...cur, text: e.target.value } : null))}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                    e.preventDefault();
+                    saveDraft();
+                  }
+                }}
+              />
+              <div className="image-annot-pop-actions">
+                <button type="button" className="ui-btn ui-btn--ghost ui-btn--sm" onClick={() => setDraftPopover(null)}>
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="ui-btn ui-btn--primary ui-btn--sm"
+                  data-testid="image-annot-save"
+                  disabled={draftPopover.text.trim() === ""}
+                  onClick={saveDraft}
+                >
+                  保存批注
+                </button>
+              </div>
+            </div>
+          )}
+        </FloatingAnchor>
+      )}
+
+      {canAnnotate && (
+        <FloatingAnchor
+          open={activePin !== null}
+          anchorRect={activePinAnchorRect}
+          onOpenChange={(next) => {
+            if (!next) {
+              setActivePinId(null);
+              setEditingPin(false);
+            }
+          }}
+          placement="bottom-start"
+          offsetPx={8}
+          manageFocus={editingPin}
+          initialFocus={editingPin ? editInputRef : -1}
+          className="ui-popover image-annot-pop"
+          testId="image-annot-view-pop"
+          ariaLabel="查看或编辑区域批注"
+        >
+          {activePin && (
+            <div className="image-annot-form">
+              <div className="image-annot-pop-head">
+                <span className="image-annot-pop-title">区域 #{activePin.globalIdx}</span>
+                <span className="muted image-annot-coords">{formatBoxPercent(activePin.item)}</span>
+              </div>
+              {editingPin ? (
+                <>
+                  <textarea
+                    ref={editInputRef}
+                    className="ui-textarea image-annot-textarea"
+                    data-testid="image-annot-edit-input"
+                    rows={2}
+                    value={editText}
+                    onChange={(e) => setEditText(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                        e.preventDefault();
+                        const next = editText.trim();
+                        if (next) {
+                          onUpdateAnnotation?.(activePin.item.id, next);
+                          setEditingPin(false);
+                        }
+                      }
+                    }}
+                  />
+                  <div className="image-annot-pop-actions">
+                    <button
+                      type="button"
+                      className="ui-btn ui-btn--ghost ui-btn--sm"
+                      onClick={() => {
+                        setEditText(activePin.item.comment);
+                        setEditingPin(false);
+                      }}
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="button"
+                      className="ui-btn ui-btn--primary ui-btn--sm"
+                      data-testid="image-annot-edit-save"
+                      disabled={editText.trim() === ""}
+                      onClick={() => {
+                        const next = editText.trim();
+                        if (!next) return;
+                        onUpdateAnnotation?.(activePin.item.id, next);
+                        setEditingPin(false);
+                      }}
+                    >
+                      保存
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="image-annot-comment-body" data-testid="image-annot-comment-body">
+                    {activePin.item.comment}
+                  </div>
+                  <div className="image-annot-pop-actions">
+                    <button
+                      type="button"
+                      className="ui-btn ui-btn--ghost ui-btn--sm"
+                      data-testid="image-annot-edit-btn"
+                      onClick={() => {
+                        setEditText(activePin.item.comment);
+                        setEditingPin(true);
+                      }}
+                    >
+                      <Icon name="pen" size="sm" />
+                      编辑
+                    </button>
+                    <button
+                      type="button"
+                      className="ui-btn ui-btn--ghost ui-btn--sm image-annot-del-btn"
+                      data-testid="image-annot-delete-btn"
+                      onClick={() => {
+                        onDeleteAnnotation?.(activePin.item.id);
+                        setActivePinId(null);
+                      }}
+                    >
+                      <Icon name="trash" size="sm" />
+                      删除
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+        </FloatingAnchor>
       )}
     </div>
   );

@@ -2,6 +2,7 @@
 // 方法闭集：新增方法 = 修订 spec。任何方法的参数里都没有文件系统路径字段（红队 R2-M5）。
 import type { ApprovalJson, EpisodeStatusJson, EventJson, Reach, StopType } from "./contracts";
 import type { OutFrame } from "./convFrames";
+import type { ImageAnnotation } from "./regionComments";
 
 export const PROTOCOL_VERSION = 1 as const;
 
@@ -23,7 +24,7 @@ export type Method =
   | "episode.create" // { name, project? } → { epKey, migrated, sid, messages }：spawn NEW_EPISODE（恒带 --from-idea，Spec 18 §3.3）；带 project（企划目录名）时 spawn NEW_VOLUME 在企划下建卷（D81）；校验全在 core（Spec 10 S8-R2）
   | "project.create" // { name } → { projKey }：spawn NEW_PROJECT（D81：建企划目录 + 骨架 00-project.md）；校验全在 core
   // ---- Spec 10 S8-R2：会话方法（§3.1）----
-  | "conv.send" // { convKey, text } → { turnId, queued? }：无活进程则先起 new 会话、等 ready；回合在跑时排队（D79，queued: true）
+  | "conv.send" // { convKey, text, annotations? } → { turnId, queued? }：无活进程则先起 new 会话、等 ready；回合在跑时排队（D79，queued: true）
   | "conv.resume" // { convKey } → ConvSnapshot：ep:* 以 --continue 起会话（idea 以 --idea 起，core 启动即恒恢复，Spec 18 §3.3）；已有活进程 → E_BUSY
   | "conv.interrupt" // { convKey, turnId }：turnId 须等于 host 记录的当前回合，否则 E_STALE 且零写入
   | "conv.answer" // { convKey, requestId, decision, feedback? } → { decision }：§2.4 第 3、5 层
@@ -116,7 +117,7 @@ export const PARAM_KEYS: Record<Method, { required: readonly string[]; optional:
   "approval.decide": { required: ["epKey", "approvalId", "stop", "decision"], optional: ["feedback", "cover", "title"] },
   "episode.create": { required: ["name"], optional: ["project", "fromIdea"] },
   "project.create": { required: ["name"], optional: [] },
-  "conv.send": { required: ["convKey", "text"], optional: [] },
+  "conv.send": { required: ["convKey", "text"], optional: ["annotations"] },
   "conv.resume": { required: ["convKey"], optional: [] },
   "conv.interrupt": { required: ["convKey", "turnId"], optional: [] },
   // feedback 的类型由 host 自行校验（checkParamKeys 对名为 feedback 的键跳过类型检查，§3.1 🔵-1）
@@ -164,8 +165,8 @@ export function isMethod(v: unknown): v is Method {
   return typeof v === "string" && Object.prototype.hasOwnProperty.call(PARAM_KEYS, v);
 }
 
-/** 值不是字符串的参数键（§3.1 唯一例外）：feedback 是对象，bytes 是封面图字节。 */
-export const NON_STRING_PARAM_KEYS: readonly string[] = ["feedback", "bytes"];
+/** 值不是字符串的参数键（§3.1 例外）：feedback 是对象，bytes 是封面图字节，annotations 是图片区域批注数组。 */
+export const NON_STRING_PARAM_KEYS: readonly string[] = ["feedback", "bytes", "annotations"];
 
 /** D170：多服务商脱敏状态、登录流响应类型（shared/ 纯 TS 类型） */
 export type AuthMode = "proxy" | "api_key" | "oauth_pkce" | "oauth_device";
@@ -607,7 +608,7 @@ export interface ImportedCoverJson {
 /** host 缓冲的单位，只追加 */
 export type ConvEntry =
   | { k: "frame"; at: number; frame: OutFrame }
-  | { k: "user"; at: number; text: string }
+  | { k: "user"; at: number; text: string; annotations?: ImageAnnotation[] }
   | { k: "answered_local"; at: number; requestId: string; decision: string; feedback: string | null }
   | { k: "settled"; at: number; turnId: string; timedOut: boolean }
   | { k: "spawned"; at: number; mode: "new" | "continue" | "idea"; pid: number }

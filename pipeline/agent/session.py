@@ -1581,6 +1581,7 @@ class AgentSession:
         approve_cb: Callable[[str, dict], Any] | None = None,
         turn_id: str | None = None,
         ep_dir: Path | str | None | object = _HOST_EP,
+        annotations: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """跑一轮（§4.7 的处理顺序）。
 
@@ -1635,7 +1636,7 @@ class AgentSession:
                         "step_key": step_key_of(status.current_step if status else None),
                     })
                 degraded = self._assemble(
-                    messages, tracker, status, effective_scope, line, root=root
+                    messages, tracker, status, effective_scope, line, root=root, annotations=annotations,
                 )
                 if degraded is not None:
                     self.channel.show("stdout", {"text": f"\n{degraded['content']}"})
@@ -1808,6 +1809,7 @@ class AgentSession:
         line: str,
         *,
         root: Path | None,
+        annotations: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any] | None:
         from pipeline.agent.assembly import (
             assemble_resident_prompt,
@@ -1895,7 +1897,17 @@ class AgentSession:
             return local_directive_message(scope, "缺少 config/agent.json 或环境变量密钥")
         # P1-5：仅在确定进入正常回合（非 degraded）后才同步外部改稿，避免降级时落盘孤立 _ava_file_sync
         self._sync_active_script(messages, tracker)
-        self._commit({"role": "user", "content": line}, "user")
+        if annotations:
+            from pipeline.agent import vision
+
+            user_msg: dict[str, Any] = {
+                "role": "user",
+                "content": vision.format_annotations_text(annotations, line),
+                vision.ANNOTATIONS_KEY: vision.make_annotations_meta(annotations, line),
+            }
+            self._commit(user_msg, "user")
+        else:
+            self._commit({"role": "user", "content": line}, "user")
         return None
 
     def _status_card(self, scope: str, status: Any) -> str:

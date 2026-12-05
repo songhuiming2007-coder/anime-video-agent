@@ -25,6 +25,7 @@ import { parseVoiceInfo } from "../shared/voiceInfo";
 import { epochSeconds, reduceHumanTime, type HumanTimeRecord } from "../shared/humanTime";
 import { HumanTimers, type FlushReason } from "./humanTime";
 import { relPathProblem } from "../shared/mediaUrl";
+import { validateImageAnnotations, type ImageAnnotation } from "../shared/regionComments";
 import { repoRootProblem } from "../shared/repoRoot";
 import {
   checkParamKeys,
@@ -682,7 +683,7 @@ export class HostService {
       case "project.create":
         return this.createProject(p.name);
       case "conv.send":
-        return this.convSend(p.convKey, p.text);
+        return this.convSend(p.convKey, p.text, (params as Record<string, unknown> | undefined)?.annotations);
       case "conv.resume":
         return this.convResume(p.convKey);
       case "conv.interrupt":
@@ -1442,11 +1443,17 @@ export class HostService {
   }
 
   /** §2.1 第 8 条：可达性不 ok 时 conv.send / conv.resume 得 E_UNREACHABLE（已在跑的会话不杀）。 */
-  private async convSend(convKey: string, text: string): Promise<{ turnId: string }> {
+  private async convSend(convKey: string, text: string, rawAnnotations?: unknown): Promise<{ turnId: string }> {
     if (this.reach !== "ok") throw new RpcFail("E_UNREACHABLE", this.reachDetail);
+    let annotations: ImageAnnotation[] | undefined;
+    if (rawAnnotations !== undefined) {
+      const checked = validateImageAnnotations(rawAnnotations);
+      if (!checked.ok) throw new RpcFail("E_BAD_REQUEST", checked.error);
+      annotations = checked.value;
+    }
     const carried = convKey.startsWith("ep:") && this.carried.has(convKey.slice(3));
     const target = this.convTarget(convKey, carried ? "continue" : "new");
-    const r = await this.sessions.send(target.key, target, text);
+    const r = await this.sessions.send(target.key, target, text, annotations);
     if (carried) this.carried.delete(convKey.slice(3)); // 失败不消费：下一次发送仍接着迁入段起
     if (convKey === "idea") this.ideaFresh = false; // D58：新段已拉起；失败不消费，下一次仍开新段
     return r;

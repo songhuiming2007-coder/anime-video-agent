@@ -24,6 +24,8 @@ import {
   type TimelineItem,
 } from "../shared/toolView";
 import { normalizeQuoteText, parseQuotedMessage } from "../shared/quoteFormat";
+import type { MediaRoot } from "../shared/mediaUrl";
+import { countUniqueImages, formatBoxPercent, shortImageName } from "../shared/regionComments";
 import { CopyButton } from "./copy";
 import { FloatingAnchor, type VirtualRect } from "./floating";
 import { Icon, type IconName } from "./icons";
@@ -211,6 +213,7 @@ export function ConversationPane({
   thinkingExpanded = false,
   sessionGen = "",
   onQuote,
+  onOpenImage,
 }: {
   rows: ConvRow[];
   lead?: ReactNode;
@@ -222,6 +225,8 @@ export function ConversationPane({
   sessionGen?: string;
   /** 用户在助手回复中选中文本并点击「引用」时回调（只更新输入框引用草稿，不直接发送） */
   onQuote?: (text: string) => void;
+  /** 点击用户批注气泡里的图片名时在右侧预览区打开该图片 */
+  onOpenImage?: (root: MediaRoot, rel: string) => void;
 }) {
   const ref = useRef<HTMLDivElement | null>(null);
   const stick = useRef(true);
@@ -451,6 +456,7 @@ export function ConversationPane({
               opens={opens}
               toolsExpanded={toolsExpanded}
               thinkingExpanded={thinkingExpanded}
+              onOpenImage={onOpenImage}
             />
           ) : (
             <Turn
@@ -462,6 +468,7 @@ export function ConversationPane({
               opens={opens}
               toolsExpanded={toolsExpanded}
               thinkingExpanded={thinkingExpanded}
+              onOpenImage={onOpenImage}
               activity={showActivity && seg.running ? <Activity rows={rows} /> : null}
             />
           ),
@@ -469,7 +476,7 @@ export function ConversationPane({
         {showActivity && !activityPlaced && <Activity rows={rows} />}
       </>
     );
-  }, [rows, running, awaiting, opened, setOpened, markPlayed, toolsExpanded, thinkingExpanded]);
+  }, [rows, running, awaiting, opened, setOpened, markPlayed, toolsExpanded, thinkingExpanded, onOpenImage]);
 
   return (
     <div className="conv-stream-wrap">
@@ -605,6 +612,7 @@ function Turn({
   opens,
   toolsExpanded,
   thinkingExpanded,
+  onOpenImage,
   activity,
 }: {
   seg: Extract<Segment, { k: "turn" }>;
@@ -614,6 +622,7 @@ function Turn({
   opens: Opens;
   toolsExpanded: boolean;
   thinkingExpanded: boolean;
+  onOpenImage?: (root: MediaRoot, rel: string) => void;
   activity: ReactNode;
 }) {
   return (
@@ -632,6 +641,7 @@ function Turn({
         opens={opens}
         toolsExpanded={toolsExpanded}
         thinkingExpanded={thinkingExpanded}
+        onOpenImage={onOpenImage}
       />
       {seg.items.map((it) =>
         it.k === "row" ? (
@@ -645,6 +655,7 @@ function Turn({
             opens={opens}
             toolsExpanded={toolsExpanded}
             thinkingExpanded={thinkingExpanded}
+            onOpenImage={onOpenImage}
           />
         ) : (
           <CollapsedSteps
@@ -658,6 +669,7 @@ function Turn({
             scope={seg.key}
             toolsExpanded={toolsExpanded}
             thinkingExpanded={thinkingExpanded}
+            onOpenImage={onOpenImage}
           />
         ),
       )}
@@ -677,6 +689,7 @@ function CollapsedSteps({
   scope,
   toolsExpanded,
   thinkingExpanded,
+  onOpenImage,
 }: {
   item: Extract<TimelineItem, { k: "collapsed" }>;
   rows: ConvRow[];
@@ -687,6 +700,7 @@ function CollapsedSteps({
   scope: string;
   toolsExpanded: boolean;
   thinkingExpanded: boolean;
+  onOpenImage?: (root: MediaRoot, rel: string) => void;
 }) {
   const key = `col:${scope}/${item.key}`;
   const open = opens.get(key, toolsExpanded);
@@ -725,6 +739,7 @@ function CollapsedSteps({
                 opens={opens}
                 toolsExpanded={toolsExpanded}
                 thinkingExpanded={thinkingExpanded}
+                onOpenImage={onOpenImage}
               />
             ))}
           </div>
@@ -978,6 +993,7 @@ function RowView({
   opens,
   toolsExpanded,
   thinkingExpanded,
+  onOpenImage,
 }: {
   rows: ConvRow[];
   index: number;
@@ -987,6 +1003,7 @@ function RowView({
   opens: Opens;
   toolsExpanded: boolean;
   thinkingExpanded: boolean;
+  onOpenImage?: (root: MediaRoot, rel: string) => void;
 }) {
   const row = rows[index];
   if (row.k === "tool") {
@@ -1029,7 +1046,17 @@ function RowView({
       ? () => opens.toggle(`card:${row.requestId}`, cardOpen)
       : undefined;
   const animKey = rowAnimKey(row, index);
-  return <Row row={row} fresh={fresh(row, animKey)} animKey={animKey} markPlayed={markPlayed} cardOpen={cardOpen} onToggleCard={toggleCard} />;
+  return (
+    <Row
+      row={row}
+      fresh={fresh(row, animKey)}
+      animKey={animKey}
+      markPlayed={markPlayed}
+      cardOpen={cardOpen}
+      onToggleCard={toggleCard}
+      onOpenImage={onOpenImage}
+    />
+  );
 }
 
 /** D80 R6.3：卡片结局的状态色——待批准用等待色、被拒用危险色，其余中性（语义色只给真实状态） */
@@ -1099,6 +1126,7 @@ const Row = memo(function Row({
   markPlayed,
   cardOpen,
   onToggleCard,
+  onOpenImage,
 }: {
   row: Exclude<ConvRow, ToolRow | ThinkingRow>;
   fresh: boolean;
@@ -1106,6 +1134,7 @@ const Row = memo(function Row({
   markPlayed: (key: string) => void;
   cardOpen: boolean;
   onToggleCard?: () => void;
+  onOpenImage?: (root: MediaRoot, rel: string) => void;
 }) {
   useEffect(() => {
     if (!fresh) return;
@@ -1116,20 +1145,56 @@ const Row = memo(function Row({
   switch (row.k) {
     case "user": {
       const parsed = parseQuotedMessage(row.text);
+      const annots = row.annotations ?? [];
+      const hasRich = annots.length > 0 || parsed.quotes.length > 0;
       return (
         <div className={`conv-user${enter}`} data-testid="conv-row" data-kind="user" data-enter={fresh ? "1" : undefined}>
-          {parsed.quotes.length > 0 ? (
-            <div className="conv-user-quoted" data-testid="user-quoted-msg">
-              <div className="conv-user-quotes">
-                {parsed.quotes.map((q, i) => (
-                  <div key={i} className="conv-user-quote" data-testid="user-quote-block">
-                    <span className="conv-user-quote-icon" aria-hidden="true">
-                      <Icon name="quote" size="sm" />
+          {hasRich ? (
+            <div className="conv-user-quoted" data-testid={parsed.quotes.length > 0 ? "user-quoted-msg" : undefined}>
+              {annots.length > 0 && (
+                <div className="conv-user-annots" data-testid="user-annots-block">
+                  <div className="conv-user-annots-head">
+                    <Icon name="crop" size="sm" />
+                    <span>
+                      图片区域批注 · {annots.length} 处（{countUniqueImages(annots)} 张图）
                     </span>
-                    <div className="conv-user-quote-text">{q}</div>
                   </div>
-                ))}
-              </div>
+                  <div className="conv-user-annots-list">
+                    {annots.map((a, i) => (
+                      <div key={i} className="conv-user-annot-row" data-testid="user-annot-item">
+                        <span className="ui-badge conv-user-annot-num">#{i + 1}</span>
+                        {onOpenImage ? (
+                          <button
+                            type="button"
+                            className="conv-user-annot-file"
+                            title={`${a.rel}（${formatBoxPercent(a)}）`}
+                            onClick={() => onOpenImage(a.root, a.rel)}
+                          >
+                            {shortImageName(a.rel)}
+                          </button>
+                        ) : (
+                          <span className="conv-user-annot-file-text" title={`${a.rel}（${formatBoxPercent(a)}）`}>
+                            {shortImageName(a.rel)}
+                          </span>
+                        )}
+                        <span className="conv-user-annot-comment">{a.comment}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {parsed.quotes.length > 0 && (
+                <div className="conv-user-quotes">
+                  {parsed.quotes.map((q, i) => (
+                    <div key={i} className="conv-user-quote" data-testid="user-quote-block">
+                      <span className="conv-user-quote-icon" aria-hidden="true">
+                        <Icon name="quote" size="sm" />
+                      </span>
+                      <div className="conv-user-quote-text">{q}</div>
+                    </div>
+                  ))}
+                </div>
+              )}
               {parsed.body !== "" && <div className="conv-user-reply">{parsed.body}</div>}
             </div>
           ) : (

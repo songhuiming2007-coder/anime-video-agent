@@ -171,4 +171,16 @@ describe("TV-1 parseOutFrame", () => {
     expect(parseOutFrame(JSON.stringify(missingStopped)).ok).toBe(false);
     expect(parseOutFrame(JSON.stringify({ ...histTurnEnd, thoughts_tokens: "bad" })).ok).toBe(false);
   });
+
+  it("history(user) 与 queued 条件键 annotations 有键才查，必须是数组", () => {
+    const annots = [{ root: "episodes", rel: "ep1/07-cover/edit-16x9.png", x: 0.1, y: 0.2, w: 0.3, h: 0.2, comment: "放大标题" }];
+    const histUser = { ...base, t: "history", index: 0, role: "user", text: "", name: null };
+    expect(parseOutFrame(JSON.stringify({ ...histUser, annotations: annots })).ok).toBe(true);
+    expect(parseOutFrame(JSON.stringify({ ...histUser, steer: true, annotations: annots })).ok).toBe(true);
+    expect(parseOutFrame(JSON.stringify({ ...histUser, annotations: "bad" })).ok).toBe(false);
+
+    const queued = { ...base, t: "queued", id: "q1", text: "" };
+    expect(parseOutFrame(JSON.stringify({ ...queued, annotations: annots })).ok).toBe(true);
+    expect(parseOutFrame(JSON.stringify({ ...queued, annotations: null })).ok).toBe(false);
+  });
 });

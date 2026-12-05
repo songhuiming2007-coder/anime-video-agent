@@ -724,3 +724,35 @@ describe("N37 脱盘时期列表保留（Spec 8 §2.8「保留最后快照并标
     }
   });
 });
+
+describe("conv.send 图片区域批注 host 入口校验", () => {
+  it("非法 annotations（空数组 / 路径穿越 / 超上限）在 host 入口即以 E_BAD_REQUEST 拒收", async () => {
+    const r = makeFixtureRepo();
+    try {
+      mkEpisode(r, "EP-ANNOT");
+      const { svc } = await startService({}, r);
+      const badCases: unknown[] = [
+        [],
+        [{ root: "episodes", rel: "../secret.png", x: 0.1, y: 0.1, w: 0.2, h: 0.2, comment: "越界" }],
+        Array.from({ length: 13 }, (_, i) => ({
+          root: "episodes",
+          rel: "EP-ANNOT/07-cover/a.png",
+          x: 0.1,
+          y: 0.1,
+          w: 0.2,
+          h: 0.2,
+          comment: `c${i}`,
+        })),
+      ];
+      for (const annotations of badCases) {
+        const err = await svc
+          .dispatch("conv.send", { convKey: "ep:EP-ANNOT", text: "", annotations })
+          .catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(RpcFail);
+        expect((err as RpcFail).code).toBe("E_BAD_REQUEST");
+      }
+    } finally {
+      cleanup(r);
+    }
+  });
+});

@@ -5,6 +5,7 @@
 import type { ConvEntry, ConvSnapshot } from "./protocol";
 import type { OutFrame } from "./convFrames";
 import { LOG_TAIL_LINES } from "./constants";
+import { MAX_REGION_COMMENTS_PER_MESSAGE, parseAnnotationsLoose, type ImageAnnotation } from "./regionComments";
 
 export type ToolRow = {
   k: "tool";
@@ -49,7 +50,7 @@ export type ThinkingRow = {
 };
 
 export type ConvRow =
-  | { k: "user"; at: number; text: string; hist?: true; steer?: true }
+  | { k: "user"; at: number; text: string; annotations?: ImageAnnotation[]; hist?: true; steer?: true }
   | ThinkingRow
   | { k: "assistant"; at: number; kind: "answer" | "wrapup" | "local_note"; text: string; label: string | null; hist?: true; streaming?: true }
   | ToolRow
@@ -83,17 +84,31 @@ export interface FoldedConv {
   /** D79：已入队、尚未送达模型的消息（输入框上方的「排队中」气泡） */
   queued: QueuedMsg[];
   /** D79：最近一次被退回输入框的排队消息（回合非正常结束）；key 每次退回唯一，供输入框只回填一次 */
-  returned: { key: string; text: string } | null;
+  returned: { key: string; text: string; annotations?: ImageAnnotation[] } | null;
 }
 
-export type QueuedMsg = { id: string; text: string };
+export type QueuedMsg = { id: string; text: string; annotations?: ImageAnnotation[] };
 
 function itemsOf(v: unknown): QueuedMsg[] {
   if (!Array.isArray(v)) return [];
   return v.flatMap((x) => {
     const o = x as Record<string, unknown> | null;
-    return o && typeof o.id === "string" && typeof o.text === "string" ? [{ id: o.id, text: o.text }] : [];
+    if (!o || typeof o.id !== "string" || typeof o.text !== "string") return [];
+    const annotations = parseAnnotationsLoose(o.annotations);
+    return [{ id: o.id, text: o.text, ...(annotations ? { annotations } : {}) }];
   });
+}
+
+function mergeReturnedAnnotations(items: readonly QueuedMsg[]): ImageAnnotation[] | undefined {
+  const out: ImageAnnotation[] = [];
+  for (const item of items) {
+    if (!item.annotations) continue;
+    for (const a of item.annotations) {
+      out.push(a);
+      if (out.length >= MAX_REGION_COMMENTS_PER_MESSAGE) return out;
+    }
+  }
+  return out.length > 0 ? out : undefined;
 }
 
 const CARD_LABEL: Record<string, string> = { tool_call: "工具卡", fetch: "抓取卡", checkpoint: "检查点", memory_ack: "记忆确认" };
@@ -868,7 +883,12 @@ export function foldConv(entries: readonly ConvEntry[]): FoldedConv {
       case "user":
         finalizeAllThinking(rows);
         settleStreamingAssistant(rows);
-        rows.push({ k: "user", at: e.at, text: e.text });
+        rows.push({
+          k: "user",
+          at: e.at,
+          text: e.text,
+          ...(e.annotations && e.annotations.length > 0 ? { annotations: e.annotations } : {}),
+        });
         break;
       case "answered_local": {
         const row = findCard(rows, e.requestId);
@@ -897,7 +917,12 @@ export function foldConv(entries: readonly ConvEntry[]): FoldedConv {
         rows.push({ k: "exited", at: e.at, code: e.code, signal: e.signal, stderrTail: e.stderrTail });
         // 进程异常或手动退出时，把尚未送达的排队消息退回输入框，避免人打的字无声丢失
         if (queued.length > 0) {
-          returned = { key: `exited:${String(e.at)}:${queued.map((q) => q.id).join(",")}`, text: queued.map((q) => q.text).join("\n") };
+          const retAnnots = mergeReturnedAnnotations(queued);
+          returned = {
+            key: `exited:${String(e.at)}:${queued.map((q) => q.id).join(",")}`,
+            text: queued.map((q) => q.text).filter((t) => t !== "").join("\n"),
+            ...(retAnnots ? { annotations: retAnnots } : {}),
+          };
         }
         queued = [];
         break;
@@ -950,7 +975,15 @@ export function foldConv(entries: readonly ConvEntry[]): FoldedConv {
                 rows.push(makeFooterRow(f, e.at, rows, true));
               }
             } else if (role === "user") {
-              rows.push({ k: "user", at: e.at, text: String(f.text), hist: true, ...(f.steer === true ? { steer: true } : {}) });
+              const annotations = parseAnnotationsLoose(f.annotations);
+              rows.push({
+                k: "user",
+                at: e.at,
+                text: String(f.text),
+                hist: true,
+                ...(f.steer === true ? { steer: true } : {}),
+                ...(annotations ? { annotations } : {}),
+              });
             } else if (role === "assistant") {
               rows.push({ k: "assistant", at: e.at, kind: "answer", text: String(f.text), label: null, hist: true });
             } else {
@@ -958,9 +991,11 @@ export function foldConv(entries: readonly ConvEntry[]): FoldedConv {
             }
             break;
           }
-          case "queued":
-            queued = [...queued, { id: String(f.id), text: String(f.text) }];
+          case "queued": {
+            const annotations = parseAnnotationsLoose(f.annotations);
+            queued = [...queued, { id: String(f.id), text: String(f.text), ...(annotations ? { annotations } : {}) }];
             break;
+          }
           case "steer_delivered": {
             finalizeAllThinking(rows);
             settleStreamingAssistant(rows);
@@ -973,7 +1008,13 @@ export function foldConv(entries: readonly ConvEntry[]): FoldedConv {
             for (const q of queued) {
               if (!ids.has(q.id)) continue;
               const isSteer = inRunningTurn || delivered > 0;
-              rows.push(isSteer ? { k: "user", at: e.at, text: q.text, steer: true } : { k: "user", at: e.at, text: q.text });
+              rows.push({
+                k: "user",
+                at: e.at,
+                text: q.text,
+                ...(q.annotations && q.annotations.length > 0 ? { annotations: q.annotations } : {}),
+                ...(isSteer ? { steer: true as const } : {}),
+              });
               delivered += 1;
             }
             queued = queued.filter((q) => !ids.has(q.id));
@@ -983,7 +1024,14 @@ export function foldConv(entries: readonly ConvEntry[]): FoldedConv {
             const items = itemsOf(f.items);
             const ids = new Set(items.map((i) => i.id));
             queued = queued.filter((q) => !ids.has(q.id));
-            if (items.length > 0) returned = { key: `${String(f.seq)}:${items.map((i) => i.id).join(",")}`, text: items.map((i) => i.text).join("\n") };
+            if (items.length > 0) {
+              const retAnnots = mergeReturnedAnnotations(items);
+              returned = {
+                key: `${String(f.seq)}:${items.map((i) => i.id).join(",")}`,
+                text: items.map((i) => i.text).filter((t) => t !== "").join("\n"),
+                ...(retAnnots ? { annotations: retAnnots } : {}),
+              };
+            }
             break;
           }
           case "ready":

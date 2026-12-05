@@ -143,8 +143,12 @@ export const CONDITIONAL: Partial<Record<OutType, (f: Record<string, unknown>) =
         ...("duplicate" in f ? { duplicate: ["boolean"] as const } : {}),
       };
     }
-    if (f.role === "user" && "steer" in f) {
-      return { steer: ["boolean"] };
+    if (f.role === "user") {
+      const extra: Record<string, readonly Kind[]> = {
+        ...("steer" in f ? { steer: ["boolean"] as const } : {}),
+        ...("annotations" in f ? { annotations: ["array"] as const } : {}),
+      };
+      return Object.keys(extra).length > 0 ? extra : null;
     }
     if (f.role === "turn_end") {
       return {
@@ -185,6 +189,8 @@ export const CONDITIONAL: Partial<Record<OutType, (f: Record<string, unknown>) =
   turn_finished: (f) => ("thoughts_tokens" in f ? { thoughts_tokens: ["number"] } : null),
   // D82 Q5（人选 K1）：开单卡带卡面摘要；有键才查，必须是字符串（其余卡不带）
   request: (f) => ("card_summary" in f ? { card_summary: ["string"] } : null),
+  // 图片区域批注随排队回执透传；有键才查，必须是数组
+  queued: (f) => ("annotations" in f ? { annotations: ["array"] } : null),
 };
 
 function kindOf(v: unknown): Kind {

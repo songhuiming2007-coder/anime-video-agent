@@ -45,8 +45,11 @@ _INBOUND_KEYS: dict[str, frozenset[str]] = {
     "command": frozenset({"name", "arg"}),
     "shutdown": frozenset(),
 }
-# 入站帧的可选键（除 rid 外）：D81 §4.5 memory_ack 的 target（企划记忆对账）
-_INBOUND_OPTIONAL: dict[str, frozenset[str]] = {"command": frozenset({"target"})}
+# 入站帧的可选键（除 rid 外）：D81 §4.5 memory_ack 的 target（企划记忆对账）；user_message 的图片区域批注
+_INBOUND_OPTIONAL: dict[str, frozenset[str]] = {
+    "command": frozenset({"target"}),
+    "user_message": frozenset({"annotations"}),
+}
 _COMMANDS = frozenset({"memory_ack", "scope", "compact", "models", "model", "thinking"})  # D91 加后三个
 
 
@@ -212,6 +215,13 @@ class FrameReader(threading.Thread):
 
         if kind == "user_message":
             need_str("text")
+            if "annotations" in frame:
+                from pipeline.agent import vision
+
+                try:
+                    vision.validate_annotations_payload(frame["annotations"])
+                except ValueError as exc:
+                    raise ProtocolError("E_BAD_REQUEST", str(exc)) from exc
         elif kind == "interrupt":
             need_str("turn_id")
         elif kind == "answer":
@@ -271,18 +281,23 @@ class FrameReader(threading.Thread):
                 if kind == "command" and frame.get("name") in MODEL_COMMANDS:
                     slots["out"].put((kind, frame, rid))
                     return
+                has_annots = bool(frame.get("annotations"))
                 if (
                     kind != "user_message" or slots["shutdown"] or slots["eof"]
-                    or frame["text"].strip() == COMPACT_COMMAND  # /compact 是命令，不当排队消息送给模型
-                    or _is_model_command(frame["text"])  # D91：/model、/thinking 同理
+                    or (not has_annots and frame["text"].strip() == COMPACT_COMMAND)  # /compact 是命令，不当排队消息送给模型
+                    or (not has_annots and _is_model_command(frame["text"]))  # D91：/model、/thinking 同理
                 ):
                     self._error("E_BUSY", "上一轮还在进行中", rid)
                     return
                 # D79（照 Pi 的 steering）：回合在途时的消息排队，这批工具跑完、下一次请求前送达
                 slots["steer_seq"] += 1
-                item = {"id": f"q{slots['steer_seq']}", "text": frame["text"]}
+                item: dict[str, Any] = {"id": f"q{slots['steer_seq']}", "text": frame["text"]}
+                if has_annots:
+                    item["annotations"] = frame["annotations"]
                 slots["steer"].append(item)
                 queued: dict[str, Any] = {"t": "queued", "id": item["id"], "text": item["text"]}
+                if has_annots:
+                    queued["annotations"] = frame["annotations"]
                 if rid:
                     queued["rid"] = rid
                 self._writer.send(queued)
@@ -873,11 +888,11 @@ def main(argv: list[str] | None = None) -> int:
             if slots["eof"]:
                 writer.send({"t": "bye", "reason": "eof"})
                 break
-            if kind == "user_message" and _is_model_command(frame["text"]):
+            if kind == "user_message" and not frame.get("annotations") and _is_model_command(frame["text"]):
                 # D91：对话框里发 /model、/thinking 即切换（同 /compact：不进模型、不落 user 消息）
                 exit_code = _run_model_command_turn(host, writer, slots, messages, ep_dir, frame["text"], rid)
                 continue
-            if kind == "user_message" and frame["text"].strip() == COMPACT_COMMAND:
+            if kind == "user_message" and not frame.get("annotations") and frame["text"].strip() == COMPACT_COMMAND:
                 # D62（人 2026-10-10）：对话框里发 /compact 即压缩，同 Claude Code / pi——不进模型、不落 user 消息
                 exit_code = _run_compact_turn(host, writer, slots, messages, tracker, ep_dir, rid)
                 continue
@@ -1067,9 +1082,18 @@ def _send_history(writer: FrameWriter, records: list[dict[str, Any]]) -> None:
             "t": "history", "index": index, "role": role,
             "text": str(message.get("content") or ""), "name": None,
         }
-        if role == "user" and origin_str == "user_steer":
-            # D173：与实时 steer_delivered 对齐，历史插话保留条件键 steer=True 防止中途答复后被误拆段
-            frame["steer"] = True
+        if role == "user":
+            if origin_str == "user_steer":
+                # D173：与实时 steer_delivered 对齐，历史插话保留条件键 steer=True 防止中途答复后被误拆段
+                frame["steer"] = True
+            from pipeline.agent import vision
+
+            annot_meta = message.get(vision.ANNOTATIONS_KEY)
+            if isinstance(annot_meta, dict):
+                pub = vision.public_annotations(annot_meta)
+                if pub:
+                    frame["text"] = str(annot_meta.get("user_text") or "")
+                    frame["annotations"] = pub
         if role == "tool":
             # 延迟 import：协议进程 fd 隔离（main ②）必须先于任何 pipeline.* import，
             # 本函数是模块级的，拿不到 main() 里的局部 import（N48 实测 NameError）
@@ -1141,12 +1165,71 @@ def _egress_blocked_text(error: str) -> str:
     )
 
 
+def _resolve_steer_items(items: list[dict[str, Any]], *, repo_root: Path, ep_dir: Path | None) -> list[dict[str, Any]]:
+    """把回合中途排队进入的带批注消息在送达模型前解析为元数据；若期间文件失效则显式说明，不崩回合。"""
+    if not any(i.get("annotations") for i in items):
+        return items
+    from pipeline.agent import vision
+
+    out: list[dict[str, Any]] = []
+    for item in items:
+        raw_annots = item.get("annotations")
+        if not raw_annots:
+            out.append(item)
+            continue
+        user_text = str(item.get("text") or "")
+        try:
+            resolved = vision.resolve_annotations(raw_annots, repo_root=repo_root, ep_dir=ep_dir)
+            out.append({
+                **item,
+                "formatted_text": vision.format_annotations_text(resolved, user_text),
+                "annotations_meta": vision.make_annotations_meta(resolved, user_text),
+            })
+        except (ValueError, PermissionError, FileNotFoundError) as exc:
+            fallback = f"[图片区域批注校验失败：{exc}]"
+            if user_text.strip():
+                fallback = f"{fallback}\n\n{user_text}"
+            out.append({**item, "formatted_text": fallback})
+    return out
+
+
+def _merge_carry_frame(carry: list[dict[str, Any]]) -> dict[str, Any]:
+    """把回合收尾时遗留的排队消息合成下一回合 user_message 帧，保留全部图片批注（受上限保护）。"""
+    texts = [str(i.get("text") or "") for i in carry if str(i.get("text") or "").strip()]
+    merged: dict[str, Any] = {"text": "\n\n".join(texts)}
+    annots: list[dict[str, Any]] = []
+    for item in carry:
+        raw = item.get("annotations")
+        if isinstance(raw, list):
+            annots.extend(raw)
+    if annots:
+        from pipeline.agent import vision
+
+        merged["annotations"] = annots[: vision.MAX_REGION_COMMENTS_PER_MESSAGE]
+    return merged
+
+
 def _run_turn(host, writer, slots, messages, tracker, ep_dir, frame, rid) -> int:
     """跑一轮（§4.7）：turn_started → run_turn → turn_finished → stop_points 恰好一帧。"""
     import secrets
 
+    from pipeline.agent import vision
     from pipeline.agent.resolver import scope_of
     from pipeline.status import inspect_episode
+
+    resolved_annotations: list[dict[str, Any]] | None = None
+    if frame.get("annotations"):
+        try:
+            resolved_annotations = vision.resolve_annotations(
+                frame["annotations"], repo_root=host.root, ep_dir=ep_dir,
+            )
+        except (ValueError, PermissionError, FileNotFoundError) as exc:
+            err_frame: dict[str, Any] = {"t": "error", "code": "E_BAD_REQUEST", "message": str(exc)}
+            if rid:
+                err_frame["rid"] = rid
+            writer.send(err_frame)
+            _release_in_flight(slots, writer)
+            return 0
 
     turn_id = secrets.token_hex(8)
     slots["turn_id"] = turn_id
@@ -1164,16 +1247,17 @@ def _run_turn(host, writer, slots, messages, tracker, ep_dir, frame, rid) -> int
     # idea 也是主会话、落盘（Spec 18 §3.1）；落盘与否只看 host 有没有租约
     session = host.session(persist=True, scope_mode=scope)
     # D79：本回合的排队消息出口（工具循环在工具批之后取）与送达通知
-    host.steer_source = lambda: _take_steer(slots)
+    host.steer_source = lambda: _resolve_steer_items(_take_steer(slots), repo_root=host.root, ep_dir=ep_dir)
     host.on_steer_delivered = lambda ids: writer.send(
         {"t": "steer_delivered", "turn_id": turn_id, "ids": list(ids)}
     )
     outcome: dict[str, Any] = {}
-    carry: list[dict[str, str]] = []
+    carry: list[dict[str, Any]] = []
     try:
         outcome = session.run_turn(
             frame["text"], messages=messages, scope=scope, status=status,
             tracker=tracker, root=host.root, turn_id=turn_id,
+            annotations=resolved_annotations,
         )
     finally:
         host.steer_source = None
@@ -1244,14 +1328,17 @@ def _run_turn(host, writer, slots, messages, tracker, ep_dir, frame, rid) -> int
         else:
             _ensure_pending(ep_dir, status)
             _send_stop_points(writer, ep_dir, turn_id)
-    _maybe_title(host, writer, slots, str(frame.get("text") or ""), text, outcome.get("stopped"), scope)
+    title_source = str(frame.get("text") or "").strip()
+    if not title_source and resolved_annotations:
+        title_source = vision.format_annotations_text(resolved_annotations)
+    _maybe_title(host, writer, slots, title_source, text, outcome.get("stopped"), scope)
     if host.interrupt.clear_dropped():
         writer.send({"t": "notice", "level": "info", "code": "interrupt_dropped",
                      "text": "回合已结束，这次中断被丢弃（未带进空闲态）。"})
     if carry:
         # D79：模型收工那一刻才到的排队消息（工具循环最后一次 drain 之后）——立即作为下一回合的用户消息开跑
         writer.send({"t": "steer_delivered", "turn_id": turn_id, "ids": [i["id"] for i in carry]})
-        slots["out"].put(("user_message", {"text": "\n\n".join(i["text"] for i in carry)}, None))
+        slots["out"].put(("user_message", _merge_carry_frame(carry), None))
     return 0
 
 
@@ -1308,12 +1395,12 @@ def _claim_in_flight_leftovers(slots: dict[str, Any]) -> list[dict[str, str]]:
 
 
 def _dispatch_in_flight_leftovers(
-    slots: dict[str, Any], writer: FrameWriter, leftovers: list[dict[str, str]]
+    slots: dict[str, Any], writer: FrameWriter, leftovers: list[dict[str, Any]]
 ) -> None:
     """在当前回合的 turn_finished / stop_points 发完之后再发 steer_delivered 或 steer_returned（与 _run_turn 口径一致）。"""
     if leftovers and not slots.get("shutdown") and not slots.get("eof"):
         writer.send({"t": "steer_delivered", "turn_id": "", "ids": [i["id"] for i in leftovers]})
-        slots["out"].put(("user_message", {"text": "\n\n".join(i["text"] for i in leftovers)}, None))
+        slots["out"].put(("user_message", _merge_carry_frame(leftovers), None))
     elif leftovers:
         writer.send({"t": "steer_returned", "items": leftovers})
 

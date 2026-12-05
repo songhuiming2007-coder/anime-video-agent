@@ -207,10 +207,12 @@ _WRAPUP_KEY = "_ava_wrapup"
 STEER_KEY = "_ava_steer"
 # D90：view_image 结果消息上的图片引用（路径 + sha），附图由 vision.attach_images 在请求时投影
 _IMAGE_KEY = vision.IMAGE_KEY
+# 图片区域批注元数据（只存路径/归一化坐标/评论，不落盘 base64；本回合请求时由 vision.attach_images 投影）
+_ANNOTATIONS_KEY = vision.ANNOTATIONS_KEY
 # 进请求体前一律删除的宿主内部字段：档位 + D62 压缩标记（摘要 / 一次性重注入卡）+ D65 收尾标记 + D79 排队标记
-# + D90 图片引用 + 状态卡身份键 + D172 工作文件同步标记
+# + D90 图片引用 + 图片区域批注元数据 + 状态卡身份键 + D172 工作文件同步标记
 _INTERNAL_KEYS = frozenset({
-    _TIER_KEY, COMPACT_KEY, _WRAPUP_KEY, STEER_KEY, _IMAGE_KEY, STATUS_CARD_KEY, FILE_SYNC_KEY,
+    _TIER_KEY, COMPACT_KEY, _WRAPUP_KEY, STEER_KEY, _IMAGE_KEY, _ANNOTATIONS_KEY, STATUS_CARD_KEY, FILE_SYNC_KEY,
 })
 
 # 进程级 WARN 锁存（Spec 7 §1.1 🔵-1）：键 = 配置文件路径 + 问题描述。
@@ -3550,9 +3552,14 @@ def run_tool_loop(
         if not items:
             return False
         for item in items:
-            control.commit(  # type: ignore[union-attr]
-                {"role": "user", "content": str(item.get("text", "")), STEER_KEY: True}, "user_steer"
-            )
+            msg: dict[str, Any] = {
+                "role": "user",
+                "content": str(item.get("formatted_text") if item.get("formatted_text") is not None else item.get("text", "")),
+                STEER_KEY: True,
+            }
+            if isinstance(item.get("annotations_meta"), dict):
+                msg[_ANNOTATIONS_KEY] = item["annotations_meta"]
+            control.commit(msg, "user_steer")  # type: ignore[union-attr]
         if control.on_steer is not None:  # type: ignore[union-attr]
             control.on_steer([str(item.get("id", "")) for item in items], answered)  # type: ignore[union-attr]
         return True

@@ -22,6 +22,7 @@ import { parseOutFrame, type OutFrame } from "../shared/convFrames";
 import { LineSplitter } from "../shared/jsonl";
 import { stringifyLossless } from "../shared/losslessJson";
 import { parseModelSourceInfo, parseModelSources, type ConvEntry, type ConvKey, type ConvPhase, type ConvSnapshot, type Envelope, type ErrCode, type ModelSourceInfo } from "../shared/protocol";
+import type { ImageAnnotation } from "../shared/regionComments";
 import type { SessionProc, SessionTemplate } from "./spawner";
 
 export class SessionError extends Error {
@@ -116,6 +117,7 @@ interface SettleSlot {
 
 interface SendWaiter extends Pending<{ turnId: string; queued?: boolean }> {
   text: string;
+  annotations?: ImageAnnotation[];
 }
 
 interface SessionState {
@@ -363,10 +365,16 @@ export class SessionManager {
 
   // ---------------- 对外方法 ----------------
 
-  async send(key: ConvKey, target: SessionTarget, text: string): Promise<{ turnId: string; queued?: boolean; warn?: string }> {
+  async send(
+    key: ConvKey,
+    target: SessionTarget,
+    text: string,
+    annotations?: ImageAnnotation[],
+  ): Promise<{ turnId: string; queued?: boolean; warn?: string }> {
     if (this.quitting) this.fail("E_BUSY", "正在退出");
     if (this.deps.blocked()) this.fail("E_BUSY", "正在切换仓库");
-    if (text === "") this.fail("E_BAD_REQUEST", "消息为空");
+    const hasAnnots = Boolean(annotations && annotations.length > 0);
+    if (text === "" && !hasAnnots) this.fail("E_BAD_REQUEST", "消息为空");
     const prev = this.sendChains.get(key) ?? Promise.resolve();
     let release!: () => void;
     const gate = new Promise<void>((r) => {
@@ -388,9 +396,11 @@ export class SessionManager {
       // D147：会话启动前预选的设置——进程 ready 后、用户消息前依次下发；失败不拦消息，warn 如实带回
       warn = await this.flushPending(key, s);
       const rid = this.rid();
-      const framed = { v: 1, t: "user_message", text, rid };
+      const framed = { v: 1, t: "user_message", text, rid, ...(hasAnnots ? { annotations } : {}) };
       this.precheck(framed);
-      p = new Promise<{ turnId: string; queued?: boolean }>((resolve, reject) => s.sendWaiters.set(rid, { resolve, reject, text }));
+      p = new Promise<{ turnId: string; queued?: boolean }>((resolve, reject) =>
+        s.sendWaiters.set(rid, { resolve, reject, text, ...(hasAnnots ? { annotations } : {}) }),
+      );
       this.writeFrame(s, framed);
     } finally {
       release();
@@ -994,7 +1004,12 @@ export class SessionManager {
         if (rid && w) {
           s.sendWaiters.delete(rid);
           const safeText = /^\/login\s+\S/i.test(w.text.trim()) ? "/login [凭据参数已脱敏]" : w.text;
-          this.append(s, { k: "user", at: this.deps.now(), text: safeText });
+          this.append(s, {
+            k: "user",
+            at: this.deps.now(),
+            text: safeText,
+            ...(w.annotations && w.annotations.length > 0 ? { annotations: w.annotations } : {}),
+          });
           w.resolve({ turnId: s.turnId });
         }
         break;

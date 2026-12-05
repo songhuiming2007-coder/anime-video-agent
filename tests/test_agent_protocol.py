@@ -1456,3 +1456,90 @@ def test_d62_compact_typed_in_composer_runs_as_a_turn(world, endpoint, tmp_path)
         proto_proc.shutdown()
     finally:
         proto_proc.proc.kill()
+
+
+def test_region_annotations_e2e_projection_persistence_and_history_restore(world, endpoint, tmp_path) -> None:
+    """图片区域批注端到端：请求时投影多模态图、session.jsonl 绝不写 base64、--continue 还原批注、非法路径拒收不卡死。"""
+    from PIL import Image
+
+    root, episode = world
+    cover = episode / "07-cover" / "edit-16x9.png"
+    cover.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (1280, 720), "#224466").save(cover, "PNG")
+
+    annots = [
+        {
+            "root": "episodes",
+            "rel": f"{episode.name}/07-cover/edit-16x9.png",
+            "x": 0.1, "y": 0.15, "w": 0.3, "h": 0.2,
+            "comment": "主标题太靠上",
+        },
+        {
+            "root": "episodes",
+            "rel": f"{episode.name}/07-cover/edit-16x9.png",
+            "x": 0.6, "y": 0.55, "w": 0.25, "h": 0.3,
+            "comment": "人物边缘发虚",
+        },
+    ]
+    endpoint.replies = [
+        {"role": "assistant", "content": "已看到两处红框批注"},
+        {"role": "assistant", "content": "第二轮确认"},
+    ]
+    proc = Protocol(root, endpoint, tmp=tmp_path / "p1")
+    try:
+        proc.wait_for_ready()
+        # 1. 非法越界批注被 E_BAD_REQUEST 拒收，不发 turn_started，且不锁死后续正常回合
+        proc.send({
+            "t": "user_message",
+            "text": "",
+            "annotations": [{**annots[0], "rel": "../outside.png"}],
+            "rid": "bad-1",
+        })
+        err = proc.wait_for("error", timeout=20)
+        assert err["code"] == "E_BAD_REQUEST" and err.get("rid") == "bad-1"
+        assert not any(f.get("t") == "turn_started" for f in proc.frames)
+
+        # 2. 合法批注（允许仅发批注、text 为空）→ 模型收到总览 + 2 局部裁切 = 3 张 image_url
+        proc.send({"t": "user_message", "text": "", "annotations": annots, "rid": "ok-1"})
+        done = proc.wait_for("turn_finished", timeout=60)
+        assert done["stopped"] == "done"
+        sid = done["sid"]
+        req_msgs = endpoint.requests[0]["messages"]
+        user_msg = req_msgs[-1]
+        assert user_msg["role"] == "user" and isinstance(user_msg["content"], list)
+        img_parts = [p for p in user_msg["content"] if isinstance(p, dict) and p.get("type") == "image_url"]
+        assert len(img_parts) == 3
+
+        # 3. 落盘 session.jsonl 绝不含 base64 图片字节
+        raw_log = (episode / "session.jsonl").read_text(encoding="utf-8")
+        assert "base64" not in raw_log and "data:image/" not in raw_log
+
+        proc.shutdown()
+        assert proc.finish() == 0
+    finally:
+        proc.proc.kill()
+
+    # 4. --continue 恢复会话：history(user) 还原 annotations 且不含 abs_path/sha256；第二轮不再重复附首轮图
+    proc2 = Protocol(root, endpoint, extra=["--continue", sid], tmp=tmp_path / "p2")
+    try:
+        ready = proc2.wait_for_ready()
+        assert ready["continue_status"] == "resumed"
+        hist_users = [f for f in proc2.frames if f.get("t") == "history" and f.get("role") == "user"]
+        assert len(hist_users) == 1
+        assert hist_users[0]["text"] == ""
+        assert hist_users[0]["annotations"] == annots
+        assert all("abs_path" not in a and "sha256" not in a for a in hist_users[0]["annotations"])
+
+        proc2.send({"t": "user_message", "text": "继续下一轮"})
+        done2 = proc2.wait_for("turn_finished", timeout=60)
+        assert done2["stopped"] == "done"
+        second_req = endpoint.requests[1]["messages"]
+        assert not any(
+            isinstance(m.get("content"), list)
+            and any(isinstance(p, dict) and p.get("type") == "image_url" for p in m["content"])
+            for m in second_req
+        ), "历史回合的图片不得在后续回合重复投影"
+        proc2.shutdown()
+        assert proc2.finish() == 0
+    finally:
+        proc2.proc.kill()

@@ -8,6 +8,13 @@ import { foldOf, emptyConvStore, reduceConvs, type ConvAction, type ConvStore } 
 import { eventLabel } from "../shared/fold";
 import { lastContextReading } from "../shared/convFold";
 import { MAX_QUOTES_PER_MESSAGE, normalizeQuoteText, restoreQuoteDrafts, type QuoteDraft } from "../shared/quoteFormat";
+import type { MediaRoot } from "../shared/mediaUrl";
+import {
+  MAX_REGION_COMMENTS_PER_MESSAGE,
+  restoreRegionDrafts,
+  type DraftRegionComment,
+  type ImageAnnotation,
+} from "../shared/regionComments";
 import type { ConvDelta, ConvKey, ConvSnapshot, CreatedEpisode, EpisodeDelta, EpisodeSnapshot, EpisodesList, EpisodeSummary, Health, ProjectSummary, Provenance, SessionRow, TreeEntry } from "../shared/protocol";
 import type { ConvEntry } from "../shared/protocol";
 import { STOP_PREVIEW } from "../shared/stopPreview";
@@ -60,6 +67,7 @@ import { Badge, StatusDot } from "./ui";
 
 const rpc = new RpcClient(window);
 const EMPTY_QUOTES: readonly QuoteDraft[] = [];
+const EMPTY_REGION_COMMENTS: readonly DraftRegionComment[] = [];
 
 /** 熔断后 main 把 renderer 换成致命面板（§2.9）：内容随 URL 查询参数带来，不再连接任何 host */
 const FATAL = new URLSearchParams(window.location.search).get("fatal");
@@ -125,8 +133,11 @@ function Main() {
   const [prefillReq, setPrefillReq] = useState<{ text: string; n: number } | null>(null);
   /** 按会话保存选区引用草稿，切会话不丢失；切仓库时清空 */
   const [quotesByConv, setQuotesByConv] = useState<Readonly<Record<string, readonly QuoteDraft[]>>>({});
+  /** 按会话保存图片区域批注草稿，跨图/切会话保留；切仓库时清空 */
+  const [regionCommentsByConv, setRegionCommentsByConv] = useState<Readonly<Record<string, readonly DraftRegionComment[]>>>({});
   const [composerFocusNonce, setComposerFocusNonce] = useState(0);
   const quoteSeqRef = useRef(0);
+  const annotSeqRef = useRef(0);
   /** Spec 18 §3.3 ④：选题讨论刚被带进哪一期（选题视图在新会话起来之前显示「已带入 <期名>」） */
   const [ideaCarriedTo, setIdeaCarriedTo] = useState<string | null>(null);
   const [ideaSavedCount, setIdeaSavedCount] = useState(0);
@@ -275,6 +286,78 @@ function Main() {
       ...prev,
       [targetKey]: restoreQuoteDrafts(prev[targetKey] ?? EMPTY_QUOTES, items),
     }));
+  }, []);
+
+  const regionCommentsRef = useRef(regionCommentsByConv);
+  regionCommentsRef.current = regionCommentsByConv;
+
+  const addRegionComment = useCallback((item: ImageAnnotation): string | null => {
+    const key = convKeyRef.current;
+    const cur = regionCommentsRef.current[key] ?? EMPTY_REGION_COMMENTS;
+    if (cur.length >= MAX_REGION_COMMENTS_PER_MESSAGE) {
+      return `单次最多附 ${MAX_REGION_COMMENTS_PER_MESSAGE} 处区域批注，请先发送或删减后再标。`;
+    }
+    const id = `rc-${(annotSeqRef.current += 1)}`;
+    setRegionCommentsByConv((prev) => {
+      const list = prev[key] ?? EMPTY_REGION_COMMENTS;
+      if (list.length >= MAX_REGION_COMMENTS_PER_MESSAGE) return prev;
+      return { ...prev, [key]: [...list, { ...item, id }] };
+    });
+    return null;
+  }, []);
+
+  const updateRegionComment = useCallback((id: string, comment: string) => {
+    const trimmed = comment.trim();
+    if (trimmed === "") return;
+    const key = convKeyRef.current;
+    setRegionCommentsByConv((prev) => {
+      const list = prev[key];
+      if (!list) return prev;
+      let changed = false;
+      const next = list.map((item) => {
+        if (item.id !== id) return item;
+        changed = true;
+        return { ...item, comment: trimmed };
+      });
+      return changed ? { ...prev, [key]: next } : prev;
+    });
+  }, []);
+
+  const removeRegionComment = useCallback((id: string) => {
+    const key = convKeyRef.current;
+    setRegionCommentsByConv((prev) => {
+      const list = prev[key];
+      if (!list) return prev;
+      const next = list.filter((item) => item.id !== id);
+      if (next.length === list.length) return prev;
+      if (next.length === 0) {
+        const copy = { ...prev };
+        delete copy[key];
+        return copy;
+      }
+      return { ...prev, [key]: next };
+    });
+  }, []);
+
+  const clearRegionComments = useCallback((targetKey: ConvKey) => {
+    setRegionCommentsByConv((prev) => {
+      if (!(targetKey in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[targetKey];
+      return copy;
+    });
+  }, []);
+
+  const restoreRegionComments = useCallback((targetKey: ConvKey, items: readonly DraftRegionComment[]) => {
+    if (items.length === 0) return;
+    setRegionCommentsByConv((prev) => ({
+      ...prev,
+      [targetKey]: restoreRegionDrafts(prev[targetKey] ?? EMPTY_REGION_COMMENTS, items),
+    }));
+  }, []);
+
+  const focusComposer = useCallback(() => {
+    setComposerFocusNonce((n) => n + 1);
   }, []);
   /** autoOpen 的 reset 事件只接受 none/idle/running/exited；starting/ending 视为 idle */
   const phaseForAuto = (p: ConvSnapshot["phase"]): "none" | "idle" | "running" | "exited" => (p === "starting" || p === "ending" ? "idle" : p);
@@ -434,6 +517,7 @@ function Main() {
       setIdeaSavedCount(0);
       setIdeaFreshFlag(false);
       setQuotesByConv({});
+      setRegionCommentsByConv({});
       dispatch({ type: "reset" });
       dispatchConv({ type: "reset-convs" });
       autoRef.current = initialAutoOpen;
@@ -522,6 +606,13 @@ function Main() {
     if (switchingAwayFromScript) guardDirty(go);
     else go();
   }, [guardDirty, preview, setPreviewOpen]);
+
+  const jumpToImage = useCallback(
+    (root: MediaRoot, rel: string) => {
+      pickHuman({ kind: "file", root, rel, size: null });
+    },
+    [pickHuman],
+  );
 
   /** R6：切期 / host 重连 / renderer 重载 → 预览清空、owner 归 none、deferred/strip 清空；`seen` 保留；
    * `awaiting` 从会话 snapshot 的三个顶层字段重建（不扫条目：长回合截头会丢 `turn_started`，四轮 🔵-3）。 */
@@ -883,6 +974,7 @@ function Main() {
               thinkingExpanded={thinkingExpanded}
               sessionGen={conv?.generation ?? ""}
               onQuote={addQuote}
+              onOpenImage={jumpToImage}
               lead={<SessionNotes info={readyInfo(conv?.entries ?? [])} keyProblem={conv?.keyProblem ?? null} onOpenLogin={openLogin} />}
               cards={
                 <RequestCards
@@ -913,6 +1005,11 @@ function Main() {
               onRemoveQuote={removeQuote}
               onClearQuotes={clearQuotes}
               onRestoreQuotes={restoreQuotes}
+              regionComments={regionCommentsByConv[convKey] ?? EMPTY_REGION_COMMENTS}
+              onRemoveRegionComment={removeRegionComment}
+              onClearRegionComments={clearRegionComments}
+              onRestoreRegionComments={restoreRegionComments}
+              onJumpToImage={jumpToImage}
               focusNonce={composerFocusNonce}
               toolbar={<ModelControls rpc={rpc} convKey={convKey} phase={conv?.phase ?? "none"} info={modelInfo(conv?.entries ?? [])} openReq={modelOpenReq} pending={conv?.pending ?? null} />}
               onSlash={(cmd) => {
@@ -1034,6 +1131,11 @@ function Main() {
                       target={preview}
                       hasEpisode={Boolean(ep && !showIdea && active !== null)}
                       head={!(ep && !showIdea && active !== null)}
+                      annotations={regionCommentsByConv[convKey] ?? EMPTY_REGION_COMMENTS}
+                      onAddAnnotation={addRegionComment}
+                      onUpdateAnnotation={updateRegionComment}
+                      onDeleteAnnotation={removeRegionComment}
+                      onFocusComposer={focusComposer}
                       onPickFile={(dirRel, fileName) =>
                         pickHuman({
                           kind: "file",

@@ -729,3 +729,37 @@ describe("D174 重复调用防重拦截：实时帧与历史回放一致还原 d
     expect(endOnly.rows[0]).toMatchObject({ k: "tool", ok: false, duplicate: true, observation: dupObs, verdict: null });
   });
 });
+
+describe("图片区域批注折叠：实时、历史回放、排队送达与退回均完整保留 annotations", () => {
+  const annotations = [
+    { root: "episodes" as const, rel: "ep1/07-cover/edit-16x9.png", x: 0.1, y: 0.2, w: 0.3, h: 0.2, comment: "主标题偏小" },
+  ];
+
+  it("实时 user 条目与历史 history(user) 条目均折叠出 annotations", () => {
+    const live = foldConv([{ k: "user", at: 1, text: "请修改", annotations }]);
+    expect(live.rows[0]).toMatchObject({ k: "user", text: "请修改", annotations });
+
+    const hist = foldConv([
+      { k: "frame", at: 1, frame: F("history", { index: 0, role: "user", text: "", name: null, annotations }, 1) },
+    ]);
+    const userRow = hist.rows.find((r) => r.k === "user");
+    expect(userRow).toMatchObject({ k: "user", text: "", annotations, hist: true });
+  });
+
+  it("排队中的图片批注在 steer_delivered 送达后进入对话流，在 steer_returned 退回时带回 annotations", () => {
+    const delivered = foldConv([
+      { k: "frame", at: 1, frame: F("turn_started", { turn_id: "t1" }, 1) },
+      { k: "frame", at: 2, frame: F("queued", { id: "q1", text: "", annotations }, 2) },
+      { k: "frame", at: 3, frame: F("steer_delivered", { turn_id: "t1", ids: ["q1"] }, 3) },
+    ]);
+    expect(delivered.queued).toHaveLength(0);
+    expect(delivered.rows[0]).toMatchObject({ k: "user", text: "", annotations, steer: true });
+
+    const ret = foldConv([
+      { k: "frame", at: 1, frame: F("turn_started", { turn_id: "t1" }, 1) },
+      { k: "frame", at: 2, frame: F("queued", { id: "q1", text: "补充", annotations }, 2) },
+      { k: "frame", at: 3, frame: F("steer_returned", { items: [{ id: "q1", text: "补充", annotations }] }, 3) },
+    ]);
+    expect(ret.returned).toMatchObject({ text: "补充", annotations });
+  });
+});

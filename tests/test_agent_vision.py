@@ -283,3 +283,259 @@ def test_run_tool_loop_sends_image_but_never_stores_it(ep: Path, tmp_path: Path,
     assert stored[vision.IMAGE_KEY]["path"] == "07-cover/edit-1.png"
     end = next(f for f in frames if f.get("phase") == "end")
     assert vision.OUTCOME_IMAGE_KEY not in end["content"]["result"], "人看的工具帧不带私有键"
+
+
+# ---------------------------------------------------------------------------
+# 图片区域批注（Region Comment）：校验、安全读域、像素裁切与多图上限策略
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def _fresh_annot_cache():
+    vision._ANNOT_CACHE.clear()
+    yield
+    vision._ANNOT_CACHE.clear()
+
+
+def _make_repo_with_covers(tmp_path: Path) -> tuple[Path, Path]:
+    repo = tmp_path / "repo"
+    ep1 = repo / "data" / "episodes" / "2026-ep1"
+    ep2 = repo / "data" / "episodes" / "2026-ep2"
+    shots = repo / "data" / "library" / "shots"
+    _png(ep1 / "07-cover" / "edit-16x9.png", size=(1920, 1080), color="#112233")
+    _png(ep1 / "07-cover" / "edit-4x3.png", size=(1200, 900), color="#223344")
+    _png(ep1 / "07-cover" / "edit-3x4.png", size=(900, 1200), color="#334455")
+    _png(ep2 / "07-cover" / "other.png", size=(640, 360), color="#445566")
+    _png(shots / "demo" / "sheet.png", size=(1600, 900), color="#556677")
+    return repo, ep1
+
+
+def test_validate_annotations_payload_bounds_and_rejects() -> None:
+    good = {
+        "root": "episodes", "rel": "2026-ep1/07-cover/edit-16x9.png",
+        "x": 0.1, "y": 0.2, "w": 0.3, "h": 0.25, "comment": "  标题太小  ",
+    }
+    res = vision.validate_annotations_payload([good])
+    assert len(res) == 1 and res[0]["comment"] == "标题太小"
+
+    with pytest.raises(ValueError, match="不能为空数组"):
+        vision.validate_annotations_payload([])
+    with pytest.raises(ValueError, match="最多附带"):
+        vision.validate_annotations_payload([good] * (vision.MAX_REGION_COMMENTS_PER_MESSAGE + 1))
+    with pytest.raises(ValueError, match="不允许空段或点段"):
+        vision.validate_annotations_payload([{**good, "rel": "2026-ep1/../secret.png"}])
+    with pytest.raises(ValueError, match="路径非法"):
+        vision.validate_annotations_payload([{**good, "rel": "/etc/passwd.png"}])
+    with pytest.raises(ValueError, match="只支持图片"):
+        vision.validate_annotations_payload([{**good, "rel": "2026-ep1/02-script.md"}])
+    with pytest.raises(ValueError, match="有限数字"):
+        vision.validate_annotations_payload([{**good, "x": True}])
+    with pytest.raises(ValueError, match="超出图片边界"):
+        vision.validate_annotations_payload([{**good, "x": 0.85, "w": 0.3}])
+    with pytest.raises(ValueError, match="comment 不能为空"):
+        vision.validate_annotations_payload([{**good, "comment": "   "}])
+
+
+def test_resolve_annotations_security_boundaries(tmp_path: Path, monkeypatch) -> None:
+    repo, ep1 = _make_repo_with_covers(tmp_path)
+    items = vision.resolve_annotations(
+        [
+            {"root": "episodes", "rel": "2026-ep1/07-cover/edit-16x9.png", "x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2, "comment": "改字"},
+            {"root": "shots", "rel": "demo/sheet.png", "x": 0.2, "y": 0.2, "w": 0.3, "h": 0.3, "comment": "换镜头"},
+        ],
+        repo_root=repo,
+        ep_dir=ep1,
+    )
+    assert [i["display_path"] for i in items] == ["07-cover/edit-16x9.png", "data/library/shots/demo/sheet.png"]
+    assert "base64" not in json.dumps(items, ensure_ascii=False)
+
+    # 跨期目录访问必须被拒
+    with pytest.raises(PermissionError, match="不在当前期"):
+        vision.resolve_annotations(
+            [{"root": "episodes", "rel": "2026-ep2/07-cover/other.png", "x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2, "comment": "跨期"}],
+            repo_root=repo,
+            ep_dir=ep1,
+        )
+
+    # 软链逃逸必须被拒
+    outside = _png(tmp_path / "outside.png")
+    (ep1 / "07-cover" / "escape.png").symlink_to(outside)
+    with pytest.raises(PermissionError, match="越界"):
+        vision.resolve_annotations(
+            [{"root": "episodes", "rel": "2026-ep1/07-cover/escape.png", "x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2, "comment": "逃逸"}],
+            repo_root=repo,
+            ep_dir=ep1,
+        )
+
+    # 读域硬排除目录（03-audio / 04-patch）必须被拒
+    _png(ep1 / "04-patch" / "p.png")
+    with pytest.raises(PermissionError, match="04-patch"):
+        vision.resolve_annotations(
+            [{"root": "episodes", "rel": "2026-ep1/04-patch/p.png", "x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2, "comment": "补片"}],
+            repo_root=repo,
+            ep_dir=ep1,
+        )
+
+    # 像素炸弹上限拒收
+    monkeypatch.setattr(vision, "MAX_PIXELS", 1000)
+    with pytest.raises(ValueError, match="像素非法或超过上限"):
+        vision.resolve_annotations(
+            [{"root": "episodes", "rel": "2026-ep1/07-cover/edit-16x9.png", "x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2, "comment": "超大"}],
+            repo_root=repo,
+            ep_dir=ep1,
+        )
+
+
+def test_clamp_pixel_box_and_context_bounds() -> None:
+    # 右下角极小框也保证至少 1×1 且不越界
+    assert vision.clamp_pixel_box(0.999, 0.999, 0.002, 0.002, 100, 100) == (99, 99, 100, 100)
+    assert vision.clamp_pixel_box(0.0, 0.0, 1.0, 1.0, 1920, 1080) == (0, 0, 1920, 1080)
+    # 留白按 15%（下限 16px）外扩并 clamp 到图片边界
+    assert vision.crop_bounds_with_context(10, 10, 50, 50, 100, 100) == (0, 0, 66, 66)
+    assert vision.crop_bounds_with_context(200, 200, 400, 300, 1000, 1000) == (170, 184, 430, 316)
+
+
+def test_multi_cover_six_regions_projection_never_drops_annotations(tmp_path: Path) -> None:
+    """典型 08 审封面场景：3 张封面 × 每张 2 处批注（共 6 处）→ 3 总览 + 6 局部裁切 = 9 张图全附，零静默丢弃。"""
+    repo, ep1 = _make_repo_with_covers(tmp_path)
+    raw = [
+        {"root": "episodes", "rel": "2026-ep1/07-cover/edit-16x9.png", "x": 0.05, "y": 0.08, "w": 0.35, "h": 0.2, "comment": "横版主标题偏小"},
+        {"root": "episodes", "rel": "2026-ep1/07-cover/edit-16x9.png", "x": 0.65, "y": 0.65, "w": 0.25, "h": 0.25, "comment": "右下角人物裁边"},
+        {"root": "episodes", "rel": "2026-ep1/07-cover/edit-4x3.png", "x": 0.1, "y": 0.1, "w": 0.4, "h": 0.2, "comment": "4:3 副标题换色"},
+        {"root": "episodes", "rel": "2026-ep1/07-cover/edit-4x3.png", "x": 0.5, "y": 0.5, "w": 0.3, "h": 0.3, "comment": "4:3 主体偏暗"},
+        {"root": "episodes", "rel": "2026-ep1/07-cover/edit-3x4.png", "x": 0.15, "y": 0.7, "w": 0.7, "h": 0.2, "comment": "竖版底部字幕压脸"},
+        {"root": "episodes", "rel": "2026-ep1/07-cover/edit-3x4.png", "x": 0.2, "y": 0.05, "w": 0.6, "h": 0.15, "comment": "竖版顶部留白太窄"},
+    ]
+    resolved = vision.resolve_annotations(raw, repo_root=repo, ep_dir=ep1)
+    user_msg = {
+        "role": "user",
+        "content": vision.format_annotations_text(resolved, "请按这 6 处批注一起改三版封面"),
+        vision.ANNOTATIONS_KEY: vision.make_annotations_meta(resolved, "请按这 6 处批注一起改三版封面"),
+    }
+    msgs = [{"role": "system", "content": "s"}, user_msg]
+    assert vision.count_turn_images(msgs) == 9
+
+    before = copy.deepcopy(msgs)
+    out = vision.attach_images(msgs)
+    assert msgs == before, "纯投影不 mutate 原消息"
+    assert vision.ANNOTATIONS_KEY not in out[1]
+    urls = _images(out[1])
+    assert len(urls) == 9
+    for url in urls:
+        assert url.startswith("data:image/jpeg;base64,")
+        with Image.open(io.BytesIO(base64.b64decode(url.split(",", 1)[1]))) as decoded:
+            assert max(decoded.size) <= vision.ANNOTATION_OVERVIEW_LONG_SIDE
+    txt = _texts(out[1])
+    for idx in range(1, 7):
+        assert f"#{idx}" in txt
+    assert "请按这 6 处批注一起改三版封面" in txt
+
+    # 第二回合不再附第一回合的批注图，且 _wire_messages 剥除内部键
+    turn2 = [*msgs, {"role": "assistant", "content": "已改好"}, {"role": "user", "content": "下一回合"}]
+    assert vision.count_turn_images(turn2) == 0
+    assert vision.attach_images(turn2) is turn2
+    wired = llm_mod._wire_messages(turn2, "reasoning")
+    assert all(vision.ANNOTATIONS_KEY not in m for m in wired)
+
+
+def test_twelve_distinct_images_keeps_all_crops_within_cap(tmp_path: Path) -> None:
+    """极端多图场景：12 张不同图片各标 1 处 → 总图数封顶 16，但全部 12 处局部裁切 100% 保留，零静默丢弃。"""
+    repo = tmp_path / "repo"
+    ep1 = repo / "data" / "episodes" / "2026-ep1"
+    raw = []
+    for i in range(12):
+        rel = f"2026-ep1/07-cover/c{i}.png"
+        _png(ep1 / "07-cover" / f"c{i}.png", size=(640, 360), color=(i * 20, 80, 120))
+        raw.append({"root": "episodes", "rel": rel, "x": 0.2, "y": 0.2, "w": 0.3, "h": 0.3, "comment": f"批注{i + 1}"})
+    resolved = vision.resolve_annotations(raw, repo_root=repo, ep_dir=ep1)
+    msgs = [{
+        "role": "user",
+        "content": vision.format_annotations_text(resolved),
+        vision.ANNOTATIONS_KEY: vision.make_annotations_meta(resolved, ""),
+    }]
+    assert vision.count_turn_images(msgs) == vision.MAX_ANNOTATION_IMAGES_PER_TURN
+    out = vision.attach_images(msgs)
+    assert len(_images(out[0])) == vision.MAX_ANNOTATION_IMAGES_PER_TURN
+    txt = _texts(out[0])
+    # 全部 12 处局部裁切都出现了，且省略总览的 8 张图有明确说明
+    for idx in range(1, 13):
+        assert f"[局部裁切 #{idx}]" in txt
+    assert "省略该图全览" in txt
+
+
+def test_near_full_frame_skips_redundant_crop_and_changed_file_not_faked(tmp_path: Path) -> None:
+    repo, ep1 = _make_repo_with_covers(tmp_path)
+    raw = [
+        {"root": "episodes", "rel": "2026-ep1/07-cover/edit-16x9.png", "x": 0.02, "y": 0.02, "w": 0.95, "h": 0.92, "comment": "整张调亮"},
+    ]
+    resolved = vision.resolve_annotations(raw, repo_root=repo, ep_dir=ep1)
+    msgs = [{
+        "role": "user",
+        "content": vision.format_annotations_text(resolved),
+        vision.ANNOTATIONS_KEY: vision.make_annotations_meta(resolved, ""),
+    }]
+    assert vision.count_turn_images(msgs) == 1
+    out = vision.attach_images(msgs)
+    assert len(_images(out[0])) == 1 and "几乎覆盖整张" in _texts(out[0])
+
+    # 提交后文件被改写 → sha 对不上，绝不拿旧图冒充现状
+    _png(ep1 / "07-cover" / "edit-16x9.png", size=(1920, 1080), color="#ff00ff")
+    vision._ANNOT_CACHE.clear()
+    out2 = vision.attach_images(msgs)
+    assert len(_images(out2[0])) == 0 and "文件已变更或不存在" in _texts(out2[0])
+
+
+def test_run_tool_loop_projects_user_annotations_without_storing_base64(tmp_path: Path, monkeypatch) -> None:
+    repo, ep1 = _make_repo_with_covers(tmp_path)
+    root = make_agent_root(repo, ROOT_URL)
+    resolved = vision.resolve_annotations(
+        [{"root": "episodes", "rel": "2026-ep1/07-cover/edit-16x9.png", "x": 0.1, "y": 0.1, "w": 0.25, "h": 0.25, "comment": "字太小"}],
+        repo_root=root,
+        ep_dir=ep1,
+    )
+    script = LoopScript([{"role": "assistant", "content": "收到，我来放大左上角标题"}])
+    monkeypatch.setattr(llm_mod, "chat_complete", script)
+    convo: list[dict] = [
+        {"role": "system", "content": "s"},
+        {
+            "role": "user",
+            "content": vision.format_annotations_text(resolved, "请处理"),
+            vision.ANNOTATIONS_KEY: vision.make_annotations_meta(resolved, "请处理"),
+        },
+    ]
+    control = build_control(convo)
+    out = run_tool_loop(convo, ctx=ToolContext(scope="creative", root=root, episode_dir=ep1),
+                        config=LOOP_CFG, control=control)
+    assert out["stopped"] == "done", out.get("error")
+    sent_user = script.requests[0]["messages"][-1]
+    assert sent_user["role"] == "user" and len(_images(sent_user)) == 2
+    assert "base64" not in json.dumps(convo, ensure_ascii=False), "convo / session.jsonl 绝不落盘 base64"
+
+
+def test_aging_and_compact_compatible_with_annotated_user_messages(tmp_path: Path) -> None:
+    """确认带 ANNOTATIONS_KEY 的用户消息在 aging 与 compact.render_transcript 下不报错、保留文字语义且不带 base64。"""
+    from pipeline.agent import aging, compact
+
+    repo, ep1 = _make_repo_with_covers(tmp_path)
+    resolved = vision.resolve_annotations(
+        [{"root": "episodes", "rel": "2026-ep1/07-cover/edit-16x9.png", "x": 0.1, "y": 0.2, "w": 0.3, "h": 0.25, "comment": "主标题偏左"}],
+        repo_root=repo,
+        ep_dir=ep1,
+    )
+    msgs = [
+        {"role": "system", "content": "s"},
+        {
+            "role": "user",
+            "content": vision.format_annotations_text(resolved, "帮我改下封面"),
+            vision.ANNOTATIONS_KEY: vision.make_annotations_meta(resolved, "帮我改下封面"),
+        },
+        {"role": "assistant", "content": "好的，马上改"},
+        {"role": "user", "content": "第二轮追问"},
+    ]
+    aged = aging.age_tool_results(msgs)
+    assert len(aged) == len(msgs)
+    assert "主标题偏左" in aged[1]["content"]
+    assert compact.estimate_tokens(msgs) > 0
+    transcript = compact.render_transcript(msgs[1:])
+    assert "07-cover/edit-16x9.png" in transcript and "主标题偏左" in transcript and "帮我改下封面" in transcript
+    assert "base64" not in transcript

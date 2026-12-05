@@ -7,8 +7,19 @@
 // 排队中的消息显示在输入框上方，回合非正常结束（停止 / 出错）时退回输入框。
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { QueuedMsg } from "../shared/convFold";
+import type { MediaRoot } from "../shared/mediaUrl";
 import type { ConvKey } from "../shared/protocol";
 import { formatQuotedMessage, parseQuotedMessage, queuedTextPreview, quotePreview, type QuoteDraft } from "../shared/quoteFormat";
+import {
+  countUniqueImages,
+  draftsFromAnnotations,
+  MAX_REGION_COMMENTS_PER_MESSAGE,
+  regionCommentPreview,
+  shortImageName,
+  stripDraftAnnotations,
+  type DraftRegionComment,
+  type ImageAnnotation,
+} from "../shared/regionComments";
 import { FloatingTooltip } from "./floating";
 import { Icon } from "./icons";
 import { Disclosure, IconSwap } from "./motion";
@@ -33,6 +44,11 @@ export function Composer({
   onRemoveQuote,
   onClearQuotes,
   onRestoreQuotes,
+  regionComments = [],
+  onRemoveRegionComment,
+  onClearRegionComments,
+  onRestoreRegionComments,
+  onJumpToImage,
   focusNonce = 0,
   toolbar = null,
   onSlash,
@@ -44,7 +60,7 @@ export function Composer({
   disabled: boolean;
   placeholder: string;
   queued?: QueuedMsg[];
-  returned?: { key: string; text: string } | null;
+  returned?: { key: string; text: string; annotations?: ImageAnnotation[] } | null;
   /** 外部请求预填输入框（例如上下文弹层里的「压缩上下文（/compact）」） */
   prefillReq?: { text: string; n: number } | null;
   /** 从助手回复选区挂载的待引用片段 */
@@ -52,6 +68,12 @@ export function Composer({
   onRemoveQuote?: (id: string) => void;
   onClearQuotes?: (targetKey: ConvKey) => void;
   onRestoreQuotes?: (targetKey: ConvKey, items: readonly QuoteDraft[]) => void;
+  /** 从右侧图片预览框选累积的待发送区域批注 */
+  regionComments?: readonly DraftRegionComment[];
+  onRemoveRegionComment?: (id: string) => void;
+  onClearRegionComments?: (targetKey: ConvKey) => void;
+  onRestoreRegionComments?: (targetKey: ConvKey, items: readonly DraftRegionComment[]) => void;
+  onJumpToImage?: (root: MediaRoot, rel: string) => void;
   /** 递增时自动聚焦输入框（例如点击「引用」按钮后） */
   focusNonce?: number;
   /** D91：输入框下一行的左侧控件（模型 / 推理强度按钮，照 ZCode 工具栏）；由 App 传入 */
@@ -66,7 +88,7 @@ export function Composer({
   const [stopping, setStopping] = useState(false);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const convKeyRef = useRef(convKey);
-  const canSend = !disabled && value.trim() !== "";
+  const canSend = !disabled && (value.trim() !== "" || regionComments.length > 0);
   const target = convKey === "idea" ? "选题会话" : convKey.startsWith("proj:") ? `企划会话 · ${convKey.slice(5)}` : convKey.slice(3);
 
   const showError = (msg: string) => {
@@ -91,11 +113,14 @@ export function Composer({
     if (!running) setStopping(false);
   }, [running]);
 
-  // 退回只回填一次：挂载或切会话时已存在的退回不再回填；含引用信封时拆回引用卡与正文
+  // 退回只回填一次：挂载或切会话时已存在的退回不再回填；含引用信封或图片批注时拆回对应草稿区
   useEffect(() => {
     if (!returned) return;
     if (seenReturns.get(convKey) === returned.key) return;
     seenReturns.set(convKey, returned.key);
+    if (returned.annotations && returned.annotations.length > 0 && onRestoreRegionComments) {
+      onRestoreRegionComments(convKey, draftsFromAnnotations(returned.annotations, `ret:${returned.key}`));
+    }
     const parsed = parseQuotedMessage(returned.text);
     if (parsed.quotes.length > 0 && onRestoreQuotes) {
       onRestoreQuotes(
@@ -111,7 +136,7 @@ export function Composer({
         return next;
       });
     }
-  }, [convKey, onRestoreQuotes, returned]);
+  }, [convKey, onRestoreQuotes, onRestoreRegionComments, returned]);
 
   // 外部预填（例如 /compact）：写入输入框并聚焦
   useEffect(() => {
@@ -170,7 +195,11 @@ export function Composer({
             {queued.map((q) => (
               <div key={q.id} className="composer-queued ui-card-enter" data-testid="composer-queued" title="排队中：这批工具跑完后送达">
                 <span className="muted">排队中</span>
-                <span className="composer-queued-text">{queuedTextPreview(q.text)}</span>
+                <span className="composer-queued-text">
+                  {q.annotations && q.annotations.length > 0
+                    ? `[${q.annotations.length} 处图片批注]${q.text.trim() !== "" ? ` ${queuedTextPreview(q.text)}` : ""}`
+                    : queuedTextPreview(q.text)}
+                </span>
               </div>
             ))}
           </div>
@@ -212,6 +241,98 @@ export function Composer({
           </div>
         )}
       </Disclosure>
+      <Disclosure key={`annots:${convKey}`} open={regionComments.length > 0} keepLastContent>
+        {regionComments.length > 0 && (
+          <div className="composer-annots" data-testid="composer-annots">
+            <div className="composer-annots-head">
+              <Icon name="crop" size="sm" className="composer-annot-head-icon" />
+              <span className="composer-annots-title">
+                图片批注 · {regionComments.length}/{MAX_REGION_COMMENTS_PER_MESSAGE} 处（{countUniqueImages(regionComments)} 张图）
+              </span>
+              <span className="spacer" />
+              <button
+                type="button"
+                className="ui-btn ui-btn--ghost ui-btn--sm"
+                data-testid="composer-annots-clear"
+                onClick={() => onClearRegionComments?.(convKey)}
+              >
+                清空
+              </button>
+              <button
+                type="button"
+                className="ui-btn ui-btn--primary ui-btn--sm"
+                data-testid="composer-send-annots"
+                disabled={disabled}
+                onClick={(e) => {
+                  if (!e.nativeEvent.isTrusted) return;
+                  if (disabled || regionComments.length === 0) return;
+                  const rawText = value;
+                  const sentQuotes = quotes;
+                  const sentAnnots = regionComments;
+                  const hasQuotes = sentQuotes.length > 0;
+                  const text = formatQuotedMessage(sentQuotes, rawText);
+                  const annotations = stripDraftAnnotations(sentAnnots);
+                  const targetKey = convKey;
+                  updateValue("");
+                  if (hasQuotes) onClearQuotes?.(targetKey);
+                  onClearRegionComments?.(targetKey);
+                  setError(null);
+                  setInFlight((n) => n + 1);
+                  void rpc
+                    .call("conv.send", { convKey: targetKey, text, annotations })
+                    .then(
+                      () => {
+                        if (convKeyRef.current === targetKey) setInFlight((n) => Math.max(0, n - 1));
+                      },
+                      (err) => {
+                        const existing = drafts.get(targetKey) ?? "";
+                        const restored = rawText === "" ? existing : existing.trim() === "" ? rawText : `${rawText}\n${existing}`;
+                        if (restored !== "") drafts.set(targetKey, restored);
+                        if (hasQuotes) onRestoreQuotes?.(targetKey, sentQuotes);
+                        onRestoreRegionComments?.(targetKey, sentAnnots);
+                        if (convKeyRef.current === targetKey) {
+                          setInFlight((n) => Math.max(0, n - 1));
+                          setValue(restored);
+                          showError(errText(err));
+                        }
+                      },
+                    );
+                }}
+              >
+                <Icon name="send" size="sm" />
+                {running ? "排队发送批注" : "发送批注"}
+              </button>
+            </div>
+            <div className="composer-annot-list">
+              {regionComments.map((a, idx) => (
+                <div key={a.id} className="composer-annot-item ui-card-enter" data-testid="composer-annot-item">
+                  <span className="ui-badge composer-annot-num">#{idx + 1}</span>
+                  <button
+                    type="button"
+                    className="composer-annot-file"
+                    title={`查看 ${a.rel}`}
+                    onClick={() => onJumpToImage?.(a.root, a.rel)}
+                  >
+                    {shortImageName(a.rel)}
+                  </button>
+                  <span className="composer-annot-text" title={a.comment}>
+                    {regionCommentPreview(a.comment)}
+                  </span>
+                  <button
+                    type="button"
+                    className="ui-btn ui-btn--ghost ui-btn--sm ui-btn--icon composer-annot-del"
+                    aria-label={`移除批注 #${idx + 1}`}
+                    data-testid="composer-annot-remove"
+                    onClick={() => onRemoveRegionComment?.(a.id)}
+                  >
+                    <Icon name="close" size="sm" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </Disclosure>
       <textarea
         ref={inputRef}
         className="ui-textarea"
@@ -222,11 +343,13 @@ export function Composer({
         placeholder={
           disabled
             ? "数据目录暂不可达，恢复后可继续对话"
-            : quotes.length > 0
-              ? "写下针对引用内容的追问或纠正（Enter 发送，Shift+Enter 换行）"
-              : running
-                ? "回合进行中：消息会排队，这批工具跑完后送达（Enter 发送，⌘. 停止）"
-                : placeholder
+            : regionComments.length > 0
+              ? "可选：补充整体说明，或直接按 Enter / 点击发送批注"
+              : quotes.length > 0
+                ? "写下针对引用内容的追问或纠正（Enter 发送，Shift+Enter 换行）"
+                : running
+                  ? "回合进行中：消息会排队，这批工具跑完后送达（Enter 发送，⌘. 停止）"
+                  : placeholder
         }
         onChange={(e) => updateValue(e.target.value)}
         onKeyDown={(e) => {
@@ -235,16 +358,17 @@ export function Composer({
           // N51：Enter 只用来发送，换行走 Shift+Enter。不可发 / 空白时不发，也不能放行默认动作——
           // 否则 textarea 插进一个换行，随下一次发送带出（实测 '你好\n'）
           e.preventDefault();
-          if (disabled || value.trim() === "") return;
+          const hasAnnots = regionComments.length > 0;
+          if (disabled || (value.trim() === "" && !hasAnnots)) return;
           const bare = value.trim();
           const bareLower = bare.toLowerCase();
           const hasQuotes = quotes.length > 0;
-          if (!hasQuotes && (bareLower === "/model" || bareLower === "/thinking" || bareLower === "/login") && onSlash?.(bareLower)) {
+          if (!hasQuotes && !hasAnnots && (bareLower === "/model" || bareLower === "/thinking" || bareLower === "/login") && onSlash?.(bareLower)) {
             updateValue("");
             setError(null);
             return;
           }
-          if (!hasQuotes && /^\/login\s+\S/i.test(bare)) {
+          if (!hasQuotes && !hasAnnots && /^\/login\s+\S/i.test(bare)) {
             updateValue("");
             onSlash?.("/login");
             showError("为防止密钥留在聊天记录中，请直接在登录弹窗内填写凭据");
@@ -252,24 +376,30 @@ export function Composer({
           }
           const rawText = value;
           const sentQuotes = quotes;
+          const sentAnnots = regionComments;
           const text = formatQuotedMessage(sentQuotes, rawText);
+          const payload = hasAnnots
+            ? { convKey, text, annotations: stripDraftAnnotations(sentAnnots) }
+            : { convKey, text };
           const targetKey = convKey;
           updateValue("");
           if (hasQuotes) onClearQuotes?.(targetKey);
+          if (hasAnnots) onClearRegionComments?.(targetKey);
           setError(null);
           setInFlight((n) => n + 1);
           void rpc
-            .call("conv.send", { convKey: targetKey, text })
+            .call("conv.send", payload)
             .then(
               () => {
                 if (convKeyRef.current === targetKey) setInFlight((n) => Math.max(0, n - 1));
               },
               (err) => {
-                // 被拒收：无损合并回输入框并恢复引用草稿（不覆盖用户中途新输入的内容）
+                // 被拒收：无损合并回输入框并恢复引用与批注草稿（不覆盖用户中途新输入的内容）
                 const existing = drafts.get(targetKey) ?? "";
-                const restored = existing.trim() === "" ? rawText : `${rawText}\n${existing}`;
-                drafts.set(targetKey, restored);
+                const restored = rawText === "" ? existing : existing.trim() === "" ? rawText : `${rawText}\n${existing}`;
+                if (restored !== "") drafts.set(targetKey, restored);
                 if (hasQuotes) onRestoreQuotes?.(targetKey, sentQuotes);
+                if (hasAnnots) onRestoreRegionComments?.(targetKey, sentAnnots);
                 if (convKeyRef.current === targetKey) {
                   setInFlight((n) => Math.max(0, n - 1));
                   setValue(restored);
@@ -336,37 +466,44 @@ export function Composer({
             const rawText = value;
             const bare = rawText.trim();
             const bareLower = bare.toLowerCase();
-            if (disabled || bare === "") return;
+            const hasAnnots = regionComments.length > 0;
+            if (disabled || (bare === "" && !hasAnnots)) return;
             const hasQuotes = quotes.length > 0;
-            if (!hasQuotes && (bareLower === "/model" || bareLower === "/thinking" || bareLower === "/login") && onSlash?.(bareLower)) {
+            if (!hasQuotes && !hasAnnots && (bareLower === "/model" || bareLower === "/thinking" || bareLower === "/login") && onSlash?.(bareLower)) {
               updateValue("");
               setError(null);
               return;
             }
-            if (!hasQuotes && /^\/login\s+\S/i.test(bare)) {
+            if (!hasQuotes && !hasAnnots && /^\/login\s+\S/i.test(bare)) {
               updateValue("");
               onSlash?.("/login");
               showError("为防止密钥留在聊天记录中，请直接在登录弹窗内填写凭据");
               return;
             }
             const sentQuotes = quotes;
+            const sentAnnots = regionComments;
             const text = formatQuotedMessage(sentQuotes, rawText);
             const targetKey = convKey;
+            const payload = hasAnnots
+              ? { convKey: targetKey, text, annotations: stripDraftAnnotations(sentAnnots) }
+              : { convKey: targetKey, text };
             updateValue("");
             if (hasQuotes) onClearQuotes?.(targetKey);
+            if (hasAnnots) onClearRegionComments?.(targetKey);
             setError(null);
             setInFlight((n) => n + 1);
             void rpc
-              .call("conv.send", { convKey: targetKey, text })
+              .call("conv.send", payload)
               .then(
                 () => {
                   if (convKeyRef.current === targetKey) setInFlight((n) => Math.max(0, n - 1));
                 },
                 (err) => {
                   const existing = drafts.get(targetKey) ?? "";
-                  const restored = existing.trim() === "" ? rawText : `${rawText}\n${existing}`;
-                  drafts.set(targetKey, restored);
+                  const restored = rawText === "" ? existing : existing.trim() === "" ? rawText : `${rawText}\n${existing}`;
+                  if (restored !== "") drafts.set(targetKey, restored);
                   if (hasQuotes) onRestoreQuotes?.(targetKey, sentQuotes);
+                  if (hasAnnots) onRestoreRegionComments?.(targetKey, sentAnnots);
                   if (convKeyRef.current === targetKey) {
                     setInFlight((n) => Math.max(0, n - 1));
                     setValue(restored);

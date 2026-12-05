@@ -763,3 +763,52 @@ html[data-theme-transition="1"] .session-head { transition: background-color var
 .composer-quote-icon { flex: none; color: var(--fg-subtle); }
 .composer-quote-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg-muted); }
 .composer-quote-del { flex: none; }
+
+/* ---- 图片预览区域框选批注（预览工具条 + SVG 选区框 + 编号角标 + 浮层表单 + 输入框/气泡摘要） ---- */
+.image-stage { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+.image-stage .image-wrap { flex: 1; min-height: 0; height: auto; }
+.image-wrap[data-mode="annotate"] { cursor: crosshair; }
+.image-wrap[data-mode="annotate"][data-dragging="1"] { cursor: crosshair; }
+.image-toolbar { flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); padding: var(--space-1) var(--space-2); border-bottom: 1px solid var(--border); background: var(--bg-panel); font-size: var(--text-sm); }
+.image-toolbar .ui-seg > button { display: inline-flex; align-items: center; gap: var(--space-1); white-space: nowrap; }
+.image-toolbar-hint { color: var(--fg-subtle); font-size: var(--text-sm); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.image-toolbar-count { color: var(--accent-strong); font-weight: var(--weight-medium); font-variant-numeric: tabular-nums; }
+.image-annot-warn { flex: none; display: flex; align-items: center; gap: var(--space-2); padding: var(--space-1) var(--space-3); border-bottom: 1px solid var(--border); background: var(--warn-surface); color: var(--warn); font-size: var(--text-sm); }
+.image-annot-svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 1; }
+.image-annot-rect { fill: var(--danger-surface); stroke: var(--danger); stroke-width: 2; vector-effect: non-scaling-stroke; }
+.image-annot-rect--active { fill: var(--bg-selected); stroke: var(--accent-strong); stroke-width: 2.5; }
+.image-annot-rect--draft { fill: var(--bg-selected); stroke: var(--accent-strong); stroke-width: 2; stroke-dasharray: 5 3; }
+.image-annot-pins { position: absolute; inset: 0; pointer-events: none; z-index: 2; }
+.image-annot-pin { position: absolute; top: 0; left: 0; pointer-events: auto; display: inline-flex; align-items: center; justify-content: center; min-width: 24px; height: 20px; padding: 0 5px; border: 1.5px solid var(--danger); border-radius: var(--radius-pill); background: var(--overlay-bg); color: var(--overlay-fg); font-family: var(--font-mono); font-size: var(--text-sm); font-weight: var(--weight-semibold); font-variant-numeric: tabular-nums; line-height: 1; cursor: pointer; box-shadow: var(--shadow-card); }
+.image-annot-pin:hover, .image-annot-pin--active { background: var(--accent); color: var(--fg-on-accent); border-color: var(--accent-border); }
+.image-annot-pop { z-index: 75; width: min(300px, 85vw); }
+.image-annot-form { display: flex; flex-direction: column; gap: var(--space-2); }
+.image-annot-pop-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); font-size: var(--text-sm); }
+.image-annot-pop-title { font-weight: var(--weight-semibold); color: var(--fg); }
+.image-annot-coords { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.image-annot-textarea { width: 100%; min-height: 54px; max-height: 140px; resize: vertical; font-size: var(--text-sm); }
+.image-annot-comment-body { font-size: var(--text-sm); line-height: var(--leading-normal); color: var(--fg); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 140px; overflow-y: auto; }
+.image-annot-pop-actions { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-1); }
+.image-annot-del-btn { color: var(--danger); }
+
+.composer-annots { display: flex; flex-direction: column; gap: var(--space-1); padding: var(--space-1) var(--space-2); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--bg-subtle); }
+.composer-annots-head { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-1); font-size: var(--text-sm); }
+.composer-annot-head-icon { flex: none; color: var(--accent-strong); }
+.composer-annots-title { font-weight: var(--weight-medium); color: var(--fg); font-variant-numeric: tabular-nums; }
+.composer-annot-list { display: flex; flex-direction: column; gap: 3px; max-height: 132px; overflow-y: auto; }
+.composer-annot-item { display: flex; align-items: center; gap: var(--space-1); padding: 2px var(--space-1); border-radius: var(--radius-md); background: var(--bg-card); border: 1px solid var(--border); font-size: var(--text-sm); }
+.composer-annot-num { flex: none; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.composer-annot-file { flex: none; max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 1px var(--space-1); border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--accent-strong); font-family: var(--font-mono); font-size: var(--text-sm); cursor: pointer; }
+.composer-annot-file:hover { background: var(--bg-hover); }
+.composer-annot-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg-muted); }
+.composer-annot-del { flex: none; }
+
+.conv-user-annots { display: flex; flex-direction: column; gap: var(--space-1); padding: var(--space-1) var(--space-2); border: 1px solid var(--border); border-left: 2px solid var(--accent-border); border-radius: var(--radius-md); background: var(--bg-card); font-size: var(--text-sm); }
+.conv-user-annots-head { display: flex; align-items: center; gap: var(--space-1); color: var(--fg-muted); font-weight: var(--weight-medium); font-variant-numeric: tabular-nums; }
+.conv-user-annots-list { display: flex; flex-direction: column; gap: 4px; }
+.conv-user-annot-row { display: flex; align-items: baseline; gap: var(--space-1); line-height: var(--leading-normal); }
+.conv-user-annot-num { flex: none; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.conv-user-annot-file { flex: none; padding: 0 3px; border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--accent-strong); font-family: var(--font-mono); font-size: var(--text-sm); cursor: pointer; }
+.conv-user-annot-file:hover { background: var(--bg-hover); }
+.conv-user-annot-file-text { flex: none; color: var(--fg-muted); font-family: var(--font-mono); font-size: var(--text-sm); }
+.conv-user-annot-comment { flex: 1; min-width: 0; color: var(--fg); white-space: pre-wrap; overflow-wrap: anywhere; }
