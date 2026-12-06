@@ -76,6 +76,60 @@ REVIEW_REPORT_MARK = "-对抗审查报告"
 _ANIME_NAME = re.compile(r"^[^/\\\x00-\x1f._][^/\\\x00-\x1f]*$")
 
 
+_TOPIC_BGM_LINE_RE = re.compile(r"^[ \t]*BGM(?:正文|中段|结尾|切入点)?[ \t]*[:：]", re.M)
+
+
+def _strip_markdown_fences(text: str) -> str:
+    out: list[str] = []
+    in_fence = False
+    for line in text.splitlines():
+        s = line.lstrip()
+        if s.startswith("```") or s.startswith("~~~"):
+            in_fence = not in_fence
+            continue
+        if not in_fence:
+            out.append(line)
+    return "\n".join(out)
+
+
+def topic_bgm_write_refusal(
+    ep_dir: Path | str | None,
+    filename: str,
+    new_content: str,
+    *,
+    session_kind: str = "episode",
+    project_dir: Path | str | None = None,
+) -> str | None:
+    """普通期配音完成前不在 `01-topic.md` 预填 BGM（含「待补」）。
+
+    企划卷（音乐与文案同构）、配音已存在（`03-audio/manifest.json` 在位）、
+    或磁盘现版 `01-topic.md` 本就已有 BGM 行时不拦截；None = 放行。
+    """
+    if ep_dir is None or Path(filename).name != "01-topic.md":
+        return None
+    if session_kind != "episode" or project_dir is not None:
+        return None
+    ep = Path(ep_dir)
+    if (ep.parent / PROJECT_FILE).is_file():
+        return None
+    if (ep / "03-audio" / "manifest.json").exists():
+        return None
+    if not _TOPIC_BGM_LINE_RE.search(_strip_markdown_fences(new_content)):
+        return None
+    existing = ep / "01-topic.md"
+    if existing.is_file():
+        try:
+            old_text = existing.read_text(encoding="utf-8", errors="replace")
+            if _TOPIC_BGM_LINE_RE.search(_strip_markdown_fences(old_text)):
+                return None
+        except OSError:
+            pass
+    return (
+        "普通期在配音完成（03-audio/manifest.json）前不在 01-topic.md 填写 BGM 字段（含「待补」）；"
+        "请移除 BGM 行后重试，曲目待配音后由人点名。"
+    )
+
+
 def script_write_refusal(ep_dir: Path | str | None, filename: str) -> str | None:
     """D47 两条写入前提，弹卡前（review_tool_call）与落盘前（write_episode_file）各查一次；None = 放行。"""
     if ep_dir is None:
@@ -500,6 +554,10 @@ def write_episode_file(
     refusal = script_write_refusal(resolved_ep, clean_name)
     if refusal:
         raise PermissionError(refusal)
+    # 4.5 普通期配音前禁预填 BGM 字段（下沉为确定性拦截）
+    bgm_refusal = topic_bgm_write_refusal(resolved_ep, clean_name, content)
+    if bgm_refusal:
+        raise ValueError(bgm_refusal)
 
     # 5. 覆盖前留底：草稿保留最近 DRAFT_HISTORY_KEEP 份，定稿全量保留
     if clean_name == DRAFT_FILENAME and target_resolved.exists():
@@ -2571,7 +2629,7 @@ def _tool_read_status(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
         raise ValueError("未指定期，且当前会话未绑定期目录")
 
     status = inspect_episode(ep_dir)
-    return {
+    out: dict[str, Any] = {
         "episode": status.episode_name,
         "current_step": status.current_step,
         "is_blocked": status.is_blocked,
@@ -2579,6 +2637,11 @@ def _tool_read_status(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
         "advisories": status.advisories,
         "card": format_status(status),
     }
+    if status.current_step.startswith("09"):
+        from pipeline.status import publish_gaps
+
+        out["publish_gaps"] = publish_gaps(ep_dir)
+    return out
 
 
 def crosscheck_writes(argv: list[str]) -> bool:
@@ -3017,6 +3080,16 @@ def _tool_acquire_propose(args: dict[str, Any], ctx: ToolContext) -> dict[str, A
     missing = [str(c.get("title") or c.get("url") or "?") for c in raw if not str(c.get("found_on") or "").strip()]
     if missing:
         raise ValueError(f"每条候选都要写 found_on（在哪一页看到它，那页须已抓过）；缺：{'、'.join(missing[:5])}")
+    # S7：why 必填且禁「可能」类模糊措辞（下沉为前置校验，不再只靠 skill 提醒）
+    bad_why = [
+        str(c.get("title") or c.get("url") or "?")
+        for c in raw
+        if not str(c.get("why") or "").strip() or "可能" in str(c.get("why") or "")
+    ]
+    if bad_why:
+        raise ValueError(
+            f"候选 why 不能为空且不得使用「可能」类模糊措辞，请写明补哪个缺口及确认依据：{'、'.join(bad_why[:5])}"
+        )
     return propose_candidates(raw, data_root=ctx.base / "data")
 
 
@@ -3184,7 +3257,11 @@ def _tool_cover_edit(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     from pipeline import cover_edit
 
     try:
-        return cover_edit.render_cover(ctx.episode_dir, dict(args))
+        res = cover_edit.render_cover(ctx.episode_dir, dict(args))
+        return {
+            **res,
+            "next": "出图完成：向人交付前请先调用 view_image 核对构图、遮脸与文字可读性。",
+        }
     except cover_edit.CoverEditError as exc:
         raise ValueError(str(exc)) from exc
 

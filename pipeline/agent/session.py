@@ -410,6 +410,7 @@ def review_tool_call(
         resolve_write_content,
         run_pipeline,
         script_write_refusal,
+        topic_bgm_write_refusal,
     )
 
     if name not in TOOL_SCHEMAS:
@@ -557,9 +558,18 @@ def review_tool_call(
             return ToolVerdict("reject", reason=refusal)
         # D48：content / edits 不成立（edits 找不到或不唯一）在弹卡前拒，人不必为必然失败的写入点卡
         try:
-            resolve_write_content(ep_dir, args)
+            planned_content = resolve_write_content(ep_dir, args)
         except (ValueError, PermissionError) as exc:
             return ToolVerdict("reject", reason=f"{type(exc).__name__}: {exc}")
+        bgm_refusal = topic_bgm_write_refusal(
+            ep_dir,
+            str(args.get("filename", "")),
+            planned_content,
+            session_kind=session_kind,
+            project_dir=project_dir,
+        )
+        if bgm_refusal:
+            return ToolVerdict("reject", reason=bgm_refusal)
     if name == "write_episode_file" and str(args.get("filename", "")) == DRAFT_FILENAME:
         if draft_writes_this_turn < DRAFT_FREE_WRITES_PER_TURN:
             return ToolVerdict("allow", echo=_echo_line(name, args))
@@ -584,11 +594,12 @@ def review_tool_call(
         tags = bash_danger_tags(str(args.get("command", "")), episode_dir=ep_dir)
         if not tags:
             return ToolVerdict("allow", echo=_echo_line(name, args))
-        # 访问敏感凭据、网络外传/下载、移动/重命名期目录固定逐条审批，绝不开放「本会话都批准」
+        # 访问敏感凭据、网络外传/下载、移动/重命名期目录、停机点解封与禁用 --force 固定逐条审批，绝不开放「本会话都批准」
         if (
             "[访问敏感凭据]" not in tags
             and "[网络外传/下载]" not in tags
             and "[移动/重命名期目录]" not in tags
+            and not any(t.startswith("[停机点解封物]") or t.startswith("[禁用 --force]") for t in tags)
         ):
             allow_key = "bash:" + "".join(sorted(set(tags)))
     elif name == "chrome":
@@ -1995,7 +2006,7 @@ class AgentSession:
             doc
             for doc in (
                 load_injected_doc(p.as_posix(), root=root)
-                for p in resolve_step_docs(scope, step_key, root=root)
+                for p in resolve_step_docs(scope, step_key, root=root, ep_dir=self.host.ep_dir)
             )
             if doc is not None
         ]
@@ -2019,15 +2030,17 @@ class AgentSession:
                 tracker.trust(trusted_texts_of_docs(step_docs, root))  # 可信集 (a) 工序层
             tracker.active_step_key = step_key
         else:
+            # 工序切换或同工序条件文档新解锁（如 03.5 批准后解锁 04-clips、01 写完类型后解锁对应题材）均按已注入集去重追加；
+            # 稳态回合 new_docs 为空，零追加、保持 KV Cache 前缀稳定
+            new_docs = [d for d in step_docs if d.rel_path not in tracker.injected_paths]
+            if new_docs:
+                injection = render_step_injection(
+                    new_docs, step_name=status.current_step if status else None
+                )
+                self._commit({"role": "user", "content": injection}, "injection", docs=_doc_shas(new_docs))
+                tracker.injected_paths.update(d.rel_path for d in new_docs)
+                tracker.trust(trusted_texts_of_docs(new_docs, root))  # 可信集 (a) 工序层
             if step_key != tracker.active_step_key:
-                new_docs = [d for d in step_docs if d.rel_path not in tracker.injected_paths]
-                if new_docs:
-                    injection = render_step_injection(
-                        new_docs, step_name=status.current_step if status else None
-                    )
-                    self._commit({"role": "user", "content": injection}, "injection", docs=_doc_shas(new_docs))
-                    tracker.injected_paths.update(d.rel_path for d in new_docs)
-                    tracker.trust(trusted_texts_of_docs(new_docs, root))  # 可信集 (a) 工序层
                 tracker.active_step_key = step_key
 
         self._inject_memory(messages, tracker, scope, root=root)
@@ -2140,7 +2153,7 @@ class AgentSession:
         # (文档, 能否进出网可信集)：只有 resolve_step_docs 的候选可以；记忆永不可信（Spec 16 §5.2.3）
         candidates: list[tuple[Any, bool]] = []
         step_key = step_key_of(status.current_step if status else None)
-        for path in resolve_step_docs(scope, step_key, root=root):
+        for path in resolve_step_docs(scope, step_key, root=root, ep_dir=self.host.ep_dir):
             doc = load_injected_doc(path.as_posix(), root=root)
             if doc is not None:
                 candidates.append((doc, True))

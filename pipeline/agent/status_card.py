@@ -300,7 +300,7 @@ _BASH_DANGER_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
         re.compile(
             r"(?:^|[;&|(`{\n])\s*(?:(?:then|do|else|elif|!)\s+)*(?:env\s+)?(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:(?:nohup|exec|xargs|command|time)\s+)*"
             r"(?:/[^\s;&|()'\"]+/)?"
-            r"(?:curl|wget|nc|ncat|netcat|socat|scp|sftp|ssh|ftp|telnet|colab)(?=$|[\s;&|)`}])"
+            r"(?:curl|wget|yt-dlp|youtube-dl|aria2c|gallery-dl|nc|ncat|netcat|socat|scp|sftp|ssh|ftp|telnet|colab)(?=$|[\s;&|)`}])"
             r"|\bcolab_cli(?:\.cli)?\b|\bgoogle-colab-cli\b"
             r"|\b(?:urllib\.request|from\s+urllib\s+import\s+request|http\.client|from\s+http\s+import\s+client"
             r"|socket\.create_connection|requests\.(?:get|post|put|patch|delete|request)"
@@ -351,6 +351,10 @@ _UNSEAL_WRITE = re.compile(
     + r"|\b(curl|wget)\b.*\s(-o|-O|--output)\b|\bgit\s+(checkout|restore|mv)\b"
 )
 _UNSEAL_TAG = "[停机点解封物] 批准只能由人做"
+_FORCE_TAG = "[禁用 --force] 增量操作请用 --redo / --apply-patch"
+_PIPELINE_REVIEW_RE = re.compile(r"pipeline(?:\.review\b|/review\.py\b)")
+_PIPELINE_ANY_RE = re.compile(r"pipeline(?:\.[a-z0-9_]+\b|/[a-z0-9_]+\.py\b)")
+_CLI_LONG_FLAG_RE = re.compile(r"(?:^|[\s'\"])(--[a-z][a-z0-9-]*)(?==|$|[\s'\"])")
 
 # D82 §4.4（ADR-0030 危险清单扩充，人裁决 Q3 / Q4，2026-10-12）
 _GATED_TAG = "[须人审的流水线命令]"
@@ -828,14 +832,38 @@ def _gated_pipeline_hit(command: str) -> bool:
     return False
 
 
+def _pipeline_unseal_hit(command: str) -> bool:
+    """bash 直调 `pipeline.review --approve` / `--confirm-patch`（含 argparse 前缀缩写），按停机点解封物拦。"""
+    for m in _PIPELINE_REVIEW_RE.finditer(command):
+        tail = command[m.end():]
+        for fm in _CLI_LONG_FLAG_RE.finditer(tail):
+            flag = fm.group(1)
+            if len(flag) >= 3 and ("--approve".startswith(flag) or "--confirm-patch".startswith(flag)):
+                return True
+    return False
+
+
+def _pipeline_force_hit(command: str) -> bool:
+    """bash 直调 `pipeline.<模块> --force` / `--force-all`（含 argparse 前缀缩写），按禁用 --force 拦。"""
+    for m in _PIPELINE_ANY_RE.finditer(command):
+        tail = command[m.end():]
+        for fm in _CLI_LONG_FLAG_RE.finditer(tail):
+            flag = fm.group(1)
+            if len(flag) >= 3 and ("--force".startswith(flag) or "--force-all".startswith(flag)):
+                return True
+    return False
+
+
 def bash_danger_tags(command: str, *, episode_dir: Path | str | None = None) -> list[str]:
     """bash 命令命中的硬危险标记（按规则表顺序，去重）。非空即弹卡（ADR-0030 决策 1）。"""
     tags = [tag for pat, tag in _BASH_DANGER_RULES if pat.search(command)]
     if _SECRET_ACCESS_PAT.search(command):
         tags.append(_SECRET_ACCESS_TAG)
     stripped = _HARMLESS_REDIRECT.sub(" ", command)
-    if _UNSEAL_PATH.search(stripped) and _UNSEAL_WRITE.search(stripped):
+    if (_UNSEAL_PATH.search(stripped) and _UNSEAL_WRITE.search(stripped)) or _pipeline_unseal_hit(command):
         tags.append(_UNSEAL_TAG)
+    if _pipeline_force_hit(command):
+        tags.append(_FORCE_TAG)
     if _FREEZE_PATH.search(stripped) and _WRITE_FORM.search(stripped):
         tags.append(_FREEZE_TAG)
     if _gated_pipeline_hit(command):

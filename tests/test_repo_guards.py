@@ -387,6 +387,13 @@ def test_assembly_json_and_status_docs_refs_exist() -> None:
                 if not (REPO / rel).is_file():
                     missing.append(f"routes.{scope_name}.{step_key}: {rel}")
 
+    for idx, rule in enumerate(asm.get("conditional_routes", [])):
+        if not isinstance(rule, dict):
+            continue
+        for rel in rule.get("docs", []):
+            if not (REPO / rel).is_file():
+                missing.append(f"conditional_routes[{idx}]: {rel}")
+
     status_src = (REPO / "pipeline/status.py").read_text(encoding="utf-8")
     for m in re.finditer(r'docs_ref\s*=\s*"([^"]+)"', status_src):
         rel = m.group(1)

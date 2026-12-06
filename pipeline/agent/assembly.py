@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 from dataclasses import dataclass, field
@@ -13,6 +14,143 @@ from pathlib import Path
 from typing import Any
 
 from pipeline import paths
+
+_TOPIC_GENRES: tuple[str, ...] = ("人物志", "剧情回顾", "杂谈", "盘点", "共鸣", "纪录片")
+_TOPIC_FIELD_RE = re.compile(r"^[ \t]*(类型|配音)[ \t]*[:：][ \t]*(.+)", re.M)
+_TRAILING_NOTE_RE = re.compile(r"\s*(?:[（(#].*)$")
+
+
+def _read_topic_fields(ep_dir: Path | str | None) -> dict[str, str]:
+    """轻量读取当期 `01-topic.md` 的 `类型` / `配音` 字段（纯文本、零重依赖）。"""
+    if ep_dir is None:
+        return {}
+    topic = Path(ep_dir) / "01-topic.md"
+    if not topic.is_file():
+        return {}
+    try:
+        text = topic.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {}
+    out: dict[str, str] = {}
+    for m in _TOPIC_FIELD_RE.finditer(text):
+        key = m.group(1)
+        val = _TRAILING_NOTE_RE.sub("", m.group(2).strip()).strip()
+        if val and key not in out:
+            out[key] = val
+    return out
+
+
+def _topic_genre(ep_dir: Path | str | None) -> str | None:
+    raw = _read_topic_fields(ep_dir).get("类型", "")
+    if raw in _TOPIC_GENRES:
+        return raw
+    for g in _TOPIC_GENRES:
+        if raw.startswith(g):
+            return g
+    return None
+
+
+def _topic_voice_mode(ep_dir: Path | str | None) -> str | None:
+    raw = _read_topic_fields(ep_dir).get("配音", "")
+    if not raw:
+        return None
+    if raw.startswith("本地"):
+        return "local"
+    if raw.startswith("云端"):
+        return "cloud"
+    return None
+
+
+def _is_project_volume(ep_dir: Path | str | None) -> bool:
+    if ep_dir is None:
+        return False
+    try:
+        return (Path(ep_dir).parent / "00-project.md").is_file()
+    except OSError:
+        return False
+
+
+def _is_stop_035_approved(ep_dir: Path | str | None) -> bool:
+    """判断 03.5 顺听是否已确认进入 04 排片（纯本地文件探测，零重依赖）。"""
+    if ep_dir is None:
+        return False
+    ep = Path(ep_dir)
+    if (ep / "04-clips.json").exists():
+        return True
+    ap_file = ep / "_agent" / "approvals.json"
+    if not ap_file.is_file():
+        return False
+    try:
+        data = json.loads(ap_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    items = data.get("approvals", data) if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        return False
+    latest_status: str | None = None
+    for item in items:
+        if isinstance(item, dict) and item.get("type") == "03.5":
+            latest_status = str(item.get("status") or "").strip().lower()
+    return latest_status == "approved"
+
+
+def _active_cloud_provider(root: Path | None = None) -> str:
+    """只读探测当前激活云端后端（`autodl` / `colab` / `colab-drive`），绝不读取凭据值。"""
+    env_p = os.environ.get("AVA_CLOUD_PROVIDER", "").strip().lower()
+    if env_p in ("autodl", "colab", "colab-drive"):
+        return env_p
+    base = Path(root or paths.ROOT)
+    for rel in ("config/cloud.local.json", "config/cloud.json"):
+        p = base / rel
+        if not p.is_file():
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(data, dict):
+            prov = str(data.get("default_provider") or "").strip().lower()
+            if prov in ("autodl", "colab", "colab-drive"):
+                return prov
+    return "autodl"
+
+
+def _tts_backend_bucket(ep_dir: Path | str | None, root: Path | None = None) -> str:
+    """将 03 步后端归类为 `local` / `autodl` / `colab`（colab-drive 归入 colab 手册）。"""
+    if _topic_voice_mode(ep_dir) == "local":
+        return "local"
+    prov = _active_cloud_provider(root)
+    return "colab" if prov in ("colab", "colab-drive") else "autodl"
+
+
+def _match_conditional_rule(
+    when: dict[str, Any],
+    *,
+    ep_dir: Path | str | None,
+    root: Path | None,
+) -> bool:
+    """求值 `assembly.json` 中 `conditional_routes[*].when` 的全部谓词（AND 逻辑）。"""
+    if not isinstance(when, dict) or not when:
+        return False
+    for key, expected in when.items():
+        if key == "topic_genre":
+            if _topic_genre(ep_dir) != expected:
+                return False
+        elif key == "tts_backend":
+            if _tts_backend_bucket(ep_dir, root) != expected:
+                return False
+        elif key == "stop_035_approved":
+            if ep_dir is None or _is_stop_035_approved(ep_dir) != bool(expected):
+                return False
+        elif key == "is_project_volume":
+            if ep_dir is None or _is_project_volume(ep_dir) != bool(expected):
+                return False
+        elif key == "ep_dir_present":
+            if (ep_dir is not None) != bool(expected):
+                return False
+        else:
+            return False
+    return True
 
 STEP_KEY_MAP: dict[str, str] = {
     "01 选题": "01",
@@ -104,10 +242,13 @@ def resolve_step_docs(
     step_key: str,
     config_path: Path | None = None,
     root: Path | None = None,
+    *,
+    ep_dir: Path | str | None = None,
 ) -> list[Path]:
-    """解析 scope + step_key 到文档路径清单。
+    """解析 scope + step_key 到文档路径清单（支持静态继承与 `conditional_routes` 条件追加）。
 
-    支持 `_extends` 继承：先取 _base，再叠加 scope 特有键。
+    支持 `_extends` 继承：先取 _base，再叠加 scope 特有键；若配置声明 `conditional_routes`，
+    按 `ep_dir` / 激活配置按需追加条件文档并保序去重。
     配置损坏（JSON 解析失败 / routes 键缺失）时打印警告并返回空清单。
     """
     base_root = root or paths.ROOT
@@ -149,7 +290,46 @@ def resolve_step_docs(
     if not isinstance(doc_list, list):
         return []
 
-    return [Path(p) for p in doc_list]
+    resolved: list[Path] = []
+    seen: set[str] = set()
+    for p in doc_list:
+        path_obj = Path(p)
+        norm = path_obj.as_posix()
+        if norm not in seen:
+            seen.add(norm)
+            resolved.append(path_obj)
+
+    cond_rules = data.get("conditional_routes")
+    if isinstance(cond_rules, list):
+        for rule in cond_rules:
+            if not isinstance(rule, dict):
+                continue
+            scopes = rule.get("scopes")
+            if isinstance(scopes, list) and scope not in scopes:
+                continue
+            steps = rule.get("steps")
+            rule_step = rule.get("step")
+            if isinstance(steps, list):
+                if step_key not in steps:
+                    continue
+            elif rule_step is not None and str(rule_step) != step_key:
+                continue
+            when = rule.get("when")
+            if not isinstance(when, dict) or not _match_conditional_rule(
+                when, ep_dir=ep_dir, root=base_root
+            ):
+                continue
+            extra_docs = rule.get("docs")
+            if not isinstance(extra_docs, list):
+                continue
+            for p in extra_docs:
+                path_obj = Path(p)
+                norm = path_obj.as_posix()
+                if norm not in seen:
+                    seen.add(norm)
+                    resolved.append(path_obj)
+
+    return resolved
 
 
 def load_injected_doc(
@@ -471,6 +651,21 @@ def route_trusted_texts(
                 if not is_trusted_doc_path(root, rel):
                     continue
                 doc = load_injected_doc(rel, root=root)  # 路由文档的唯一读法：不翻译换行
+                if doc is not None and doc.content.strip():
+                    texts.append(doc.content.strip())
+    cond_rules = data.get("conditional_routes") if isinstance(data, dict) else None
+    if isinstance(cond_rules, list):
+        for rule in cond_rules:
+            if not isinstance(rule, dict) or not isinstance(rule.get("docs"), list):
+                continue
+            for rel in rule["docs"]:
+                rel = str(rel)
+                if rel in seen:
+                    continue
+                seen.add(rel)
+                if not is_trusted_doc_path(root, rel):
+                    continue
+                doc = load_injected_doc(rel, root=root)
                 if doc is not None and doc.content.strip():
                     texts.append(doc.content.strip())
     return texts
