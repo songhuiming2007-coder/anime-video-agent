@@ -99,11 +99,9 @@ def test_resolve_step_docs_routes():
     assert len(pipeline_02) == 1
     assert pipeline_02[0] == Path("docs/runbook/02-script.md")
 
-    # 3. 03.5 复合状态注入两篇文档
+    # 3. 03.5 默认只注顺听规程，批准 03.5 后再条件注入 04-clips.md
     pipeline_035 = resolve_step_docs("pipeline", "03.5")
-    assert len(pipeline_035) == 2
-    assert Path("docs/runbook/03.5-voice-check.md") in pipeline_035
-    assert Path("docs/runbook/04-clips.md") in pipeline_035
+    assert pipeline_035 == [Path("docs/runbook/03.5-voice-check.md")]
 
     # 4. idea scope 回退为空清单
     idea_01 = resolve_step_docs("idea", "01")

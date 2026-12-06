@@ -1,14 +1,14 @@
 {
-  "version": "1.0",
-  "_note": "工序层上下文装配路由表（ADR-0022）。机制进代码，路由进配置。",
-  "_scope_note": "asset/idea/project 只走显式 scope_mode（含 session_kind==\"project\"）；resolver.scope_of 只产出 creative/pipeline。routes 只影响 runbook 注入。",
+  "version": "1.1",
+  "_note": "工序层上下文装配路由表（ADR-0022）。机制进代码，路由与条件注入进配置。",
+  "_scope_note": "asset/idea/project 只走显式 scope_mode（含 session_kind==\"project\"）；resolver.scope_of 只产出 creative/pipeline。routes + conditional_routes 只影响规程注入。",
   "resident_budget": {
-    "creative": 1450,
-    "pipeline": 1400,
-    "idea": 1250,
-    "asset": 1100,
-    "project": 1450,
-    "default": 1400
+    "creative": 1050,
+    "pipeline": 1050,
+    "idea": 950,
+    "asset": 900,
+    "project": 1050,
+    "default": 1050
   },
   "memory": {
     "scopes": ["creative", "asset", "idea", "project"]
@@ -25,7 +25,7 @@
       "02": ["docs/runbook/02-script.md"],
       "02.5": ["docs/runbook/02.5-human-review.md"],
       "03": ["docs/runbook/03-tts.md"],
-      "03.5": ["docs/runbook/03.5-voice-check.md", "docs/runbook/04-clips.md"],
+      "03.5": ["docs/runbook/03.5-voice-check.md"],
       "05": ["docs/runbook/05-timecode.md"],
       "06": ["docs/runbook/06-render.md"],
       "07": ["docs/runbook/07-qc.md"],
@@ -40,7 +40,8 @@
       "_extends": "_base"
     },
     "asset": {
-      "_extends": "_base"
+      "_extends": "_base",
+      "01": ["docs/runbook/01-topic.md", "docs/runbook/00-phase0-calibration.md"]
     },
     "idea": {
       "_note": "刻意不注入工序 runbook。",
@@ -50,5 +51,67 @@
       "_note": "刻意不注入工序 runbook。",
       "default": []
     }
-  }
+  },
+  "conditional_routes": [
+    {
+      "scopes": ["creative"],
+      "step": "02",
+      "when": {"topic_genre": "人物志"},
+      "docs": ["skills/write-script/genres/人物志.md"]
+    },
+    {
+      "scopes": ["creative"],
+      "step": "02",
+      "when": {"topic_genre": "剧情回顾"},
+      "docs": ["skills/write-script/genres/剧情回顾.md"]
+    },
+    {
+      "scopes": ["creative"],
+      "step": "02",
+      "when": {"topic_genre": "杂谈"},
+      "docs": ["skills/write-script/genres/杂谈.md"]
+    },
+    {
+      "scopes": ["creative"],
+      "step": "02",
+      "when": {"topic_genre": "盘点"},
+      "docs": ["skills/write-script/genres/盘点.md"]
+    },
+    {
+      "scopes": ["creative"],
+      "step": "02",
+      "when": {"topic_genre": "共鸣"},
+      "docs": ["skills/write-script/genres/共鸣.md"]
+    },
+    {
+      "scopes": ["creative"],
+      "step": "02",
+      "when": {"topic_genre": "纪录片"},
+      "docs": ["skills/write-script/genres/纪录片.md"]
+    },
+    {
+      "scopes": ["creative", "pipeline", "asset"],
+      "step": "03",
+      "when": {"tts_backend": "autodl"},
+      "docs": ["docs/runbook/cloud-autodl.md"]
+    },
+    {
+      "scopes": ["creative", "pipeline", "asset"],
+      "step": "03",
+      "when": {"tts_backend": "colab"},
+      "docs": ["docs/runbook/cloud-colab.md"]
+    },
+    {
+      "scopes": ["creative", "pipeline", "asset"],
+      "step": "03.5",
+      "when": {"stop_035_approved": true},
+      "docs": ["docs/runbook/04-clips.md"]
+    },
+    {
+      "scopes": ["creative", "pipeline", "asset"],
+      "step": "08",
+      "when": {"is_project_volume": true},
+      "docs": ["docs/runbook/08-cover-project-layout.md"]
+    }
+  ]
 }
