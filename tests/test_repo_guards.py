@@ -291,9 +291,9 @@ def test_hardcoded_volume_checker_self_test() -> None:
 
 
 def test_no_hardcoded_volumes_paths_in_pipeline_or_tools() -> None:
-    """AGENTS §五 / STANDARD E4：`pipeline/` 与 `tools/` 禁止硬编码 `/Volumes/...` 路径。"""
+    """AGENTS §五 / STANDARD E4：`pipeline/`、`tools/` 与 `scripts/` 禁止硬编码 `/Volumes/...` 路径。"""
     violations: list[str] = []
-    for base in ("pipeline", "tools"):
+    for base in ("pipeline", "tools", "scripts"):
         for py in sorted((REPO / base).rglob("*.py")):
             rel = py.relative_to(REPO).as_posix()
             violations.extend(find_hardcoded_volume_literals(py.read_text(encoding="utf-8"), rel))

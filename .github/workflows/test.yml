@@ -47,7 +47,7 @@ jobs:
         # 不带 --extra apple：mlx 只在 Apple Silicon 上装得上，
         # 而测试用不到它——所有 mlx 的 import 都在函数内部，模块导入不触发。
         # 也不装 ffmpeg：测试是纯函数，不碰媒体（涉及媒体的正确性交给
-        # 截取守卫和质检门禁在真跑时兜，见 CLAUDE.md）。
+        # 截取守卫和质检门禁在真跑时兜，见 AGENTS.md）。
         run: uv sync --extra dev --python ${{ matrix.python }}
 
       - name: 跑测试
