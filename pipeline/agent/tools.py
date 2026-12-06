@@ -76,7 +76,11 @@ REVIEW_REPORT_MARK = "-对抗审查报告"
 _ANIME_NAME = re.compile(r"^[^/\\\x00-\x1f._][^/\\\x00-\x1f]*$")
 
 
-_TOPIC_BGM_LINE_RE = re.compile(r"^[ \t]*BGM(?:正文|中段|结尾|切入点)?[ \t]*[:：]", re.M)
+# 覆盖 YAML frontmatter 顶格行与 Markdown 列表/加粗变体（如 `- BGM: 待定`、`**BGM**：...`）
+_TOPIC_BGM_LINE_RE = re.compile(
+    r"^[ \t]*(?:[-*][ \t]+)?(?:\*\*|__)?BGM(?:正文|中段|结尾|切入点)?(?:\*\*|__)?[ \t]*[:：]",
+    re.M,
+)
 
 
 def _strip_markdown_fences(text: str) -> str:

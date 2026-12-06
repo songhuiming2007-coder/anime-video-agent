@@ -125,6 +125,8 @@ class TestTopicBgmGuard:
             "番: 春物\n类型: 杂谈\nBGM正文：某曲\n",
             "番: 春物\n类型: 杂谈\nBGM结尾: 某曲\n",
             "番: 春物\n类型: 杂谈\nBGM：\n",
+            "# 01 选题配置\n- 番: 春物\n- BGM: （配音阶段前待定，暂不填写）\n",
+            "- **BGM**：待补\n",
         ],
     )
     def test_ordinary_pre_audio_bgm_rejected_in_both_layers(self, tmp_path: Path, body: str) -> None:
