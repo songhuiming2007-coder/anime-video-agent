@@ -42,7 +42,9 @@
         0.0,
         0.2
       ],
-      "emo_alpha": 0.8
+      "emo_alpha": 0.8,
+      "icl_anchor_audio": null,
+      "icl_anchor_text": null
     },
     "轻快吐槽": {
       "icl_anchor_audio": null,
