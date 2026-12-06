@@ -39,8 +39,8 @@ OPERATIONAL_DOCS = [
 
 # 涉及配音规程与工序导航的核心操作文档（必须包含新路锚点）
 # README.md 不在列：2026-10-12 人重写 README（403f66f）为面向新读者的介绍，有意不再承载操作锚点
+# AGENTS.md 不在列：2026-12-06 精简为 coding agent 专用（做片常驻规则在 config/agent/scopes/production.md）
 VOICE_DOCS = [
-    "AGENTS.md",
     "docs/INDEX.md",
     "docs/WORKFLOW.md",
     "docs/dev/STANDARD.md",
@@ -69,7 +69,7 @@ def test_agents_md_is_unified_ssot_and_no_claude_md():
     assert agents_path.exists(), "AGENTS.md 必须存在且作为唯一真源"
 
     agents_lines = agents_path.read_text(encoding="utf-8").splitlines()
-    assert len(agents_lines) > 50, "AGENTS.md 正文过短"
+    assert len(agents_lines) >= 20, "AGENTS.md 正文过短"
 
 
 def test_operational_docs_exist_and_tracked_in_git():
@@ -219,31 +219,10 @@ def test_runbook_04_patch_anchor_syntax():
 
 
 def test_agents_md_line_budget():
-    """AGENTS.md 瘦身后必须 ≤140 行。"""
+    """AGENTS.md 瘦身后必须 ≤60 行（防再次膨胀；完整编号标准在 docs/dev/STANDARD.md）。"""
     agents_path = REPO_ROOT / "AGENTS.md"
     lines = agents_path.read_text(encoding="utf-8").splitlines()
-    assert len(lines) <= 140, f"AGENTS.md 当前 {len(lines)} 行，超出 140 行预算"
-
-
-def test_agents_md_thirteen_criteria_intact():
-    """十三条判据完整保留，防搬迁误删。
-
-    红队三轮 M2：非锚定子串匹配会命中硬约束节的编号列表（AGENTS.md:46-48 的
-    「1. 2. 3.」），删判据 1/2/3 照样假绿。必须行首锚定 + 判据节区限定。
-    红队四轮 N1：节区定位必须标题锚定——「判据」一词首现于头部段落与文档地图，
-    非标题锚定的正则会抢先命中第 3 行，导致干净文件上 13 条判据全部漏报假红
-    （已实测复现）。
-    已知上限：判据条目正文未来若出现行首数字编号子列表，对应编号仍可能假绿——
-    当前文件无此形态，可接受。
-    """
-    agents_path = REPO_ROOT / "AGENTS.md"
-    content = agents_path.read_text(encoding="utf-8")
-    # 限定判据节区（标题锚定，至下一节标题），避免命中其他节的编号列表
-    m = re.search(r"^#+ [^\n]*判据[^\n]*\n(.*?)(?=\n#+ |\Z)", content, re.S | re.M)
-    assert m, "未定位到十三条判据节区"
-    section = m.group(1)
-    for i in range(1, 14):
-        assert re.search(rf"^\s*{i}[.、]", section, re.M), f"判据第 {i} 条缺失"
+    assert len(lines) <= 60, f"AGENTS.md 当前 {len(lines)} 行，超出 60 行精简预算"
 
 
 def test_runbook_04_clips_line_budget():
