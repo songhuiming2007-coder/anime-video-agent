@@ -15,7 +15,7 @@ status: accepted
 >
 > **修订注（2026-11-14）**：升级链增第四级 `chrome`（`chrome-devtools-mcp --autoConnect` 接主力 Chrome 登录态；公开页仍先走 `web_fetch` / `crawl` / `browser`），规格见 plans/2026-11-14-chrome-devtools-mcp-spec.md。「browser 不接主力 Chrome Default 配置」的边界不变，`chrome` 是经显式授权的通道。
 
-> **修订注（2026-10-15，D96）**：第三级浏览器由 Playwright 启动的 Chromium（`data/browser-profile`）改为 Camoufox（Firefox 内核，`data/browser-profile-firefox`）：Chromium 里 Google 拒绝登录，YouTube 不登录过不了 bot 检查；Camoufox 下 Google 等 8 个站登录、重开保持均实测通过。yt-dlp 改读配置目录下的 `cookies.sqlite`（`--cookies-from-browser firefox:<目录>`，不经钥匙串），仍是「整个目录交给 yt-dlp，AVA 不碰 cookie 本体」。人补登录走 `uv run python -m pipeline.agent.web_browser login [URL ...]`。依据见 [实测记录](../plans/2026-10-15-browser-login-options.md)、[施工图](../plans/2026-10-15-browser-camoufox-spec.md)。
+> **修订注（2026-10-15，D96）**：第三级浏览器由 Playwright 启动的 Chromium（`data/browser-profile`）改为 Camoufox（Firefox 内核，`data/browser-profile-firefox`）：Chromium 里 Google 拒绝登录，YouTube 不登录过不了 bot 检查；Camoufox 下 Google 等 8 个站登录、重开保持均实测通过。yt-dlp 改读配置目录下的 `cookies.sqlite`（`--cookies-from-browser firefox:<目录>`，不经钥匙串），仍是「整个目录交给 yt-dlp，AVA 不碰 cookie 本体」。人补登录走 `uv run python -m pipeline.agent.web_browser login [URL ...]`。依据见 `2026-10-15-browser-login-options.md`、`2026-10-15-browser-camoufox-spec.md`（已清理，历史见 git）。
 
 ## 背景
 
@@ -52,7 +52,7 @@ Hermes 调研给出可抄的现成范式：toolsets 分组授权（webhook 面�
 
 - agent 新增 `acquire_propose`（受控写入 `data/library/incoming/candidates.json`，白名单文件，同 `write_episode_file` 的纪律：双端 resolve 防穿透、atomic_write）；
 - **人审闸门不变**：candidates.json 必须人逐条批准后才允许 fetch（版权与带宽风险由人的显式动作承担，acquire-assets skill 已立）；
-- fetch/gate/register 走现有 `pipeline.acquire` 白名单命令，不新增 LLM 工具。（**2026-10-09 修订（D59）**：S6-R1 施工时只接了 `fetch`，`gate` / `register` 漏在白名单外，变成人在终端手敲——补接：`gate` 只读免卡、`register` 弹卡。并立为原则：**人批准用审批卡，不用人亲手敲命令**；生产流程里凡要人在终端跑的操作一律收进 `run_pipeline` 白名单（只读免卡、写盘弹卡），停机点（05 / 09）仍归人。见 [`2026-10-09-agentic-ops-spec`](../plans/2026-10-09-agentic-ops-spec.md)。）
+- fetch/gate/register 走现有 `pipeline.acquire` 白名单命令，不新增 LLM 工具。（**2026-10-09 修订（D59）**：S6-R1 施工时只接了 `fetch`，`gate` / `register` 漏在白名单外，变成人在终端手敲——补接：`gate` 只读免卡、`register` 弹卡。并立为原则：**人批准用审批卡，不用人亲手敲命令**；生产流程里凡要人在终端跑的操作一律收进 `run_pipeline` 白名单（只读免卡、写盘弹卡），停机点（05 / 09）仍归人。见 `2026-10-09-agentic-ops-spec.md`（已清理，历史见 git）。）
 
 ### 4. scout 派工单降级为升级通道，不废弃
 

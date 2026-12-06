@@ -10,7 +10,6 @@
 |---|---|---|
 | **生产开工状态诊断与路由** | 问 agent「现在到哪了」（它读 `read_status`；底层 `python -m pipeline.status <期目录>`） | 自动判断当前卡点，输出唯一命令与对应的 SOP |
 | **每期作业总纲速查（≤100 行）** | [`WORKFLOW.md`](WORKFLOW.md) | 四阶段工序卡、4 处人工停机点与四大物理红线 |
-| **ava 终端交互极简速查** | [`CHEATSHEET.md`](CHEATSHEET.md) | 看板、REPL 路由、顺听纠错白话口诀与全流程命令速查 |
 | 01 选题与张力 | [`runbook/01-topic.md`](runbook/01-topic.md) | 选题字段、体裁选择与编辑判断约束 |
 | 02 脚本写作与机检 | [`runbook/02-script.md`](runbook/02-script.md) | 调 skills/write-script 与 check_script 机检（条数随判据迭代，不写死） |
 | **02.5 人审改稿（停机点 1）** | [`runbook/02.5-human-review.md`](runbook/02.5-human-review.md) | 人工事实核验、精修与 diff 封板规程 |
@@ -35,7 +34,6 @@
 | 全量踩坑论证与历史背景详注 | [`dev/postmortems/workflow-history.md`](dev/postmortems/workflow-history.md) | 包含 Phase 0 完整参数、历史事故与个案分析 |
 | 活跃问题单 | [`dev/issues/README.md`](dev/issues/README.md) | 待解决系统性缺陷与卡点 |
 | 可执行施工图 | [`dev/plans/README.md`](dev/plans/README.md) | 阶段性架构重构方案 |
-| 核心假设与招募说明 | [`dev/HELP.md`](dev/HELP.md) | 项目理念与远景 |
 
 ---
 

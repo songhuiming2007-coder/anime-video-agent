@@ -5,8 +5,7 @@
 2. 操作类文档白名单内文件存在、超 N 字、且受 git 追踪；
 3. 操作类文档绝不含旧手册变体串（rm seg, 删除.*seg, ava-cloud）；
 4. 配音操作与导航文档具备正向新路锚点（--apply-patch 或 corrections.json）；
-5. Implementation Spec 头部版本号与状态行版本号严格一致；
-6. ADR 编号连续，且 ADR-0018 / ADR-0019 具备推翻条件小节。
+5. ADR-0018 / ADR-0019 具备推翻条件小节。
 """
 
 from pathlib import Path
@@ -23,7 +22,6 @@ OPERATIONAL_DOCS = [
     "docs/INDEX.md",
     "docs/WORKFLOW.md",
     "docs/dev/STANDARD.md",
-    "docs/dev/HELP.md",
     "docs/runbook/01-topic.md",
     "docs/runbook/02-script.md",
     "docs/runbook/02.5-human-review.md",
@@ -44,7 +42,6 @@ VOICE_DOCS = [
     "docs/INDEX.md",
     "docs/WORKFLOW.md",
     "docs/dev/STANDARD.md",
-    "docs/dev/HELP.md",
     "docs/runbook/03-tts.md",
     "docs/runbook/03.5-voice-check.md",
     "docs/runbook/04-clips.md",
@@ -120,34 +117,6 @@ def test_voice_docs_contain_positive_anchors():
         assert anchor_pattern.search(content), (
             f"{rel_path} 缺少新路锚点（--apply-patch 或 corrections.json）"
         )
-
-
-def test_spec_header_and_status_version_consistent():
-    """Impl Spec 头部日期行版本号与状态行版本号必须一致"""
-    spec_path = REPO_ROOT / "docs/dev/plans/2026-09-18-ava-agent-impl-spec.md"
-    assert spec_path.exists(), "Impl spec 不存在"
-
-    content = spec_path.read_text(encoding="utf-8")
-    lines = content.splitlines()[:20]
-
-    header_version = None
-    status_version = None
-
-    for line in lines:
-        if "日期：" in line and not header_version:
-            m = re.search(r"\*\*(v\d+\.\d+)\*\*", line)
-            if m:
-                header_version = m.group(1)
-        if "状态：" in line and not status_version:
-            m = re.search(r"\*\*(v\d+\.\d+)", line)
-            if m:
-                status_version = m.group(1)
-
-    assert header_version, "未在 spec 头部日期行解析出版本号"
-    assert status_version, "未在 spec 状态行解析出版本号"
-    assert header_version == status_version, (
-        f"Spec 头部版本号 ({header_version}) 与状态行版本号 ({status_version}) 不一致"
-    )
 
 
 def test_adrs_0018_0019_exist_with_reversal_conditions():

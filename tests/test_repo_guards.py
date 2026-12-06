@@ -432,8 +432,6 @@ def test_active_docs_relative_markdown_links_valid() -> None:
         "README_EN.md",
         "docs/INDEX.md",
         "docs/WORKFLOW.md",
-        "docs/CHEATSHEET.md",
-        "docs/dev/HELP.md",
         "docs/dev/STANDARD.md",
         "docs/dev/postmortems/workflow-history.md",
         "docs/dev/plans/README.md",
