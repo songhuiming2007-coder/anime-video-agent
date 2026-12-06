@@ -21,7 +21,7 @@ description: 为素材池检索并扩充素材（Live/MV/扫图/访谈），产�
 3. **登记选池（D129）**：gate 无 FAIL 才提议 `acquire register`（gate FAIL 但人坚持收须人批 `--waive "<理由>"`，不得自决）；图片登记自动转 12s 1080p 微动视频（23.976fps / `-an`）。
    - **企划卷**：一律 `--pool <企划名>` 进企划池（单次用图亦然，供跨卷回扣与 2× 复用计数）；
    - **普通期**：`--to-patch <期目录>` 进补丁池，接 `ingest_patch`（只写锚点加 `--anchor-only`）。
-4. **番池 SP 入库全链（让素材可被检索，不止写锚点）**：
+4. **番池 SP 入库全链**（让素材可被检索，不止写锚点）：
    1. `shots calibrate <样本>` → 人定阈值 → `calibration set visual.scene_threshold.<池>[/SPnn] <值> --evidence "…"`；
    2. `shots build <文件> --anime <池> --sp <N>`；
    3. 长镜头补刀：单镜头 > 30s 从起点起每 15s 注一刀，列清单获同意后 `shots rebuild --anime <池> --episode SPnn --also-cut MM:SS,…`；
@@ -29,7 +29,7 @@ description: 为素材池检索并扩充素材（Live/MV/扫图/访谈），产�
    5. 云端打标（计费先问人，Colab 推荐 **A100**，并发可用 `--slot`）：`cloud up` → `cloud lib-push <池> SPnn …` → `cloud lib-captions <池> SPnn …`（代码漂移先 `cloud sync-code`）→ `cloud status`/`cloud logs` 等完 → `cloud lib-pull <池> SPnn …`（番池不走期级 `cloud push/run/pull`）；
    6. `vindex embed <池>`（本机跑）；
    7. `vindex status --anime <池>` 七项集数对齐即完成。（联系表另走 `shots frames` + `shots gallery <池> SPnn`。）
-5. **重抓与撤回**：`acquire forget <候选号或incoming文件路径>`（未登记项移入 `incoming/attic/`，不删）。
+5. **要重抓**（撤回未登记项）：`acquire forget <候选号或incoming文件路径>`（移入 `incoming/attic/`，不删）。
 
 ## 三、渠道与硬核红线
 - **Live / MV**：YouTube 官方频道、B 站无台标版、BDRip 特典原盘（前景试听段禁台标/广播录像）；Nyaa/动漫花园别下整包合集。

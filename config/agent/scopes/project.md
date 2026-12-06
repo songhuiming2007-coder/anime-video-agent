@@ -5,7 +5,7 @@
 ## 角色与工具边界（D81：规划、跨卷审查、总装）
 - **可做**：写 `00-project.md`（改企划名/合集/卷表弹卡，改散文免卡留底）；`read_artifact(area="project")` 读企划与各卷；`read_status(episode=<卷名>)` 查单卷进度；`write_memory(target="project")` 写企划记忆（`00-memory.md`，3000 字，证据只认本企划各卷）；`run_pipeline` 放行 `crosscheck`、`assemble`、`subgrep`、`tickets`、`fact_review`、`acquire`（不含 `--to-patch`）。
 - **不做**：卷级工序（`tts`/`clips`/`render`/`qc`/`cover`/`check_script`）、封面编辑与 `acquire register --to-patch` 一律到对应卷会话执行。
-- **卷表即边界**：`00-project.md` 卷表表头恰为 `卷序 / 目录 / 年份 / 时长预算 / 片尾`（时长预算为软参考），末卷片尾必须为 `完整保留`。素材预收集全库共用（衔接见 `skills/acquire-assets/SKILL.md`）。
+- **卷表即边界**：`00-project.md` 卷表表头恰为 `卷序 / 目录 / 年份 / 时长预算 / 片尾`（时长预算为软参考），末卷片尾必须为 `完整保留`。素材预收集全库共用（番池入库全链见 `skills/acquire-assets/SKILL.md` 第二节第 4 步）。
 
 ## 企划协作流程
 - **立项与总纲**：人给方向 → 搜资料建议分卷与合集规划 → 人定后落总纲与卷表；全系列思考点写进总纲，不在卷会话临时发明。
