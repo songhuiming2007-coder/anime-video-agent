@@ -55,7 +55,7 @@
 | [D103 ② 番池素材的云端打标命令](2026-10-17-library-captions-cloud-spec.md) | D103, D107 | ADR-0016 | **已施工·机检通过**（2026-10-17；`cloud lib-push / lib-captions / lib-pull`，变异 4/4）；待人：下次租卡真跑一次 |
 | [D127 SP 集键放宽到 2–3 位](2026-10-20-sp-key-three-digits-spec.md) | D127 | ADR-0010 | **已施工·机检通过**（2026-10-20，变异 6/6）；待人：真实登记 SP100–SP105 并走完切镜头 / 云端打标 / 排片 |
 | [D122 网页截图素材入库：三方案](2026-10-20-screenshot-asset-options.md) | D122 | ADR-0021, ADR-0030, ADR-0032 | 人选 A；**已施工·机检与真实冒烟通过**（2026-10-20，变异 6/6）；待人：AVA 里实截一次（门槛人定维持） |
-| [D152 续：桌面 UI 每日施工图](2026-10-30-desktop-ui-daily.md) | D152 | Spec 14 | **已由 2026-11-18 macOS UI 重构（`3a10c46`）取代并收口**（原 ZCode 盘点见 [`STYLE_INVENTORY.md`](../../desktop/src/renderer/STYLE_INVENTORY.md)） |
+| [D152 续：桌面 UI 每日施工图](2026-10-30-desktop-ui-daily.md) | D152 | Spec 14 | **已由 2026-11-18 macOS UI 重构（`3a10c46`）取代并收口**（原 ZCode 盘点见 [`STYLE_INVENTORY.md`](../../../desktop/src/renderer/STYLE_INVENTORY.md)） |
 | [D157 一期多会话后台并存](2026-11-03-multi-session-spec.md) | D157, D158 | D45, D79, D81 | **已施工·机检通过，待人验收**（2026-11-03 PR-1/2/3 已落；D158 已随本批施工） |
 | [D159 系统信息移出对话流（施工后截图）](2026-11-03-d159-shots/shots.spec.ts) | D159 | D80, D82 | 人选 **①**；已施工·机检通过（2026-11-03）；截图落 `desktop/out/d159-shots/`（不进 git）；待人验收真实窗口 |
 | [常驻层上下文装配改造](2026-11-06-context-assembly-redesign.md) | P1–P8 | ADR-0022, Spec 16 | **已施工·机检通过**（2026-11-06，复审改口径）：scope 400–2000 字 + resident_budget 贴现状、状态卡每轮 user 消息（`_ava_status_card`）、asset `_extends _base`；S5 节级 diff 未做 |

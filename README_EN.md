@@ -2,7 +2,7 @@
 
 # anime-video-agent (AVA)
 
-A desktop workbench and agent-driven production pipeline (**AVA**) for producing long-form anime and ACG documentary/commentary videos (character profiles, series chronicles, essays, and rankings, supporting both standalone episodes and multi-volume series). Given a topic, AVA drives the workflow from research and scripting through 1080p MP4 rendering, thumbnail candidates, and 5 title options; once approved, it exports landscape (`16:9`), vertical (`9:14`), and `4:3` covers.
+A desktop workbench and agent-driven production pipeline (**AVA**) for producing long-form anime and ACG documentary/commentary videos (character profiles, series chronicles, essays, and rankings, supporting both standalone episodes and multi-volume series). Given a topic, AVA drives the workflow from research and scripting through 1080p MP4 rendering, thumbnail candidates, and 5 title options; once approved, it exports landscape (`16:9`), vertical (`3:4`), and `4:3` covers.
 
 ## Architecture
 
