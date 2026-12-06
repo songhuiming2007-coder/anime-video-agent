@@ -17,7 +17,7 @@
     "_note": "回读比对豁免与实测时长表：键为歌名原文，值为单独念白实测秒数（null 表示未实测）。"
   },
   "emotions": {
-    "_note": "02-script.md 情绪字段的受控词表（架构设计 3.3）。机制：词表在此映射；内容：每期写哪些词由写稿 skill 定；check_script.py 拦表外词。\n**2026-09-11 实测结论：两个通道都没有情感参数**——本地 mlx 的 qwen3_tts 没有；云端 qwen3_tts_cuda 同样没有（IndexTTS2 有 emo_vector，但它已被否决）。所以这两个字段当前**只进 manifest 供 eval 按情绪分组统计**，不改变声学输出。保留字段与词表是为将来换引擎时能立即接上（也让 eval 能回答「声明是否真的改变了声学输出」这个问题——当前答案就是「没改变」，这是通道的已知能力边界，不是 bug）。\nemo_vector 的 8 维顺序（IndexTTS2 用，留档）：happy, angry, sad, afraid, disgusted, melancholic, surprised, calm。",
+    "_note": "02-script.md 情绪字段的受控词表（架构设计 3.3）。机制：词表在此映射；内容：每期写哪些词由写稿 skill 定；check_script.py 拦表外词。\n各情绪条目可选成对配置 `icl_anchor_audio` / `icl_anchor_text`（缺省或 null 时沿用顶层默认 ICL 锚点）：在默认音色下替换 ICL 声学前缀并始终钉死顶层 `ref_audio` 原始 x-vector；非默认命名音色不继承本表情绪锚点。\nemo_vector 的 8 维顺序（IndexTTS2 历史留档）：happy, angry, sad, afraid, disgusted, melancholic, surprised, calm。",
     "平静叙述": {
       "emo_vector": [
         0.0,
@@ -44,6 +44,14 @@
       ],
       "emo_alpha": 0.8
     },
+    "轻快吐槽": {
+      "icl_anchor_audio": null,
+      "icl_anchor_text": null
+    },
+    "递进强调": {
+      "icl_anchor_audio": null,
+      "icl_anchor_text": null
+    },
     "激越陈词": {
       "emo_vector": [
         0.4,
@@ -55,7 +63,9 @@
         0.1,
         0.0
       ],
-      "emo_alpha": 0.9
+      "emo_alpha": 0.9,
+      "icl_anchor_audio": null,
+      "icl_anchor_text": null
     }
   },
   "speed": {

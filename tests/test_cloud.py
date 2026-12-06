@@ -3351,6 +3351,49 @@ def test_cloud_push_auto_syncs_voice_ref_and_icl_anchor(tmp_path: Path, monkeypa
     assert (work_dir / "data/voice/reference/liubei.wav").read_bytes() == b"RIFF_LB"
     assert (work_dir / "data/voice/reference/liubei_anchor.wav").read_bytes() == b"RIFF_LB_ANC"
 
+    # 8. 2026-12-06：emotions 表内的 icl_anchor_audio 自动随 cloud push 上行（去重、忽略 _note/null/越界路径）
+    (cfg / "voice.json").write_text(json.dumps({
+        "ref_audio": "data/voice/reference/seg6.wav",
+        "icl_anchor_audio": "data/voice/reference/seg6_zh_anchor.wav",
+        "emotions": {
+            "_note": "情绪锚点",
+            "平静叙述": {},
+            "轻快吐槽": {
+                "icl_anchor_audio": "data/voice/reference/seg6_zh_lively.wav",
+                "icl_anchor_text": "轻快。",
+            },
+            "递进强调": {
+                "icl_anchor_audio": "data/voice/reference/seg6_zh_emphatic.wav",
+                "icl_anchor_text": "强调。",
+            },
+            "激越陈词": {
+                "icl_anchor_audio": "data/voice/reference/seg6_zh_emphatic.wav",
+                "icl_anchor_text": "强调。",
+            },
+            "越界测试": {
+                "icl_anchor_audio": "../outside_emo.wav",
+                "icl_anchor_text": "越界。",
+            },
+        },
+    }, ensure_ascii=False), encoding="utf-8")
+    (cfg / "voice.cloud.json").write_text(json.dumps({
+        "_extends": "voice.json",
+        "engine": "qwen3_tts_cuda",
+        "emotions": {
+            "云端追加": {
+                "icl_anchor_audio": "data/voice/reference/seg6_zh_extra.wav",
+                "icl_anchor_text": "追加。",
+            },
+        },
+    }, ensure_ascii=False), encoding="utf-8")
+    assert cloud.voice_reference_sync_items(cfg) == [
+        "data/voice/reference/seg6.wav",
+        "data/voice/reference/seg6_zh_anchor.wav",
+        "data/voice/reference/seg6_zh_lively.wav",
+        "data/voice/reference/seg6_zh_emphatic.wav",
+        "data/voice/reference/seg6_zh_extra.wav",
+    ]
+
 
 # ---------------------------------------------------------------------------
 # 2026-12-05 端云重构专项测试：日志统一/过滤/wait、骨架自愈/存活探针、pull 去噪、Colab CLI 主后端

@@ -1403,6 +1403,13 @@ def voice_reference_sync_items(config_dir: Path | None = None) -> list[str]:
                 continue
             for key in ("ref_audio", "icl_anchor_audio"):
                 _collect(entry.get(key))
+    emotions = cfg.get("emotions")
+    if isinstance(emotions, dict):
+        for name, entry in emotions.items():
+            k = str(name)
+            if k.startswith("_") or not isinstance(entry, dict):
+                continue
+            _collect(entry.get("icl_anchor_audio"))
     return items
 
 

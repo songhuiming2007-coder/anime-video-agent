@@ -211,6 +211,10 @@ class Take:
     # 本段末尾实际补上的纯静音秒数（来自显式 `停顿:`、换人默认 `turn_gap` 或 `para_gap`）。
     # 落盘后若只调 `停顿:` 或 `turn_gap`，可按此值无损重垫尾静音（免重跑 TTS 模型）。
     pause_after: float | None = None
+    # 默认音色下实际生效的情绪 ICL 覆盖锚点键（`<icl_anchor_audio>#<sha8(text)>`）；
+    # 沿用顶层默认锚点或使用命名音色时为 None。用于段级精准增量复用：
+    # 改某段 `情绪:` 或替换该情绪锚点时，只重配受影响段，不波及全篇。
+    emotion_anchor: str | None = None
 
 
 # ---------- 稿件解析 ----------
@@ -1024,12 +1028,14 @@ def _qwen3_mlx_icl_audio(
 class Engine:
     """TTS 引擎的接缝。换引擎只改 config/voice.json，别处不动。"""
 
-    # 重试时逐次降温：2026-11-20 声学稳定性消融定稿（C14 方案 06 胜出）——
-    # 首试主解码 0.70/25/top_p=0.90、子解码 0.60/25 兼顾自然韵律与响度/基频稳定；
-    # 子解码下限 0.40（0.1 实测触发无 EOS 死循环）。
-    SAMPLING = [(0.70, 25), (0.60, 20), (0.50, 15)]
-    SUB_SAMPLING = [(0.60, 25), (0.50, 20), (0.40, 15)]
-    TOP_P = [0.90, 0.88, 0.85]
+    # 重试时逐次降温：2026-12-06 黄金三锚 + 采样甜点盲测定稿（S1 胜出）——
+    # 首试主解码 0.82/35/top_p=0.93、子解码 0.65/28/top_p=0.90 兼顾低方差统一性与情绪起伏
+    # （S2 0.88/45/p0.95 触发断词失稳与跨段响度差放大；S0 0.70/25 在反转句偏平）；
+    # 子解码下限严守 >=0.40（0.1 实测触发无 EOS 死循环）。
+    SAMPLING = [(0.82, 35), (0.72, 28), (0.60, 20)]
+    SUB_SAMPLING = [(0.65, 28), (0.55, 22), (0.45, 16)]
+    TOP_P = [0.93, 0.90, 0.88]
+    SUB_TOP_P = [0.90, 0.88, 0.85]
     MAX_MEL_TOKENS = 1200   # ≈ 51s，远超单段上限，纯粹兜底防死循环
 
     def __init__(self, cfg: dict) -> None:
@@ -1078,13 +1084,15 @@ class Engine:
             icl_anchor_text=self.icl_anchor_text,
         )
         self.voice_prompt = default_profile["voice_prompt"]
+        self._default_xvec_prompt = default_profile["_cuda_xvec_prompt"]
         self._mlx_spk_embed = default_profile["_mlx_spk_embed"]
         self._mlx_anchor_codes = default_profile["_mlx_anchor_codes"]
         self._mlx_anchor_text_ids = default_profile["_mlx_anchor_text_ids"]
         self.ref_mel = default_profile["ref_mel"]
-        # 命名音色档案缓存：按需首次合成时提取说话人嵌入 / ICL 前缀并复用，
+        # 命名音色与默认音色情绪锚点档案缓存：按需首次合成时提取说话人嵌入 / ICL 前缀并复用，
         # 模型权重全程只加载一次，避免每句重提导致段内漂移。
         self._voice_profiles: dict[str, dict] = {}
+        self._emotion_profiles: dict[tuple[str, str], dict] = {}
 
     def _build_voice_profile(
         self,
@@ -1094,8 +1102,10 @@ class Engine:
         lang_code: str,
         icl_anchor_audio: str | None,
         icl_anchor_text: str | None,
+        xvec_prompt=None,
+        mlx_spk_embed=None,
     ) -> dict:
-        """为单一音色预提说话人嵌入 / ICL 前缀 / 梅尔谱。"""
+        """为单一音色（或默认音色的某档情绪锚点）预提说话人嵌入 / ICL 前缀 / 梅尔谱。"""
         use_icl = bool(icl_anchor_audio and icl_anchor_text)
         profile: dict = {
             "ref_audio": ref_audio,
@@ -1105,6 +1115,7 @@ class Engine:
             "icl_anchor_text": icl_anchor_text,
             "use_icl": use_icl,
             "voice_prompt": None,
+            "_cuda_xvec_prompt": None,
             "_mlx_spk_embed": None,
             "_mlx_anchor_codes": None,
             "_mlx_anchor_text_ids": None,
@@ -1115,9 +1126,11 @@ class Engine:
             # 每句各自提特征会让段内音色漂移（听感是「同一段里像换了好几个人」）。
             # 2026-11-20 升级：配置了同语种中文黄金锚点（icl_anchor_audio/text）时，
             # 走 ICL 声学前缀锁定响度/贴耳度/语速，同时把 ref_spk_embedding 显式钉回 ref_audio。
-            xvec_prompt = self.model.create_voice_clone_prompt(
-                ref_audio=ref_audio, x_vector_only_mode=True
-            )
+            if xvec_prompt is None:
+                xvec_prompt = self.model.create_voice_clone_prompt(
+                    ref_audio=ref_audio, x_vector_only_mode=True
+                )
+            profile["_cuda_xvec_prompt"] = xvec_prompt
             if use_icl:
                 icl_prompt = self.model.create_voice_clone_prompt(
                     ref_audio=icl_anchor_audio,
@@ -1131,8 +1144,11 @@ class Engine:
             import mlx.core as mx
             from mlx_audio.utils import load_audio
 
-            ref_wav = load_audio(ref_audio, sample_rate=self.model.sample_rate)
-            spk_embed = self.model.extract_speaker_embedding(ref_wav)
+            if mlx_spk_embed is None:
+                ref_wav = load_audio(ref_audio, sample_rate=self.model.sample_rate)
+                spk_embed = self.model.extract_speaker_embedding(ref_wav)
+            else:
+                spk_embed = mlx_spk_embed
             anc_wav = load_audio(icl_anchor_audio, sample_rate=self.model.sample_rate)
             if anc_wav.ndim == 1:
                 anc_wav = anc_wav[None, None, :]
@@ -1155,9 +1171,52 @@ class Engine:
             )
         return profile
 
-    def _get_voice_profile(self, voice: str | None) -> dict:
-        """取默认或命名音色的声学档案。`voice=None` 或 `'default'` 直接读实例默认字段（兼容裸测桩）。"""
+    def _get_voice_profile(
+        self, voice: str | None, emo_params: dict | None = None
+    ) -> dict:
+        """取默认或命名音色的声学档案。
+
+        - `voice=None` 或 `'default'`：若 `emo_params` 配有成对的 `icl_anchor_audio`/`icl_anchor_text`
+          且当前引擎为 Qwen3（CUDA/MLX），按 `(anchor_audio, anchor_text)` 懒加载并缓存情绪 ICL
+          档案（始终把 `ref_spk_embedding` 钉死在 `self.ref_audio`）；否则直接读实例默认字段
+          （兼容裸测桩）。
+        - 命名音色（如 `caocao`/`liubei`）：从 `cfg["voices"]` 取专属档案，**绝不继承默认音色的
+          情绪 ICL 锚点**。
+        """
         if voice is None or voice == DEFAULT_VOICE:
+            if (
+                isinstance(emo_params, dict)
+                and getattr(self, "kind", None) in ("qwen3_tts_cuda", "qwen3_tts")
+            ):
+                emo_anc_audio, emo_anc_text = _emotion_anchor_pair("情绪", emo_params)
+                if emo_anc_audio and emo_anc_text:
+                    anc_path = (paths.ROOT / emo_anc_audio).resolve()
+                    if not anc_path.exists():
+                        raise SystemExit(f"FAIL 情绪 ICL 锚点干声不存在：{anc_path}")
+                    anc_str = str(anc_path)
+                    if (
+                        anc_str != getattr(self, "icl_anchor_audio", None)
+                        or emo_anc_text != getattr(self, "icl_anchor_text", None)
+                    ):
+                        emo_cache = getattr(self, "_emotion_profiles", None)
+                        if emo_cache is None:
+                            emo_cache = {}
+                            self._emotion_profiles = emo_cache
+                        cache_key = (anc_str, emo_anc_text)
+                        if cache_key in emo_cache:
+                            return emo_cache[cache_key]
+                        profile = Engine._build_voice_profile(
+                            self,
+                            ref_audio=self.ref_audio,
+                            ref_text=getattr(self, "ref_text", None),
+                            lang_code=getattr(self, "lang_code", "auto"),
+                            icl_anchor_audio=anc_str,
+                            icl_anchor_text=emo_anc_text,
+                            xvec_prompt=getattr(self, "_default_xvec_prompt", None),
+                            mlx_spk_embed=getattr(self, "_mlx_spk_embed", None),
+                        )
+                        emo_cache[cache_key] = profile
+                        return profile
             return {
                 "ref_audio": getattr(self, "ref_audio", None),
                 "ref_text": getattr(self, "ref_text", None),
@@ -1207,11 +1266,10 @@ class Engine:
     ) -> int:
         """生成一段并落盘，返回采样率。attempt 从 1 起，决定采样温度。
 
-        `emo_params` 来自 voice.json 的情绪词表（架构设计 3.3）。**各引擎能力不同**：
-        - indextts2：按实测确认的形式消费（emo_text / emo_vector，以云端 probe 为准）；
-        - qwen3_tts（本地 mlx）：**没有情感控制参数**，此处有意忽略——但情绪声明
-          仍会进 manifest 供 eval 按情绪分组统计（「声明是否真的改变了声学输出」
-          在本地通道上注定答「没改变」，这是该通道的已知能力边界，不是 bug）。
+        `emo_params` 来自 voice.json 的情绪词表（架构设计 3.3）：
+        - qwen3_tts / qwen3_tts_cuda（2026-12-06 接入）：默认音色下消费成对的
+          `icl_anchor_audio`/`icl_anchor_text` 切换同语种黄金 ICL 声学前缀，并钉死 `ref_audio`
+          原始 x-vector；缺省时沿用顶层默认锚点。非默认命名音色不继承默认情绪锚点。
         `voice` 为 None 时走默认 `ref_audio`；传命名音色名时从 `cfg["voices"]` 取对应档案。
         """
         import numpy as np
@@ -1221,9 +1279,13 @@ class Engine:
         # 任何无条件 import 都会让 qwen3_tts_cuda 直接 ImportError——而它正是云端
         # 唯一的引擎。2026-09-11 由 TestQwen3CudaLoader 抓出，故拆成两条独立分支。
         if self.kind == "qwen3_tts_cuda":
-            audio, rate = self._synthesize_cuda(text, attempt, seed, voice=voice)
+            audio, rate = self._synthesize_cuda(
+                text, attempt, seed, voice=voice, emo_params=emo_params
+            )
         else:
-            audio, rate = self._synthesize_mlx(text, attempt, seed, voice=voice)
+            audio, rate = self._synthesize_mlx(
+                text, attempt, seed, voice=voice, emo_params=emo_params
+            )
 
         audio = audio.reshape(-1)
         if not audio.size or float(np.max(np.abs(audio))) == 0.0:
@@ -1234,17 +1296,22 @@ class Engine:
         return rate
 
     def _synthesize_cuda(
-        self, text: str, attempt: int, seed: int, voice: str | None = None
+        self,
+        text: str,
+        attempt: int,
+        seed: int,
+        voice: str | None = None,
+        emo_params: dict | None = None,
     ):
         """云端 CUDA 通道（Qwen3-TTS PyTorch 版）。**不碰 mlx。**
 
         关键不变量：
-        1. `use_icl=True`（配置了同语种中文黄金锚点）走 `x_vector_only_mode=False`
+        1. `use_icl=True`（配置了同语种中文黄金锚点或情绪覆盖锚点）走 `x_vector_only_mode=False`
            + 钉死 `ref_audio` 原始 `ref_spk_embedding`；未配置锚点时退回 `x_vector_only_mode=True`
            （绝不对日文原参考直接开中文 ICL，2026-11-20 实测 CER 40.1%）。
-        2. `voice_clone_prompt`（按音色预算并缓存）：每句复用同一份，避免声学漂移。
+        2. `voice_clone_prompt`（按音色与情绪锚点预算并缓存）：同组复用同一份，避免声学漂移。
         3. `torch.manual_seed`：固定每句随机源。
-        4. 主解码与子解码按 `sampling_for` / `sub_sampling_for` 显式传参，端云对齐。
+        4. 主解码与子解码按 `sampling_for` / `top_p_for` / `sub_sampling_for` 显式传参，端云对齐。
         """
         import numpy as np
         import torch
@@ -1254,8 +1321,9 @@ class Engine:
             torch.cuda.manual_seed_all(seed)
 
         temp, top_k = sampling_for(attempt)
-        sub_temp, sub_top_k, top_p = sub_sampling_for(attempt)
-        profile = Engine._get_voice_profile(self, voice)
+        top_p = top_p_for(attempt)
+        sub_temp, sub_top_k, sub_top_p = sub_sampling_for(attempt)
+        profile = Engine._get_voice_profile(self, voice, emo_params=emo_params)
         use_icl = bool(profile["use_icl"])
         wavs, rate = self.model.generate_voice_clone(
             text=text,
@@ -1267,12 +1335,17 @@ class Engine:
             top_p=top_p,
             subtalker_temperature=sub_temp,
             subtalker_top_k=sub_top_k,
-            subtalker_top_p=top_p,
+            subtalker_top_p=sub_top_p,
         )
         return np.asarray(wavs[0]).reshape(-1), rate
 
     def _synthesize_mlx(
-        self, text: str, attempt: int, seed: int, voice: str | None = None
+        self,
+        text: str,
+        attempt: int,
+        seed: int,
+        voice: str | None = None,
+        emo_params: dict | None = None,
     ):
         """本地 mlx 通道（Apple Silicon，v1 一直在用）。返回 (audio, rate)。"""
         import numpy as np
@@ -1280,8 +1353,9 @@ class Engine:
 
         mx.random.seed(seed)
         temp, top_k = sampling_for(attempt)
-        sub_temp, sub_top_k, top_p = sub_sampling_for(attempt)
-        profile = Engine._get_voice_profile(self, voice)
+        top_p = top_p_for(attempt)
+        sub_temp, sub_top_k, sub_top_p = sub_sampling_for(attempt)
+        profile = Engine._get_voice_profile(self, voice, emo_params=emo_params)
 
         if self.kind == "indextts":
             audio, rate = _indextts_audio(
@@ -1307,7 +1381,7 @@ class Engine:
                     top_p=top_p,
                     sub_temp=sub_temp,
                     sub_top_k=sub_top_k,
-                    sub_top_p=top_p,
+                    sub_top_p=sub_top_p,
                     max_tokens=self.MAX_MEL_TOKENS,
                 )
             else:
@@ -1352,18 +1426,25 @@ def sampling_for(attempt: int) -> tuple[float, int]:
     return Engine.SAMPLING[min(attempt, len(Engine.SAMPLING)) - 1]
 
 
-def sub_sampling_for(attempt: int) -> tuple[float, int, float]:
-    """第 attempt 次（从 1 起）合成的子解码 (sub_temperature, sub_top_k, top_p)。
+def top_p_for(attempt: int) -> float:
+    """第 attempt 次（从 1 起）合成的主解码 top_p。本地 mlx 与云端 CUDA 共用。"""
+    if attempt < 1:
+        raise ValueError(f"attempt 从 1 起，收到 {attempt}")
+    return Engine.TOP_P[min(attempt, len(Engine.TOP_P)) - 1]
 
-    2026-11-20 实测：子解码温和降温（0.60→0.50→0.40）可锁住音色与响度纹理，
-    同时严守 ≥0.40 下限（0.1 会导致码本塌缩、主解码丢 EOS 死循环）。
+
+def sub_sampling_for(attempt: int) -> tuple[float, int, float]:
+    """第 attempt 次（从 1 起）合成的子解码 (sub_temperature, sub_top_k, sub_top_p)。
+
+    2026-12-06 S1 甜点实测：子解码温和降温（0.65/28/p0.90 → 0.55/22/p0.88 → 0.45/16/p0.85）
+    锁住音色与响度纹理，同时严守 >=0.40 下限（0.1 会导致码本塌缩、主解码丢 EOS 死循环）。
     """
     if attempt < 1:
         raise ValueError(f"attempt 从 1 起，收到 {attempt}")
     idx = min(attempt, len(Engine.SUB_SAMPLING)) - 1
     sub_t, sub_k = Engine.SUB_SAMPLING[idx]
-    top_p = Engine.TOP_P[min(attempt, len(Engine.TOP_P)) - 1]
-    return sub_t, sub_k, top_p
+    sub_top_p = Engine.SUB_TOP_P[min(attempt, len(Engine.SUB_TOP_P)) - 1]
+    return sub_t, sub_k, sub_top_p
 
 
 @lru_cache(maxsize=1)
@@ -1447,9 +1528,13 @@ def load_config(path: Path | None = None) -> dict:
         base = load_config(base_path)
         base_voices = base.get("voices")
         child_voices = cfg.get("voices")
+        base_emotions = base.get("emotions")
+        child_emotions = cfg.get("emotions")
         base.update({k: v for k, v in cfg.items() if k != "_extends"})
         if isinstance(base_voices, dict) and isinstance(child_voices, dict):
             base["voices"] = merge_voices_dict(base_voices, child_voices)
+        if isinstance(base_emotions, dict) and isinstance(child_emotions, dict):
+            base["emotions"] = merge_voices_dict(base_emotions, child_emotions)
         cfg = base
 
     raw_voices = cfg.get("voices")
@@ -1618,6 +1703,62 @@ DEFAULT_EMOTION = "平静叙述"
 DEFAULT_SPEED = "中"
 
 
+def _emotion_anchor_pair(emo_name: str, emo_params: dict | None) -> tuple[str | None, str | None]:
+    """解析并校验情绪条目中的可选成对 ICL 锚点 `(icl_anchor_audio, icl_anchor_text)`。纯函数。"""
+    if not isinstance(emo_params, dict):
+        return None, None
+    raw_audio = emo_params.get("icl_anchor_audio")
+    raw_text = emo_params.get("icl_anchor_text")
+    if raw_audio is not None and not isinstance(raw_audio, str):
+        raise SystemExit(f"FAIL 情绪 '{emo_name}' 的 icl_anchor_audio 必须是字符串或 null")
+    if raw_text is not None and not isinstance(raw_text, str):
+        raise SystemExit(f"FAIL 情绪 '{emo_name}' 的 icl_anchor_text 必须是字符串或 null")
+    anc_audio = raw_audio.strip() if isinstance(raw_audio, str) and raw_audio.strip() else None
+    anc_text = raw_text.strip() if isinstance(raw_text, str) and raw_text.strip() else None
+    if bool(anc_audio) != bool(anc_text):
+        raise SystemExit(
+            f"FAIL 情绪 '{emo_name}' 的 icl_anchor_audio 与 icl_anchor_text 必须成对配置（且非空）"
+        )
+    return anc_audio, anc_text
+
+
+def _emotion_anchor_key(cfg: dict, emotion: str | None, voice: str | None = None) -> str | None:
+    """计算默认音色情绪覆写锚点的指纹键 `<icl_anchor_audio>#<sha8(text)>`；
+    未覆写或使用非默认命名音色时返回 None。纯函数。
+    """
+    if _norm_voice(voice) is not None:
+        return None
+    emo_name, emo_params = resolve_emotion(cfg, emotion)
+    anc_audio, anc_text = _emotion_anchor_pair(emo_name, emo_params)
+    if not anc_audio or not anc_text:
+        return None
+    anc_h = hashlib.sha256(anc_text.encode("utf-8")).hexdigest()[:8]
+    return f"{anc_audio}#{anc_h}"
+
+
+def _emotion_anchor_key_for_reuse(
+    cfg: dict, emotion: str | None, voice: str | None = None
+) -> str | None:
+    """复用比对专用版本：配置未提供 emotions 表（如极简单测桩）或未命中时返回 None，
+    命中表内条目时严格校验并返回与 `_emotion_anchor_key` 一致的指纹键。
+    """
+    if _norm_voice(voice) is not None:
+        return None
+    table = {
+        k: v
+        for k, v in (cfg.get("emotions") or {}).items()
+        if not str(k).startswith("_") and isinstance(v, dict)
+    }
+    name = emotion or DEFAULT_EMOTION
+    if name not in table:
+        return None
+    anc_audio, anc_text = _emotion_anchor_pair(name, table[name])
+    if not anc_audio or not anc_text:
+        return None
+    anc_h = hashlib.sha256(anc_text.encode("utf-8")).hexdigest()[:8]
+    return f"{anc_audio}#{anc_h}"
+
+
 def resolve_emotion(cfg: dict, emotion: str | None) -> tuple[str, dict]:
     """情绪名 → (实际生效的情绪名, 引擎参数字典)。纯函数。
 
@@ -1632,7 +1773,9 @@ def resolve_emotion(cfg: dict, emotion: str | None) -> tuple[str, dict]:
             f"FAIL 情绪 '{name}' 不在 voice.json 的受控词表内（{sorted(table)}）。"
             f"表外词无法映射到引擎参数，也不会进 manifest——不静默回退。"
         )
-    return name, dict(table[name])
+    params = dict(table[name])
+    _emotion_anchor_pair(name, params)
+    return name, params
 
 
 def resolve_speed(cfg: dict, speed: str | None) -> tuple[str, float]:
@@ -2062,6 +2205,7 @@ def render_segment(
         spd_name, _ = resolve_speed(engine.cfg, seg.speed)
         eff_voice = _norm_voice(seg.voice)
         voice_ref = _voice_ref_key(engine.cfg, eff_voice) if eff_voice is not None else None
+        emo_anchor = _emotion_anchor_key(engine.cfg, seg.emotion, eff_voice)
         seg_injections = speakable_traced(
             seg.text, getattr(engine, "kind", "qwen3_tts"), overlay=overlay, label=seg.label
         )[1]
@@ -2077,7 +2221,8 @@ def render_segment(
                     seed_pins=list(_seed_pins(seg, getattr(engine, "segment_seeds", {}))),
                     seeds_used=seeds_used or None,
                     seed_base=getattr(engine, "seed_offset", 0),
-                    voice=eff_voice, voice_ref=voice_ref, pause_after=pause)
+                    voice=eff_voice, voice_ref=voice_ref, pause_after=pause,
+                    emotion_anchor=emo_anchor)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -2319,6 +2464,7 @@ def _render_one(
     eff_voice = _norm_voice(seg.voice)
     voice_spec = resolve_voice(engine.cfg, eff_voice) if eff_voice is not None else None
     voice_ref = _voice_ref_key(engine.cfg, eff_voice) if eff_voice is not None else None
+    emo_anchor = _emotion_anchor_key(engine.cfg, seg.emotion, eff_voice)
     voice_cpm = voice_spec["cpm"] if voice_spec else None
     want = (
         expected_duration(seg.text, cpm=voice_cpm)
@@ -2397,7 +2543,8 @@ def _render_one(
                         g2p_injections=injections or None, asr_arbitrated=arbitrated,
                         synth_logic=SYNTH_LOGIC_VERSION,
                         seeds_used=[seed], seed_base=getattr(engine, "seed_offset", 0),
-                        voice=eff_voice, voice_ref=voice_ref)
+                        voice=eff_voice, voice_ref=voice_ref,
+                        emotion_anchor=emo_anchor)
 
         why = []
         if not ok_gap:
@@ -2435,7 +2582,8 @@ def _render_one(
                         g2p_injections=injections or None,
                         synth_logic=SYNTH_LOGIC_VERSION,
                         seeds_used=[seed], seed_base=getattr(engine, "seed_offset", 0),
-                        voice=eff_voice, voice_ref=voice_ref)
+                        voice=eff_voice, voice_ref=voice_ref,
+                        emotion_anchor=emo_anchor)
 
     # 3 次重试都用尽且全不达标。判是否 ASR 盲区：时长达标即豁免，不要求
     # 回读文本两两相似（2026-08-16 段落 5.1：三次回读 CER 60/60/30%、
@@ -2458,7 +2606,8 @@ def _render_one(
                     # 不能沿用循环里最后一次的值（选中的未必是最后一次）。
                     seeds_used=[_seed_for(engine, seg, seed_override, attempt)],
                     seed_base=getattr(engine, "seed_offset", 0),
-                    voice=eff_voice, voice_ref=voice_ref)
+                    voice=eff_voice, voice_ref=voice_ref,
+                    emotion_anchor=emo_anchor)
 
     _cleanup_takes(dest, ATTEMPTS)
     raise SystemExit(
@@ -2507,7 +2656,11 @@ def _render_one(
 #        -60 dBFS 升级为 25ms 帧 RMS > -45 dBFS + 30ms 气口，根治 ICL 首尾 0.7–0.9s
 #        近静音漏裁造成的 1.55–1.83s 冷场；`SENT_GAP` 0.18→0.46s、`para_gap` 0.40→0.72s
 #        （总听感 0.52s / 0.78s，精准对齐历史成片呼吸节奏）。
-SYNTH_LOGIC_VERSION = 8
+#   9 —— 黄金多锚点 ICL 情绪驱动 + S1 温和采样甜点（2026-12-06）：emotions 词表接入可选
+#        `icl_anchor_audio`/`icl_anchor_text`（默认音色替换 ICL 声学前缀并钉死 ref_audio
+#        原始 x-vector，命名音色不继承）；主/子解码采样升至 S1 甜点
+#        （0.82/35/p0.93，子 0.65/28/p0.90）；Take 记录 `emotion_anchor` 实现段级精准增量复用。
+SYNTH_LOGIC_VERSION = 9
 
 
 def _voice_fingerprint(cfg: dict) -> dict:
@@ -2596,6 +2749,7 @@ def _reusable(
     affected: list[int] = []
     seed_changed: list[int] = []
     seg_voice_changed: list[int] = []
+    emo_changed: list[int] = []
     pause_changed: list[int] = []
     for t in old.get("segments", []):
         take = Take(**{**t, "qc_skip": t.get("qc_skip")})
@@ -2610,6 +2764,22 @@ def _reusable(
         if _norm_voice(take.voice) != cur_voice or not _voice_ref_matches(take.voice_ref, cfg, cur_voice):
             seg_voice_changed.append(take.index)
             continue
+        # 情绪 ICL 锚点段级复用判据（v9 起）：
+        # - v9+ 产物：直接比对生效的 emotion_anchor（换段内 `情绪:` 或替换该情绪锚点文件/文本只重配受影响段）；
+        # - v8 及更早产物：稿件未改 `情绪:` 时不强制废掉已验收旧期（交由 synth_logic 报账），
+        #   仅当人主动修改了该段 `情绪:` 且新旧情绪对应不同有效锚点时自动重配。
+        cur_emo = seg.emotion or DEFAULT_EMOTION
+        old_emo = take.emotion or DEFAULT_EMOTION
+        cur_emo_anc = _emotion_anchor_key_for_reuse(cfg, seg.emotion, cur_voice)
+        if take.synth_logic is not None and take.synth_logic >= 9:
+            if take.emotion_anchor != cur_emo_anc:
+                emo_changed.append(take.index)
+                continue
+        elif old_emo != cur_emo:
+            old_emo_anc = _emotion_anchor_key_for_reuse(cfg, old_emo, cur_voice)
+            if cur_emo_anc != old_emo_anc:
+                emo_changed.append(take.index)
+                continue
         if not (out_dir / take.file).exists():
             continue
         if take.speakable is not None:
@@ -2652,6 +2822,8 @@ def _reusable(
         print(f"     钉种子变了，重做这些段：{'、'.join(map(str, sorted(seed_changed)))}")
     if seg_voice_changed:
         print(f"     段级音色变了，重做这些段：{'、'.join(map(str, sorted(seg_voice_changed)))}")
+    if emo_changed:
+        print(f"     情绪锚点变了，重做这些段：{'、'.join(map(str, sorted(emo_changed)))}")
     if pause_changed:
         print(f"     旧产物未记 pause_after 且需非默认停顿，重做这些段：{'、'.join(map(str, sorted(pause_changed)))}")
     return done
@@ -3447,8 +3619,8 @@ def _run_loaded(
 
 
 def probe(text: str, cfg_path: Path | None, dest: Path, ref: Path | None = None,
-          seed: int = 0, voice: str | None = None) -> None:
-    """试音：单句生成 + 回读，用来比较引擎和参考干声。
+          seed: int = 0, voice: str | None = None, emotion: str | None = None) -> None:
+    """试音：单句生成 + 回读，用来比较引擎、参考干声与情绪锚点。
 
     选音色是 Phase 0 的一次性动作，不进每期循环。
 
@@ -3459,9 +3631,19 @@ def probe(text: str, cfg_path: Path | None, dest: Path, ref: Path | None = None,
     """
     if ref is not None and voice is not None:
         raise SystemExit("FAIL --voice 与 --ref 互斥：前者按 voices 表取音色，后者临时指定干声文件")
+    if ref is not None and emotion is not None:
+        raise SystemExit("FAIL --emotion 与 --ref 互斥：临时干声试音不套用默认音色的情绪锚点")
     cfg = load_config(_active_config_path() if cfg_path is None else cfg_path)
     if voice is not None:
         resolve_voice(cfg, voice)
+    emo_params: dict | None = None
+    if emotion is not None:
+        emo_name, emo_params = resolve_emotion(cfg, emotion)
+        if _norm_voice(voice) is not None and _emotion_anchor_pair(emo_name, emo_params)[0]:
+            print(
+                f"WARN 命名音色 '{voice}' 不继承默认音色的情绪锚点（--emotion {emo_name} 仅作用于默认音色）",
+                file=sys.stderr,
+            )
     if ref is not None:
         # 显式 --ref 试别的参考音时，清掉原音色的 ICL 锚点，避免把 seg6 锚点混进新音色试音
         cfg = {
@@ -3476,10 +3658,12 @@ def probe(text: str, cfg_path: Path | None, dest: Path, ref: Path | None = None,
         t0 = time.perf_counter()
         # speakable 要按试音引擎自己的语法渲染拼音直注（SHI4JIE4 vs shìjiè），
         # 否则试音喂的文本与真实 run 不一致，比音色就比错了对象（审计 F13）
+        synth_kw: dict = {}
+        if emo_params is not None:
+            synth_kw["emo_params"] = emo_params
         if voice is not None:
-            engine.synthesize(speakable(text, engine.kind), dest, attempt=1, seed=seed, voice=voice)
-        else:
-            engine.synthesize(speakable(text, engine.kind), dest, attempt=1, seed=seed)
+            synth_kw["voice"] = voice
+        engine.synthesize(speakable(text, engine.kind), dest, attempt=1, seed=seed, **synth_kw)
         dur = probe_duration(dest)
         heard = transcribe(dest)
         edits, err = cer(text, heard)
@@ -3521,6 +3705,8 @@ def main() -> int:
     p.add_argument("--ref", type=Path, help="临时换参考干声（相对仓库根），用于比音色")
     p.add_argument("--voice", type=str, default=None,
                    help="按 config/voice.json 的 voices 表指定命名音色试音（与 --ref 互斥）")
+    p.add_argument("--emotion", type=str, default=None,
+                   help="按 config/voice.json 的 emotions 表指定情绪锚点试音（与 --ref 互斥）")
     p.add_argument("--seed", type=int, default=0,
                    help="合成种子（默认 0）。比种子时：单句段传 1000+段号+seed_offset；"
                         "逐句段传 1000+段号*100+句序+seed_offset（段号、句序与稿件一致）")
@@ -3531,7 +3717,10 @@ def main() -> int:
     a = ap.parse_args(argv)
 
     if a.cmd == "probe":
-        probe(a.text, a.config, a.out, a.ref, a.seed, voice=a.voice)
+        if a.emotion is not None:
+            probe(a.text, a.config, a.out, a.ref, a.seed, voice=a.voice, emotion=a.emotion)
+        else:
+            probe(a.text, a.config, a.out, a.ref, a.seed, voice=a.voice)
     elif a.clear_stale_lock:
         if a.force or a.force_all or a.review or a.redo or a.apply_patch:
             raise SystemExit("FAIL --clear-stale-lock 只清锁，不与 --redo / --apply-patch / --review 等同用")

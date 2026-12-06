@@ -139,3 +139,14 @@ ADR-0002 的「回读比对在带声调拼音上做」（`tts.syllables()`）继
 4. **2026-11-23 补修（`SYNTH_LOGIC_VERSION = 8`）—— 帧 RMS 静音裁切与停顿重标**：
    - 实测发现 ICL 锚点模式下每句会自带 `0.71–0.92s` 句首与 `0.20–0.63s` 句尾的 `-64 dB` 近静音，其中零星 `-53 dB` 单采样毛刺绕过了旧版单采样 `-60 dBFS` 的 `_trim_silence`，与 `SENT_GAP` / `para_gap` 叠加出 `1.55–1.83s` 冷场。
    - `_trim_silence` 改为 **25ms 帧 RMS > `-45 dBFS` + 首尾 `30ms` 保护气口**（与 `_longest_gap` 同口径），同步将 `SENT_GAP` 标定为 `0.46s`、`script.para_gap` 标定为 `0.72s`（总停顿 `0.52s / 0.78s`，三档盲听精准对齐既有成片呼吸节奏）。
+
+### 补记（2026-12-06）：黄金多锚点 ICL 情绪驱动与 `S1` 采样甜点（`SYNTH_LOGIC_VERSION = 9`）
+
+`v7/v8` 以单一低基频、窄动态中性锚点（`seg6_zh_anchor.wav`，`235.3 Hz`，`250 CPM`）叠加保守采样（`0.70/25/p0.90`，子解码 `0.60/25`）压平了句间跳变，但在需要轻快吐槽或递进强调的稿件中表现出明显平直感。
+
+经三轮受控盲听实验（云端 Colab T4 零后处理无损直出）验证：
+1. **单改采样不足以脱平，撤掉 ICL 会复发声纹漂移**：保留单锚点仅拉高温度仍显呆板；撤掉 ICL 退回纯 `x_vector_only_mode=True` 即使配合 `MAX_SYNTH_CHARS = 90` 仍触发明显句间音色跳变（`|ΔF0| = 36.6–67.0 Hz`）。另跨引擎盲测 `openbmb/VoxCPM2`（2B，48 kHz）四组配置在 `seg6.wav` 上出现严重跨语种扩散杂音或声纹丢失，由 4/4 盲评淘汰。
+2. **定案（`SYNTH_LOGIC_VERSION = 9`，端云对齐，机检入口 `tests/test_tts.py::TestEmotionMultiAnchor`、`tests/test_cloud.py::test_cloud_push_auto_syncs_voice_ref_and_icl_anchor`）**：
+   - **同语速黄金多锚点 ICL + 钉死 `seg6.wav` x-vector**：`config/voice.json` 的 `emotions` 条目支持可选成对字段 `icl_anchor_audio` / `icl_anchor_text`（缺省或 `null` 沿用顶层默认锚点 `seg6_zh_anchor.wav`），默认音色按情绪懒加载并缓存独立 ICL 前缀，同时始终把 `ref_spk_embedding` 钉死在 `ref_audio`；非默认命名音色（如 `caocao`/`liubei`）不继承默认音色情绪锚点。实测三档黄金锚点（`平静叙述`/`低沉克制` `250 CPM`、`轻快吐槽` `seg6_zh_lively.wav` `254 CPM`、`递进强调`/`激越陈词` `seg6_zh_emphatic.wav` `279 CPM`）跨情绪三连切过渡自然，声纹相似度保持 `0.978+`。
+   - **`S1` 温和采样甜点**：`SAMPLING = [(0.82, 35), (0.72, 28), (0.60, 20)]`，`TOP_P = [0.93, 0.90, 0.88]`，`SUB_SAMPLING = [(0.65, 28), (0.55, 22), (0.45, 16)]`，`SUB_TOP_P = [0.90, 0.88, 0.85]`（高于 `S1` 的 `0.88/45/p0.95` 实测触发断词失稳与跨段响度差放大；子解码严守 `>=0.40` 防死循环下限）。
+   - **段级情绪复用与云端自动同步**：`Take.emotion_anchor` 记录生效的情绪覆写锚点指纹，修改单段 `情绪:` 或替换该情绪锚点仅重配受影响段，兼容 `v8` 及更早旧 manifest；`cloud push` 自动上行 `emotions.*.icl_anchor_audio`（`data/` 下）。

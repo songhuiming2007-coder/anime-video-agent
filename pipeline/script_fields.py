@@ -133,12 +133,16 @@ def merge_voices_dict(base_voices: Any, child_voices: Any) -> dict:
 
 
 def merge_voice_config_dicts(base: dict, child: dict) -> dict:
-    """合并基础 voice 配置与 `_extends` 子配置（对 `voices` 做字段级合并）。"""
+    """合并基础 voice 配置与 `_extends` 子配置（对 `voices` / `emotions` 做字段级合并）。"""
     base_voices = base.get("voices")
     child_voices = child.get("voices")
+    base_emotions = base.get("emotions")
+    child_emotions = child.get("emotions")
     merged = {**base, **{k: v for k, v in child.items() if k != "_extends"}}
     if isinstance(base_voices, dict) and isinstance(child_voices, dict):
         merged["voices"] = merge_voices_dict(base_voices, child_voices)
+    if isinstance(base_emotions, dict) and isinstance(child_emotions, dict):
+        merged["emotions"] = merge_voices_dict(base_emotions, child_emotions)
     return merged
 
 

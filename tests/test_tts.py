@@ -1725,12 +1725,13 @@ class TestQwen3CudaLoader:
         assert captured["voice_clone_prompt"] == {"cached": True}, "必须传缓存的 prompt"
 
     def test_cuda采样参数与mlx同一阶梯(self):
-        """D68 + 2026-11-20 声学稳定性消融（方案 06）：云端与本地共用主/子解码阶梯。
+        """D68 + 2026-12-06 黄金三锚与采样甜点盲测（S1 胜出）：云端与本地共用主/子解码阶梯。
 
         期望值先在实现上核过：
-          主解码 SAMPLING     = [(0.70, 25), (0.60, 20), (0.50, 15)]
-          子解码 SUB_SAMPLING = [(0.60, 25), (0.50, 20), (0.40, 15)]
-          top_p TOP_P         = [0.90, 0.88, 0.85]
+          主解码 SAMPLING     = [(0.82, 35), (0.72, 28), (0.60, 20)]
+          主解码 TOP_P        = [0.93, 0.90, 0.88]
+          子解码 SUB_SAMPLING = [(0.65, 28), (0.55, 22), (0.45, 16)]
+          子解码 SUB_TOP_P    = [0.90, 0.88, 0.85]
         第 4 次停在最冷档，且子解码下限 ≥0.40（0.1 实测触发无 EOS 死循环）。
         """
         calls: list[dict] = []
@@ -1761,19 +1762,22 @@ class TestQwen3CudaLoader:
             for c in calls
         ]
         assert got == [
-            (0.70, 25, 0.90, 0.60, 25, 0.90),
-            (0.60, 20, 0.88, 0.50, 20, 0.88),
-            (0.50, 15, 0.85, 0.40, 15, 0.85),
-            (0.50, 15, 0.85, 0.40, 15, 0.85),
+            (0.82, 35, 0.93, 0.65, 28, 0.90),
+            (0.72, 28, 0.90, 0.55, 22, 0.88),
+            (0.60, 20, 0.88, 0.45, 16, 0.85),
+            (0.60, 20, 0.88, 0.45, 16, 0.85),
         ]
-        assert t.sampling_for(1) == (0.70, 25), "云端首试必须与本地 mlx 首试同档"
-        assert t.sub_sampling_for(1) == (0.60, 25, 0.90)
+        assert t.sampling_for(1) == (0.82, 35), "云端首试必须与本地 mlx 首试同档"
+        assert t.top_p_for(1) == 0.93
+        assert t.sub_sampling_for(1) == (0.65, 28, 0.90)
         assert all(st >= 0.40 for st, _ in t.Engine.SUB_SAMPLING), "子解码下限必须 >=0.40 防死循环"
 
     def test_sampling_for拒绝attempt0(self):
         """attempt 从 1 起；0 若静默取 SAMPLING[-1] 会拿到最冷档，属于静默错。"""
         with pytest.raises(ValueError):
             t.sampling_for(0)
+        with pytest.raises(ValueError):
+            t.top_p_for(0)
         with pytest.raises(ValueError):
             t.sub_sampling_for(0)
 
@@ -2089,9 +2093,9 @@ class TestQwen3MlxPath:
         eng.lang_code = "zh"
         eng._synthesize_mlx("你好。", attempt=1, seed=7)
         assert seen["lang_code"] == "chinese", "绝不能把 zh 原样传给 mlx-audio"
-        assert seen["temperature"] == 0.70
-        assert seen["top_k"] == 25
-        assert seen["top_p"] == 0.90
+        assert seen["temperature"] == 0.82
+        assert seen["top_k"] == 35
+        assert seen["top_p"] == 0.93
 
 
 class _SeedEngine(_FakeEngine):
@@ -4053,3 +4057,305 @@ class TestTurnGapAndPause:
         assert (segs[0].label, segs[0].text, segs[0].emotion, segs[0].speed, segs[0].voice, segs[0].pause) == (
             "2", "有效正文。", None, None, "a", None
         )
+
+
+class TestEmotionMultiAnchor:
+    """2026-12-06 黄金多锚点 ICL 情绪驱动 + S1 甜点 + 段级情绪复用契约（SYNTH_LOGIC_VERSION = 9）。"""
+
+    def test_情绪锚点成对校验与指纹键(self):
+        cfg = {
+            "emotions": {
+                "平静叙述": {},
+                "轻快吐槽": {
+                    "icl_anchor_audio": "data/voice/reference/seg6_zh_lively.wav",
+                    "icl_anchor_text": "她以为手心里握着名字，摊开一看，写的居然是喜欢你。",
+                },
+                "递进强调": {
+                    "icl_anchor_audio": "data/voice/reference/seg6_zh_emphatic.wav",
+                    "icl_anchor_text": "可浦岛隧道最大的残酷就在于——传说是假的。",
+                },
+                "半配情绪": {
+                    "icl_anchor_audio": "data/voice/reference/half.wav",
+                },
+                "空白锚点": {
+                    "icl_anchor_audio": "   ",
+                    "icl_anchor_text": "有字",
+                },
+                "错类型": {
+                    "icl_anchor_audio": 123,
+                    "icl_anchor_text": "有字",
+                },
+            }
+        }
+        assert t._emotion_anchor_key(cfg, None) is None
+        assert t._emotion_anchor_key(cfg, "平静叙述") is None
+        k_lively = t._emotion_anchor_key(cfg, "轻快吐槽")
+        k_emph = t._emotion_anchor_key(cfg, "递进强调")
+        assert k_lively is not None and k_lively.startswith("data/voice/reference/seg6_zh_lively.wav#")
+        assert k_emph is not None and k_emph != k_lively
+        # 命名音色绝不继承默认音色的情绪锚点
+        assert t._emotion_anchor_key(cfg, "轻快吐槽", voice="caocao") is None
+        assert t._emotion_anchor_key(cfg, "轻快吐槽", voice="default") == k_lively
+
+        # 修改锚点文本必须改变指纹键
+        cfg_text_changed = copy.deepcopy(cfg)
+        cfg_text_changed["emotions"]["轻快吐槽"]["icl_anchor_text"] = "改了锚点文本。"
+        assert t._emotion_anchor_key(cfg_text_changed, "轻快吐槽") != k_lively
+
+        # 半配 / 空白 / 非字符串立即失败
+        for bad in ("半配情绪", "空白锚点", "错类型"):
+            with pytest.raises(SystemExit):
+                t.resolve_emotion(cfg, bad)
+
+    def test_cuda按情绪切换icl锚点并始终钉死seg6原声纹且命名音色隔离(self, monkeypatch, tmp_path):
+        from pathlib import Path
+
+        ref_seg6 = tmp_path / "seg6.wav"
+        anc_d0 = tmp_path / "d0.wav"
+        anc_l1 = tmp_path / "l1.wav"
+        ref_cc = tmp_path / "cc.wav"
+        for p in (ref_seg6, anc_d0, anc_l1, ref_cc):
+            p.write_bytes(b"RIFF")
+        monkeypatch.setattr(paths, "ROOT", tmp_path)
+
+        prompt_calls: list[dict] = []
+        gen_calls: list[dict] = []
+
+        class FakeModel:
+            def create_voice_clone_prompt(self, **kw):
+                prompt_calls.append(kw)
+                if kw.get("x_vector_only_mode"):
+                    return [{"ref_code": None, "ref_spk_embedding": f"XVEC:{Path(kw['ref_audio']).name}"}]
+                return [{
+                    "ref_code": f"CODE:{Path(kw['ref_audio']).name}:{kw.get('ref_text')}",
+                    "ref_spk_embedding": f"ANC_XVEC:{Path(kw['ref_audio']).name}",
+                }]
+
+            def generate_voice_clone(self, **kw):
+                gen_calls.append(kw)
+                return ([np.full(2400, 0.1, dtype=np.float32)], 24000)
+
+        monkeypatch.setattr(t, "_load_qwen3_cuda", lambda cfg, mdir: FakeModel())
+        cfg = {
+            "engine": "qwen3_tts_cuda",
+            "model": "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+            "ref_audio": "seg6.wav",
+            "icl_anchor_audio": "d0.wav",
+            "icl_anchor_text": "平静基调锚点。",
+            "lang_code": "zh",
+            "voices": {
+                "caocao": {"ref_audio": "cc.wav", "lang_code": "zh"},
+            },
+            "emotions": {
+                "平静叙述": {},
+                "显式同默认": {"icl_anchor_audio": "d0.wav", "icl_anchor_text": "平静基调锚点。"},
+                "轻快吐槽": {"icl_anchor_audio": "l1.wav", "icl_anchor_text": "轻快吐槽锚点。"},
+                "缺失锚点": {"icl_anchor_audio": "no_such.wav", "icl_anchor_text": "不存在。"},
+            },
+        }
+        eng = t.Engine(cfg)
+        assert len(prompt_calls) == 2  # 初始化：seg6 xvec + d0 icl
+
+        # 1. 平静叙述与显式同默认直接复用默认档案，不重提
+        eng._synthesize_cuda("句一。", attempt=1, seed=7, emo_params=cfg["emotions"]["平静叙述"])
+        eng._synthesize_cuda("句二。", attempt=1, seed=7, emo_params=cfg["emotions"]["显式同默认"])
+        assert len(prompt_calls) == 2
+        assert gen_calls[0]["voice_clone_prompt"] is eng.voice_prompt
+        assert gen_calls[1]["voice_clone_prompt"] is eng.voice_prompt
+
+        # 2. 轻快吐槽懒建一次并缓存，且复用 seg6 原始 x-vector（不再额外抽 xvec）
+        eng._synthesize_cuda("句三。", attempt=1, seed=7, emo_params=cfg["emotions"]["轻快吐槽"])
+        eng._synthesize_cuda("句四。", attempt=1, seed=7, emo_params=cfg["emotions"]["轻快吐槽"])
+        assert len(prompt_calls) == 3, "只需为 l1 调一次 ICL prompt，二次命中缓存且复用 seg6 xvec"
+        l1_prompt = gen_calls[2]["voice_clone_prompt"]
+        assert l1_prompt is gen_calls[3]["voice_clone_prompt"]
+        assert l1_prompt[0]["ref_code"] == "CODE:l1.wav:轻快吐槽锚点。"
+        assert l1_prompt[0]["ref_spk_embedding"] == "XVEC:seg6.wav", "情绪锚点必须钉死 seg6 原始声纹"
+        assert gen_calls[2]["x_vector_only_mode"] is False
+
+        # 3. 命名音色 caocao 传入轻快吐槽 emo_params 绝不串入 seg6 情绪锚点
+        eng._synthesize_cuda(
+            "句五。", attempt=1, seed=7, voice="caocao", emo_params=cfg["emotions"]["轻快吐槽"]
+        )
+        cc_prompt = gen_calls[4]["voice_clone_prompt"]
+        assert cc_prompt[0]["ref_spk_embedding"] == "XVEC:cc.wav"
+        assert gen_calls[4]["x_vector_only_mode"] is True
+
+        # 4. 缺失情绪锚点文件立即失败
+        with pytest.raises(SystemExit, match="情绪 ICL 锚点干声不存在"):
+            eng._synthesize_cuda("句六。", attempt=1, seed=7, emo_params=cfg["emotions"]["缺失锚点"])
+
+    def test_mlx通道按情绪切换icl锚点并透传S1主子top_p(self, monkeypatch, tmp_path):
+        ref_seg6 = tmp_path / "seg6.wav"
+        anc_l1 = tmp_path / "l1.wav"
+        ref_seg6.write_bytes(b"RIFF")
+        anc_l1.write_bytes(b"RIFF")
+        monkeypatch.setattr(paths, "ROOT", tmp_path)
+
+        captured: dict = {}
+
+        def fake_mlx_icl(model, text, **kw):
+            captured["text"] = text
+            captured.update(kw)
+            return np.full(2400, 0.1, dtype=np.float32), 24000
+
+        monkeypatch.setattr(t, "_qwen3_mlx_icl_audio", fake_mlx_icl)
+
+        class FakeEng:
+            kind = "qwen3_tts"
+            MAX_MEL_TOKENS = t.Engine.MAX_MEL_TOKENS
+            model = object()
+            ref_audio = str(ref_seg6)
+            ref_text = None
+            lang_code = "zh"
+            use_icl = False
+            icl_anchor_audio = None
+            icl_anchor_text = None
+            _mlx_spk_embed = "SEG6_MLX_SPK"
+            _emotion_profiles = {
+                (str(anc_l1.resolve()), "轻快锚点。"): {
+                    "ref_audio": str(ref_seg6),
+                    "ref_text": None,
+                    "lang_code": "zh",
+                    "use_icl": True,
+                    "voice_prompt": None,
+                    "_mlx_spk_embed": "SEG6_MLX_SPK",
+                    "_mlx_anchor_codes": "L1_CODES",
+                    "_mlx_anchor_text_ids": "L1_TEXT_IDS",
+                    "ref_mel": None,
+                }
+            }
+
+        emo_params = {"icl_anchor_audio": "l1.wav", "icl_anchor_text": "轻快锚点。"}
+        audio, sr = t.Engine._synthesize_mlx(FakeEng(), "吐槽一句。", attempt=1, seed=7, emo_params=emo_params)
+        assert sr == 24000 and audio.size == 2400
+        assert captured["ref_codes"] == "L1_CODES"
+        assert captured["ref_text_ids"] == "L1_TEXT_IDS"
+        assert captured["speaker_embed"] == "SEG6_MLX_SPK"
+        assert (captured["temp"], captured["top_k"], captured["top_p"]) == (0.82, 35, 0.93)
+        assert (captured["sub_temp"], captured["sub_top_k"], captured["sub_top_p"]) == (0.65, 28, 0.90)
+
+    def test_情绪锚点变更只精准重配受影响段并兼容v8旧manifest(self, tmp_path):
+        for i in (1, 2, 3):
+            (tmp_path / f"seg-0{i}.wav").write_bytes(b"RIFF")
+        cfg = {
+            "engine": "qwen3_tts_cuda",
+            "model": "m",
+            "ref_audio": "seg6.wav",
+            "icl_anchor_audio": "d0.wav",
+            "icl_anchor_text": "平静。",
+            "readings": {},
+            "pinyin_injections": {},
+            "voices": {"caocao": {"ref_audio": "cc.wav", "lang_code": "zh"}},
+            "emotions": {
+                "平静叙述": {},
+                "轻快吐槽": {"icl_anchor_audio": "l1.wav", "icl_anchor_text": "轻快。"},
+                "递进强调": {"icl_anchor_audio": "e3.wav", "icl_anchor_text": "强调。"},
+                "激越陈词": {"icl_anchor_audio": "e3.wav", "icl_anchor_text": "强调。"},
+            },
+        }
+        k_l1 = t._emotion_anchor_key(cfg, "轻快吐槽")
+        vref_cc = t._voice_ref_key(cfg, "caocao")
+
+        # 构造 v9 manifest：段1平静，段2轻快吐槽，段3命名音色caocao+轻快吐槽
+        seg1 = t.Segment(1, "1", "甲。", emotion="平静叙述")
+        seg2 = t.Segment(2, "2", "乙。", emotion="轻快吐槽")
+        seg3 = t.Segment(3, "3", "丙。", emotion="轻快吐槽", voice="caocao")
+        old_v9 = {
+            **t._voice_fingerprint(cfg),
+            "segments": [
+                {
+                    "index": 1, "label": "1", "text": "甲。", "file": "seg-01.wav",
+                    "duration": 1.0, "cer": 0.0, "attempts": 1, "speakable": "甲。",
+                    "emotion": "平静叙述", "emotion_anchor": None, "pause_after": 0.72, "synth_logic": 9,
+                },
+                {
+                    "index": 2, "label": "2", "text": "乙。", "file": "seg-02.wav",
+                    "duration": 1.0, "cer": 0.0, "attempts": 1, "speakable": "乙。",
+                    "emotion": "轻快吐槽", "emotion_anchor": k_l1, "pause_after": 1.08, "synth_logic": 9,
+                },
+                {
+                    "index": 3, "label": "3", "text": "丙。", "file": "seg-03.wav",
+                    "duration": 1.0, "cer": 0.0, "attempts": 1, "speakable": "丙。",
+                    "emotion": "轻快吐槽", "voice": "caocao", "voice_ref": vref_cc,
+                    "emotion_anchor": None, "pause_after": 0.72, "synth_logic": 9,
+                },
+            ],
+        }
+        # 1. 无变化全复用
+        assert set(t._reusable(old_v9, [seg1, seg2, seg3], tmp_path, cfg)) == {1, 2, 3}
+
+        # 2. 稿件把段1改为递进强调 → 只废段1
+        seg1_emph = t.Segment(1, "1", "甲。", emotion="递进强调")
+        assert set(t._reusable(old_v9, [seg1_emph, seg2, seg3], tmp_path, cfg)) == {2, 3}
+
+        # 3. 稿件把段2改回平静叙述 → 只废段2
+        seg2_calm = t.Segment(2, "2", "乙。", emotion="平静叙述")
+        assert set(t._reusable(old_v9, [seg1, seg2_calm, seg3], tmp_path, cfg)) == {1, 3}
+
+        # 4. 配置更换轻快吐槽锚点文本 → 只废段2，段1与命名音色段3不受波及
+        cfg_l1_v2 = copy.deepcopy(cfg)
+        cfg_l1_v2["emotions"]["轻快吐槽"]["icl_anchor_text"] = "新版轻快锚点。"
+        assert set(t._reusable(old_v9, [seg1, seg2, seg3], tmp_path, cfg_l1_v2)) == {1, 3}
+
+        # 5. 旧 v8 manifest：未改 `情绪:` 时保留复用（不替人花钱），改了段2 `情绪:` 才重配段2
+        old_v8 = {
+            **t._voice_fingerprint(cfg),
+            "synth_logic": 8,
+            "segments": [
+                {
+                    "index": 1, "label": "1", "text": "甲。", "file": "seg-01.wav",
+                    "duration": 1.0, "cer": 0.0, "attempts": 1, "speakable": "甲。",
+                    "emotion": "激越陈词", "synth_logic": 8,
+                },
+                {
+                    "index": 2, "label": "2", "text": "乙。", "file": "seg-02.wav",
+                    "duration": 1.0, "cer": 0.0, "attempts": 1, "speakable": "乙。",
+                    "emotion": "平静叙述", "synth_logic": 8,
+                },
+            ],
+        }
+        s1_v8 = t.Segment(1, "1", "甲。", emotion="激越陈词")
+        s2_v8_same = t.Segment(2, "2", "乙。", emotion="平静叙述")
+        s2_v8_edited = t.Segment(2, "2", "乙。", emotion="轻快吐槽")
+        assert set(t._reusable(old_v8, [s1_v8, s2_v8_same], tmp_path, cfg)) == {1, 2}
+        assert set(t._reusable(old_v8, [s1_v8, s2_v8_edited], tmp_path, cfg)) == {1}
+
+    def test_extends字段级合并emotions与probe透传emotion(self, tmp_path, monkeypatch):
+        cfg_dir = tmp_path / "config"
+        cfg_dir.mkdir()
+        (cfg_dir / "voice.json").write_text(json.dumps({
+            "engine": "qwen3_tts",
+            "model": "m",
+            "ref_audio": "seg6.wav",
+            "emotions": {
+                "平静叙述": {},
+                "轻快吐槽": {"icl_anchor_audio": "l1.wav", "icl_anchor_text": "轻快。"},
+            },
+        }, ensure_ascii=False), encoding="utf-8")
+        (cfg_dir / "voice.cloud.json").write_text(json.dumps({
+            "_extends": "voice.json",
+            "engine": "qwen3_tts_cuda",
+            "emotions": {
+                "递进强调": {"icl_anchor_audio": "e3.wav", "icl_anchor_text": "强调。"},
+            },
+        }, ensure_ascii=False), encoding="utf-8")
+        monkeypatch.setattr(paths, "CONFIG", cfg_dir)
+        merged = t.load_config(cfg_dir / "voice.cloud.json")
+        assert "轻快吐槽" in merged["emotions"] and "递进强调" in merged["emotions"]
+
+        # probe --emotion 与 --ref 互斥
+        with pytest.raises(SystemExit, match="互斥"):
+            t.probe("试音", cfg_dir / "voice.json", tmp_path / "o.wav", ref=tmp_path / "r.wav", emotion="轻快吐槽")
+
+        # CLI `main()` 透传 --emotion 到 probe
+        cli_calls: list[dict] = []
+        monkeypatch.setattr(
+            t, "probe",
+            lambda text, cfg_p, out, ref, seed, voice=None, emotion=None: cli_calls.append(
+                {"text": text, "voice": voice, "emotion": emotion}
+            ),
+        )
+        monkeypatch.setattr(t.sys, "argv", ["tts", "probe", "吐槽", "--emotion", "轻快吐槽"])
+        assert t.main() == 0
+        assert cli_calls == [{"text": "吐槽", "voice": None, "emotion": "轻快吐槽"}]
