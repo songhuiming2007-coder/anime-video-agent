@@ -1126,55 +1126,40 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         "side_effect": False,
         "adr": "ADR-0018",
         "description": (
-            "读取与当前任务相关的文本及结构化数据文件（只读）：涵盖当期/当卷、所属企划总纲与全部兄弟卷、"
-            "其他期目录（area=episodes）、data/library/ 笔记与资料，以及仓库文档/技能/非凭据配置（area=repo）；"
-            "支持 facts.jsonl。支持可选切片/检索参数：核对稿件局部段落用 segments（如 \"147-153\"），"
-            "查 facts.jsonl 某条事实或关键词用 query（如 \"F078\" 或关键词，可穿透超过 200KB 的文件），"
-            "按行号读大文本用 start_line/end_line；不传则读取全文（上限 200KB）。"
-            "硬排除 03-audio/、04-patch/、记忆文件（memory.md / 00-memory.md 及日志由系统自动校验注入，未注入即当前为空，严禁用本工具直读）、"
-            "会话/事件/审批日志与 *.local.* 凭据（skills/ 下的 *.local.md 本机写稿与声音指南例外）；对当期状态卡标为 ✗ 的产物（如当期尚未生成的 01-hero-shots.md / 02-script.draft.md）不要盲猜试读。"
+            "只读当期/企划与兄弟卷/其他期/library/仓库非凭据文本及 JSONL（全文上限 64KB，当期主稿 100KB）。"
+            "局部核对用 segments/query/start_line+end_line（三者互斥，可穿透大文件）。"
+            "硬排除 03-audio/、04-patch/、记忆文件、日志与 *.local.* 凭据（skills/*.local.md 例外）；"
+            "状态卡标 ✗ 的缺失文件勿盲猜试读。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "相对路径，如 01-topic.md、facts.jsonl、01-声带裂隙/02-script.md、docs/runbook/02-script.md",
+                    "description": "相对路径，如 01-topic.md、facts.jsonl、docs/runbook/02-script.md",
                 },
                 "area": {
                     "type": "string",
                     "enum": ["episode", "project", "library", "episodes", "repo"],
-                    "description": (
-                        "可选，读哪个区：episode=当期/当卷目录；project=所属企划（含企划文件与所有兄弟卷，企划/卷会话均可用）；"
-                        "library=data/library；episodes=data/episodes 下其他期（只读）；"
-                        "repo=仓库 docs/、skills/、config/（非凭据）、tickets/、AGENTS.md、README.md。"
-                        "省略则按 当期 → 所属企划（含兄弟卷）→ library → 明确前缀（data/episodes/...、docs/... 等）顺序查找"
-                    ),
+                    "description": "可选读域：episode/project/library/episodes/repo；省略按当期→企划→library→明确前缀查找",
                 },
                 "segments": {
                     "type": "string",
-                    "description": (
-                        "可选，按稿件 `## 段落 N` 精确切片读取（与 start_line/end_line、query 互斥），"
-                        "如 \"147-153\"、\"151\"、\"136,142-146\"；自动附带所属章节/子节标题"
-                    ),
+                    "description": "按 `## 段落 N` 切片，如 \"147-153\"、\"136,142-146\"（含所属章节标题）",
                 },
                 "start_line": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "可选，1-based 起始行号（与 segments、query 互斥）；省略 end_line 时默认向后读 200 行",
+                    "description": "1-based 起始行；省略 end_line 默认读 200 行",
                 },
                 "end_line": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "可选，1-based 结束行号（含，与 segments、query 互斥）；省略 start_line 时从第 1 行起",
+                    "description": "1-based 结束行（含）；省略 start_line 从第 1 行起",
                 },
                 "query": {
                     "type": "string",
-                    "description": (
-                        "可选，在目标文件内定点检索（与 segments、start_line/end_line 互斥）："
-                        "对 .jsonl（如 facts.jsonl）支持按 ID 精确查（如 \"F078\" 或 \"F051,F078\"）或关键词查完整记录；"
-                        "对普通文本返回命中行及前后上下文"
-                    ),
+                    "description": "文件内检索：.jsonl 支持按 ID（如 \"F078\"）或关键词；普通文本返回命中上下文",
                 },
             },
             "required": ["path"],
@@ -1185,9 +1170,9 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         "name": "write_episode_file",
         "adr": "ADR-0018",
         "description": (
-            "写入当期稿件文件（白名单见 filename）。写 01-topic.md 必须 confirmed=true 且需人显式确认。"
-            "02-script.md 还不存在时写 02-script.draft.md；02-script.md 存在后只改 02-script.md（草稿冻结），"
-            "不弹卡，写前旧版自动留底；写之前先问人（人已说清怎么改的直接写）。改已有文件的一两段时用 edits 只传改动的片段，不要整篇重写；02-script.md 存在后只收 edits。"
+            "写白名单期文件（大多免卡、覆盖前自动留底；副作用须先问人）。"
+            "写 01-topic.md 须 confirmed=true（普通期配音前禁填 BGM）；"
+            "改已有文件优先用 edits，02-script.md 存在后只收 edits 且草稿冻结。"
         ),
         "parameters": {
             "type": "object",
@@ -1195,20 +1180,17 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
                 "filename": {
                     "type": "string",
                     "enum": sorted(EPISODE_WRITABLE_FILES | PROJECT_WRITABLE_FILES),
-                    "description": "白名单内的文件名；00-project.md 只在企划会话里可写（改卷表 / 企划名 / 合集会弹卡）",
+                    "description": "白名单文件名；00-project.md 仅企划会话可写（改机读字段弹卡）",
                 },
-                "content": {"type": "string", "description": "完整文件内容（新建或整篇重写；与 edits 二选一；已存在的 02-script.md 不收）"},
+                "content": {"type": "string", "description": "全文（新建或整写；与 edits 互斥；已有 02-script.md 拒收）"},
                 "edits": {
                     "type": "array",
-                    "description": (
-                        "局部替换（与 content 二选一）：按顺序把 old 换成 new；每个 old 必须在文件中恰好出现一次，"
-                        "带上足够的上下文保证唯一"
-                    ),
+                    "description": "按序局部替换（与 content 互斥）；每条 old 须在现版中恰好唯一出现",
                     "items": {
                         "type": "object",
                         "properties": {
-                            "old": {"type": "string", "description": "要替换的原文片段（逐字）"},
-                            "new": {"type": "string", "description": "替换后的文字"},
+                            "old": {"type": "string", "description": "逐字原文"},
+                            "new": {"type": "string", "description": "替换文本"},
                         },
                         "required": ["old", "new"],
                         "additionalProperties": False,
@@ -1216,7 +1198,7 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
                 },
                 "confirmed": {
                     "type": "boolean",
-                    "description": "写 01-topic.md 时必须为 true（人类已确认）",
+                    "description": "写 01-topic.md 时必填 true（已获人确认）",
                 },
             },
             "required": ["filename"],
@@ -1227,18 +1209,18 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         "name": "list_episodes",
         "side_effect": False,
         "adr": "ADR-0018",
-        "description": "列出可见期目录（排除 . 与 _ 前缀），返回期名列表与每期的阶段及阻塞标记（episodes_detail）。无参数。",
+        "description": "列出可见期目录与每期阶段/阻塞状态（episodes_detail）。",
         "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     "read_status": {
         "name": "read_status",
         "side_effect": False,
         "adr": "ADR-0018",
-        "description": "读取某期的阶段状态卡（当前工序、停机点、advisories、推荐命令）。",
+        "description": "读取期阶段状态卡（工序、停机点、advisories、推荐命令；09 附 publish_gaps）。",
         "parameters": {
             "type": "object",
             "properties": {
-                "episode": {"type": "string", "description": "期号或期目录路径；省略则用当期"},
+                "episode": {"type": "string", "description": "期名或路径；省略用当期"},
             },
             "additionalProperties": False,
         },
@@ -1247,20 +1229,15 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         "name": "run_pipeline",
         "adr": "ADR-0018",
         "description": (
-            "校验白名单内的 pipeline 子命令（如 tts --redo 2,4,5，段号逗号分隔）并返回规范化 argv。"
-            "**校验通过即在本对话回路内真执行，大多不弹卡**（ADR-0030）：有副作用的命令先在对话里问人、人同意再调，"
-            "人已明确说了要跑的直接调；只有云端计费/维护（cloud up/run/down 等）、写 config/ 的四条例外"
-            "（corrections global、calibration set、bgm register、cloud connect/use）、越过人工关卡的选项、tickets open、assemble、facts promote 会弹审批卡。"
-            "tickets open 必填 --call/--blocked/--symptom/--expected/--repro/--why。"
-            "实时输出与尾部日志（stdout_tail/stderr_tail）回喂给你做汇报；"
-            "--force/--force-all/cloud exec 一律拒收。"
-            "只读命令：check_script、status、corrections check、"
-            "vindex who <番> <集> --start mm:ss --end mm:ss（列该时段画面里已识别的角色；没列出不等于不在场）。"
+            "执行白名单 pipeline 子命令（期目录自动补位；大多免卡，有副作用先问人）。"
+            "仅云端计费/维护、写 config 四例外（corrections global/calibration set/bgm register/cloud connect|use）、"
+            "tickets open（必填 --call/--blocked/--symptom/--expected/--repro/--why）、assemble、facts promote 与越过人工关卡选项弹卡；"
+            "拒收 --force/--force-all/cloud exec。只读：check_script、status、corrections check、vindex who <番> <集> --start/--end。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "command": {"type": "string", "description": "如 'tts --redo 2,4,5'（段号逗号分隔）或 'clips'"},
+                "command": {"type": "string", "description": "如 'tts --redo 2,4,5'（段号逗号连写）或 'clips'"},
             },
             "required": ["command"],
             "additionalProperties": False,
@@ -1271,20 +1248,17 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         "side_effect": False,
         "adr": "ADR-0018",
         "description": (
-            "只读检索。source=notes（默认）：在 data/library/ 笔记里做大小写不敏感的子串检索，返回命中片段。"
-            "source=subs：检索字幕台词，命中返回集号、时间码、本句与前后句；只给 episode 不给 query 则返回整集台词。"
-            "剧情断言（某集某时间码发生了什么）先用 subs 查。字幕只有台词，没有说话人和画面；"
-            "无台词的戏查不到，查不到不等于没有这场戏。"
-            "画面里有谁用 run_pipeline 的 vindex who 查。"
+            "只读检索：source=notes（默认）查 data/library/ 笔记；source=subs 查字幕台词（仅给 episode 返回整集）。"
+            "字幕无说话人和画面，无台词戏查不到不等于不存在；画面人物用 run_pipeline `vindex who`。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "检索词（source=subs 且给了 episode 时可省略）"},
-                "limit": {"type": "integer", "description": "最多返回几条（默认 5，上限 20）"},
-                "source": {"type": "string", "enum": ["notes", "subs"], "description": "检索笔记还是字幕，默认 notes"},
-                "episode": {"type": "string", "description": "仅 subs：限定一集，如 S01E09"},
-                "anime": {"type": "string", "description": "仅 subs：番名短名；省略则取本期 01-topic.md 的素材番"},
+                "query": {"type": "string", "description": "检索词（subs 且指定 episode 时可省）"},
+                "limit": {"type": "integer", "description": "返回条数（默认 5，上限 20）"},
+                "source": {"type": "string", "enum": ["notes", "subs"], "description": "notes 或 subs"},
+                "episode": {"type": "string", "description": "仅 subs：限定集号，如 S01E09"},
+                "anime": {"type": "string", "description": "仅 subs：番短名；省略取 01-topic.md"},
             },
             "required": [],
             "additionalProperties": False,
@@ -1294,11 +1268,7 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         "name": "web_search",
         "side_effect": False,
         "adr": "ADR-0021",
-        "description": (
-            "关键词联网检索（只读）。由配置的检索服务按序尝试（provider 字段写明这次是哪一家答的），"
-            "返回标题/URL/摘要三元组清单；摘要只够辨认页面，要全文用 web_fetch。"
-            "全部检索服务失败会逐家如实报错，严禁静默降级为水百科。"
-        ),
+        "description": "联网关键词检索（只读），返回标题/URL/摘要；取全文用 web_fetch，全失败如实报错。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -1314,21 +1284,14 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         "side_effect": False,
         "adr": "ADR-0021",
         "description": (
-            "抓取单个 URL 的网页净文（只读，升级链第一级静态获取）。"
-            "限 http/https，拒连内网与二进制内容；失败如实报错并提示升级 crawl。"
-            "全文与完整链接/图片列表自动留档至 fetch-log 并返回 fetch_file / refs_file 路径，"
-            "可用 read_artifact(area='library', query=...) 按需检索。"
-            "默认返回前 5 条 links/images 样本与总数；传 include_refs=true（或在 asset 模式下）返回完整清单。"
-            "补料要用的图交 acquire_propose（type scan）由人审，不许自己下载。"
+            "一级静态抓取 http(s) 网页净文（只读），自动留档返回 fetch_file/refs_file。"
+            "默认回前 5 条 links/images（asset 或 include_refs=true 回全量）；失败升级 crawl。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "url": {"type": "string", "description": "http/https URL"},
-                "include_refs": {
-                    "type": "boolean",
-                    "description": "是否返回完整 links / images 清单（默认 false 仅返回前 5 条样本与 refs_file 路径；asset 模式默认返回完整清单）",
-                },
+                "include_refs": {"type": "boolean", "description": "是否返回完整 links/images（默认 false）"},
             },
             "required": ["url"],
             "additionalProperties": False,
@@ -1337,35 +1300,31 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     "write_note": {
         "name": "write_note",
         "adr": "ADR-0028",
-        # 不标 side_effect：fail-closed 默认 True，每次写都弹人审卡（卡上带 diff）
         "description": (
-            "写番剧笔记 data/library/notes/<番>.md（target=notes），或填已有笔记对抗审查报告的终审表"
-            "（target=review，report 给报告文件名）。笔记是所有期共用的剧情事实源：按 workflow-history"
-            "「番剧笔记」节写厚（每集独立小节、4–8 个场景、带行级时间码的逐字台词与说话人、多源交叉、"
-            "分歧存档），在单独的会话里写，不在写稿时顺带改。改已有笔记用 edits 只传改动片段；"
-            "采纳对抗审查的更正时同时在笔记「已知更正记录」节记一笔。不需要期目录。"
+            "写番剧笔记 data/library/notes/<番>.md（target=notes）或填对抗审查终审表（target=review）。"
+            "不需期目录，单独会话维护（不在写稿会话顺改）；已有笔记只收 edits。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "anime": {"type": "string", "description": "番名（与 sources.json / 笔记文件名一致）"},
-                "target": {"type": "string", "enum": list(NOTE_TARGETS), "description": "notes=笔记本体；review=审查报告终审表"},
-                "report": {"type": "string", "description": "target=review 时：报告文件名，如 罪恶王冠-对抗审查报告-2026-10-09.md"},
-                "content": {"type": "string", "description": "完整内容（新建或整篇重写；与 edits 二选一；已存在的笔记本体不收）"},
+                "anime": {"type": "string", "description": "番名（与 sources.json/笔记名一致）"},
+                "target": {"type": "string", "enum": list(NOTE_TARGETS), "description": "notes=笔记；review=审查终审表"},
+                "report": {"type": "string", "description": "target=review 时的报告文件名"},
+                "content": {"type": "string", "description": "完整内容（与 edits 互斥；已有笔记拒收）"},
                 "edits": {
                     "type": "array",
-                    "description": "局部替换（与 content 二选一）：按顺序把 old 换成 new；每个 old 必须恰好出现一次",
+                    "description": "按序局部替换（与 content 互斥）；每条 old 须唯一出现",
                     "items": {
                         "type": "object",
                         "properties": {
-                            "old": {"type": "string", "description": "要替换的原文片段（逐字）"},
-                            "new": {"type": "string", "description": "替换后的文字"},
+                            "old": {"type": "string", "description": "逐字原文"},
+                            "new": {"type": "string", "description": "替换文本"},
                         },
                         "required": ["old", "new"],
                         "additionalProperties": False,
                     },
                 },
-                "reason": {"type": "string", "description": "这次改什么、依据是什么（卡上给人看）"},
+                "reason": {"type": "string", "description": "改动说明与依据"},
             },
             "required": ["anime", "target", "reason"],
             "additionalProperties": False,
@@ -1374,32 +1333,28 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     "acquire_propose": {
         "name": "acquire_propose",
         "adr": "ADR-0021",
-        # 不标 side_effect：fail-closed 默认 True（cli.py:_default_approve）；ADR-0030 起只读与多数工序免卡，见 session.review_tool_call
         "description": (
-            "把素材候选登记进 data/library/incoming/candidates.json（追加式、同 URL 跳过），系统随后逐条核对出处、"
-            "可得性、画质与授权，**不下载**。工具结果里的 `review.table` 是机器生成的候选表：原样给人看，不另写表，"
-            "不在对话里补分辨率、尺寸或授权。人说要哪几号，再 `acquire fetch <号>`；只有结论为「可下载」的能抓。"
-            "每条必须含 title/url/type/source/why/found_on：found_on 是你在哪一页看到这条的，那一页要已用 "
-            "web_fetch / crawl / browser 打开过；视频页或直链本身打开过时可填它自己。why 写补哪个缺口、凭什么认为是它"
-            "（skill: acquire-assets §一）（D100）。"
+            "登记素材候选并逐条核对出处/画质/授权，**不下载**。将结果 `review.table` 原样给人，"
+            "不另写表或自补规格；人点名后再 `acquire fetch <号>`（仅「可下载」项）。"
+            "found_on 须已抓取过；why 写明所补缺口与确认依据（禁「可能」）。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "candidates": {
                     "type": "array",
-                    "description": "一批候选（一次调用整批登记并核对，不下载）",
+                    "description": "候选列表（整批登记核对，不下载）",
                     "items": {
                         "type": "object",
                         "properties": {
                             "title": {"type": "string"},
-                            "url": {"type": "string", "description": "http/https 直链或视频页"},
+                            "url": {"type": "string", "description": "http(s) 直链或视频页"},
                             "type": {"type": "string", "enum": ["live", "mv", "scan", "interview"]},
-                            "source": {"type": "string", "description": "站点名 + 大致检索路径"},
-                            "why": {"type": "string", "description": "补哪个缺口 + 凭什么认为是它"},
-                            "expected_dur": {"type": ["number", "null"], "description": "秒数，可空"},
-                            "found_on": {"type": "string", "description": "在哪个页面上找到这条（该页须已抓过）"},
-                            "segment": {"type": "string", "description": "补第几段，可空"},
+                            "source": {"type": "string", "description": "站点与检索路径"},
+                            "why": {"type": "string", "description": "所补缺口与确认依据"},
+                            "expected_dur": {"type": ["number", "null"], "description": "预期秒数，可空"},
+                            "found_on": {"type": "string", "description": "发现该候选的已抓页面 URL"},
+                            "segment": {"type": "string", "description": "对应段号，可空"},
                         },
                         "required": ["title", "url", "type", "source", "why", "found_on"],
                         "additionalProperties": False,
@@ -1416,22 +1371,16 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         "adr": "ADR-0021",
         "requires_extra": "crawl4ai",
         "description": (
-            "无头渲染抓取单个 URL（只读，升级链第二级）。仅在 web_fetch 失败后使用，"
-            "reason 必填说明下级为何不够；stealth 仅在普通无头被盾时显式开启。"
-            "失败如实报错并提示升级 browser，严禁静默降级为水百科。"
-            "全文与完整图片列表自动留档并返回 fetch_file / refs_file；默认返回前 5 条 images 样本与总数，"
-            "传 include_refs=true（或在 asset 模式下）返回完整列表；补料用图交 acquire_propose 由人审。"
+            "二级无头渲染抓取（只读，web_fetch 失败后用；reason 必填，被盾开 stealth）。"
+            "自动留档返回 fetch_file/refs_file（默认 5 条 images 样本）；失败升级 browser。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "url": {"type": "string", "description": "http/https URL"},
-                "reason": {"type": "string", "description": "为什么 web_fetch 不够（其报错原文/遇到的盾）"},
-                "stealth": {"type": "boolean", "description": "绕盾模式，默认 false"},
-                "include_refs": {
-                    "type": "boolean",
-                    "description": "是否返回完整 images 清单（默认 false 仅返回前 5 条样本与 refs_file 路径；asset 模式默认返回完整清单）",
-                },
+                "reason": {"type": "string", "description": "web_fetch 不足的原因"},
+                "stealth": {"type": "boolean", "description": "反爬绕盾模式，默认 false"},
+                "include_refs": {"type": "boolean", "description": "是否返回完整 images（默认 false）"},
             },
             "required": ["url", "reason"],
             "additionalProperties": False,
@@ -1442,26 +1391,20 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         "adr": "ADR-0021",
         "requires_extra": "playwright",
         "description": (
-            "登录态浏览器（升级链第三级；ADR-0030 起不弹卡，每次启动落审批事件）。"
-            "action：navigate / extract_text / screenshot；profile 独立持久化、路径由配置钉死。"
-            "仅在 crawl 也不够、必须登录态，或要截网页物证时使用，reason 必填。"
-            "screenshot（D122）：打开 url，只按 selector 或 text（本段原样连续短句）截出对应那一段或表格，"
-            "禁传 html/body 或长文外层容器；PNG 存进 data/library/incoming/、写抓取留档与台账，之后照常 acquire register（企划卷进企划池）。"
-            "expect_text 必填：截到区域的文字里没有这句话、或缩进 1080p 成片框尺寸后 OCR 认不出，都不保存。回执报入池放大倍数与构图，FAIL 门禁会拒；"
-            "不回图片，要看图另调 view_image。截图会临时重启浏览器，之前打开的页面不保留。"
+            "三级独立 profile 浏览器（crawl 不足、需登录态或截网页物证时用；reason 必填）。"
+            "screenshot 须给 selector 或 text（禁 html/body 整页）与 expect_text，过 1080p OCR 与门禁落 incoming/，看图用 view_image。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "action": {"type": "string", "enum": ["navigate", "extract_text", "screenshot"]},
-                "url": {"type": "string", "description": "navigate / screenshot 的目标 URL"},
-                "reason": {"type": "string", "description": "为什么 crawl 不够/为何需要登录态/截这张图证什么"},
-                "selector": {"type": "string", "description": "screenshot：目标段落/表格元素的精确 CSS 选择器（不传 html/body 等整页容器；与 text 二选一）"},
-                "text": {"type": "string", "description": "screenshot：本段页面原样出现的一段短文字，自动定位到该段元素（与 selector 二选一）"},
-                "expect_text": {"type": "string", "description": "screenshot 必填：截图里必须出现的本段证言原文或关键数据（核对 DOM 与 1080p 成片尺寸 OCR）"},
-                "name": {"type": "string", "description": "screenshot 可选：文件名提示（缺省用页面标题）"},
-                "scale": {"type": "integer", "enum": [2, 3, 4],
-                          "description": "screenshot 可选：像素密度倍数，缺省 2；正文栏窄、回执门禁 FAIL 时用 3 或 4 重截"},
+                "url": {"type": "string", "description": "navigate/screenshot 目标 URL"},
+                "reason": {"type": "string", "description": "升级或截图用途"},
+                "selector": {"type": "string", "description": "screenshot 精确元素 CSS（禁整页；与 text 互斥）"},
+                "text": {"type": "string", "description": "screenshot 定位用本段短原文（与 selector 互斥）"},
+                "expect_text": {"type": "string", "description": "screenshot 必填：须出现在局部图中的证言原文"},
+                "name": {"type": "string", "description": "screenshot 可选文件名"},
+                "scale": {"type": "integer", "enum": [2, 3, 4], "description": "screenshot 像素倍率（默认 2，栏窄用 3/4）"},
             },
             "required": ["action", "reason"],
             "additionalProperties": False,
@@ -1471,13 +1414,9 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         "name": "chrome",
         "adr": "plans/2026-11-14-chrome-devtools-mcp-spec.md",
         "description": (
-            "主力 Chrome 后台通道（chrome-devtools-mcp --autoConnect，连接用户日常 Chrome 144+ 登录态）。"
-            "公开网页仍先走 web_fetch / crawl / browser；本工具仅在需主力账号登录态、多步点击展开/拦截 XHR、"
-            "或协助处理用户已在 Chrome 打开的页面时使用。"
-            "新建页固定后台打开、不切前台；默认只读并限制操作与关闭 AVA 自建标签页，"
-            "读取/操作用户既有标签页须显式传 allow_existing=true 经人审批准。"
-            "extract_text 写入 fetch-log 留档池供 fact_add 引用；screenshot 默认保存至缓存并随本轮附图回看，"
-            "传 save_evidence=true（须写 reason/uid/expect_text 且禁 full_page）才按 D122/D141 校验局部构图与 1080p OCR 并落 data/library/incoming/。"
+            "四级主力 Chrome 后台通道（仅主力登录态、多步交互/抓 XHR 或处理用户已开页兜底）。"
+            "新建页固定后台；碰用户既有页须 allow_existing=true（弹卡），JS 执行与高敏站点弹卡。"
+            "extract_text 入 fetch-log；screenshot 传 save_evidence=true（必填 uid/reason/expect_text、禁 full_page）过 OCR 落 incoming/。"
         ),
         "parameters": {
             "type": "object",
@@ -1500,55 +1439,37 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
                         "evaluate",
                     ],
                 },
-                "url": {"type": "string", "description": "open / navigate(nav_type=url) 目标 URL"},
-                "page_id": {"type": "integer", "description": "目标标签页 ID（由 open 或 list_pages 返回）"},
-                "allow_existing": {
-                    "type": "boolean",
-                    "description": "操作非本会话 open 打开的用户既有标签页时必须显式置 true（将弹审批卡）",
-                },
-                "nav_type": {
-                    "type": "string",
-                    "enum": ["url", "back", "forward", "reload"],
-                    "description": "navigate 方式，默认 url",
-                },
-                "uid": {"type": "string", "description": "snapshot 返回的元素 uid（click / fill 与 screenshot(save_evidence=true) 必填）"},
-                "value": {"type": "string", "description": "fill 填入的文本值"},
-                "dbl_click": {"type": "boolean", "description": "click 是否双击，默认 false"},
-                "include_snapshot": {"type": "boolean", "description": "click / fill 后是否附带最新 snapshot"},
-                "verbose": {"type": "boolean", "description": "snapshot 是否返回完整无障碍树"},
+                "url": {"type": "string", "description": "open/navigate 目标 URL"},
+                "page_id": {"type": "integer", "description": "标签页 ID"},
+                "allow_existing": {"type": "boolean", "description": "操作用户既有页必填 true（弹卡）"},
+                "nav_type": {"type": "string", "enum": ["url", "back", "forward", "reload"], "description": "默认 url"},
+                "uid": {"type": "string", "description": "snapshot 元素 uid（click/fill/save_evidence 必填）"},
+                "value": {"type": "string", "description": "fill 文本"},
+                "dbl_click": {"type": "boolean", "description": "是否双击"},
+                "include_snapshot": {"type": "boolean", "description": "click/fill 后附 snapshot"},
+                "verbose": {"type": "boolean", "description": "snapshot 完整树"},
                 "text": {
                     "oneOf": [
                         {"type": "string"},
                         {"type": "array", "items": {"type": "string"}},
                     ],
-                    "description": "wait_for 等待出现的文本或文本数组",
+                    "description": "wait_for 目标文本",
                 },
-                "visible": {"type": "boolean", "description": "wait_for 是否要求可见"},
-                "timeout_ms": {"type": "integer", "description": "wait_for 超时毫秒数"},
-                "resource_types": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "list_network 过滤资源类型（如 [\"xhr\", \"fetch\"]）",
-                },
+                "visible": {"type": "boolean", "description": "wait_for 要求可见"},
+                "timeout_ms": {"type": "integer", "description": "wait_for 超时 ms"},
+                "resource_types": {"type": "array", "items": {"type": "string"}, "description": "list_network 类型过滤"},
                 "page_size": {"type": "integer", "description": "list_network 每页条数"},
-                "page_idx": {"type": "integer", "description": "list_network 页码（从 0 起）"},
-                "include_preserved": {"type": "boolean", "description": "list_network 是否包含最近 3 次导航历史请求"},
-                "reqid": {"type": "integer", "description": "get_network 目标请求 reqid（由 list_network 返回）"},
-                "function": {"type": "string", "description": "evaluate 执行的 JS 函数源码，例如 () => document.title"},
-                "args": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "evaluate 可选元素 uid 参数列表",
-                },
-                "wait_for_stable_dom": {"type": "boolean", "description": "evaluate 前是否等待 DOM 稳定"},
-                "full_page": {"type": "boolean", "description": "screenshot 是否整页截图（仅 save_evidence=false 且未传 uid 时可用）"},
-                "save_evidence": {
-                    "type": "boolean",
-                    "description": "screenshot 为 true 时按 D122 存进 incoming 并写台账；默认 false 仅缓存并返回附图",
-                },
-                "reason": {"type": "string", "description": "操作原因或 screenshot 物证用途（save_evidence=true 时必填）"},
-                "expect_text": {"type": "string", "description": "screenshot(save_evidence=true) 必填：本段要印证的关键原文或数据（核对 DOM 与 1080p OCR）"},
-                "name": {"type": "string", "description": "screenshot(save_evidence=true) 可选：入库文件名提示"},
+                "page_idx": {"type": "integer", "description": "list_network 页码（0 起）"},
+                "include_preserved": {"type": "boolean", "description": "含历史导航请求"},
+                "reqid": {"type": "integer", "description": "get_network 请求 ID"},
+                "function": {"type": "string", "description": "evaluate JS 函数源码"},
+                "args": {"type": "array", "items": {"type": "string"}, "description": "evaluate 元素 uid 参数"},
+                "wait_for_stable_dom": {"type": "boolean", "description": "evaluate 前等 DOM 稳定"},
+                "full_page": {"type": "boolean", "description": "整页截图（仅 save_evidence=false 且无 uid）"},
+                "save_evidence": {"type": "boolean", "description": "true 过门禁落 incoming/；默认 false 仅附图"},
+                "reason": {"type": "string", "description": "原因或物证用途（save_evidence 必填）"},
+                "expect_text": {"type": "string", "description": "save_evidence 必填证言原文"},
+                "name": {"type": "string", "description": "save_evidence 可选文件名"},
             },
             "required": ["action"],
             "additionalProperties": False,
@@ -1559,19 +1480,14 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         "side_effect": True,
         "adr": "ADR-0023",
         "description": (
-            "跨期记忆 data/library/memory.md 的唯一受控写入口。条目 = 模式 + 证据期 + 适用边界，"
-            "写经验不写规则、不写流水账。op=add/revise/merge/retire 不弹卡（ADR-0030），写前先把全文给人看、人同意再写；"
-            "op=cite 把当期记为某条的证据（免卡）。禁用「可能」类措辞、规则强度词与审批行为词。"
-            "全文 4000 字符预算，超限被拒时按返回的腾位候选序先 merge 或 retire 首位。"
-            "卷会话 / 企划会话里 target=project 写本企划的企划记忆（<企划>/00-memory.md，3000 字符，"
-            "证据只认本企划的卷）：只属于这个系列的经验进企划记忆，跨系列通用的进全局记忆。"
+            "写记忆：target=global（memory.md，4000 字）或 project（00-memory.md，3000 字，仅卷/企划会话）。"
+            "条目 = 模式 + 证据期 + 边界（禁规则词与「可能」）；add/revise/merge/retire 先给全文获人同意，cite 免卡。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "op": {"type": "string", "enum": ["add", "revise", "merge", "cite", "retire"]},
-                "target": {"type": "string", "enum": ["global", "project"],
-                           "description": "写哪份记忆：global（默认，跨期记忆）/ project（本企划记忆，只在卷 / 企划会话有效）"},
+                "target": {"type": "string", "enum": ["global", "project"], "description": "global（默认）或 project"},
                 "ids": {"type": "array", "items": {"type": "string"}},
                 "pattern": {"type": "string"},
                 "evidence": {"type": "array", "items": {"type": "string"}},
@@ -1579,52 +1495,41 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
                 "reason": {"type": "string"},
             },
             "required": ["op"],
-            "additionalProperties": False,   # 仅作模型提示；宿主层拒收由 plan_op 执行
+            "additionalProperties": False,
         },
     },
     "cover_edit": {
         "name": "cover_edit",
         "adr": "ADR-0025",
-        # 不标 side_effect：fail-closed 默认 True（cli.py:_default_approve）——
-        # 每次渲染弹一张人审卡（2026-09-26 用户裁决：多轮迭代就多张卡，每张一次点击）
         "description": (
-            "把标题文字确定性叠到 07-cover/ 下的一张源图上，产出候选 07-cover/edit-*.png。"
-            "**只产候选、定稿权在人**：本工具不排名、不推荐，也不存在任何「定稿/选最终版」动作，"
-            "唯一写入点是人自己的 09 ack。不同缩放/裁剪/滤镜/多图合成；同参数同字节，"
-            "output 目标已存在则拒收（换名迭代 edit-1、edit-2…）。不弹卡：写什么字先和人商量定，字定了直接出图——不先贴参数表问「如果认可我来渲染」，人说了放哪、多大就直接渲染。"
-            "渲染后先用 view_image 看一眼（挡没挡脸、字在手机上看不看得清），再把结果交给人。"
+            "将文字确定性叠到 07-cover/ 源图，输出新候选 07-cover/edit-*.png（不覆盖、不裁剪、不定稿、不弹卡）。"
+            "字定后直接出图不交参数表，渲染后先 view_image 再交人。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "source": {
-                    "type": "string",
-                    "description": "07-cover/（可含 import/）下的 .png/.jpg 相对路径，必须存在（只读源）",
-                },
-                "output": {
-                    "type": "string",
-                    "description": "如 07-cover/edit-1.png（^07-cover/edit-[a-z0-9][a-z0-9-]{0,38}\\.png$，目标必须不存在）",
-                },
+                "source": {"type": "string", "description": "07-cover/ 下已存在的 .png/.jpg 相对路径"},
+                "output": {"type": "string", "description": "新文件名，须匹配 ^07-cover/edit-[a-z0-9][a-z0-9-]{0,38}\\.png$"},
                 "lines": {
                     "type": "array",
                     "minItems": 1,
                     "maxItems": 6,
-                    "description": "1–6 行文字，按数组顺序依次绘制（后画的盖先画的）",
+                    "description": "1–6 行文字，按序绘制",
                     "items": {
                         "type": "object",
                         "properties": {
-                            "text": {"type": "string", "description": "1–40 字符"},
+                            "text": {"type": "string", "description": "1–40 字"},
                             "size": {"type": "integer", "description": "字号 8–400"},
                             "anchor": {
                                 "type": "string",
                                 "enum": ["tl", "tc", "tr", "cl", "cc", "cr", "bl", "bc", "br"],
-                                "description": "九宫锚点（tl=左上，cc=正中心，br=右下）",
+                                "description": "九宫锚点（tl..br）",
                             },
-                            "dx": {"type": "integer", "description": "锚点基础上的水平像素偏移，-4000–4000，默认 0"},
-                            "dy": {"type": "integer", "description": "锚点基础上的垂直像素偏移（向下为正），-4000–4000，默认 0"},
-                            "color": {"type": "string", "description": "文字色 ^#[0-9a-fA-F]{6}$，默认 #FFFFFF"},
-                            "stroke_width": {"type": "integer", "description": "描边宽 0–40，默认 0"},
-                            "stroke_color": {"type": "string", "description": "描边色 ^#[0-9a-fA-F]{6}$，默认 #000000"},
+                            "dx": {"type": "integer", "description": "水平偏移 px（-4000..4000，默认 0）"},
+                            "dy": {"type": "integer", "description": "垂直偏移 px（向下正，默认 0）"},
+                            "color": {"type": "string", "description": "#RRGGBB，默认 #FFFFFF"},
+                            "stroke_width": {"type": "integer", "description": "描边 0–40，默认 0"},
+                            "stroke_color": {"type": "string", "description": "#RRGGBB，默认 #000000"},
                         },
                         "required": ["text", "size", "anchor"],
                         "additionalProperties": False,
@@ -1638,30 +1543,16 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     "bash": {
         "name": "bash",
         "adr": "ADR-0029",
-        # 不标 side_effect：fail-closed 默认 True——每次执行弹命令审批卡（ADR-0029 决策 4）
         "description": (
-            "在本机执行一段 bash 命令（/bin/bash -c）。工作目录是当期目录（无期时为仓库根）；"
-            "仓库根在环境变量 `$AVA_ROOT`（读 skills/、docs/ 写 `\"$AVA_ROOT/skills/…\"`，不要写相对路径）；"
-            "`python` 就是项目解释器（已带 pipeline 依赖）。查写法先读 skills/ 与 docs/runbook/，别靠猜函数名翻源码。"
-            "stdin 为空，stdout / stderr 各回传尾部 16 KB，输出里的已知密钥值会被替换为 [已脱敏]。"
-            "用于白名单之外的文件与媒体操作：把期目录外的文件拷进来、改名、ffmpeg / sips 裁图转码、查看文件。"
-            "**多数命令直接执行、不弹卡**，只在删除、写 pipeline/ 或 config/、git 改历史、写停机点解封物这类硬危险时弹卡；"
-            "有副作用的先在对话里问人。不要叫人去终端敲命令。"
-            "流水线工序（tts / clips / render / check_script…）仍走 run_pipeline。"
-            "遵守做片期代码只读（production.md）：不改 pipeline/ 源码与 config/，"
-            "不写停机点解封物（02-diff.patch、04-clips.approved.json）；顶层定稿封面只在人点名用哪一版之后才转——批准只能由人做。"
+            "执行本机 bash（cwd=当期目录，仓库根=$AVA_ROOT，python=项目解释器，stdin 空，输出尾部 16KB 脱敏）。"
+            "用于白名单外的文件与 ffmpeg/sips 操作；流水线工序走 run_pipeline。"
+            "大多免卡（有副作用先问人）；删除、写 pipeline/config/解封物/事实库、外网下载、凭据访问、--force、改期目录名弹硬危险卡。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "command": {
-                    "type": "string",
-                    "description": "要执行的 bash 命令，可多行；相对路径相对当期目录",
-                },
-                "description": {
-                    "type": "string",
-                    "description": "一句话说明这条命令要做什么（回显给人看；弹卡时印在卡上）",
-                },
+                "command": {"type": "string", "description": "bash 命令（相对路径相对当期目录）"},
+                "description": {"type": "string", "description": "一句话用途说明"},
             },
             "required": ["command", "description"],
             "additionalProperties": False,
@@ -1671,19 +1562,11 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         "name": "view_image",
         "side_effect": False,
         "adr": "ADR-0031",
-        "description": (
-            "看期目录里的一张图（.png/.jpg/.jpeg/.webp，只读、免卡）：封面候选、cover_edit 的渲染结果、"
-            "裁出的竖版底图、联系表、用 bash 抽出的视频帧都行。结果只回尺寸，图本身附在这批工具结果之后的"
-            "宿主消息里，**只在本回合附**；下一回合要看现状请重新调用。硬排除 03-audio/ 与 04-patch/。"
-            "视觉类工作（叠字、裁图、挑帧）交给人之前先自己看；没看过的图不要描述效果。"
-        ),
+        "description": "查看期目录内图片（.png/.jpg/.jpeg/.webp，只读免卡，硬排除 03-audio/ 与 04-patch/）。图片仅附于本回合。",
         "parameters": {
             "type": "object",
             "properties": {
-                "path": {
-                    "type": "string",
-                    "description": "期目录相对路径，如 07-cover/edit-6.png、07-cover/import/cover-1-vertical.png",
-                },
+                "path": {"type": "string", "description": "期目录相对路径，如 07-cover/edit-1.png"},
             },
             "required": ["path"],
             "additionalProperties": False,
@@ -1692,17 +1575,10 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     "fact_add": {
         "name": "fact_add",
         "side_effect": True,
-        # ADR-0032 软约束：出处是 D99 施工图，「为什么不复用 run_pipeline / write_episode_file / bash」写在其 PR-2 第 1 条
         "adr": "plans/2026-10-15-fact-gate-spec.md",
         "description": (
-            "往本卷 / 本期（企划会话里是企划）的事实库 facts.jsonl 写事实条目，一次可多条，逐条回执。"
-            "**写事实只用这个工具**，不要用 bash 或 write_episode_file 写事实文件；facts.md 是生成的阅读版。"
-            "每条给：claim（中文说法）、url（出处页）、excerpts（从这一页原文**逐字复制**的句子，不改写、不拼接、不加说话人冒号）、"
-            "proposed_level（一手 / 二手 / 未核实，只是提议）、topic（节名）。"
-            "系统按 url 找本机抓取留档（web_fetch / crawl / browser 打开过的页，跨会话也算）逐条比对摘录："
-            "逐字命中 → 落「待核」，一手 / 二手由人定；只在去掉标点后才对上 → 落「待核」并要你按原文重抄；"
-            "对不上或这页没抓过 → 只能落「未核实」。回执里会给原文最接近的片段，照它改。"
-            "向人汇报时如实说各条的级别，不要把「待核」说成已核实。"
+            "事实库 facts.jsonl 唯一写入口（禁 bash/write_episode_file 写事实）。"
+            "excerpts 须从已抓取留档页逐字复制：命中落「待核」（由人定一手/二手），未命中落「未核实」；汇报勿将「待核」说成已核实。"
         ),
         "parameters": {
             "type": "object",
@@ -1713,11 +1589,11 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
                     "items": {
                         "type": "object",
                         "properties": {
-                            "claim": {"type": "string", "description": "这条事实的中文说法"},
-                            "url": {"type": "string", "description": "出处页 URL（必须是你打开过的那一页）；没有出处给空串"},
-                            "excerpts": {"type": "array", "items": {"type": "string"}, "description": "原文逐字摘录，一句一项"},
+                            "claim": {"type": "string", "description": "事实中文说法"},
+                            "url": {"type": "string", "description": "已抓取的出处 URL；无则空串"},
+                            "excerpts": {"type": "array", "items": {"type": "string"}, "description": "出处页逐字原文摘录"},
                             "proposed_level": {"type": "string", "enum": ["一手", "二手", "未核实"]},
-                            "topic": {"type": "string", "description": "节名，如「成员编制」"},
+                            "topic": {"type": "string", "description": "主题节名"},
                         },
                         "required": ["claim", "url", "excerpts", "proposed_level"],
                         "additionalProperties": False,
