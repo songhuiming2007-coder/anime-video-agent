@@ -81,8 +81,7 @@ data/episodes/YYYY-MM-DD-<番>-<主题>/
 
 ### 一次做完全集，做不完不许出片
 
-**这条是踩出来的，代价是好几期视频在一个假的素材边界里做完了。** 判据见 [S8](../STANDARD.md#S8)；
-事故复盘见 [`docs/notes/workflow-notes.md`](../../notes/workflow-notes.md#1-一次做完全集做不完不许出片)。
+**这条是踩出来的，代价是好几期视频在一个假的素材边界里做完了。** 判据与背景见 [S8](../STANDARD.md#S8)。
 
 判据是**七条数字必须相等**（v2 起从六条扩到七条，ADR-0015）——
 多一份索引就多一处会悄悄缩水的地方。一条命令全查：
@@ -307,8 +306,7 @@ agent 直接跳进场景，观众不知道前情（楪祈人物志·二错误 3 
 **源抓不到 ≠ 放弃，严禁偷懒降级为水百科（2026-09-03 强化）：** 反爬是常态，不是意外。
 模型最容易犯的毛病是遇到 403 / Cloudflare 拦截后偷懒退缩到简陋百科应付差事。
 **必须强制执行工具升级链**：普通静态抓取失败 → 升级走 `agent_crawl`（Crawl4AI + Camoufox 无头静默抓取，遇反爬开 stealth 绕盾）；若确需登录态或复杂交互，升级走 `agent_browser` 带独立持久化配置与真实窗口（`--headed --profile ~/.config/pi-browser-profile`），严禁直连主力 Chrome Default 配置（防 SingletonLock 与 Keychain 阻断）。
-宁可多花十分钟提取一手深度长文，不许带着「大概」往下走。事故复盘见
-[`docs/notes/workflow-notes.md`](../../notes/workflow-notes.md#2-源抓不到--放弃)。
+宁可多花十分钟提取一手深度长文，不许带着「大概」往下走（标准见 [STANDARD.md §五](../STANDARD.md)）。
 
 ### 入库顺序不能换
 

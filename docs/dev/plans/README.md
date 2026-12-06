@@ -27,7 +27,7 @@
 | [D46 对话区可读性](2026-10-08-conv-readability-spec.md) | D46 | — | 已施工（回复渲染 Markdown、工具原文默认收起、运行中指示行）；vitest / e2e 通过，变异 2/2 被抓；待人看截图 |
 | [D45 桌面端会话管理](2026-10-08-session-management-spec.md) | D45 | ADR-0024 | 已施工（人选方案 B、删除进回收站）；pytest / vitest / e2e 通过，变异 6/6 被抓；待真实一期手验 |
 | [D44 审批按参数分级 + 字幕可检索](2026-10-08-approval-tiering-subs-search-spec.md) | D44 | ADR-0018, ADR-0025 | 已施工、机检通过（pytest 2106 / vitest 437，变异 6/6 被抓）；待真实窗口手验 |
-| [D71 全局常驻作业条](2026-10-11-job-status-bar-spec.md) | D71 | D46, D50 | 人选 A（[三方案截图脚本](2026-10-11-job-status-shots/shots.spec.ts)）；已施工，vitest / e2e 通过、变异 3/3 被抓；**待人验收**（UI 规则 2，真实一期手验） |
+| [D71 全局常驻作业条](2026-10-11-job-status-bar-spec.md) | D71 | D46, D50 | 人选 A（一次性三方案截图脚本已清理，见 git 历史）；已施工，vitest / e2e 通过、变异 3/3 被抓；**待人验收**（UI 规则 2，真实一期手验） |
 | [D78 审批减负 + D79 运行中排队发消息](2026-10-12-steer-queue-and-approval-spec.md) | D78, D79 | ADR-0030 | 均已施工、机检通过；待真实一期手验（§五四项）；插盘后复核金样本 G-P1 |
 | [D80 对话区第二轮打磨](2026-10-12-conv-liveliness-spec.md) | D80 | Spec 14, D46, D78, D79, ADR-0030 | **机检通过，待人验收**（Q1–Q5 已裁决；PR-B 人选 A；PR-C、PR-A 已施工、机检通过（变异各 7/7）；PR-D 已施工（R6 人选 C；变异 4/4 + 3/3）；全部机检通过，待真实一期手验；UI 规则 2 的人验收未开始） |
 | [D66 回收站查看与选择性彻底清空](2026-10-10-trash-manage-spec.md) | D66 | Spec 10, D45, D58 | **机检通过，待人验收**（2026-10-10 已施工 `ef5170a`，三端验证全绿；摆放人选 A=侧栏列表底部；完成判定只剩 UI 规则 2 的真实任务手验，人做人勾）。*2026-10-15 更正：此前本列仍写「待施工」，已过期* |
@@ -55,9 +55,9 @@
 | [D103 ② 番池素材的云端打标命令](2026-10-17-library-captions-cloud-spec.md) | D103, D107 | ADR-0016 | **已施工·机检通过**（2026-10-17；`cloud lib-push / lib-captions / lib-pull`，变异 4/4）；待人：下次租卡真跑一次 |
 | [D127 SP 集键放宽到 2–3 位](2026-10-20-sp-key-three-digits-spec.md) | D127 | ADR-0010 | **已施工·机检通过**（2026-10-20，变异 6/6）；待人：真实登记 SP100–SP105 并走完切镜头 / 云端打标 / 排片 |
 | [D122 网页截图素材入库：三方案](2026-10-20-screenshot-asset-options.md) | D122 | ADR-0021, ADR-0030, ADR-0032 | 人选 A；**已施工·机检与真实冒烟通过**（2026-10-20，变异 6/6）；待人：AVA 里实截一次（门槛人定维持） |
-| [D152 续：桌面 UI 每日施工图](2026-10-30-desktop-ui-daily.md) | D152 | Spec 14 | **已由 2026-11-18 macOS UI 重构（`3a10c46`）取代并收口**（原 ZCode 盘点见 [`STYLE_INVENTORY.md`](../../../desktop/src/renderer/STYLE_INVENTORY.md)） |
+| D152 续：桌面 UI 每日施工图（已收口清理） | D152 | Spec 14 | **已由 2026-11-18 macOS UI 重构（`3a10c46`）取代并收口**（原 ZCode 盘点与每日施工图已移入回收站，历史在 git） |
 | [D157 一期多会话后台并存](2026-11-03-multi-session-spec.md) | D157, D158 | D45, D79, D81 | **已施工·机检通过，待人验收**（2026-11-03 PR-1/2/3 已落；D158 已随本批施工） |
-| [D159 系统信息移出对话流（施工后截图）](2026-11-03-d159-shots/shots.spec.ts) | D159 | D80, D82 | 人选 **①**；已施工·机检通过（2026-11-03）；截图落 `desktop/out/d159-shots/`（不进 git）；待人验收真实窗口 |
+| D159 系统信息移出对话流 | D159 | D80, D82 | 人选 **①**；已施工·机检通过（2026-11-03；一次性截图脚本已清理，见 git 历史）；待人验收真实窗口 |
 | [常驻层上下文装配改造](2026-11-06-context-assembly-redesign.md) | P1–P8 | ADR-0022, Spec 16 | **已施工·机检通过**（2026-11-06，复审改口径）：scope 400–2000 字 + resident_budget 贴现状、状态卡每轮 user 消息（`_ava_status_card`）、asset `_extends _base`；S5 节级 diff 未做 |
 | [云端算力双后端（AutoDL + Google Colab SSH / Drive）](2026-11-14-colab-dual-cloud-provider-spec.md) | — | ADR-0014, ADR-0016, ADR-0030 | **已施工·机检与 Colab L4 实机验证通过**（2026-11-14 立，11-18/20 扩至 `--slot` 多槽位并发、`.sha256` venv 缓存与 `flash-attn` 探测，并经实机 Colab L4 跑通） |
 | [D169 + D168 + D170：桌面端体验重做与独立多服务商 /login & 推理强度对齐方案](2026-11-14-d169-d168-d170-pi-ux-spec.md) | D168, D169, D170 | D49, D91, D154–D156, N50, ADR-0021 | **已施工·机检通过，待人验收**（2026-11-14 交付三批；后续 `3a10c46` 移除阶段胶囊并重做顶栏/主题/Floating UI，`545ad78`/`2f36522` 增模型来源分组，`66ed508`/`1cd3b3b` 增 Gemini 4 窗口与回合内防溢出）；待人：真实窗口与数据验收 |

@@ -337,13 +337,11 @@ presence 布尔过滤硬性剔除（漏检误杀，ADR-0004 背景）。
 | 文件 | 记什么 | 进 git |
 |---|---|---|
 | `AGENTS.md` | **全局常驻工程约定（SSOT）**：任何人与任何 Coding Agent（Claude Code 2.1.277+ / pi / Antigravity / Cursor 等）均适用。Claude Code ≥2.1.277 已原生支持在无 `CLAUDE.md` 时自动回退读取 `AGENTS.md`，2026-09-19 起彻底废除 `CLAUDE.md` 双写维护 | 是 |
-| `CLAUDE.local.md` | 只对本机 / 本账号成立的事实（盘符、播放数据、优先级） | 否 |
 | `docs/dev/STANDARD.md` | **规范定义（本文件）**：标准、理由、违反程序 | 是 |
 | `docs/WORKFLOW.md` | 每期九步与 Phase 0 的操作细节 | 是 |
 | `docs/runbook/` | **分工序操作手册（01–10）**：单步规程、输入产物与应急命令；由维护对应工序的开发者/Agent 维护，任何涉及工序命令与停机点行为变更必须同步对应 runbook | 是 |
 | `README.md` / `docs/INDEX.md` / `docs/dev/HELP.md` | **导航与入口概览类文档**：工序步骤表、总览与索引；流程状态与步骤语义调整时由改动提出方同步 | 是 |
-| `docs/dev/ROADMAP.md` | 顺序与闸门：先做什么、什么条件下才允许做下一件 | 是 |
-| `docs/dev/adr/` | 难以回头的单个决策及其证据、推翻条件；由决策提出者编写并负责同步 README.md 的 ADR 索引列表 | 是 |
+| `docs/dev/adr/` | 难以回头的单个决策及其证据、推翻条件；由决策提出者编写并负责同步索引列表 | 是 |
 
 **ADR 标准：**
 - 只记难以回头的决策；可逆的决策（谁写谁定）不用 ADR
@@ -426,7 +424,7 @@ presence 布尔过滤硬性剔除（漏检误杀，ADR-0004 背景）。
 
 **文案由 Agent 全权生成**是知情的取舍：人工写稿约 30 分钟/期，会吃掉学习时间，
 这个代价高于文案质量下降的损失。早年预留的可替换 seam（`config/script-mode = auto | from-core`）
-最终未实现——现状是 ava 宿主直连模型 API 承担写稿（见 ROADMAP 阶段 2 判定记录）。
+最终未实现——现状是 ava 宿主直连模型 API 承担写稿。
 
 ## 十二、质量门禁标准
 

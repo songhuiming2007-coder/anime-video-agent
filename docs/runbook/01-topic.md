@@ -44,7 +44,7 @@
 
 **文案由 Agent 全权生成**是知情的取舍（人工写稿约 30 分钟/期，会吃掉学习时间）。早年预留的
 `config/script-mode = auto | from-core` 切换接口最终未实现——现状是 ava 宿主直连模型 API
-承担了写稿（判定记录见 `docs/dev/ROADMAP.md` 阶段 2）。
+承担了写稿。
 
 ## 01.3 BGM 选曲填入与响度约束
 
