@@ -65,7 +65,16 @@ class Check:
     name: str
     ok: bool
     detail: str
-    skipped: bool = False   # 缺前置文件跑不了。**不算通过**，见下方 main
+    skipped: bool = False   # 缺前置文件或拿不到可证伪信息时跳过（S4/S9）。**不算通过**，见下方 main
+
+    def __post_init__(self) -> None:
+        if self.skipped and self.ok:
+            raise ValueError(f"skipped Check({self.name!r}) 不得标为 ok=True（S9：跳过不是通过）")
+
+    @classmethod
+    def skip(cls, name: str, detail: str) -> Check:
+        """构造不可证伪 / 缺前置时的跳过项（S4 跳过不定罪 + S9 跳过不算通过）。"""
+        return cls(name, False, detail, skipped=True)
 
 
 def _run(cmd: list[str]) -> tuple[str, int]:

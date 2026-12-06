@@ -611,3 +611,19 @@ class TestSilenceDetectionAndProfileWhitelist:
             assert got is not None and got.ok is False
         else:
             assert got is None
+
+
+class TestCheckSkipContract:
+    """S4/S9 门禁跳过契约：不可证伪时走 Check.skip（ok=False, skipped=True），严禁 skipped+ok=True。"""
+
+    def test_skip_factory_sets_ok_false_and_skipped_true(self):
+        c = qc.Check.skip("帧率一致", "跳过：ffprobe 返回 0/0")
+        assert c.name == "帧率一致"
+        assert c.ok is False
+        assert c.skipped is True
+        assert "0/0" in c.detail
+
+    def test_skipped_check_cannot_be_marked_ok(self):
+        with pytest.raises(ValueError, match="跳过不是通过"):
+            qc.Check("任意门禁", True, "跳过", skipped=True)
+
