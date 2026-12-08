@@ -45,6 +45,7 @@ from typing import Any, Literal
 from pipeline import paths
 from pipeline.agent import model_switch, vision
 from pipeline.agent.aging import (
+    _last_turn_boundary,
     age_current_turn_tool_results,
     age_tool_results,
     age_tool_results_at_indices,
@@ -4038,7 +4039,10 @@ def run_tool_loop(
             )
 
     def _record_aged_indices(base: list[dict[str, Any]], cand: list[dict[str, Any]]) -> None:
+        boundary = _last_turn_boundary(base)
         for idx, (old_m, new_m) in enumerate(zip(base, cand)):
+            if boundary is not None and idx <= boundary:
+                continue
             if old_m is not new_m and isinstance(new_m, dict) and new_m.get("role") == "tool":
                 if idx in intra_turn_aged_indices:
                     continue
@@ -4121,6 +4125,9 @@ def run_tool_loop(
                 keep_recent_batches=1,
                 target_chars=target_chars,
                 target_bytes=target_bytes,
+                pin_latest_paths=_active_pin_paths(),
+                stale_paths=_current_stale_paths(),
+                max_pinned_chars=max_pinned_chars,
             )
             if n_aged > 0:
                 _record_aged_indices(aged, cand)
@@ -4172,6 +4179,9 @@ def run_tool_loop(
                     keep_recent_batches=0,
                     target_chars=target_chars_h,
                     target_bytes=target_bytes_h,
+                    pin_latest_paths=_active_pin_paths(),
+                    stale_paths=_current_stale_paths(),
+                    max_pinned_chars=max_pinned_chars,
                 )
                 if n0 > 0 and sum(message_chars(m) for m in cand0) < aged_chars:
                     _record_aged_indices(aged, cand0)

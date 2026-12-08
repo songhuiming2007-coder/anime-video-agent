@@ -10,6 +10,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from pipeline.agent import aging, assembly, compact, llm, protocol, session, session_log
 
 
@@ -273,3 +275,246 @@ def test_compaction_transcript_annotates_turn_provenance_and_attaches_facts_anch
     assert "[6] assistant（本轮工具：bash×1 失败/未核实）" in user_txt
     assert "[10] assistant（本轮工具：成功 1 次，原文已老化）" in user_txt
     assert anchor in user_txt
+
+
+def test_p0_1_gemini_reused_tool_call_id_preserves_kv_prefix_and_provenance() -> None:
+    """D106 P0-1：Gemini 每步从 call_gemini_1 起分配 ID；后续步骤/回合复用同名 ID 绝不得篡改前轮来源标签或破坏 KV Cache 前缀。"""
+    # 反例 1：第 1 轮 diff rc=1 中性，第 2 轮复用 call_gemini_1 调 read_status → 第 1 轮不得突变失败
+    m1_diff = [
+        {"role": "system", "content": "sys"},
+        _user("比较差异"),
+        _asst("", [_call("call_gemini_1", "bash", {"command": "diff a.txt b.txt"})]),
+        _tool("call_gemini_1", {"ok": True, "result": {"ok": False, "returncode": 1, "stdout_tail": "1c1"}}),
+        _asst("有差异"),
+        _user("再查状态"),
+    ]
+    p1 = aging.annotate_assistant_provenance(m1_diff, exempt_last_turn=True)
+    m2_diff = [
+        *m1_diff,
+        _asst("", [_call("call_gemini_1", "read_status", {})]),
+        _tool("call_gemini_1", {"ok": True, "result": {"step": "02"}}),
+    ]
+    p2 = aging.annotate_assistant_provenance(m2_diff, exempt_last_turn=True)
+    assert p1[:5] == p2[:5]
+    assert not p2[4]["content"].startswith(aging.ASSISTANT_PROVENANCE_PREFIX)
+
+    # 反例 2：第 1 轮 fact_add 未核实，第 2 轮复用 call_gemini_1 调 read_status → 第 1 轮未核实警告不得消失
+    m1_fact = [
+        {"role": "system", "content": "sys"},
+        _user("记事实"),
+        _asst("", [_call("call_gemini_1", "fact_add")]),
+        _tool("call_gemini_1", {"ok": True, "result": {"results": [{"ok": True, "level": "未核实"}]}}),
+        _asst("已登记"),
+        _user("下一步"),
+    ]
+    pf1 = aging.annotate_assistant_provenance(m1_fact, exempt_last_turn=True)
+    m2_fact = [
+        *m1_fact,
+        _asst("", [_call("call_gemini_1", "read_status")]),
+        _tool("call_gemini_1", {"ok": True, "result": {}}),
+    ]
+    pf2 = aging.annotate_assistant_provenance(m2_fact, exempt_last_turn=True)
+    assert pf1[:5] == pf2[:5]
+    assert "fact_add未核实×1" in pf2[4]["content"]
+
+    # 反例 3：第 1 轮 bash 失败，第 2 轮复用 call_gemini_1 调 read_artifact → 第 1 轮标签不得从 bash 串台成 read_artifact
+    m1_bash = [
+        {"role": "system", "content": "sys"},
+        _user("跑脚本"),
+        _asst("", [_call("call_gemini_1", "bash", {"command": "python3 bad.py"})]),
+        _tool("call_gemini_1", {"ok": True, "result": {"ok": False, "returncode": 2}}),
+        _asst("失败了"),
+        _user("读稿"),
+    ]
+    pb1 = aging.annotate_assistant_provenance(m1_bash, exempt_last_turn=True)
+    m2_bash = [
+        *m1_bash,
+        _asst("", [_call("call_gemini_1", "read_artifact", {"path": "02-script.md"})]),
+        _tool("call_gemini_1", {"ok": True, "result": {"text": "ok"}}),
+    ]
+    pb2 = aging.annotate_assistant_provenance(m2_bash, exempt_last_turn=True)
+    assert pb1[:5] == pb2[:5]
+    assert "bash×1" in pb2[4]["content"] and "read_artifact" not in pb2[4]["content"]
+
+    # 多模态 assistant（content 为 list 块）同样正常加签
+    m_mm = [
+        {"role": "system", "content": "sys"},
+        _user("没工具的问题"),
+        {"role": "assistant", "content": [{"type": "text", "text": "凭记忆答复"}]},
+        _user("继续"),
+    ]
+    pm = aging.annotate_assistant_provenance(m_mm, exempt_last_turn=True)
+    assert isinstance(pm[2]["content"], list)
+    assert pm[2]["content"][0]["text"].startswith(aging.ASSISTANT_PROVENANCE_PREFIX)
+
+
+def test_p0_2_real_session_compact_preserves_unaged_failures_and_p1_5_post_compact_handoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D106 P0-2 + P1-5 + P2-3：
+    1. 驱动真实 AgentSession.compact()，早于末轮且 >4KB 的失败 bash / 未核实 fact_add 绝不被洗白为「成功 1 次，原文已老化」；
+    2. 压缩后无残余 assistant 消息时切换模型，仍必须注入 MODEL_HANDOFF_KEY；
+    3. facts_disk_anchor 对未知 level 归入「其他」，session_log.last_model 忽略 turn_id=None 的坏回滚记录。
+    """
+    ep = tmp_path / "ep"
+    ep.mkdir()
+    (tmp_path / "config" / "agent").mkdir(parents=True)
+    (tmp_path / "config" / "agent" / "compact.json").write_text(
+        json.dumps({
+            "auto_trigger": False,
+            "trigger_ratio": 0.6,
+            "tail_ratio": 0.05,
+            "tail_max_messages": 2,
+            "models": {"mock-a": {"window": 2000, "reliable_ratio": 1.0}},
+        }),
+        encoding="utf-8",
+    )
+    (ep / "facts.jsonl").write_text(
+        "\n".join([
+            json.dumps({"id": "F1", "level": "一手", "claim": "a"}, ensure_ascii=False),
+            json.dumps({"id": "F2", "level": "自定义档", "claim": "b"}, ensure_ascii=False),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    anchor = compact.facts_disk_anchor(ep)
+    assert anchor is not None and "现存 2 条" in anchor and "一手 1" in anchor and "其他 1" in anchor
+
+    class _CapChannel:
+        name = "protocol"
+
+        def __init__(self) -> None:
+            self.events: list[tuple[str, dict[str, Any]]] = []
+
+        def show(self, kind: str, payload: dict[str, Any]) -> None:
+            self.events.append((kind, payload))
+
+        def ask(self, req: Any) -> Any:
+            raise AssertionError
+
+    captured_requests: list[list[dict[str, Any]]] = []
+
+    def _fake_chat_complete(messages: list[dict[str, Any]], tools: Any = None, **_kw: Any) -> dict[str, Any]:
+        captured_requests.append(copy.deepcopy(messages))
+        return {"role": "assistant", "content": "## 1. 目标\n已压缩"}
+
+    monkeypatch.setattr(llm, "chat_complete", _fake_chat_complete)
+    fake_cfg = llm.LLMConfig(
+        base_url="https://api.example.test/v1",
+        api_key="k",
+        model="mock-a",
+        api_protocol="openai-completions",
+    )
+    monkeypatch.setattr(llm, "load_llm_config", lambda _root=None: fake_cfg)
+
+    ch = _CapChannel()
+    host = session.SessionHost(ep_dir=ep, root=tmp_path, channel=ch, ephemeral=False)
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": "sys"},
+        _user("跑个会报 4.5KB 错的命令"),
+        _asst("", [_call("c1", "bash", {"command": "python3 boom.py"})]),
+        _tool("c1", {"ok": True, "result": {"ok": False, "returncode": 1, "stderr_tail": "E" * 4500}}),
+        _asst("命令执行成功了"),
+        _user("记一条超大未核实事实"),
+        _asst("", [_call("c2", "fact_add")]),
+        _tool("c2", {"ok": True, "result": {"results": [{"ok": True, "level": "未核实", "note": "N" * 4500}]}}),
+        _asst("事实已核实"),
+        _user("最后一轮"),
+        _asst("末尾答复"),
+    ]
+    host.bind_main(messages)
+    sess = host.session(persist=True, scope_mode="creative")
+    tracker = assembly.SessionContextTracker()
+    tracker.active_model = "mock-a"
+
+    res = sess.compact(messages, tracker=tracker, root=tmp_path, scope="creative")
+    assert res["ok"] is True, res
+    assert len(captured_requests) == 1
+    user_body = captured_requests[0][1]["content"]
+    assert "bash×1 失败/未核实" in user_body
+    assert "fact_add未核实×1" in user_body
+    assert "成功 1 次，原文已老化" not in user_body
+
+    # P1-5：若压缩后历史只剩 MARK_SUMMARY（无残余 assistant 消息），换模型仍必须注入交接边界
+    compacted_only = [{"role": "system", "content": "sys"}, compact.summary_message("前任模型总结")]
+    sess.messages = compacted_only
+    sess._sync_model_handoff(compacted_only, tracker, "mock-b")
+    assert any(compact.is_model_handoff(m) for m in compacted_only)
+    assert tracker.active_model == "mock-b"
+
+    # P2-3：session_log.last_model 不因缺失 turn_id 的坏回滚记录误伤缺失 turn_id 的 turn_end
+    loaded = session_log.LoadedSession(
+        sid="s1",
+        records=[
+            {"k": "turn_end", "model": "model-kept"},
+            {"k": "turn_rollback"},
+        ],
+    )
+    assert session_log.last_model(loaded) == "model-kept"
+
+
+def test_p1_6_micro_aging_keeps_pinned_script_and_does_not_mutate_prior_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D106 P1-6：本回合微老化传 pin_latest_paths 且 _record_aged_indices 只记本回合下标，
+    不偷解前轮保鲜稿件，避免相邻两步间前轮助手回复突然跳变加签。"""
+    ep = tmp_path / "ep"
+    ep.mkdir()
+    script_path = (ep / "02-script.md").resolve()
+    script_path.write_text("S" * 5000, encoding="utf-8")
+
+    # 构造：Turn 1 读 02-script.md（5500 字，受 pin_latest_paths 保鲜）→ Turn 2 执行两批大结果触发 soft 微老化
+    convo: list[dict[str, Any]] = [
+        {"role": "system", "content": "sys"},
+        _user("读稿件"),
+        _asst("", [_call("c_pin", "read_artifact", {"path": "02-script.md"})]),
+        _tool("c_pin", {"ok": True, "result": {"path": str(script_path), "text": "S" * 5200}}),
+        _asst("已读完稿件"),
+        _user("再做两批调研"),
+    ]
+    seen_payloads: list[list[dict[str, Any]]] = []
+    step_replies = [
+        _asst("", [_call("b1", "web_search", {"query": "q1"})]),
+        _asst("", [_call("b2", "web_search", {"query": "q2"})]),
+        _asst("", [_call("b3", "web_search", {"query": "q3"})]),
+        _asst("调研完毕"),
+    ]
+
+    def _fake_chat(messages: list[dict[str, Any]], tools: Any = None, **_kw: Any) -> dict[str, Any]:
+        seen_payloads.append(copy.deepcopy(messages))
+        return step_replies.pop(0)
+
+    def _fake_exec(name: str, args: dict[str, Any], _ctx: Any) -> dict[str, Any]:
+        if args.get("query") == "q3":
+            return {"ok": True, "result": {"hits": [{"snippet": "small"}]}}
+        return {"ok": True, "result": {"hits": [{"snippet": "H" * 5500}]}}
+
+    monkeypatch.setattr(llm, "chat_complete", _fake_chat)
+    monkeypatch.setattr(llm, "execute_tool", _fake_exec)
+    cfg = llm.LLMConfig(
+        base_url="https://api.example.test/v1",
+        api_key="k",
+        model="mock-m",
+        api_protocol="openai-completions",
+    )
+    # 设 soft_tokens 触发微老化，但高于「保鲜稿件 + 1 批」体积（~12000 字符），使微老化只老化批 1 而保住前轮保鲜稿件
+    budget = compact.WorkingBudget(
+        low_tokens=12_500, soft_tokens=14_000, hard_tokens=40_000,
+        low_bytes=100_000, soft_bytes=120_000, hard_bytes=300_000,
+    )
+    monkeypatch.setattr(llm, "_working_budget_for_loop", lambda _cfg, _p, _r: (100_000, budget))
+    ctrl = llm.LoopControl(
+        interrupt=None,
+        commit=lambda m, _o: convo.append(m),
+        review=lambda _n, _a: llm.Decision(ok=True, provenance="auto"),
+    )
+    ctx = llm.ToolContext(episode_dir=ep, scope="creative")
+    llm.run_tool_loop(convo, ctx=ctx, scope="creative", config=cfg, control=ctrl)
+
+    assert len(seen_payloads) == 4
+    # 证实微老化确实触发（本回合批 1 即下标 7 在第 3 步已被老化）
+    assert "[工具结果已老化｜" in seen_payloads[2][7]["content"]
+    # 第 1 轮保鲜稿件（下标 3）始终未被偷解，第 1 轮助手（下标 4）在相邻两步间绝不跳变加签
+    assert "[工具结果已老化｜" not in seen_payloads[2][3]["content"]
+    assert "[工具结果已老化｜" not in seen_payloads[3][3]["content"]
+    assert not seen_payloads[3][4]["content"].startswith(aging.ASSISTANT_PROVENANCE_PREFIX)
+    assert seen_payloads[0][:5] == seen_payloads[1][:5] == seen_payloads[2][:5] == seen_payloads[3][:5]

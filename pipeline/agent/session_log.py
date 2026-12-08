@@ -718,10 +718,17 @@ def last_script_sync_meta(session: LoadedSession) -> dict[str, Any] | None:
 
 def last_model(session: LoadedSession) -> str | None:
     """D106：恢复时带回最后一条有效（非回滚）`turn_end` 记录的模型名，供中途换模型检测交接边界。"""
-    rolled_back = {str(r.get("turn_id")) for r in session.records if r.get("k") == "turn_rollback"}
+    rolled_back = {
+        str(r["turn_id"])
+        for r in session.records
+        if r.get("k") == "turn_rollback" and r.get("turn_id") is not None
+    }
     out: str | None = None
     for record in session.records:
-        if record.get("k") != "turn_end" or str(record.get("turn_id")) in rolled_back:
+        if record.get("k") != "turn_end":
+            continue
+        turn_id = record.get("turn_id")
+        if turn_id is not None and str(turn_id) in rolled_back:
             continue
         model = record.get("model")
         if isinstance(model, str) and model.strip():

@@ -637,7 +637,7 @@ def facts_disk_anchor(target_dir: Path | str | None) -> str | None:
         lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return None
-    counts = {"一手": 0, "二手": 0, "待核": 0, "未核实": 0}
+    counts = {"一手": 0, "二手": 0, "待核": 0, "未核实": 0, "其他": 0}
     total = 0
     for line in lines:
         s = line.strip()
@@ -653,6 +653,8 @@ def facts_disk_anchor(target_dir: Path | str | None) -> str | None:
         lvl = str(obj.get("level") or "")
         if lvl in counts:
             counts[lvl] += 1
+        else:
+            counts["其他"] += 1
     if total == 0:
         return None
     breakdown = " / ".join(f"{k} {v}" for k, v in counts.items() if v > 0)

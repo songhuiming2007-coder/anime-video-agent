@@ -2441,11 +2441,14 @@ class AgentSession:
         prev_model = getattr(tracker, "active_model", None)
         if not prev_model and isinstance(self.host.resume_state, dict):
             prev_model = self.host.resume_state.get("last_model")
+        from pipeline.agent.compact import MARK_SUMMARY, MODEL_HANDOFF_KEY, is_marked
+
         has_prior_assistant = any(
-            isinstance(m, dict) and m.get("role") == "assistant" for m in messages
+            isinstance(m, dict)
+            and (m.get("role") == "assistant" or is_marked(m, MARK_SUMMARY))
+            for m in messages
         )
         if prev_model and prev_model != current_model and has_prior_assistant:
-            from pipeline.agent.compact import MODEL_HANDOFF_KEY
 
             handoff_text = (
                 f"[模型切换交接] 此前的助手回复由 {prev_model} 生成，现在起切换为 {current_model}。"
@@ -2991,6 +2994,7 @@ class AgentSession:
         cut = cp.choose_cut(aged, token_budget=budget, max_messages=ccfg.tail_max_messages)
         raw_region = aged[1:cut] if cut > 1 else []
         sent_region = [m for m in raw_region if not cp.is_status_card(m)]
+        unaged_region = [m for m in (messages[1:cut] if cut > 1 else []) if not cp.is_status_card(m)]
         if not sent_region or not cp.strip_marked(sent_region):
             return fail("nothing", "没有可压缩的内容：较早的历史已经全在保留的近期原文里")
         # P1-2：摘要器吃全老化后的 summary_region（不吃 27KB 全文）；膨胀尺用实际发送口径 sent_region
@@ -3013,11 +3017,12 @@ class AgentSession:
                 return fail("egress", f"压缩后留下的原文过不了出网断言（{exc}），不压")
         facts_dir = self.host.project_dir if self.host.session_kind == "project" else ep_for_pin
         facts_anchor = cp.facts_disk_anchor(facts_dir)
-        # D106：传老化前的 sent_region 供 render_transcript 精确计算每轮工具来源，同时附磁盘 facts.jsonl 计数锚点
+        # D106（P0-2 修复）：传从未老化 messages[1:cut] 切出的 unaged_region（与 sent_region / summary_region 等长），
+        # 防止早于末轮且 >4KB 的失败工具或未核实 fact_add 在 render_transcript 中被误标为「成功 1 次，原文已老化」
         request, input_hits = cp.build_summary_request(
             summary_region,
             status_card=status_card,
-            raw_region=sent_region,
+            raw_region=unaged_region,
             facts_anchor=facts_anchor,
         )
         if self.channel is not None:

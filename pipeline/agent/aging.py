@@ -65,6 +65,47 @@ def _steer_key() -> str:
     return llm.STEER_KEY
 
 
+def _tool_calls_meta_by_tool_index(
+    messages: list[Any], limit: int | None = None
+) -> dict[int, tuple[str, dict[str, Any]]]:
+    """按消息顺向扫描，为每条 `tool` 消息绑定紧邻此前最近一次同名 `tool_call_id` 的 `(工具名, 参数)`。
+
+    Google Gemini 等协议每步都从 `call_gemini_1` 起分配 ID；全局字典覆盖会让后续步骤或回合的
+    `call_gemini_1` 回溯篡改早期回合的工具名、参数与出处标签，击穿 KV Cache 前缀。
+    顺向按消息下标绑定保证 `by_idx[i]` 仅依赖 `messages[:i]`，绝不受后续消息影响。
+    """
+    end = len(messages) if limit is None else min(len(messages), max(0, limit))
+    seen: dict[str, tuple[str, dict[str, Any]]] = {}
+    by_idx: dict[int, tuple[str, dict[str, Any]]] = {}
+    for i in range(end):
+        message = messages[i]
+        if not isinstance(message, dict):
+            continue
+        for call in message.get("tool_calls") or []:
+            call_id = str((call or {}).get("id") or "")
+            fn = (call or {}).get("function") or {}
+            name = fn.get("name")
+            if not (call_id and name):
+                continue
+            raw_args = fn.get("arguments")
+            parsed: dict[str, Any] = {}
+            if isinstance(raw_args, dict):
+                parsed = raw_args
+            elif isinstance(raw_args, str) and raw_args.strip():
+                try:
+                    loaded = json.loads(raw_args)
+                    if isinstance(loaded, dict):
+                        parsed = loaded
+                except json.JSONDecodeError:
+                    pass
+            seen[call_id] = (str(name), parsed)
+        if message.get("role") == "tool":
+            call_id = str(message.get("tool_call_id") or "")
+            if call_id and call_id in seen:
+                by_idx[i] = seen[call_id]
+    return by_idx
+
+
 def _tool_calls_meta(messages: list[Any]) -> dict[str, tuple[str, dict[str, Any]]]:
     """`tool_call_id → (工具名, 解析后的参数字典)`：扫描 assistant 消息的 tool_calls 建映射。"""
     meta: dict[str, tuple[str, dict[str, Any]]] = {}
@@ -256,7 +297,7 @@ def age_tool_results(
     - `stale_paths` 中的规范路径（磁盘被外部大幅编辑或累计漂移超限），边界之前的全量读本换为明确的 `[文件已过期]` 占位。
     """
     boundary = _last_turn_boundary(messages) if exempt_last_turn else None
-    meta = _tool_calls_meta(messages)
+    meta_by_idx = _tool_calls_meta_by_tool_index(messages)
     pin_set = frozenset(p for p in pin_latest_paths if p) if exempt_last_turn else frozenset()
     stale_set = frozenset(p for p in stale_paths if p) if exempt_last_turn else frozenset()
 
@@ -273,8 +314,7 @@ def age_tool_results(
                 and isinstance(message.get("content"), str)
             ):
                 continue
-            call_id = str(message.get("tool_call_id") or "")
-            tool_name, call_args = meta.get(call_id, ("", {}))
+            tool_name, call_args = meta_by_idx.get(i, ("", {}))
             if tool_name != "read_artifact":
                 continue
             res_path = _read_artifact_full_path(message["content"], call_args)
@@ -312,8 +352,7 @@ def age_tool_results(
                 if i in pinned_indices:
                     aged.append(message)
                 else:
-                    call_id = str(message.get("tool_call_id") or "")
-                    tool_name = meta[call_id][0] if call_id in meta else None
+                    tool_name = meta_by_idx[i][0] if i in meta_by_idx else None
                     aged.append({**message, "content": _placeholder(tool_name, message["content"])})
             else:
                 aged.append(message)
@@ -332,7 +371,7 @@ def age_tool_results_at_indices(
     """
     if not indices:
         return messages
-    names = _tool_names(messages)
+    meta_by_idx = _tool_calls_meta_by_tool_index(messages)
     out = list(messages)
     for i in indices:
         if not (0 <= i < len(out)):
@@ -343,7 +382,7 @@ def age_tool_results_at_indices(
         content = msg.get("content")
         if not (isinstance(content, str) and len(content) > AGED_TOOL_MAX_CHARS):
             continue
-        tool_name = names.get(str(msg.get("tool_call_id") or ""))
+        tool_name = meta_by_idx[i][0] if i in meta_by_idx else None
         out[i] = {**msg, "content": _placeholder(tool_name, content)}
     return out
 
@@ -416,7 +455,7 @@ def age_current_turn_tool_results(
     if not candidate_batches:
         return aged, 0
 
-    names = _tool_names(aged)
+    meta_by_idx = _tool_calls_meta_by_tool_index(aged)
     aged_count = 0
     for batch in candidate_batches:
         for i in batch:
@@ -424,7 +463,7 @@ def age_current_turn_tool_results(
             content = msg.get("content")
             if not (isinstance(content, str) and len(content) > AGED_TOOL_MAX_CHARS):
                 continue
-            tool_name = names.get(str(msg.get("tool_call_id") or ""))
+            tool_name = meta_by_idx[i][0] if i in meta_by_idx else None
             placeholder = _placeholder(tool_name, content)
             aged[i] = {**msg, "content": placeholder}
             total_chars -= len(content) - len(placeholder)
@@ -509,11 +548,46 @@ def _is_aged_tool_text(text: str) -> bool:
     return text.startswith("[工具结果已老化｜") or text.startswith("[文件已过期｜")
 
 
+def _has_assistant_text(content: Any) -> bool:
+    if isinstance(content, str):
+        return bool(content.strip())
+    if isinstance(content, list):
+        return any(
+            isinstance(part, dict)
+            and part.get("type") == "text"
+            and isinstance(part.get("text"), str)
+            and bool(part["text"].strip())
+            for part in content
+        )
+    return False
+
+
+def _prepend_assistant_provenance(content: Any, tag: str) -> Any | None:
+    if isinstance(content, str):
+        if not content.strip() or content.startswith(ASSISTANT_PROVENANCE_PREFIX):
+            return None
+        return tag + content
+    if isinstance(content, list):
+        for i, part in enumerate(content):
+            if (
+                isinstance(part, dict)
+                and part.get("type") == "text"
+                and isinstance(part.get("text"), str)
+                and part["text"].strip()
+            ):
+                if part["text"].startswith(ASSISTANT_PROVENANCE_PREFIX):
+                    return None
+                new_parts = list(content)
+                new_parts[i] = {**part, "text": tag + part["text"]}
+                return new_parts
+    return None
+
+
 def _classify_turn_tools(
     indices: list[int],
     raw_messages: list[Any],
     aged_messages: list[Any],
-    call_meta: dict[str, tuple[str, dict[str, Any]]],
+    call_meta_by_idx: dict[int, tuple[str, dict[str, Any]]],
 ) -> TurnProvenance:
     from pipeline.agent import llm as llm_mod
     from pipeline.agent.session import tool_verdict
@@ -528,8 +602,7 @@ def _classify_turn_tools(
         if not isinstance(raw_msg, dict) or raw_msg.get("role") != "tool":
             continue
         tool_total += 1
-        call_id = str(raw_msg.get("tool_call_id") or "")
-        tool_name, call_args = call_meta.get(call_id, ("", {}))
+        tool_name, call_args = call_meta_by_idx.get(idx, ("", {}))
         aged_msg = aged_messages[idx] if idx < len(aged_messages) else raw_msg
         aged_content = aged_msg.get("content") if isinstance(aged_msg, dict) else ""
         if isinstance(aged_content, str) and _is_aged_tool_text(aged_content):
@@ -620,7 +693,7 @@ def turn_provenance_by_index(
 
     wrapup_key = _wrapup_key()
     steer_key = _steer_key()
-    call_meta = _tool_calls_meta(messages)
+    call_meta_by_idx = _tool_calls_meta_by_tool_index(messages, limit=limit)
 
     turns: list[list[int]] = []
     cur: list[int] = []
@@ -660,8 +733,7 @@ def turn_provenance_by_index(
             for idx in idxs
             if isinstance(messages[idx], dict)
             and messages[idx].get("role") == "assistant"
-            and isinstance(messages[idx].get("content"), str)
-            and messages[idx]["content"].strip()
+            and _has_assistant_text(messages[idx].get("content"))
         ]
         if not assistant_idxs:
             continue
@@ -669,7 +741,7 @@ def turn_provenance_by_index(
             finals = [idx for idx in assistant_idxs if not messages[idx].get("tool_calls")]
             if finals:
                 assistant_idxs = finals
-        prov = _classify_turn_tools(idxs, messages, aged_view, call_meta)
+        prov = _classify_turn_tools(idxs, messages, aged_view, call_meta_by_idx)
         for a_idx in assistant_idxs:
             out[a_idx] = prov
     return out
@@ -709,11 +781,9 @@ def annotate_assistant_provenance(
         msg = out[idx]
         if not isinstance(msg, dict) or msg.get("role") != "assistant":
             continue
-        content = msg.get("content")
-        if not isinstance(content, str) or not content.strip():
+        updated = _prepend_assistant_provenance(msg.get("content"), tag)
+        if updated is None:
             continue
-        if content.startswith(ASSISTANT_PROVENANCE_PREFIX):
-            continue
-        out[idx] = {**msg, "content": tag + content}
+        out[idx] = {**msg, "content": updated}
         changed = True
     return out if changed else base
