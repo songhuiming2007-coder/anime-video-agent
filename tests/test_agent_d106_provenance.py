@@ -518,3 +518,39 @@ def test_p1_6_micro_aging_keeps_pinned_script_and_does_not_mutate_prior_turn(
     assert "[工具结果已老化｜" not in seen_payloads[3][3]["content"]
     assert not seen_payloads[3][4]["content"].startswith(aging.ASSISTANT_PROVENANCE_PREFIX)
     assert seen_payloads[0][:5] == seen_payloads[1][:5] == seen_payloads[2][:5] == seen_payloads[3][:5]
+
+
+def test_p1_c_session_script_sync_survives_gemini_reused_tool_call_id(tmp_path: Path) -> None:
+    """D106 二轮 P1-C：Gemini 复用 call_gemini_1 时，session._has_full_script_read 与
+    _replay_script_sync_messages 按消息下标绑定工具元信息，不因后续工具复用同 call_id 丢稿件同步基准。"""
+    ep = tmp_path / "ep"
+    ep.mkdir()
+    sp = (ep / "02-script.md").resolve()
+    sp.write_text("S" * 5000, encoding="utf-8")
+    msgs = [
+        {"role": "system", "content": "sys"},
+        _user("读稿件"),
+        _asst("", [_call("call_gemini_1", "read_artifact", {"path": "02-script.md"})]),
+        _tool("call_gemini_1", {"ok": True, "result": {"path": str(sp), "text": "S" * 5000}}),
+        _asst("读完了"),
+        _user("查状态"),
+        _asst("", [_call("call_gemini_1", "read_status", {})]),
+        _tool("call_gemini_1", {"ok": True, "result": {"step": "02"}}),
+    ]
+    replayed = session._replay_script_sync_messages(msgs, ep)
+    assert replayed is not None
+    assert replayed["path"] == str(sp)
+    assert replayed["full_read_text"] == "S" * 5000
+
+    class _NoopCh:
+        name = "protocol"
+
+        def show(self, _k: str, _p: dict[str, Any]) -> None:
+            pass
+
+        def ask(self, _r: Any) -> Any:
+            raise AssertionError
+
+    host = session.SessionHost(ep_dir=ep, root=tmp_path, channel=_NoopCh(), ephemeral=True)
+    sess = host.session(persist=False, scope_mode="creative")
+    assert sess._has_full_script_read(msgs, str(sp)) is True

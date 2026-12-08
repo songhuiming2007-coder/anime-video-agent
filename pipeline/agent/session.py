@@ -2664,12 +2664,12 @@ class AgentSession:
         """检查消息序列中是否仍留存对 `target_str` 的成功全量 `read_artifact` 读本。"""
         from pipeline.agent import aging
 
-        meta = aging._tool_calls_meta(messages)
-        for msg in reversed(messages):
+        meta_by_idx = aging._tool_calls_meta_by_tool_index(messages)
+        for i in range(len(messages) - 1, -1, -1):
+            msg = messages[i]
             if not (isinstance(msg, dict) and msg.get("role") == "tool" and isinstance(msg.get("content"), str)):
                 continue
-            call_id = str(msg.get("tool_call_id") or "")
-            tool_name, call_args = meta.get(call_id, ("", {}))
+            tool_name, call_args = meta_by_idx.get(i, ("", {}))
             if tool_name == "read_artifact" and aging._read_artifact_full_path(msg["content"], call_args) == target_str:
                 return True
         return False
@@ -3935,10 +3935,10 @@ def _replay_script_sync_messages(
     }
     name_to_path = {fn: p for p, fn in script_targets.items()}
 
-    meta = aging._tool_calls_meta(messages)
+    meta_by_idx = aging._tool_calls_meta_by_tool_index(messages)
     state: dict[str, Any] | None = copy.deepcopy(initial_state) if isinstance(initial_state, dict) else None
 
-    for msg in messages:
+    for i, msg in enumerate(messages):
         if not isinstance(msg, dict):
             continue
         role = msg.get("role")
@@ -3949,8 +3949,7 @@ def _replay_script_sync_messages(
             continue
         if role != "tool" or not isinstance(msg.get("content"), str):
             continue
-        call_id = str(msg.get("tool_call_id") or "")
-        tool_name, call_args = meta.get(call_id, ("", {}))
+        tool_name, call_args = meta_by_idx.get(i, ("", {}))
         if tool_name == "read_artifact":
             res_path = aging._read_artifact_full_path(msg["content"], call_args)
             if res_path not in script_targets:
