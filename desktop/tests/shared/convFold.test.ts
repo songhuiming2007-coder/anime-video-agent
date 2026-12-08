@@ -497,7 +497,33 @@ describe("D105 没调工具却声称核查过", () => {
     expect(foot?.k === "footer" ? foot.claimsReason : null).toBe("all_tools_failed");
   });
 
-  it("D54 不误报：有 1 个成功、或 D118 中性退出码 1、或 D174 重复防重、或只写否定核查词均不报", () => {
+  it("D54：预检拦截或「先失败后重复重试（D174）」均属 0 成功回合，仍声称核查过 → 报 all_tools_failed", () => {
+    const precheckOnly: ConvEntry[] = [
+      { k: "user", at: 1, text: "帮我改稿" },
+      { k: "frame", at: 2, frame: F("tool", { turn_id: "t1", phase: "start", index: 0, name: "write_episode_file", summary: "02-script.md", ok: null, observation: null, duplicate: false }, 2) },
+      { k: "frame", at: 3, frame: F("tool", { turn_id: "t1", phase: "end", index: 0, name: "write_episode_file", summary: "02-script.md", ok: false, observation: '{"ok":false,"precheck":true,"error":"超出允许阶段"}', verdict: "预检拦截", duplicate: false }, 3) },
+      { k: "frame", at: 4, frame: F("assistant", { turn_id: "t1", kind: "answer", text: "已逐条核对并查实。" }, 4) },
+      { k: "frame", at: 5, frame: fin(1) },
+    ];
+    const footPrecheck = foldConv(precheckOnly).rows.find((r) => r.k === "footer");
+    expect(footPrecheck?.k === "footer" ? footPrecheck.claims : null).toEqual(["逐条核对", "查实"]);
+    expect(footPrecheck?.k === "footer" ? footPrecheck.claimsReason : null).toBe("all_tools_failed");
+
+    const failThenDup: ConvEntry[] = [
+      { k: "user", at: 1, text: "读一下不存在的文件" },
+      { k: "frame", at: 2, frame: F("tool", { turn_id: "t1", phase: "start", index: 0, name: "read_artifact", summary: "nope.md", ok: null, observation: null, duplicate: false }, 2) },
+      { k: "frame", at: 3, frame: F("tool", { turn_id: "t1", phase: "end", index: 0, name: "read_artifact", summary: "nope.md", ok: false, observation: '{"ok":false,"error":"FileNotFoundError"}', duplicate: false }, 3) },
+      { k: "frame", at: 4, frame: F("tool", { turn_id: "t1", phase: "start", index: 1, name: "read_artifact", summary: "nope.md", ok: null, observation: null, duplicate: true }, 4) },
+      { k: "frame", at: 5, frame: F("tool", { turn_id: "t1", phase: "end", index: 1, name: "read_artifact", summary: "nope.md", ok: false, observation: '{"ok":false,"error":"重复调用"}', duplicate: true }, 5) },
+      { k: "frame", at: 6, frame: F("assistant", { turn_id: "t1", kind: "answer", text: "已复核查实。" }, 6) },
+      { k: "frame", at: 7, frame: fin(2) },
+    ];
+    const footDupFail = foldConv(failThenDup).rows.find((r) => r.k === "footer");
+    expect(footDupFail?.k === "footer" ? footDupFail.claims : null).toEqual(["复核", "查实"]);
+    expect(footDupFail?.k === "footer" ? footDupFail.claimsReason : null).toBe("all_tools_failed");
+  });
+
+  it("D54 不误报：有 1 个成功（含后续重复重试）、D118 中性退出码 1、framesLost 跨回合截断、或否定核查词均不报", () => {
     const withTool = (toolEnd: Record<string, unknown>, reply = "已复核查实。"): ConvEntry[] => [
       { k: "user", at: 1, text: "查一下" },
       { k: "frame", at: 2, frame: F("tool", { turn_id: "t1", phase: "start", index: 0, name: "bash", summary: "cmd", ok: null, observation: null, duplicate: false }, 2) },
@@ -507,10 +533,21 @@ describe("D105 没调工具却声称核查过", () => {
     ];
     // 成功工具不报
     expect(claimsOf(withTool({ ok: true }))).toEqual([]);
-    // D118 中性退出码 1（有差异）不报
+    // D118 中性退出码 1（有差异 / 无匹配 / 机检未通过）不报
     expect(claimsOf(withTool({ ok: false, verdict: "有差异" }))).toEqual([]);
-    // D174 重复拦截（数据已在上下文）不报
-    expect(claimsOf(withTool({ ok: false, duplicate: true }))).toEqual([]);
+    expect(claimsOf(withTool({ ok: false, verdict: "无匹配" }))).toEqual([]);
+    expect(claimsOf(withTool({ ok: false, verdict: "机检未通过" }))).toEqual([]);
+    // 先成功 + 后重复拦截（真实运行期形态）：已有成功证据，不报
+    const okThenDup: ConvEntry[] = [
+      { k: "user", at: 1, text: "读一下稿件" },
+      { k: "frame", at: 2, frame: F("tool", { turn_id: "t1", phase: "start", index: 0, name: "read_artifact", summary: "02-script.md", ok: null, observation: null, duplicate: false }, 2) },
+      { k: "frame", at: 3, frame: F("tool", { turn_id: "t1", phase: "end", index: 0, name: "read_artifact", summary: "02-script.md", ok: true, observation: null, duplicate: false }, 3) },
+      { k: "frame", at: 4, frame: F("tool", { turn_id: "t1", phase: "start", index: 1, name: "read_artifact", summary: "02-script.md", ok: null, observation: null, duplicate: true }, 4) },
+      { k: "frame", at: 5, frame: F("tool", { turn_id: "t1", phase: "end", index: 1, name: "read_artifact", summary: "02-script.md", ok: false, observation: '{"ok":false,"error":"重复调用"}', duplicate: true }, 5) },
+      { k: "frame", at: 6, frame: F("assistant", { turn_id: "t1", kind: "answer", text: "已复核查实。" }, 6) },
+      { k: "frame", at: 7, frame: fin(2) },
+    ];
+    expect(claimsOf(okThenDup)).toEqual([]);
     // 全部失败但回复如实写「未核实」不报
     expect(claimsOf(withTool({ ok: false }, "工具报错了，这条暂时未核实。"))).toEqual([]);
     // 部分成功（1 败 1 胜）不报
@@ -524,6 +561,15 @@ describe("D105 没调工具却声称核查过", () => {
       { k: "frame", at: 7, frame: fin(2) },
     ];
     expect(claimsOf(mixed)).toEqual([]);
+    // P1-8：framesLost 截断处严禁跨回合拼接上轮失败工具（本轮仅见到 1 条 < tool_calls=2，不可证伪不误报）
+    const truncatedAcrossTurns: ConvEntry[] = [
+      { k: "frame", at: 1, frame: F("tool", { turn_id: "t0", phase: "end", index: 0, name: "bash", summary: "prev-fail", ok: false, observation: "err", duplicate: false }, 1) },
+      { k: "frames_lost", at: 2, count: 1, reason: "oversize" },
+      { k: "frame", at: 3, frame: F("tool", { turn_id: "t1", phase: "end", index: 1, name: "bash", summary: "cur-fail", ok: false, observation: "err", duplicate: false }, 3) },
+      { k: "frame", at: 4, frame: F("assistant", { turn_id: "t1", kind: "answer", text: "已复核查实。" }, 4) },
+      { k: "frame", at: 5, frame: fin(2) },
+    ];
+    expect(claimsOf(truncatedAcrossTurns)).toEqual([]);
   });
 });
 

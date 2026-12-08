@@ -277,31 +277,48 @@ export function claimWords(text: string): string[] {
   return [...new Set(Array.from(text.matchAll(CLAIM_WORDS), (m) => m[1]))];
 }
 
-/** 本回合（上一个非插话用户消息之后）的回复全文 */
+function isTurnBoundaryRow(r: ConvRow): boolean {
+  return (
+    (r.k === "user" && !r.steer) ||
+    r.k === "footer" ||
+    r.k === "framesLost" ||
+    r.k === "historySeparator" ||
+    r.k === "exited"
+  );
+}
+
+/** 本回合（上一个非插话用户消息或断层边界之后）的回复全文 */
 function turnReplyText(rows: readonly ConvRow[]): string {
   const parts: string[] = [];
   for (let i = rows.length - 1; i >= 0; i--) {
     const r = rows[i];
-    if ((r.k === "user" && !r.steer) || r.k === "footer") break;
+    if (isTurnBoundaryRow(r)) break;
     if (r.k === "assistant") parts.unshift(r.text);
   }
   return parts.join("\n");
 }
 
-/** 本回合（上一个非插话用户消息之后）的全部工具行 */
+/** 本回合（上一个非插话用户消息或断层边界之后）的全部工具行 */
 function turnToolRows(rows: readonly ConvRow[]): ToolRow[] {
   const out: ToolRow[] = [];
   for (let i = rows.length - 1; i >= 0; i--) {
     const r = rows[i];
-    if ((r.k === "user" && !r.steer) || r.k === "footer") break;
+    if (isTurnBoundaryRow(r)) break;
     if (r.k === "tool") out.unshift(r);
   }
   return out;
 }
 
-/** D54：未产生任何成功证据的工具结局（真执行失败或人类拒绝执行；排除成功、未结束、D174 重复防重、D118 中性退出码 1） */
+/** D118 中性退出码 1：命令真实执行且产出了有效观测结果（diff 有差异 / grep 无匹配 / 机检未通过），不算证据缺失 */
+const NEUTRAL_EXIT1_VERDICTS = new Set(["有差异", "无匹配", "机检未通过"]);
+
+/**
+ * D54：未产生任何成功或中性有效证据的工具结局（真失败 / 人类拒绝 / 预检拦截 / 对失败调用的 D174 重复重试）。
+ * 排除成功、未结束与 D118 中性退出码 1；若前序同参数调用曾成功，该成功行已令 `tools.every(...)` 为 false，
+ * 不会因后续重复调用误报。
+ */
 function isUnbackedToolFailure(r: ToolRow): boolean {
-  return r.ok === false && !r.duplicate && (r.verdict === null || r.verdict === "已拒绝");
+  return r.ok === false && (r.verdict === null || !NEUTRAL_EXIT1_VERDICTS.has(r.verdict));
 }
 
 /**
