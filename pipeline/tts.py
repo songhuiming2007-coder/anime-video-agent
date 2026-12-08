@@ -109,14 +109,100 @@ _LATIN = re.compile(r"[A-Za-z]+")
 _KANA = re.compile(r"[\u3040-\u30ff]")
 
 
-def _asr_blind_prone(text: str) -> bool:
-    """回读几乎必然失真的句型（D167）：含假名，或拉丁专名 ≥ 2 个。
+def _latin_blind_prone(text: str) -> bool:
+    """拉丁专名在 cer() 中的单字母音节权重是否足以独自击穿双越线（D167 / 2026-12-08）。
 
-    这两类句子的 CER 判定参考性为零——换种子改变不了 Whisper 的转写能力，
-    重试是纯浪费（行星生物期 16 段 21 次失败重试 ≈15 分钟空跑）。
-    单个拉丁专名不进此列：一两个同音转写字靠 MIN_EDITS 与 MAX_CER 能正常过检。
+    推导依据（零拍脑袋常数，直接复用现行门禁 readback_passes）：
+    - `syllables(normalize(ref))` 对每个汉字产 1 个拼音 token，对每个 ASCII 拉丁字母各产
+      1 个单字母 token（如 `HuimingSong` = 11 tokens，`Oricon` = 6 tokens）。
+    - 当 ASR 将 L 个拉丁字母转写为 k 个同音汉字（与单字母 token 完全不相交）时，仅此一项即
+      产生编辑距离 max(L, k) >= L，CER >= L / N（N = len(syllables(normalize(ref)))）。
+    - 现行门禁 `readback_passes(edits, err)` 为 `err <= MAX_CER or edits < MIN_EDITS`；
+      因此拉丁同音转写独自击穿双越线的精确充要条件是 `not readback_passes(L, L / N)`
+      （即 L >= MIN_EDITS 且 L / N > MAX_CER）。
+    - 实测边界：
+      · 「大家好，我是 HuimingSong。」L=11/N=16 (68.8%) → True（消除单拉丁短句空跑）；
+      · 「单曲在 Oricon 州榜排在第44位」L=6/N=17 (35.3%) → True（消除 D161 同类空跑）；
+      · 50 字长句含 OP+ED：L=4/N=50 (8.0%) → False（堵住旧 >=2 词判据对长句的误豁免）；
+      · 短句含 AI：L=2 < MIN_EDITS(3) → False（同音转写本身可过检）。
     """
-    return bool(_KANA.search(text)) or len(_LATIN.findall(text)) >= 2
+    norm = normalize(text)
+    if not norm:
+        return False
+    latin = sum(1 for ch in norm if "a" <= ch <= "z")
+    if latin == 0:
+        return False
+    total = len(syllables(norm))
+    if total == 0:
+        return False
+    return not readback_passes(latin, latin / total)
+
+
+def _asr_blind_prone(text: str) -> bool:
+    """回读几乎必然失真的句型（D167）：含假名，或拉丁字母权重足以独自击穿双越线。
+
+    含假名句（Whisper 易切语言模式把整句写乱）与高拉丁占比句（ASR 必然将拉丁字母转成
+    同音汉字而独自击穿 MAX_CER + MIN_EDITS）的 CER 失败来自 ASR 转写能力而非 TTS 种子；
+    其中纯拉丁盲句型在 `_render_one` 中还须经 `_non_latin_readback_passes` 证实中文骨架
+    未破损后才提前豁免。
+    """
+    return bool(_KANA.search(text)) or _latin_blind_prone(text)
+
+
+def _non_latin_readback_passes(ref: str, hyp: str) -> bool:
+    """拉丁盲句型的中文骨架通配符复核（D167 / 2026-12-08）。
+
+    把 `normalize(ref)` 中每个连续 ASCII 拉丁字母段折叠为通配符（允许零代价匹配 `hyp` 中
+    >= 1 个转写音节；若该段在 `hyp` 中完全缺席则按拉丁字母数计删失），仅对剩余非拉丁骨架
+    计算带声调拼音编辑距离，并沿用同一 `readback_passes(edits, edits / non_latin_n)`。
+    - 回读全空（静音）直接返回 False；
+    - 纯拉丁句无中文骨架（non_latin_n == 0）且回读非空时返回 True，交 ok_dur/ok_gap 兜底；
+    - 其余句仅在中文骨架通过 `readback_passes` 时返回 True，防止中文部分真实漏读/乱码被放过。
+    """
+    ref_norm = normalize(ref)
+    hyp_norm = normalize(hyp)
+    hyp_syls = syllables(hyp_norm)
+    if not hyp_syls:
+        return False
+    ref_syls = syllables(ref_norm)
+    if len(ref_syls) != len(ref_norm):
+        return False
+    units: list[tuple[str | None, int]] = []
+    i = 0
+    n_ref = len(ref_norm)
+    while i < n_ref:
+        if "a" <= ref_norm[i] <= "z":
+            j = i
+            while j < n_ref and "a" <= ref_norm[j] <= "z":
+                j += 1
+            units.append((None, j - i))
+            i = j
+        else:
+            units.append((ref_syls[i], 1))
+            i += 1
+    non_latin_n = sum(1 for tok, _ in units if tok is not None)
+    if non_latin_n == 0:
+        return True
+
+    n = len(hyp_syls)
+    prev = list(range(n + 1))
+    for tok, run_len in units:
+        cur = [0] * (n + 1)
+        if tok is None:
+            cur[0] = prev[0] + run_len
+            best_prev = prev[0]
+            for j in range(1, n + 1):
+                cur[j] = min(prev[j] + run_len, best_prev)
+                if prev[j] < best_prev:
+                    best_prev = prev[j]
+        else:
+            cur[0] = prev[0] + 1
+            for j in range(1, n + 1):
+                cost = 0 if tok == hyp_syls[j - 1] else 1
+                cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
+        prev = cur
+    edits = prev[n]
+    return readback_passes(edits, edits / non_latin_n)
 
 # 归一化时丢掉的东西：标点、空白、以及口播里不发音的符号
 _DROP = re.compile(r"[\s，。、；：？！…—－·\-—\"'“”‘’《》〈〉（）()\[\]【】,.;:?!~]+")
@@ -2515,12 +2601,14 @@ def _render_one(
 
         # 级联仲裁（架构设计三.5）：**主读不过才请仲裁**，不是分数融合——
         # 两个 ASR 的 CER 不可比，混合分数等于把两把不同的尺子接起来量。
+        attempt_heards = [heard]
         arbitrated = False
         if not ok_cer:
             _, arbiter = _asr_backends()
             if arbiter:
                 try:
                     alt = asr.transcribe_audio(tmp, backend=arbiter)[0]
+                    attempt_heards.append(alt)
                     a_edits, a_err = cer(seg.text, alt)
                     if readback_passes(a_edits, a_err):
                         heard, edits, err = alt, a_edits, a_err
@@ -2562,12 +2650,21 @@ def _render_one(
         sent = (f"第 {seg.label[len(overlay_label) + 1:]} 句" if overlay_label and seg.label != overlay_label else "")
         _progress_note(f"{sent}第 {attempt} 次不过：{last}")
 
-        # D167：假名/拉丁专名 ≥2 的句型，CER 不过几乎必然来自 ASR 转写能力——
-        # 换种子改变不了 Whisper 的转写，继续重试是纯浪费（行星生物期 16 段空跑 ≈15 分钟）。
-        # 时长与句内死寂照常拦：它们是这类句子上唯一还客观的判据，都达标才按既有
-        # asr-blind 豁免放行——保留音频、标 qc_skip，03.5 人耳兜底（跳过不是通过）。
-        # 不设首轮限制：某次时长真不达标重试后，下一次达标的当次就该放行。
-        if not ok_cer and ok_dur and ok_gap and _asr_blind_prone(seg.text):
+        # D167（2026-12-08 修订）：
+        # - 含假名句：Whisper 易切语言模式把整句写乱，ok_dur/ok_gap 达标即按 asr-blind 放行；
+        # - 拉丁字母权重独自击穿双越线（_latin_blind_prone）：先用中文骨架通配符复核
+        #   _non_latin_readback_passes（本轮主读或仲裁任一过关），证实仅拉丁专名被同音转写、
+        #   中文主干无漏读/乱码后当次放行；若中文主干破损则继续重试。
+        # 时长与句内死寂照常拦，不设首轮限制（某次时长不达标重试后，下次达标当次放行）。
+        blind_exempt = False
+        if not ok_cer and ok_dur and ok_gap:
+            if _KANA.search(seg.text):
+                blind_exempt = True
+            elif _latin_blind_prone(seg.text) and any(
+                _non_latin_readback_passes(seg.text, h) for h in attempt_heards
+            ):
+                blind_exempt = True
+        if blind_exempt:
             os.replace(tmp, dest)
             _cleanup_takes(dest, ATTEMPTS)
             print(

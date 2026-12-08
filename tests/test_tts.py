@@ -475,15 +475,56 @@ class TestQcSkipExemption:
         assert dest.exists()
 
     def test_两个及以上拉丁专名首轮即豁免(self, monkeypatch, tmp_path):
-        take, _ = self._render(monkeypatch, tmp_path, ["乱码乱码"],
+        take, _ = self._render(monkeypatch, tmp_path, ["单曲在欧瑞康榜超过嘎库的版本"],
                                text="单曲在 Oricon 榜超过 Gaku 的版本")
         assert take.qc_skip == "asr-blind" and take.attempts == 1
 
-    def test_单个拉丁专名仍走三次重试(self, monkeypatch, tmp_path):
-        """单个专名的同音转写字靠 MIN_EDITS/MAX_CER 正常过检，不属于必盲句型。"""
-        take, _ = self._render(monkeypatch, tmp_path, self._REAL_HEARD,
-                               text="单曲在 Oricon 州榜排在第44位")
+    def test_单拉丁专名短句首轮即豁免_2026_12_08复现(self, monkeypatch, tmp_path):
+        """D167 2026-12-08 复现：「大家好，我是 HuimingSong。」L=11/N=16 (68.8%)，
+        Whisper 转成「灰命颂」时中文骨架 0 编辑距离，首轮即放行不空跑 2 轮。"""
+        take, dest = self._render(
+            monkeypatch, tmp_path, ["大家好，我是灰命颂。"],
+            text="大家好，我是 HuimingSong。",
+        )
+        assert take.qc_skip == "asr-blind" and take.attempts == 1
+        assert dest.exists()
+
+    def test_单拉丁专名中短句D161病例首轮即豁免(self, monkeypatch, tmp_path):
+        """D161 病例：「单曲在 Oricon 州榜排在第44位」L=6/N=17 (35.3% > 20%)，
+        中文骨架完整时首轮放行。"""
+        take, _ = self._render(
+            monkeypatch, tmp_path, ["单曲在欧瑞康州榜排在第44位"],
+            text="单曲在 Oricon 州榜排在第44位",
+        )
+        assert take.qc_skip == "asr-blind" and take.attempts == 1
+
+    def test_拉丁盲句型中文骨架破损不首轮豁免_照常重试(self, monkeypatch, tmp_path):
+        """选项 2 核心守卫：拉丁盲句型若中文骨架本身漏读/乱码，不得首轮放行，照常重试 3 次。"""
+        take, _ = self._render(
+            monkeypatch, tmp_path, ["明天天气不错灰命颂"] * 3,
+            text="大家好，我是 HuimingSong。",
+        )
         assert take.qc_skip == "asr-blind" and take.attempts == t.ATTEMPTS
+
+    def test_拉丁盲句型主读乱码但仲裁中文骨架过关_首轮放行(self, monkeypatch, tmp_path):
+        """本轮主读失败且失真、仲裁 Whisper 转成中文同音字但中文骨架完整 → 当次放行不再重跑第 2 轮。"""
+        text = "大家好，我是 HuimingSong。"
+        monkeypatch.setattr(t, "transcribe", lambda _p: "完全乱码甲乙丙丁")
+        monkeypatch.setattr(t, "probe_duration", lambda _p: t.expected_duration(text))
+        monkeypatch.setattr(t, "_asr_backends", lambda: ("sensevoice_cuda", "whisper_large_v3_cuda"))
+        monkeypatch.setattr(t.asr, "transcribe_audio", lambda _p, backend=None: ("大家好，我是灰命颂。", None))
+        dest = tmp_path / "seg.wav"
+        take = t._render_one(self._fake_engine(), t.Segment(1, "1", text), dest)
+        assert take.qc_skip == "asr-blind" and take.attempts == 1
+
+    def test_长句低拉丁占比与双字母短词仍走三次重试(self, monkeypatch, tmp_path):
+        """长句单拉丁词（6/35=17.1% ≤ 20%）与短句双字母词（AI: L=2 < MIN_EDITS=3）
+        同音转写本身可过检，CER 不过说明有真缺陷，不属于必盲句型、照常重试 3 次。"""
+        long_text = "这张单曲在当年发售首周就凭借话题度在 Oricon 榜单上冲进了前五十名的好成绩"
+        take_long, _ = self._render(monkeypatch, tmp_path, self._REAL_HEARD, text=long_text)
+        assert take_long.qc_skip == "asr-blind" and take_long.attempts == t.ATTEMPTS
+        take_ai, _ = self._render(monkeypatch, tmp_path, self._REAL_HEARD, text="这是 AI 做的。")
+        assert take_ai.qc_skip == "asr-blind" and take_ai.attempts == t.ATTEMPTS
 
     def test_盲句型时长不达标仍重试_下次达标即放行(self, monkeypatch, tmp_path):
         """时长是盲句上唯一客观的判据：它不达标那次是真缺陷，照旧重试；
@@ -514,9 +555,34 @@ class TestQcSkipExemption:
 
     def test_盲句型判据函数(self):
         assert t._asr_blind_prone("エウテルペ Silence") is True
+        assert t._asr_blind_prone("大家好，我是 HuimingSong。") is True
         assert t._asr_blind_prone("单曲在 Oricon 榜超过 Gaku 的版本") is True
-        assert t._asr_blind_prone("单曲在 Oricon 州榜排在第44位") is False, "单个不算必盲"
+        assert t._asr_blind_prone("单曲在 Oricon 州榜排在第44位") is True
+        assert t._asr_blind_prone("这是 AVA 做的。") is True
+        assert t._asr_blind_prone("这是 AI 做的。") is False, "L=2 < MIN_EDITS=3，不算必盲"
+        assert t._asr_blind_prone(
+            "这张单曲在当年发售首周就凭借话题度在 Oricon 榜单上冲进了前五十名的好成绩"
+        ) is False, "L=6/N=35=17.1% <= 20%，不算必盲"
+        assert t._asr_blind_prone(
+            "这首动画主题曲在整整一季的播出期间分别作为前半段的 OP 以及后半段高潮部分的 ED 反复出现过很多次"
+        ) is False, "长句含两个双字母词 L=4/N=46=8.7% <= 20%，堵住旧 >=2 词判据误豁免"
         assert t._asr_blind_prone("他站在那里很久没有说话了。") is False
+        assert t._asr_blind_prone("啊呀，他站在那里啊呀啊呀。") is False, "轻声汉字「啊」拼音为单字母 a，不得误判为拉丁字母"
+
+    def test_中文骨架通配符复核纯函数(self):
+        # 中文骨架完整 → 通过
+        assert t._non_latin_readback_passes("大家好，我是 HuimingSong。", "大家好，我是灰命颂。") is True
+        assert t._non_latin_readback_passes("单曲在 Oricon 州榜排在第44位", "单曲在欧瑞康州榜排在第44位") is True
+        assert t._non_latin_readback_passes("单曲在 Oricon 榜超过 Gaku 的版本", "单曲在欧瑞康榜超过嘎库的版本") is True
+        assert t._non_latin_readback_passes("啊，我是 HuimingSong。", "啊，我是灰命颂。") is True
+        # 纯拉丁句：非空通过，空回读拒绝
+        assert t._non_latin_readback_passes("HuimingSong", "灰命颂") is True
+        assert t._non_latin_readback_passes("HuimingSong", "") is False
+        # 中文骨架漏读或乱码 → 拒绝
+        assert t._non_latin_readback_passes("大家好，我是 HuimingSong。", "明天天气不错灰命颂") is False
+        assert t._non_latin_readback_passes("单曲在 Oricon 州榜排在第44位", "单曲在欧瑞康") is False
+        assert t._non_latin_readback_passes("单曲在 Oricon 榜超过 Gaku 的版本", "乱码乱码") is False
+        assert t._non_latin_readback_passes("大家好，我是 HuimingSong。", "") is False
 
     def test_normalize_百分之N归一为百分号(self):
         """D167：Whisper 把「百分之 N」写成「N%」——归一两侧，CER 不再假阳性。"""
