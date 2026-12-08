@@ -204,3 +204,62 @@ def test_runbook_04_clips_line_budget():
     )
 
 
+def test_issues_md_parser_self_test():
+    """公开 issues 总表结构校验器正反例自测（防假绿）。"""
+    from pipeline.tickets import ISSUE_ROW_MAX_CHARS, ISSUE_STATUS_MAX_CHARS, parse_issues_md
+
+    good = (
+        "# Issues\n\n"
+        "## 一、待处理 / 复现中\n\n"
+        "| 编号 | 状态 | 一句话 | 位置 | 关联 | 现状 / 下一步 |\n"
+        "|---|---|---|---|---|---|\n"
+        "| D92 | 复现中（2026-10-17） | 示例问题 | `pipeline/a.py` | — | 待收紧 |\n\n"
+        "## 二、已施工·待人验收\n\n"
+        "| 编号 | 状态 | 一句话 | 位置 | 关联 | 现状 / 下一步 |\n"
+        "|---|---|---|---|---|---|\n"
+        "| D176 | 待人验收（2026-12-08，`da2c94d`） | 示例验收 | `desktop/a.ts` | D92 | 待打包验收 |\n\n"
+        "## 三、暂缓与长期备忘\n\n"
+        "| 编号 | 状态 | 一句话 | 位置 | 关联 | 现状 / 下一步 |\n"
+        "|---|---|---|---|---|---|\n"
+        "| N1 | 备忘 | 占位 | `pipeline/b.py` | — | 保留 |\n\n"
+        "## 维护规则\n\n"
+        "1. 禁写本机路径（`/Users/`）。\n"
+    )
+    ok_rep = parse_issues_md(good)
+    assert ok_rep.errors == () and len(ok_rep.rows) == 3
+
+    # 1) 缺节 & 未注册节
+    missing_sec = good.replace("## 三、暂缓与长期备忘", "## 三、随便起的名")
+    errs = parse_issues_md(missing_sec).errors
+    assert any("未注册的二级标题" in e for e in errs) and any("缺少必需二级标题" in e for e in errs)
+
+    # 2) 跨节重号
+    dup_id = good.replace("| N1 |", "| D92 |")
+    assert any("重复" in e for e in parse_issues_md(dup_id).errors)
+
+    # 3) 错误节受控状态前缀（把「已修」塞进待处理区）
+    bad_status = good.replace("复现中（2026-10-17）", "已修（2026-10-17）")
+    assert any("不符合「一、待处理 / 复现中」允许前缀" in e for e in parse_issues_md(bad_status).errors)
+
+    # 4) 状态列超长 & 单行超长
+    long_status = good.replace("复现中（2026-10-17）", "复现中（" + "x" * (ISSUE_STATUS_MAX_CHARS + 5) + "）")
+    assert any("状态列" in e and "上限" in e for e in parse_issues_md(long_status).errors)
+    long_row = good.replace("待收紧", "长" * (ISSUE_ROW_MAX_CHARS + 5))
+    assert any("单行" in e and "上限" in e for e in parse_issues_md(long_row).errors)
+
+    # 5) 数据节泄漏本机绝对路径（即使在反引号里也拦）
+    priv_path = good.replace("`pipeline/a.py`", "`/Users/alice/repo/a.py`")
+    assert any("本机绝对路径" in e for e in parse_issues_md(priv_path).errors)
+
+
+def test_issues_readme_invariants():
+    """docs/dev/issues/README.md 必须满足三节固定结构、编号唯一、受控状态、行宽上限与无本机路径。"""
+    from pipeline.tickets import ISSUES_DOC_REL, parse_issues_md
+
+    doc = REPO_ROOT / ISSUES_DOC_REL
+    assert doc.is_file(), f"缺少公开缺陷总表: {ISSUES_DOC_REL}"
+    rep = parse_issues_md(doc.read_text(encoding="utf-8"))
+    assert rep.errors == (), "docs/dev/issues/README.md 违反结构/瘦身/隐私守卫：\n" + "\n".join(rep.errors)
+
+
+

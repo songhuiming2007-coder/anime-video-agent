@@ -818,15 +818,16 @@ def _episode_move_hit(
 
 
 def _gated_pipeline_hit(command: str) -> bool:
-    """命令里出现 `pipeline.<模块>` / `pipeline/<模块>.py`，且其后**任意位置**出现该模块须人审的子命令词。
+    """命令里出现 `pipeline.<模块>` / `pipeline/<模块>.py` / `ava-<模块>`，且其后**任意位置**出现该模块须人审的子命令词。
 
-    不要求紧挨着（红队 R-6）：`python -m pipeline.corrections -- global …`、`-m 'pipeline.corrections'` 都能跑。
+    不要求紧挨着（红队 R-6）：`python -m pipeline.corrections -- global …`、`-m 'pipeline.corrections'`、`ava-tickets close` 都能拦。
     规则从 tools.HUMAN_GATED_COMMANDS 生成，不另写清单。
     """
     from pipeline.agent.tools import HUMAN_GATED_COMMANDS
 
     for module, sub in HUMAN_GATED_COMMANDS:
-        for m in re.finditer(rf"pipeline(?:\.{re.escape(module)}\b|/{re.escape(module)}\.py\b)", command):
+        pat = rf"(?:pipeline(?:\.{re.escape(module)}\b|/{re.escape(module)}\.py\b)|(?<![\w-])ava-{re.escape(module)}\b)"
+        for m in re.finditer(pat, command):
             if sub is None or re.search(rf"(^|[\s'\"=]){re.escape(sub)}($|[\s'\"])", command[m.end():]):
                 return True
     return False

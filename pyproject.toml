@@ -99,6 +99,7 @@ ava-render = "pipeline.render:main"
 ava-qc = "pipeline.qc:main"
 ava-cover = "pipeline.cover:main"
 ava-bgm = "pipeline.bgm:main"
+ava-tickets = "pipeline.tickets:main"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

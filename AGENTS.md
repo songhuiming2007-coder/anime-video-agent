@@ -23,9 +23,11 @@
 ## 三、测试与验证
 
 - **纯函数测试**：`tests/` 只测纯函数，不 mock ffmpeg 或模型（允许在 I/O 边界注入真实观测值测裁决逻辑）。先理解并核实期望值再写断言；写完做变异检验（直接 edit 改回变异点或先备份 diff，避免 `git checkout` 覆盖未提交改动）。
-- **已机械化守卫**：语法与必然错误（`tests/test_static.py`）、`numpy<2.5`、入口解析、`paths` 导入顺序、禁硬编码 `/Volumes/`、禁引入 NLE/DB/Web 框架、仓库根洁净、本地凭据不入 git、禁自动建 `data/`、文档链接与路由一致性由 `tests/test_repo_guards.py` 与 `tests/test_docs_invariants.py` 自动拦截。
+- **已机械化守卫**：语法与必然错误（`tests/test_static.py`）、`numpy<2.5`、入口解析、`paths` 导入顺序、禁硬编码 `/Volumes/`、禁引入 NLE/DB/Web 框架、仓库根洁净、本地凭据不入 git、禁自动建 `data/`、工单格式/隔离与文档不变量由 `tests/test_repo_guards.py`、`tests/test_tickets_static.py` 与 `tests/test_docs_invariants.py` 自动拦截。
+- **缺陷协同入口**：开工先跑 `uv run python -m pipeline.tickets inbox` 同看本地工单与 `docs/dev/issues/README.md`；工单状态流转只走 `tickets close / reopen / archive`（禁手改状态行），纯一次性小 bug 结单即闭环，系统性或待人验收项再记入公开总表。
 
 ```bash
+uv run python -m pipeline.tickets inbox                      # 统一待办看板（本地工单 + 公开 issues）
 uv run pytest -q tests/test_<模块>.py tests/test_static.py   # 迭代期定向验证
 uv run pytest -q                                             # 合并前全量回归（约 4–5 分钟）
 cd desktop && npm run typecheck && npm run test              # 桌面端类型检查与单测

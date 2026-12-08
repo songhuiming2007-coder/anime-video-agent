@@ -560,3 +560,231 @@ def test_桌面端交接相关代码不spawn() -> None:
         assert not launch.search(p.read_text(encoding="utf-8")), p
     assert launch.search('import { spawn } from "node:child_process"') and launch.search("exec(cmd)")
     assert not launch.search("/x/.exec(label)")
+
+
+# ---------------------------------------------------------------------------
+# 结构化流转（close / reopen / archive / inbox / 漂移检测 / AVA 运行时权限闸）
+# ---------------------------------------------------------------------------
+
+
+def _seed_issues_md(root: Path, *, open_rows: str = "", verify_rows: str = "") -> Path:
+    doc = root / tickets.ISSUES_DOC_REL
+    doc.parent.mkdir(parents=True, exist_ok=True)
+    doc.write_text(
+        "# Issues\n\n"
+        "## 一、待处理 / 复现中\n\n"
+        "| 编号 | 状态 | 一句话 | 位置 | 关联 | 现状 / 下一步 |\n"
+        "|---|---|---|---|---|---|\n"
+        f"{open_rows}"
+        "\n## 二、已施工·待人验收\n\n"
+        "| 编号 | 状态 | 一句话 | 位置 | 关联 | 现状 / 下一步 |\n"
+        "|---|---|---|---|---|---|\n"
+        f"{verify_rows}"
+        "\n## 三、暂缓与长期备忘\n\n"
+        "| 编号 | 状态 | 一句话 | 位置 | 关联 | 现状 / 下一步 |\n"
+        "|---|---|---|---|---|---|\n"
+        "| N1 | 备忘 | 占位 | `pipeline/a.py` | — | 保留 |\n\n"
+        "## 维护规则\n\n"
+        "1. 示例。\n",
+        encoding="utf-8",
+    )
+    return doc
+
+
+def _git_commit_dummy(repo: Path) -> str:
+    (repo / "README.tmp").write_text("ok\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "t"], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", "README.tmp"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+    return subprocess.check_output(["git", "-C", str(repo), "rev-parse", "--short", "HEAD"], text=True).strip()
+
+
+class TestLifecycleAndInbox:
+    def _open_one(self, repo: Path, capsys, *, call: str = "c1", ep_name: str = "ep", stderr: str = "Traceback\nKeyError: 'BGM'\n") -> dict:
+        seed(ep(repo, ep_name), bash_fail(call, stderr=stderr))
+        rc, out, err = run_open(repo, open_argv(ep(repo, ep_name), call), capsys)
+        assert rc == 0, err
+        return json.loads(out.splitlines()[-1].removeprefix("TICKET_JSON "))
+
+    def test_close同步头尾状态_解析HEAD_关联与脱敏(self, repo: Path, capsys) -> None:
+        head_sha = _git_commit_dummy(repo)
+        meta = self._open_one(repo, capsys)
+        tid = meta["id"]
+        # 已修缺 commit 必须报错
+        rc, _out, err = run_open(repo, ["close", tid, "--status", "已修"], capsys)
+        assert rc == 1 and "--commit" in err
+        # 非法 issue 编号拒
+        rc, _out, err = run_open(repo, ["close", tid, "--status", "已修", "--commit", "HEAD", "--issue", "X99"], capsys)
+        assert rc == 1 and "非法编号" in err
+
+        rc, out, err = run_open(
+            repo,
+            ["close", tid, "--status", "已修", "--commit", "HEAD", "--issue", "D167, D161, D167",
+             "--resume", f"tts --redo 5 {SECRET}", "--note", f"已根治 {SECRET}"],
+            capsys,
+        )
+        assert rc == 0, err
+        res = json.loads(out.splitlines()[-1].removeprefix("TICKET_JSON "))
+        assert res["commit"] == head_sha and res["issues"] == ["D167", "D161"]
+        text = Path(meta["path"]).read_text(encoding="utf-8")
+        assert SECRET not in text and text.count("[已脱敏]") >= 2
+        assert text.split("\n## ", 1)[0].count("状态: 已修") == 1
+        rec = tickets.inspect_ticket(Path(meta["path"]))
+        assert rec.info is not None and rec.info.status == "已修" and rec.info.commit == head_sha
+        assert rec.info.issues == ("D167", "D161") and rec.warnings == ()
+
+        # 无 .gitignore 拒写
+        (repo / ".gitignore").unlink()
+        rc, _out, err = run_open(repo, ["close", tid, "--status", "不修"], capsys)
+        assert rc == 1 and "gitignore" in err
+
+    def test_reopen归档旧处理结果_重置待修且可从归档迁回(self, repo: Path, capsys) -> None:
+        meta = self._open_one(repo, capsys)
+        tid = meta["id"]
+        assert run_open(repo, ["close", tid, "--status", "已修", "--commit", "abc1234", "--resume", "tts --redo 5"], capsys)[0] == 0
+        # 显式归档后再 reopen → 自动迁回活跃目录
+        assert run_open(repo, ["archive", tid], capsys)[0] == 0
+        assert not (repo / "tickets" / f"{tid}.md").exists()
+        assert (repo / "tickets" / "archive" / f"{tid}.md").is_file()
+
+        rc, out, err = run_open(repo, ["reopen", tid, "--note", f"2026-12-08 单拉丁短句复现 {SECRET}", "--blocked", "03.5"], capsys)
+        assert rc == 0, err
+        res = json.loads(out.splitlines()[-1].removeprefix("TICKET_JSON "))
+        assert res["unarchived"] is True and res["repros"] == 1
+        active_path = repo / "tickets" / f"{tid}.md"
+        assert active_path.is_file() and not (repo / "tickets" / "archive" / f"{tid}.md").exists()
+        text = active_path.read_text(encoding="utf-8")
+        assert SECRET not in text and "## 历史处理记录" in text and "abc1234" in text and "### 复现 1" in text
+        rec = tickets.inspect_ticket(active_path)
+        assert rec.info is not None and rec.info.status == "待修" and rec.info.blocked == "03.5"
+        assert rec.info.repros == 1 and rec.warnings == ()
+
+    def test_archive拒待修_自动归档看工序且断盘不误归档(self, repo: Path, capsys, monkeypatch) -> None:
+        from pipeline import status
+
+        m_pending = self._open_one(repo, capsys, call="c1", stderr="Traceback\nKeyError: 'A'\n")
+        m_fixed_done = self._open_one(repo, capsys, call="c2", stderr="Traceback\nKeyError: 'B'\n")
+        m_fixed_wait = self._open_one(repo, capsys, call="c3", ep_name="ep2", stderr="Traceback\nKeyError: 'C'\n")
+        m_notbug = self._open_one(repo, capsys, call="c4", stderr="Traceback\nKeyError: 'D'\n")
+
+        # 显式归档待修单必须拒
+        rc, _out, err = run_open(repo, ["archive", m_pending["id"]], capsys)
+        assert rc == 1 and "待修" in err
+
+        assert run_open(repo, ["close", m_fixed_done["id"], "--status", "已修", "--commit", "1111111"], capsys)[0] == 0
+        assert run_open(repo, ["close", m_fixed_wait["id"], "--status", "已修", "--commit", "2222222"], capsys)[0] == 0
+        assert run_open(repo, ["close", m_notbug["id"], "--status", "不是bug"], capsys)[0] == 0
+
+        # 1) 模拟外置盘未挂载（episodes 目录不存在）→ 只归档 不是bug，绝不误归档 已修 单
+        monkeypatch.setattr("pipeline.project.episodes_root", lambda _r=None: repo / "missing_mount" / "episodes")
+        rc, out, err = run_open(repo, ["archive", "--auto", "--json"], capsys)
+        assert rc == 0, err
+        res = json.loads(out)
+        assert res["archived"] == [m_notbug["id"]] and res["unmounted"] is True
+        assert (repo / "tickets" / f"{m_fixed_done['id']}.md").is_file()
+        assert (repo / "tickets" / f"{m_fixed_wait['id']}.md").is_file()
+
+        # 2) 恢复挂载：ep 已到 05（过了阻塞 03）可归档；ep2 仍在 03（未过）须保留续跑提醒
+        monkeypatch.setattr("pipeline.project.episodes_root", lambda _r=None: repo / "data" / "episodes")
+        monkeypatch.setattr(
+            status, "inspect_episode",
+            lambda d: type("S", (), {"current_step": "05 审时间码" if Path(d).name == "ep" else "03 语音合成"})(),
+        )
+        rc, out, err = run_open(repo, ["archive", "--auto", "--json"], capsys)
+        assert rc == 0, err
+        res2 = json.loads(out)
+        assert res2["archived"] == [m_fixed_done["id"]] and res2["unmounted"] is False
+        assert (repo / "tickets" / "archive" / f"{m_fixed_done['id']}.md").is_file()
+        assert (repo / "tickets" / f"{m_fixed_wait['id']}.md").is_file()
+        # list 默认隐藏归档单，--all 与 show 可见
+        assert m_fixed_done["id"] not in run_open(repo, ["list"], capsys)[1]
+        assert m_fixed_done["id"] in run_open(repo, ["list", "--all"], capsys)[1]
+        rc, show_out, _ = run_open(repo, ["show", m_fixed_done["id"]], capsys)
+        assert rc == 0 and json.loads(show_out)["archived"] is True
+
+        # 归档单后同签名新开仍提示「可能是回归」
+        seed(ep(repo), bash_fail("c9", stderr="Traceback\nKeyError: 'B'\n"))
+        rc, out, err = run_open(repo, open_argv(ep(repo), "c9"), capsys)
+        assert rc == 0, err
+        m_reg = json.loads(out.splitlines()[-1].removeprefix("TICKET_JSON "))
+        assert f"与已修工单 {m_fixed_done['id']} 同签名，可能是回归" in Path(m_reg["path"]).read_text(encoding="utf-8")
+
+        # 无 .gitignore 拒归档
+        (repo / ".gitignore").unlink()
+        rc, _out, err = run_open(repo, ["archive", m_fixed_wait["id"]], capsys)
+        assert rc == 1 and "gitignore" in err
+
+    def test_inspect检测头尾漂移与未核销复现且告警不泄正文(self, repo: Path, capsys) -> None:
+        meta = self._open_one(repo, capsys, stderr="Traceback\nKeyError: 'DRIFT'\n")
+        path = Path(meta["path"])
+        # 情况 1：头待修、尾已修（旧手改常见漂移）
+        path.write_text(
+            path.read_text(encoding="utf-8").replace("状态: 已修 | 不是bug | 不修", "状态: 已修\n提交: 坏提交_绝密正文标记", 1),
+            encoding="utf-8",
+        )
+        rec = tickets.inspect_ticket(path)
+        assert rec.info is not None and rec.info.status == "已修"
+        assert any("头尾状态不一致" in w for w in rec.warnings)
+        assert any("合法 git hash" in w for w in rec.warnings)
+        assert "绝密正文标记" not in "\n".join(rec.warnings)
+
+        # 情况 2：已修工单下手工追加非规范复现（类似 2026-12-08 复现场景）
+        assert run_open(repo, ["close", meta["id"], "--status", "已修", "--commit", "abc1234"], capsys)[0] == 0
+        text = path.read_text(encoding="utf-8").replace("## 复现记录\n", "## 复现记录\n\n- 2026-12-08 手写新复现\n", 1)
+        path.write_text(text, encoding="utf-8")
+        rec2 = tickets.inspect_ticket(path)
+        assert any("非规范条目" in w for w in rec2.warnings)
+
+    def test_inbox双账本汇总与strict退出码(self, repo: Path, capsys) -> None:
+        _seed_issues_md(
+            repo,
+            open_rows="| D92 | 复现中（2026-10-17） | 模型抢拍板 | `pipeline/a.py` | — | 待收紧 |\n",
+            verify_rows="| D176 | 待人验收（2026-12-08，`da2c94d`） | 工具入参展示 | `desktop/a.ts` | — | 待验收 |\n",
+        )
+        meta = self._open_one(repo, capsys)
+        rc, out, err = run_open(repo, ["inbox", "--strict"], capsys)
+        assert rc == 0, err
+        assert meta["id"] in out and "D92" in out and "D176" in out and "N1" not in out
+        rc_all, out_all, _ = run_open(repo, ["inbox", "--all"], capsys)
+        assert rc_all == 0 and "N1" in out_all
+
+        # 制造头尾漂移 → --strict 返回 1
+        p = Path(meta["path"])
+        p.write_text(p.read_text(encoding="utf-8").replace("状态: 已修 | 不是bug | 不修", "状态: 已修", 1), encoding="utf-8")
+        rc_bad, out_bad, _ = run_open(repo, ["inbox", "--strict"], capsys)
+        assert rc_bad == 1 and "状态漂移" in out_bad
+
+    @pytest.mark.parametrize("cmd", [
+        "tickets close T-20261020T061502Z-a1b2c3 --status 已修 --commit abc1234",
+        "tickets reopen T-20261020T061502Z-a1b2c3 --note 复现",
+        "tickets archive --auto",
+        "tickets inbox",
+        "tickets",
+    ])
+    def test_AVA运行时run_pipeline拒收开发侧tickets子命令(self, repo: Path, cmd: str) -> None:
+        from pipeline.agent.tools import validate_pipeline_command
+
+        ok, msg, _argv = validate_pipeline_command(cmd, ep_dir=ep(repo), root=repo)
+        assert ok is False and "不允许在 AVA 做片会话中调用" in msg
+
+    def test_AVA运行时run_pipeline仍放行list与带status过滤(self, repo: Path) -> None:
+        from pipeline.agent.tools import validate_pipeline_command
+
+        ok, _msg, argv = validate_pipeline_command("tickets list --status 待修", ep_dir=ep(repo), root=repo)
+        assert ok is True and "--status" in argv and "待修" in argv
+
+    @pytest.mark.parametrize("cmd,hit", [
+        ("python -m pipeline.tickets close T-1 --status 已修 --commit abc1234", True),
+        ("python -m pipeline.tickets reopen T-1 --note 复现", True),
+        ("python -m pipeline.tickets archive --auto", True),
+        ("ava-tickets open . --call c1", True),
+        ("ava-tickets close T-1 --status 已修 --commit abc1234", True),
+        ("ava-tickets reopen T-1 --note 复现", True),
+        ("ava-tickets archive --auto", True),
+        ("ava-tickets list", False),
+        ("ava-tickets inbox", False),
+    ])
+    def test_bash规则拦截tickets流转命令与ava_tickets脚本(self, cmd: str, hit: bool) -> None:
+        assert (GATED in bash_danger_tags(cmd)) is hit, cmd
+

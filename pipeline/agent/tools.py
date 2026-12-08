@@ -328,18 +328,21 @@ def strip_cloud_flags(
 HUMAN_GATED_COMMANDS: frozenset[tuple[str, str | None]] = frozenset({
     ("corrections", "global"), ("calibration", "set"), ("bgm", "register"), ("cloud", "connect"),
     ("cloud", "use"),
-    ("tickets", "open"),
+    ("tickets", "open"), ("tickets", "close"), ("tickets", "reopen"), ("tickets", "archive"),
     # D81 §4.8（人裁决 Q5）：每次总装都弹卡，--replace 覆盖已有成片同样逐条人审
     ("assemble", None),
     # D99：一手 / 二手只能由人定（人裁决 2026-10-15）；ava 经 bash 跑 promote 即弹卡
     ("facts", "promote"),
 })
 
+# AVA 做片运行时经 run_pipeline 允许调用的 tickets 子命令（开发侧的 close/reopen/archive/inbox 仅终端可用）
+TICKETS_RUNTIME_SUBCOMMANDS: frozenset[str] = frozenset({"open", "list", "show"})
+
 # D82 §4.7：交接文本由 core 模板生成，不取模块输出里的任意文字
 TICKET_HANDOFF_TEMPLATE = (
     "请处理工单 `{path}`：先读工单，按仓库 AGENTS.md 出修复方案等我批准，不要直接改；"
-    "修完在工单「处理结果」写状态、提交号与续跑命令，并把它整理成 docs/dev/issues/README.md 的正式条目"
-    "（工单原文不进 commit）。"
+    "修完用 `uv run python -m pipeline.tickets close <工单号> --status 已修 --commit HEAD --resume \"<命令>\"` 结单，"
+    "跨期或待人验收的系统问题再登记/更新 `docs/dev/issues/README.md`（工单原文不进 commit）。"
 )
 
 
@@ -603,7 +606,7 @@ PIPELINE_VALUED_FLAGS: frozenset[str] = frozenset({
     "--text", "--word", "--pinyin", "--homophone", "--expect", "--latin", "--script",
     "--type", "--batch",  # D59：scout --type、ingest_patch --batch
     "--vocal",  # D113：bgm register
-    "--call", "--blocked", "--symptom", "--expected", "--repro", "--why",  # D82：tickets open
+    "--call", "--blocked", "--symptom", "--expected", "--repro", "--why", "--status",  # D82：tickets open / list
 })
 
 # 自动补位的模块：argparse 都只有一个位置参数（tts 另有子命令词 run / probe）
@@ -905,6 +908,17 @@ def validate_pipeline_command(
                     f"子命令 '{args[0] if args else ''}' 不在 'pipeline.{module}' 的放行清单内（当前放行: {sorted(allowed_subs)}）",
                     [],
                 )
+
+    # (a2) 做片运行时对 tickets 仅放行 open / list / show，拒绝 close / reopen / archive / inbox 等开发侧子命令
+    if module == "tickets":
+        sub_tok = args[0] if args else ""
+        if sub_tok not in TICKETS_RUNTIME_SUBCOMMANDS:
+            return (
+                False,
+                f"子命令 '{sub_tok}' 不允许在 AVA 做片会话中调用（仅放行: {sorted(TICKETS_RUNTIME_SUBCOMMANDS)}；"
+                "工单状态流转与统一看板请由人或 coding agent 在终端执行）",
+                [],
+            )
 
     # (b0) D53：格式错的命令在弹卡前拒（人批准后才 0.2 s 退出码 2 = 白审一次）
     if in_pipeline and module in _AUTOFILL_MODULES:

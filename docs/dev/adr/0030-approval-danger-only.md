@@ -22,6 +22,8 @@ status: accepted
 > - **云端活跃会话一次授权**：当具体 `(provider, slot)`（不含 `--slot auto`）在本会话已获批执行 `cloud up` 后，记入会话进程内存 `SessionHost.cloud_session_authorized`；同一活跃 `(provider, slot)` 上的白名单 `cloud run`（`tts`/`captions`/`probe`，不含 `--force`）不再重复弹卡，自动放行并向 `_agent/approvals.jsonl` 写入 `channel="cloud_session"` 审计记录。若 `cloud up` 执行失败（`returncode != 0`）或 `cloud down` 执行成功（`returncode == 0`），立即撤销该 `(provider, slot)` 授权。`down`、`lib-captions`、`clean-frames`、`relocate-data`、`connect`、`use`、`up --recreate`、`up --slot auto` 继续独立弹卡。
 > - **保留防外泄底线**：`bash` 的 `[网络外传/下载]`（`ssh`/`scp`/`curl`/`wget`/`nc`）与 `[访问敏感凭据]` 硬危险规则及「不开放本会话都批准」约束原样保留，不放开任意外网口子；日常云端监控统一走免卡的 `cloud wait` / `cloud logs` / `cloud status --task`，不再退回 `bash ssh` 轮询。
 > - **审批前严格预检**：`run_pipeline` 在弹卡前先完成 `cloud` 子命令语法、白名单任务、GPU 型号与期目录边界校验（同时自动补齐当期目录并将穿透 `data/` 软链的外置盘绝对路径折回 `data/episodes/...`）；未通过预检的调用不弹审批卡，以 `precheck=True` 返回中性状态 `预检拦截`。
+>
+> 修订（2026-12-08，缺陷工单结构化流转权限收紧）：`pipeline.tickets` 新增开发侧流转命令（`close` / `reopen` / `archive` / `inbox`）；做片运行时 `run_pipeline` 对 `tickets` 仅放行 `open` / `list` / `show`，同时将 `tickets close` / `reopen` / `archive` 纳入 `HUMAN_GATED_COMMANDS`（防止绕道 `bash` 篡改本地工单状态）。
 
 日期：2026-10-12
 状态：**已通过**（2026-10-12 人提出方向：「在目前的 agent 时代，实际上尽可能减少人的审批，模型是在不断进步的」；人看过 Claude 第一版边界表后要求「再减少一些弹框」，按第二版施工）
