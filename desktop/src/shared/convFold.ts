@@ -33,6 +33,8 @@ export type ToolRow = {
   resultMeta: string | null;
   /** D173（3A）：core 侧受控提炼的结果预览（≤12 行 / 1500 字，桌面端不解析工具 JSON）；其余为 null */
   resultPreview: string | null;
+  /** D176：core 侧脱敏后的结构化调用参数视图（实时与历史回放同口径）；无参调用或旧帧为 null */
+  args: Record<string, unknown> | null;
   /** D80：继续会话时从历史重建的行——不播入场动画 */
   hist?: true;
 };
@@ -422,6 +424,14 @@ function resultPreviewOf(f: OutFrame): string | null {
   return typeof f.result_preview === "string" && f.result_preview.trim() !== "" ? f.result_preview : null;
 }
 
+/** D176：帧里的脱敏结构化调用参数；空对象或非对象视同没给 */
+function argsOf(f: OutFrame): Record<string, unknown> | null {
+  const v = f.args;
+  if (v === null || typeof v !== "object" || Array.isArray(v)) return null;
+  const obj = v as Record<string, unknown>;
+  return Object.keys(obj).length > 0 ? obj : null;
+}
+
 /** 与 core `session.tool_summary` 的 bash 分支同一规则：首行，超 80 字或多行加「…」（历史帧不带 summary，在这里补） */
 export function bashSummary(command: string | null): string {
   if (command === null) return "";
@@ -762,6 +772,7 @@ function foldFrame(rows: ConvRow[], f: OutFrame, at: number, live: FoldLiveState
           verdict: null,
           resultMeta: null,
           resultPreview: null,
+          args: argsOf(f),
         });
         live.openTools.set(id, rows.length - 1);
       } else {
@@ -786,6 +797,7 @@ function foldFrame(rows: ConvRow[], f: OutFrame, at: number, live: FoldLiveState
             verdict: verdictOf(f),
             resultMeta: resultMetaOf(f),
             resultPreview: resultPreviewOf(f),
+            args: argsOf(f),
           });
         } else {
           row.ok = f.ok as boolean | null;
@@ -796,6 +808,7 @@ function foldFrame(rows: ConvRow[], f: OutFrame, at: number, live: FoldLiveState
           row.verdict = verdictOf(f);
           row.resultMeta = resultMetaOf(f);
           row.resultPreview = resultPreviewOf(f);
+          if (row.args === null) row.args = argsOf(f);
           live.openTools.delete(id);
         }
       }
@@ -968,6 +981,7 @@ export function foldConv(entries: readonly ConvEntry[]): FoldedConv {
                 verdict: verdictOf(f),
                 resultMeta: resultMetaOf(f),
                 resultPreview: resultPreviewOf(f),
+                args: argsOf(f),
                 hist: true,
               });
             } else if (role === "thinking") {

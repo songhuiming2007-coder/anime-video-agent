@@ -552,7 +552,9 @@ def write_episode_file(
 
     # 3. 写 01-topic.md 强制人类确认 (B7)
     if clean_name == "01-topic.md" and not confirmed:
-        raise PermissionError("写入 01-topic.md 是关键立项操作，必须获得人类显式确认")
+        raise PermissionError(
+            f"写入 01-topic.md 是关键立项操作，必须获得人类显式确认（实际收到 confirmed={confirmed!r}）"
+        )
 
     # 4. D47 写入前提（弹卡前已查过一次；这里防绕过 review 的直接调用）
     refusal = script_write_refusal(resolved_ep, clean_name)
@@ -2123,11 +2125,18 @@ def _tool_read_artifact(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
     has_lines = start_line is not None or end_line is not None
     has_query = query is not None
     if sum((has_segments, has_lines, has_query)) > 1:
-        raise ValueError("segments、start_line/end_line、query 每次只能选一种切片/检索模式")
+        received = ", ".join(
+            f"{k}={args[k]!r}"
+            for k in ("segments", "start_line", "end_line", "query")
+            if args.get(k) is not None
+        )
+        raise ValueError(
+            f"segments、start_line/end_line、query 每次只能选一种切片/检索模式（实际同时收到：{received}）"
+        )
     if has_segments and not isinstance(segments, str):
-        raise ValueError(f"segments 必须是字符串，收到 {type(segments).__name__}")
+        raise ValueError(f"segments 必须是字符串，收到 {type(segments).__name__} ({segments!r})")
     if has_query and not isinstance(query, str):
-        raise ValueError(f"query 必须是字符串，收到 {type(query).__name__}")
+        raise ValueError(f"query 必须是字符串，收到 {type(query).__name__} ({query!r})")
     if has_segments or has_lines or has_query:
         from pipeline.agent.artifact_slice import parse_segment_spec, slice_lines
 
@@ -2137,7 +2146,7 @@ def _tool_read_artifact(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
             # 提前校验行号参数，避免非法参数先读大盘或报不存在
             slice_lines("", start_line, end_line, max_bytes=MAX_READ_BYTES)
         elif has_query and not query.strip():
-            raise ValueError("query 不能为空")
+            raise ValueError(f"query 不能为空（实际收到 {query!r}）")
 
     for cand, cand_roots in _read_candidates(rel, area, ctx):
         target = cand.resolve()
@@ -2213,7 +2222,8 @@ def _tool_read_artifact(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
                     "读取后续或特定条目请用 segments / start_line+end_line / query 参数"
                 )
             return res
-    raise FileNotFoundError(f"文件不存在或不在读域内: {raw}")
+    area_hint = f"（area={area!r}）" if area is not None else ""
+    raise FileNotFoundError(f"文件不存在或不在读域内: {raw}{area_hint}")
 
 
 def resolve_write_content(ep_dir: Path | str | None, args: dict[str, Any]) -> str:
@@ -2224,16 +2234,20 @@ def resolve_write_content(ep_dir: Path | str | None, args: dict[str, Any]) -> st
     """
     content, edits = args.get("content"), args.get("edits")
     if (content is None) == (edits is None):
-        raise ValueError("content 与 edits 必须且只能给一个")
+        if content is None and edits is None:
+            raise ValueError("content 与 edits 必须且只能给一个（两者均未提供）")
+        c_desc = f"{len(content)} 字" if isinstance(content, str) else type(content).__name__
+        e_desc = f"{len(edits)} 项" if isinstance(edits, list) else type(edits).__name__
+        raise ValueError(f"content 与 edits 必须且只能给一个（实际同时收到 content={c_desc} 与 edits={e_desc}）")
     if content is not None:
         if not isinstance(content, str):
-            raise ValueError("content 必须是字符串")
+            raise ValueError(f"content 必须是字符串（实际收到 {type(content).__name__}）")
         name = Path(str(args.get("filename", ""))).name
         if name in EDITS_ONLY_WHEN_EXISTS and ep_dir is not None and (Path(ep_dir) / name).exists():
             raise ValueError(_edits_only_message(name))
         return content
     if not isinstance(edits, list) or not edits:
-        raise ValueError("edits 必须是非空数组")
+        raise ValueError(f"edits 必须是非空数组（实际收到 {type(edits).__name__}，长度 {len(edits) if isinstance(edits, list) else 'N/A'}）")
     if ep_dir is None:
         raise PermissionError(NO_EPISODE_MESSAGE)
     target = Path(ep_dir) / Path(str(args.get("filename", ""))).name
@@ -2253,7 +2267,8 @@ def _apply_edits(target: Path, edits: list) -> str:
         raise ValueError(f"{target.name} 不存在，edits 只能改已有文件；新建请用 content") from None
     for i, e in enumerate(edits, 1):
         if not isinstance(e, dict) or not isinstance(e.get("old"), str) or not isinstance(e.get("new"), str):
-            raise ValueError(f"edits 第 {i} 条必须是 {{old, new}} 两个字符串")
+            got = f"键 {sorted(e.keys())}" if isinstance(e, dict) else type(e).__name__
+            raise ValueError(f"edits 第 {i} 条必须是 {{old, new}} 两个字符串（实际收到 {got}）")
         n = text.count(e["old"]) if e["old"] else 0
         if n != 1:
             why = "old 为空" if not e["old"] else ("找不到" if n == 0 else f"出现了 {n} 次，带更多上下文使它唯一")
@@ -2324,16 +2339,20 @@ def resolve_note_content(args: dict[str, Any], root: Path | None = None) -> str:
     """write_note 写入后的全文（落盘、卡面 diff、弹卡前校验三处共用）。"""
     content, edits = args.get("content"), args.get("edits")
     if (content is None) == (edits is None):
-        raise ValueError("content 与 edits 必须且只能给一个")
+        if content is None and edits is None:
+            raise ValueError("content 与 edits 必须且只能给一个（两者均未提供）")
+        c_desc = f"{len(content)} 字" if isinstance(content, str) else type(content).__name__
+        e_desc = f"{len(edits)} 项" if isinstance(edits, list) else type(edits).__name__
+        raise ValueError(f"content 与 edits 必须且只能给一个（实际同时收到 content={c_desc} 与 edits={e_desc}）")
     if content is not None:
         if not isinstance(content, str) or not content.strip():
-            raise ValueError("content 必须是非空字符串")
+            raise ValueError(f"content 必须是非空字符串（实际收到 {type(content).__name__}）")
         dest = note_target(args, root)
         if str(args.get("target", "notes")) == "notes" and dest.exists():
             raise ValueError(_edits_only_message(dest.name))
         return content
     if not isinstance(edits, list) or not edits:
-        raise ValueError("edits 必须是非空数组")
+        raise ValueError(f"edits 必须是非空数组（实际收到 {type(edits).__name__}，长度 {len(edits) if isinstance(edits, list) else 'N/A'}）")
     return _apply_edits(note_target(args, root), edits)
 
 
@@ -2741,7 +2760,7 @@ def _tool_search_notes(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
     try:
         limit = int(args.get("limit", 5))
     except (TypeError, ValueError):
-        raise ValueError("limit 必须是整数") from None
+        raise ValueError(f"limit 必须是整数（实际收到 {args.get('limit')!r}）") from None
     limit = max(1, min(limit, MAX_NOTE_LIMIT))
 
     library = (ctx.base / "data" / "library")
@@ -2801,11 +2820,11 @@ def _search_subs(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     if episode and not _EP_CODE.match(episode):
         raise ValueError(f"episode 格式应为 S01E09 这种，收到 {episode!r}")
     if not query and not episode:
-        raise ValueError("source=subs 时 query 与 episode 至少给一个")
+        raise ValueError(f"source=subs 时 query 与 episode 至少给一个（实际收到 query={args.get('query')!r}, episode={args.get('episode')!r}）")
     try:
         limit = int(args.get("limit", 5))
     except (TypeError, ValueError):
-        raise ValueError("limit 必须是整数") from None
+        raise ValueError(f"limit 必须是整数（实际收到 {args.get('limit')!r}）") from None
     limit = max(1, min(limit, MAX_NOTE_LIMIT))
 
     anime_arg = str(args.get("anime", "") or "").strip()
@@ -2875,7 +2894,7 @@ def _tool_web_search(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     try:
         limit = int(args.get("limit", SEARCH_DEFAULT_LIMIT))
     except (TypeError, ValueError):
-        raise ValueError("limit 必须是整数") from None
+        raise ValueError(f"limit 必须是整数（实际收到 {args.get('limit')!r}）") from None
     return search_web(query, max(1, min(limit, SEARCH_MAX_LIMIT)), root=ctx.root)
 
 
@@ -2895,7 +2914,7 @@ def _tool_fact_add(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
         raise PermissionError(NO_EPISODE_MESSAGE)
     entries = args.get("entries")
     if not isinstance(entries, list) or not entries:
-        raise ValueError("entries 必须是非空数组")
+        raise ValueError(f"entries 必须是非空数组（实际收到 {type(entries).__name__}，传参键 {sorted(args.keys())}）")
     return facts.add(entries, target=Path(target), sid=ctx.session_id, root=ctx.root)
 
 
@@ -2955,7 +2974,7 @@ def _tool_acquire_propose(args: dict[str, Any], ctx: ToolContext) -> dict[str, A
 
     raw = args.get("candidates")
     if not isinstance(raw, list) or not raw or not all(isinstance(c, dict) for c in raw):
-        raise ValueError("candidates 必须是非空的对象数组")
+        raise ValueError(f"candidates 必须是非空的对象数组（实际收到 {type(raw).__name__}）")
     # D100：found_on 必填。schema 的 required 只约束模型，这里再拦一次（旧条目在 load_candidates 里照旧放行）
     missing = [str(c.get("title") or c.get("url") or "?") for c in raw if not str(c.get("found_on") or "").strip()]
     if missing:

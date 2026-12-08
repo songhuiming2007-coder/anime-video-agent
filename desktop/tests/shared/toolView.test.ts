@@ -27,7 +27,9 @@ import {
   thinkingCharsText,
   thinkingHeadline,
   TOOL_CATEGORY,
+  toolArgEntries,
   toolCategory,
+  toolRowTitle,
   toolStatus,
   ticketIdOf,
   turnSegments,
@@ -51,6 +53,7 @@ const tool = (name: string, ok: boolean | null, o: Partial<ToolRow> = {}): ToolR
   verdict: null,
   resultMeta: null,
   resultPreview: null,
+  args: null,
   ...o,
 });
 const thinking = (text: string, o: Partial<ThinkingRow> = {}): ThinkingRow => ({
@@ -703,6 +706,57 @@ describe("单一权威运行态 formatActivity 与高上下文 /compact 建议",
       text: "FAIL 远端任务 ava-tts 启动后立即退出（exit=1）：\nFAIL 找不到 data/library",
       truncated: true,
       tone: "fail",
+    });
+  });
+
+  it("D176：toolArgEntries 全量展出非 bash 工具参数（含冲突键）、bash 仅展额外键；人拒 verdict='已拒绝' 归中性态并露 1-2 行反馈", () => {
+    const ra = tool("read_artifact", false, {
+      summary: "[repo] · docs/a.md · 查 番剧笔记 · L1-200",
+      args: {
+        path: "docs/a.md",
+        area: "repo",
+        query: "番剧笔记",
+        end_line: 200,
+        empty: "",
+        nil: null,
+        nested: { a: 1 },
+      },
+    });
+    expect(toolRowTitle(ra)).toBe("read_artifact · [repo] · docs/a.md · 查 番剧笔记 · L1-200");
+    const entries = toolArgEntries(ra);
+    expect(entries.map((e) => e.key)).toEqual(["path", "area", "query", "end_line", "empty", "nil", "nested"]);
+    expect(entries.find((e) => e.key === "end_line")).toEqual({ key: "end_line", text: "200", multiline: false });
+    expect(entries.find((e) => e.key === "empty")).toEqual({ key: "empty", text: '""', multiline: false });
+    expect(entries.find((e) => e.key === "nil")).toEqual({ key: "nil", text: "null", multiline: false });
+    expect(entries.find((e) => e.key === "nested")?.multiline).toBe(true);
+
+    // bash 有 command 时不重复列出 command/description，但未知多余键必须可见
+    const bashClean = tool("bash", true, {
+      command: "ls",
+      description: "列目录",
+      args: { command: "ls", description: "列目录" },
+    });
+    expect(toolArgEntries(bashClean)).toEqual([]);
+    const bashExtra = tool("bash", false, {
+      command: "ls",
+      args: { command: "ls", timeout: 99 },
+    });
+    expect(toolArgEntries(bashExtra)).toEqual([{ key: "timeout", text: "99", multiline: false }]);
+
+    // 人类拒绝：verdict="已拒绝" → note 态，不计失败，紧凑态展示原因
+    const rej = tool("bash", false, {
+      verdict: "已拒绝",
+      resultMeta: "已拒绝",
+      resultPreview: "人类拒绝执行该工具调用：改用局部 edits",
+      observation: '{"ok": false, "error": "人类拒绝执行该工具调用：改用局部 edits"}',
+    });
+    expect(toolStatus(rej, false)).toBe("note");
+    expect(statusWord(rej, "note")).toBe("已拒绝");
+    expect(isToolFail(rej)).toBe(false);
+    expect(compactPreview(rej, false)).toEqual({
+      text: "人类拒绝执行该工具调用：改用局部 edits",
+      truncated: false,
+      tone: "normal",
     });
   });
 });

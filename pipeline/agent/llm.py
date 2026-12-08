@@ -3592,6 +3592,8 @@ def _reject_outcome(decision: Decision) -> dict[str, Any]:
 
 # D174 / D175：防重拦截报文统一前缀（供 session.is_duplicate_tool_result 在历史回放中识别，严守 S9-R1）
 DUPLICATE_ERROR_PREFIX = "重复调用："
+# D176：人类审批卡拒绝的统一错误前缀（供 session.is_human_rejected_tool_result 识别并对齐「已拒绝」状态词，不改模型看到的 JSON）
+HUMAN_REJECT_ERROR_PREFIX = "人类拒绝执行该工具调用"
 
 # D175：同一去重周期内单个 dedup_key 因本回合上下文老化最多释放的次数（初读 + 最多 2 次重读 = 3 次执行）。
 # D166 已取消交互会话 50 轮检查点：若单条超大结果触发 keep_recent_batches=0 自环，或两条大结果在 k=1 下交替老化乒乓，
@@ -3630,6 +3632,7 @@ def _trace(
     *,
     content: Any = None,
     duplicate: bool = False,
+    human_rejected: bool = False,
 ) -> None:
     """工具帧轨迹（§3.1 的 `tool`）：start 在每次调用之前，end 在结果提交之前。
 
@@ -3638,6 +3641,8 @@ def _trace(
     if control.on_trace is None:
         return
     frame: dict[str, Any] = {"index": index, "name": name, "duplicate": duplicate}
+    if human_rejected:
+        frame["human_rejected"] = True
     if content is None:
         frame["phase"] = "start"
         frame["args"] = args
@@ -4858,7 +4863,10 @@ def run_tool_loop(
                         finally:
                             committed_set.add(j)
                     batch_used_chars += len(json.dumps(rejected, ensure_ascii=False))
-                    _trace(control, j, name, args, content=rejected)
+                    _trace(
+                        control, j, name, args, content=rejected,
+                        human_rejected=(entry["decision"].provenance == "human"),
+                    )
                 else:
                     _trace(control, j, name, args)
                     if control.on_exec_started is not None:  # type: ignore[union-attr]
@@ -4982,7 +4990,10 @@ def run_tool_loop(
                         finally:
                             committed_set.add(j)
                     batch_used_chars += len(json.dumps(rejected, ensure_ascii=False))
-                    _trace(control, j, name, args, content=rejected)
+                    _trace(
+                        control, j, name, args, content=rejected,
+                        human_rejected=(entry["decision"].provenance == "human"),
+                    )
                 else:
                     outcome = done_outcomes[j]
                     with _deferring(control):
@@ -5242,7 +5253,10 @@ def run_tool_loop(
                     control.commit(  # type: ignore[union-attr]
                         _tool_message(call, rejected), "synthetic_tool"
                     )
-                    _trace(control, index, name, args, content=rejected)
+                    _trace(
+                        control, index, name, args, content=rejected,
+                        human_rejected=(decision.provenance == "human"),
+                    )
                     index += 1
                     continue
 

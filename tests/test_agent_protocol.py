@@ -577,14 +577,18 @@ def test_tp3_tool_card_approve_and_reject_with_feedback(world, endpoint, tmp_pat
     assert "这段先别写" in fed, "拒因反馈要原文回喂"
     tools = [f for f in proto_proc.frames if f.get("t") == "tool"]
     assert [f["phase"] for f in tools] == ["start", "end"]
-    # S9-R1：键集合**恰为** §3.1 的 8 个 + 信封（M9 实测此前多发原始 args/content、缺按阶段的键，
-    # host 整帧丢弃；只断言「存在的键」的旧写法对此永远是绿的）
-    want = {"v", "seq", "sid", "t", "turn_id", "phase", "index", "name", "summary", "ok",
-            "observation", "duplicate"}
-    assert [set(f) for f in tools] == [want, want]
+    # S9-R1 + D176：键集合**恰为** §3.1 的 8 个 + 信封 + D176 条件键（args 始终透传，人类拒绝 end 帧带 verdict/result_meta/result_preview）
+    want_start = {"v", "seq", "sid", "t", "turn_id", "phase", "index", "name", "summary", "ok",
+                  "observation", "duplicate", "args"}
+    want_end = want_start | {"verdict", "result_meta", "result_preview"}
+    assert [set(f) for f in tools] == [want_start, want_end]
     assert tools[0]["summary"] and tools[0]["duplicate"] is False
+    assert tools[0]["args"] == {"seconds": 0}
     assert (tools[0]["ok"], tools[0]["observation"]) == (None, None)
     assert tools[1]["summary"] == tools[0]["summary"]
+    assert tools[1]["args"] == {"seconds": 0}
+    assert tools[1]["verdict"] == "已拒绝" and tools[1]["result_meta"] == "已拒绝"
+    assert "这段先别写" in tools[1]["result_preview"]
     assert tools[1]["ok"] is False and "这段先别写" in tools[1]["observation"]
     # observation 逐字节等于 session.jsonl 中对应 tool 消息的 content（Spec 10 §7.1 对 S9-R1 的要求）
     records = [json.loads(line) for line in (episode / "session.jsonl").read_text(encoding="utf-8").splitlines()]

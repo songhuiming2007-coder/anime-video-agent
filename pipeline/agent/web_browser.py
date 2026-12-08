@@ -705,7 +705,11 @@ def browser_action(
     if clean_action == "screenshot":
         clean_sel, clean_text = str(selector or "").strip(), str(text or "").strip()
         if bool(clean_sel) == bool(clean_text):
-            raise ValueError("action='screenshot' 要给 selector 或 text 其中一个（截哪个区域）")
+            if clean_sel and clean_text:
+                raise ValueError(
+                    f"action='screenshot' 要给 selector 或 text 其中一个（截哪个区域），不可同时传入（实际同时收到 selector={clean_sel!r}, text={clean_text!r}）"
+                )
+            raise ValueError("action='screenshot' 要给 selector 或 text 其中一个（截哪个区域，两者均未提供）")
         if clean_sel and clean_sel.lower() in _WHOLE_PAGE_SELECTORS:
             raise ValueError(f"screenshot 不接受整页选择器 {clean_sel!r}：请传 text 定位本段原句，或给定位到具体段落/表格元素的 selector")
         clean_expect = str(expect_text or "").strip()

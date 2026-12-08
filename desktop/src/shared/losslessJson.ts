@@ -68,9 +68,11 @@ export function toWireEvent(e: EventRecord): EventJson {
 
 const rawJSON = (JSON as unknown as { rawJSON?: (text: string) => unknown }).rawJSON;
 
-/** bigint → 十进制数字字面量（运行时无 JSON.rawJSON 时退为十进制字符串，仅用于诊断，不参与比对）。 */
-export function stringifyLossless(v: unknown): string {
-  return JSON.stringify(v, (_k, x) =>
-    typeof x === "bigint" ? (rawJSON ? rawJSON(x.toString()) : x.toString()) : x,
+/** bigint → 十进制数字字面量（运行时无 JSON.rawJSON 时退为十进制字符串，仅用于诊断与只读展示，不参与比对）。 */
+export function stringifyLossless(v: unknown, space?: number): string {
+  return JSON.stringify(
+    v,
+    (_k, x) => (typeof x === "bigint" ? (rawJSON ? rawJSON(x.toString()) : x.toString()) : x),
+    space,
   );
 }

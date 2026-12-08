@@ -3,6 +3,7 @@
 // 超长回合（> 6）保留运行中 / 真失败 / 审批卡 / 工单与末尾 4 条工具可见，早期连续成功步骤收拢为带按类计数的摘要折条。
 import { contextText, tokensText, type ContextReading, type ConvRow, type ToolRow } from "./convFold";
 import type { ActiveToolInfo, ConvActivity } from "./convFrames";
+import { stringifyLossless } from "./losslessJson";
 
 /** 工具名 → 中文类别词。18 个名字与 config/agent/tools.json 逐一核对；未登记的原样显示 */
 export const TOOL_CATEGORY: Readonly<Record<string, string>> = {
@@ -121,6 +122,50 @@ export function durText(ms: number | null): string {
   return ms === null || ms < TOOL_SECS_MIN_MS ? "" : `${(ms / 1000).toFixed(1)}s`;
 }
 
+/** D176：工具行悬停提示，非命令行工具带完整 summary（不再只显示裸工具名） */
+export function toolRowTitle(row: ToolRow): string {
+  if (row.command !== null) return `${row.name}\n${row.command}`;
+  return row.summary !== "" ? `${row.name} · ${row.summary}` : row.name;
+}
+
+export interface ToolArgEntry {
+  key: string;
+  text: string;
+  multiline: boolean;
+}
+
+/** D176（方案 A）：单条参数值格式化（标量单行、长文本或复合对象多行块） */
+export function formatArgValue(v: unknown): { text: string; multiline: boolean } {
+  if (v === null) return { text: "null", multiline: false };
+  if (typeof v === "string") {
+    if (v === "") return { text: '""', multiline: false };
+    return { text: v, multiline: v.includes("\n") || v.length > 80 };
+  }
+  if (typeof v === "number" || typeof v === "boolean") {
+    return { text: String(v), multiline: false };
+  }
+  const json = stringifyLossless(v, 2) ?? String(v);
+  return { text: json, multiline: json.includes("\n") || json.length > 80 };
+}
+
+/**
+ * D176（方案 A）：生成工具展开区的结构化参数键值列表。
+ * - `bash` 已有专用命令块展示 `command` 与行首展示 `description`，仅在收到额外键时补展多余键（不漏未知/冲突键）；
+ * - 其余工具按原键顺序全量展出 `row.args` 的每个键。
+ */
+export function toolArgEntries(row: ToolRow): ToolArgEntry[] {
+  if (row.args === null) return [];
+  const entries = Object.entries(row.args);
+  const filtered =
+    row.name === "bash" && row.command !== null
+      ? entries.filter(([k]) => k !== "command" && k !== "description")
+      : entries;
+  return filtered.map(([key, value]) => {
+    const { text, multiline } = formatArgValue(value);
+    return { key, text, multiline };
+  });
+}
+
 /** 失败状态词的提示或首行摘录：原文第一处非空行（只作紧凑摘要；展开区仍逐字不截断，S9-R1） */
 export function firstLine(text: string | null): string {
   if (text === null) return "";
@@ -216,7 +261,7 @@ export function compactPreview(row: ToolRow, turnRunning: boolean): CompactPrevi
   const preview = row.resultPreview;
   if (preview === null || preview.trim() === "") return null;
   const lines = preview.split("\n");
-  if (status === "note" && row.verdict === "预检拦截") {
+  if (status === "note" && (row.verdict === "预检拦截" || row.verdict === "已拒绝")) {
     const kept = lines.slice(0, 2);
     return {
       text: kept.join("\n"),

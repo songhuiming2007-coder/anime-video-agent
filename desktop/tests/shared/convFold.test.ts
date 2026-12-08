@@ -662,7 +662,7 @@ describe("D173 思考块流式与定型、结果摘要、0 工具页脚透明度
     ]);
     expect(hist.rows.map((r) => r.k)).toEqual(["historySeparator", "user", "thinking", "tool", "assistant", "footer"]);
     expect(hist.rows[2]).toMatchObject({ k: "thinking", text: "先回忆原稿", hist: true });
-    expect(hist.rows[3]).toMatchObject({ k: "tool", summary: "02-script.md", resultMeta: "共 90 行", resultPreview: "片段", hist: true });
+    expect(hist.rows[3]).toMatchObject({ k: "tool", summary: "02-script.md", resultMeta: "共 90 行", resultPreview: "片段", args: null, hist: true });
     expect(hist.rows[5]).toMatchObject({
       k: "footer",
       hist: true,
@@ -876,5 +876,90 @@ describe("图片区域批注折叠：实时、历史回放、排队送达与退�
       quotes: ["助手原话 B"],
       body: "普通排队\n追问 B",
     });
+  });
+
+  it("D176：实时 start / 孤立 end / 历史 history(tool) 均完整保留结构化 args（空对象归 null）", () => {
+    const conflictArgs = { path: "docs/a.md", area: "repo", query: "番剧笔记", end_line: 200 };
+    const folded = foldConv([
+      {
+        k: "frame",
+        at: 1,
+        frame: F("history", {
+          index: 0,
+          role: "tool",
+          name: "read_artifact",
+          ok: false,
+          text: '{"ok":false,"error":"ValueError"}',
+          summary: "[repo] · docs/a.md · 查 番剧笔记 · L1-200",
+          args: conflictArgs,
+        }, 0),
+      },
+      {
+        k: "frame",
+        at: 2,
+        frame: F("tool", {
+          turn_id: "t1",
+          phase: "start",
+          index: 0,
+          name: "read_artifact",
+          summary: "[repo] · docs/a.md · 查 番剧笔记 · L1-200",
+          ok: null,
+          observation: null,
+          duplicate: false,
+          args: conflictArgs,
+        }, 1),
+      },
+      {
+        k: "frame",
+        at: 3,
+        frame: F("tool", {
+          turn_id: "t1",
+          phase: "end",
+          index: 0,
+          name: "read_artifact",
+          summary: "[repo] · docs/a.md · 查 番剧笔记 · L1-200",
+          ok: false,
+          observation: '{"ok":false,"error":"ValueError"}',
+          duplicate: false,
+          args: conflictArgs,
+        }, 2),
+      },
+      {
+        k: "frame",
+        at: 4,
+        frame: F("tool", {
+          turn_id: "t1",
+          phase: "end",
+          index: 9,
+          name: "search_notes",
+          summary: "春物",
+          ok: true,
+          observation: null,
+          duplicate: false,
+          args: { query: "春物", source: "subs" },
+        }, 3),
+      },
+      {
+        k: "frame",
+        at: 5,
+        frame: F("tool", {
+          turn_id: "t1",
+          phase: "start",
+          index: 10,
+          name: "list_episodes",
+          summary: "",
+          ok: null,
+          observation: null,
+          duplicate: false,
+          args: {},
+        }, 4),
+      },
+    ]);
+    const toolRows = folded.rows.filter((r) => r.k === "tool");
+    expect(toolRows).toHaveLength(4);
+    expect(toolRows[0].args).toEqual(conflictArgs);
+    expect(toolRows[1].args).toEqual(conflictArgs);
+    expect(toolRows[2].args).toEqual({ query: "春物", source: "subs" });
+    expect(toolRows[3].args).toBeNull();
   });
 });

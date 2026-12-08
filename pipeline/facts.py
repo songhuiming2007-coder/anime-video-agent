@@ -161,10 +161,10 @@ def _validate(raw: Any) -> dict[str, Any]:
         raise ValueError(f"url 必须是 http(s)：{url!r}")
     excerpts = raw.get("excerpts") or []
     if not isinstance(excerpts, list) or not all(isinstance(x, str) and x.strip() for x in excerpts):
-        raise ValueError("excerpts 必须是非空字符串数组（原文逐字摘录）")
+        raise ValueError(f"excerpts 必须是非空字符串数组（原文逐字摘录，实际收到 {excerpts!r}）")
     proposed = str(raw.get("proposed_level") or "未核实")
     if proposed not in PROPOSABLE:
-        raise ValueError(f"proposed_level 只能是 {PROPOSABLE}")
+        raise ValueError(f"proposed_level 只能是 {PROPOSABLE}（实际收到 {proposed!r}）")
     return {"claim": claim, "url": url, "excerpts": [x.strip() for x in excerpts],
             "proposed_level": proposed, "topic": str(raw.get("topic") or "").strip()}
 

@@ -469,3 +469,119 @@ test("单一权威运行态 UI：真实 core 首包等待 + 503 重试倒计时�
     fx2.cleanup();
   }
 });
+
+test("D176 真实 core：非命令行工具展开显示完整入参（含冲突键）、人拒对齐「已拒绝」、历史回放一致与 1280×800 / 1440×900 布局底线", async () => {
+  test.setTimeout(90_000);
+  const llm = await startFakeLlm();
+  const fx = realCoreFixture(llm.url, [EP]);
+  const L = await launchSession(fx.repo, [], { previewOpen: false });
+  const p = L.page;
+  try {
+    await p.setViewportSize({ width: 1280, height: 800 });
+    await openEp(p, EP);
+    // 复现 2026-12-05 D176 真实病例：read_artifact 同时传 area/query/end_line，外加一条被人类拒绝的 bash rm
+    const conflictArgs = {
+      path: "docs/dev/postmortems/workflow-history.md",
+      area: "repo",
+      query: "番剧笔记",
+      end_line: 200,
+    };
+    llm.push(
+      toolCalls({ name: "read_artifact", args: conflictArgs }, bash("rm stale.tmp", "清理临时文件")),
+      assistant("已定位到冲突参数并停下。"),
+    );
+    await send(p, "查一下文档里的番剧笔记");
+    await expect(p.getByTestId("request-answer-reject")).toBeVisible({ timeout: 20_000 });
+    await p.getByTestId("request-feedback-toggle").click();
+    await p.getByTestId("request-feedback").fill("不要删临时文件");
+    await p.getByTestId("request-answer-reject").click();
+    await expect(p.locator("[data-testid=conv-row][data-kind=answer]")).toContainText("已定位到冲突参数并停下。", { timeout: 20_000 });
+
+    const snap = await convSnapshot(L, `ep:${EP}`);
+    expect(snap.framesLost).toBe(0);
+
+    // 1) 实时流：read_artifact 行标题已露 [repo] 与 L1-200，紧凑预览无裸 JSON 壳，展开后参数表完整展出 4 个键
+    const raRow = p.locator("[data-testid=conv-row][data-kind=tool]").first();
+    await expect(raRow).toHaveAttribute("data-status", "fail");
+    await expect(raRow.getByTestId("tool-meta")).toHaveText("参数无效");
+    await expect(raRow).toContainText("L1-200");
+    await expect(raRow.getByTestId("tool-preview")).toContainText("end_line=200");
+    await expect(raRow.getByTestId("tool-preview")).not.toContainText('{"ok":');
+    await raRow.getByTestId("tool-toggle").click();
+    const argsBox = raRow.getByTestId("tool-args");
+    await expect(argsBox).toBeVisible();
+    await expect(argsBox.locator("[data-testid=tool-arg-row]")).toHaveCount(4);
+    await expect(argsBox.locator("[data-testid=tool-arg-row][data-key=area]")).toContainText("repo");
+    await expect(argsBox.locator("[data-testid=tool-arg-row][data-key=query]")).toContainText("番剧笔记");
+    await expect(argsBox.locator("[data-testid=tool-arg-row][data-key=end_line]")).toContainText("200");
+    await expect(argsBox.getByTestId("tool-args-copy")).toBeVisible();
+    // TX-1 原文仍逐字保留
+    await expect(raRow.getByTestId("conv-observation").locator("pre")).toContainText("end_line=200");
+
+    // 2) 被人类拒绝的 bash 工具行状态词对齐「已拒绝」（中性 note 态，不再标红色「执行失败」）
+    const rejRow = p.locator("[data-testid=conv-row][data-kind=tool]").nth(1);
+    await expect(rejRow).toHaveAttribute("data-status", "note");
+    await expect(rejRow.getByTestId("tool-status")).toHaveText("已拒绝");
+
+    // 3) 布局底线检查（1280×800 与 1440×900）：无横向溢出、参数键值列不重叠、浅/深主题 VE-1 对比度达标
+    for (const vp of [
+      { width: 1280, height: 800 },
+      { width: 1440, height: 900 },
+    ]) {
+      await p.setViewportSize(vp);
+      await p.waitForTimeout(80);
+      const layout = await p.evaluate(() => {
+        const stream = document.querySelector<HTMLElement>("[data-testid=conv-stream]")!;
+        const argsEl = document.querySelector<HTMLElement>("[data-testid=tool-args]")!;
+        const rows = Array.from(argsEl.querySelectorAll<HTMLElement>("[data-testid=tool-arg-row]"));
+        let overlap = false;
+        for (const r of rows) {
+          const k = r.querySelector("dt")!.getBoundingClientRect();
+          const v = r.querySelector("dd")!.getBoundingClientRect();
+          if (k.right > v.left + 1 && Math.min(k.bottom, v.bottom) - Math.max(k.top, v.top) > 1) {
+            overlap = true;
+          }
+        }
+        return {
+          streamOverflow: stream.scrollWidth > stream.clientWidth + 1,
+          argsOverflow: argsEl.scrollWidth > argsEl.clientWidth + 1,
+          overlap,
+          forbiddenLinksOrImgs: stream.querySelectorAll("a, img").length,
+        };
+      });
+      expect(layout, `${vp.width}×${vp.height}`).toEqual({
+        streamOverflow: false,
+        argsOverflow: false,
+        overlap: false,
+        forbiddenLinksOrImgs: 0,
+      });
+    }
+    for (const mode of ["light", "dark"] as const) {
+      await p.evaluate((m) => {
+        document.documentElement.dataset.theme = m;
+      }, mode);
+      await p.waitForTimeout(80);
+      const audit = await p.evaluate(domAudit, "[data-testid=tool-args]");
+      expect(audit.n, `tool-args ${mode} 审计不应为空`).toBeGreaterThan(0);
+      expect(audit.fails, `tool-args ${mode} 对比度不足`).toEqual([]);
+      expect(audit.small, `tool-args ${mode} 字号过小`).toEqual([]);
+    }
+
+    // 4) 结束会话并续开历史回放：参数表与「已拒绝」状态词完全还原
+    await p.getByTestId("session-end").click();
+    await expect(p.getByTestId("session-head")).toHaveAttribute("data-phase", "exited", { timeout: 20_000 });
+    await p.locator("[data-testid=session-row] button.ep-session").first().click();
+    await expect(p.getByTestId("conv-stream")).toContainText("以下为恢复的历史", { timeout: 15_000 });
+    const histRa = p.locator("[data-testid=conv-row][data-kind=tool]").first();
+    await histRa.getByTestId("tool-toggle").click();
+    await expect(histRa.getByTestId("tool-args").locator("[data-testid=tool-arg-row][data-key=end_line]")).toContainText("200");
+    const histRej = p.locator("[data-testid=conv-row][data-kind=tool]").nth(1);
+    await expect(histRej).toHaveAttribute("data-status", "note");
+    await expect(histRej.getByTestId("tool-status")).toHaveText("已拒绝");
+  } finally {
+    await stubQuit(L, "quit").catch(() => undefined);
+    await L.app.close().catch(() => undefined);
+    await llm.close();
+    fx.cleanup();
+  }
+});

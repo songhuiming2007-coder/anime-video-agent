@@ -525,6 +525,15 @@ html[data-theme-transition="1"] .session-head { transition: background-color var
 .conv-tool-cmd { display: flex; align-items: flex-start; gap: var(--space-2); padding: var(--space-2) var(--space-3); background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius-md); }
 .conv-tool-cmd code { flex: 1; min-width: 0; font-family: var(--font-mono); font-size: var(--text-sm); white-space: pre-wrap; overflow-wrap: anywhere; color: var(--fg); }
 .conv-tool-lbl { color: var(--fg-muted); font-size: var(--text-sm); }
+/* D176（人选方案 A）：工具展开区结构化调用参数键值表，窄栏折行不横向溢出 */
+.conv-tool-args-wrap { display: flex; flex-direction: column; gap: var(--space-1); min-width: 0; }
+.conv-tool-args-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); min-width: 0; }
+.conv-tool-args { margin: 0; padding: var(--space-2) var(--space-3); display: flex; flex-direction: column; gap: var(--space-1); min-width: 0; background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius-md); }
+.conv-tool-arg { display: grid; grid-template-columns: minmax(72px, min(160px, 36%)) minmax(0, 1fr); align-items: baseline; gap: var(--space-2); min-width: 0; }
+.conv-tool-arg-k { margin: 0; color: var(--fg-muted); font-family: var(--font-mono); font-size: var(--text-sm); overflow-wrap: anywhere; }
+.conv-tool-arg-v { margin: 0; min-width: 0; }
+.conv-tool-arg-code { font-family: var(--font-mono); font-size: var(--text-sm); color: var(--fg); overflow-wrap: anywhere; word-break: break-word; }
+.conv-tool-arg-pre { margin: 0; font-family: var(--font-mono); font-size: var(--text-sm); line-height: var(--leading-normal); color: var(--fg); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 220px; overflow-y: auto; }
 .conv-tool-out { margin: 0; padding: var(--space-2) var(--space-3); background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius-md); font-family: var(--font-mono); font-size: var(--text-sm); white-space: pre-wrap; overflow-wrap: anywhere; color: var(--fg-muted); }
 
 /* R6.3：时间线里的卡片行（与工具行同结构，无展开）；状态短语过长时省略，悬停看全文 */

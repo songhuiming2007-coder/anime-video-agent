@@ -204,6 +204,7 @@ export const CONDITIONAL: Partial<Record<OutType, (f: Record<string, unknown>) =
       return {
         ...(f.name === "bash" ? { ok: ["boolean"], command: ["string"], description: ["string"] } : { ok: ["boolean"] }),
         ...("summary" in f ? { summary: ["string"] as const } : {}),
+        ...("args" in f ? { args: ["object"] as const } : {}),
         ...("result_meta" in f ? { result_meta: ["string"] as const } : {}),
         ...("result_preview" in f ? { result_preview: ["string"] as const } : {}),
         ...("handoff" in f ? { handoff: ["string"] as const } : {}),
@@ -246,6 +247,7 @@ export const CONDITIONAL: Partial<Record<OutType, (f: Record<string, unknown>) =
   tool: (f) => {
     const extra: Record<string, readonly Kind[]> = {
       ...(f.name === "bash" ? { command: ["string"], description: ["string"] } : {}),
+      ...("args" in f ? { args: ["object"] } : {}),
       ...("result_meta" in f ? { result_meta: ["string"] } : {}),
       ...("result_preview" in f ? { result_preview: ["string"] } : {}),
       ...("handoff" in f ? { handoff: ["string"] } : {}),

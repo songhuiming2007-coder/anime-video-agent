@@ -22,7 +22,9 @@ import {
   subText,
   thinkingCharsText,
   thinkingHeadline,
+  toolArgEntries,
   toolCategory,
+  toolRowTitle,
   toolStatus,
   turnSegments,
   type Segment,
@@ -1009,8 +1011,9 @@ const ToolLine = memo(function ToolLine({
   const ticker = running && row.name === "run_pipeline" && lastLog.trim() !== "";
   const sub = ticker ? lastLog : subText(row);
   const dur = durText(row.durationMs);
-  const fail = status === "fail" ? firstLine(row.observation) : "";
+  const fail = status === "fail" ? firstLine(row.resultPreview ?? row.observation) : "";
   const preview = !open ? compactPreview(row, turnRunning) : null;
+  const argEntries = open ? toolArgEntries(row) : [];
   return (
     <div
       className={`conv-tool-row${fresh ? " conv-enter" : ""}`}
@@ -1022,7 +1025,7 @@ const ToolLine = memo(function ToolLine({
       data-duplicate={row.duplicate ? "1" : "0"}
       data-enter={fresh ? "1" : undefined}
     >
-      <div className="conv-tool" title={row.command !== null ? `${row.name}\n${row.command}` : row.name}>
+      <div className="conv-tool" title={toolRowTitle(row)}>
         <button type="button" className="conv-tool-head" data-testid="tool-toggle" aria-expanded={open} onClick={onToggle}>
           <Icon name={CATEGORY_ICON[cat] ?? "pulse"} size="sm" />
           <span className={`conv-tool-cat${running ? " conv-shimmer" : ""}`} data-testid={running ? "conv-tool-shimmer" : undefined}>
@@ -1088,6 +1091,33 @@ const ToolLine = memo(function ToolLine({
                 {row.name}
                 {row.summary !== "" ? ` · ${row.summary}` : ""}
                 {row.resultMeta !== null ? ` · ${row.resultMeta}` : ""}
+              </div>
+            )}
+            {argEntries.length > 0 && row.args !== null && (
+              <div className="conv-tool-args-wrap" data-testid="tool-args">
+                <div className="conv-tool-args-head">
+                  <span className="conv-tool-lbl">调用参数（{argEntries.length}）</span>
+                  <CopyButton
+                    text={JSON.stringify(row.args, null, 2)}
+                    label="复制参数 JSON"
+                    ariaLabel="复制参数 JSON"
+                    testId="tool-args-copy"
+                  />
+                </div>
+                <dl className="conv-tool-args">
+                  {argEntries.map((entry) => (
+                    <div className="conv-tool-arg" key={entry.key} data-testid="tool-arg-row" data-key={entry.key}>
+                      <dt className="conv-tool-arg-k">{entry.key}</dt>
+                      <dd className="conv-tool-arg-v">
+                        {entry.multiline ? (
+                          <pre className="conv-tool-arg-pre">{entry.text}</pre>
+                        ) : (
+                          <code className="conv-tool-arg-code">{entry.text}</code>
+                        )}
+                      </dd>
+                    </div>
+                  ))}
+                </dl>
               </div>
             )}
             {row.resultPreview !== null && row.observation === null && (

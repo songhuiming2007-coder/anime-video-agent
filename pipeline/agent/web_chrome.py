@@ -698,12 +698,12 @@ def _precheck_with_exc(
     if args.get("resource_types") is not None:
         rtypes = args.get("resource_types")
         if not isinstance(rtypes, (list, tuple)) or not all(isinstance(x, str) and x.strip() for x in rtypes):
-            return "chrome resource_types 必须为非空字符串数组", False
+            return f"chrome resource_types 必须为非空字符串数组（实际收到 {rtypes!r}）", False
 
     eargs = args.get("eval_args") if args.get("eval_args") is not None else args.get("args")
     if eargs is not None:
         if not isinstance(eargs, (list, tuple)) or not all(isinstance(x, str) for x in eargs):
-            return "chrome args/eval_args 必须为字符串数组", False
+            return f"chrome args/eval_args 必须为字符串数组（实际收到 {eargs!r}）", False
 
     if act == "list_pages":
         return None, False
@@ -716,7 +716,7 @@ def _precheck_with_exc(
 
     pid = coerce_page_id(args.get("page_id"))
     if pid is None:
-        return f"chrome {act} 必须提供有效的整数 page_id", False
+        return f"chrome {act} 必须提供有效的整数 page_id（实际收到 {args.get('page_id')!r}）", False
 
     if act == "close":
         if not is_owned_page(pid):
@@ -754,7 +754,7 @@ def _precheck_with_exc(
         raw_text = args.get("text")
         texts = [raw_text] if isinstance(raw_text, str) else raw_text
         if not isinstance(texts, list) or not any(isinstance(t, str) and t.strip() for t in texts):
-            return "chrome wait_for 必须提供非空 text（字符串或字符串数组）", False
+            return f"chrome wait_for 必须提供非空 text（字符串或字符串数组，实际收到 {raw_text!r}）", False
 
     if act == "evaluate" and not str(args.get("function") or "").strip():
         return "chrome evaluate 必须提供 JavaScript 函数源码 function", False

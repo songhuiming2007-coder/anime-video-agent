@@ -127,6 +127,14 @@ RESULT_META_MAX_CHARS = 80
 RESULT_PREVIEW_MAX_LINES = 12
 RESULT_PREVIEW_MAX_CHARS = 1500
 
+# D176：工具入参透传视图上限（实时 tool 帧与历史 history{tool} 帧共用同一纯函数 tool_args_view）：
+# - TOOL_ARG_STR_MAX_CHARS = 600：足够原样保留全部常规短参/URL/查询词/选择器/路径，仅对整篇稿件等超大正文截断；
+# - TOOL_ARG_LIST_MAX_ITEMS = 20：保留常规候选/编辑项列表，避免超大数组撑爆帧；
+# - TOOL_ARGS_MAX_JSON_BYTES = 4096：单条工具帧 args 序列化硬上限（远低于 8 MiB 帧上限），超限时逐级压缩长值、永不丢顶层键。
+TOOL_ARG_STR_MAX_CHARS = 600
+TOOL_ARG_LIST_MAX_ITEMS = 20
+TOOL_ARGS_MAX_JSON_BYTES = 4096
+
 
 def _clean(text: Any) -> str:
     return _CONTROL_CHARS.sub("", str(text if text is not None else ""))
@@ -764,75 +772,271 @@ def _model_argv_has_options(argv: list[str], ep_dir: Path | None) -> bool:
     return False
 
 
+def _scrub_str(text: str, root: Path | None, secrets: list[str] | None = None) -> str:
+    if secrets is None:
+        from pipeline.agent.tools import scrub_secrets
+
+        return _clean_preview(scrub_secrets(text, root=root))
+    for v in secrets:
+        text = text.replace(v, "[已脱敏]")
+    return _clean_preview(text)
+
+
+def _sanitize_arg_value(
+    value: Any,
+    *,
+    root: Path | None,
+    secrets: list[str],
+    str_cap: int | None,
+    list_cap: int | None,
+    max_depth: int,
+    depth: int = 0,
+) -> Any:
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return value if value == value and value not in (float("inf"), float("-inf")) else str(value)
+    if isinstance(value, str):
+        cleaned = _scrub_str(value, root, secrets)
+        if str_cap is not None and len(cleaned) > str_cap:
+            return f"{cleaned[: max(1, str_cap - 1)]}…（共 {len(cleaned)} 字）"
+        return cleaned
+    if isinstance(value, (list, tuple)):
+        if depth >= max_depth:
+            return f"…（共 {len(value)} 项）"
+        cap = len(value) if list_cap is None else min(len(value), list_cap)
+        items = [
+            _sanitize_arg_value(
+                x, root=root, secrets=secrets, str_cap=str_cap, list_cap=list_cap, max_depth=max_depth, depth=depth + 1
+            )
+            for x in value[:cap]
+        ]
+        if len(value) > cap:
+            items.append(f"…（共 {len(value)} 项）")
+        return items
+    if isinstance(value, dict):
+        if depth >= max_depth:
+            return f"{{…共 {len(value)} 键}}"
+        return {
+            _scrub_str(str(k), root, secrets): _sanitize_arg_value(
+                v, root=root, secrets=secrets, str_cap=str_cap, list_cap=list_cap, max_depth=max_depth, depth=depth + 1
+            )
+            for k, v in value.items()
+        }
+    return _sanitize_arg_value(
+        str(value), root=root, secrets=secrets, str_cap=str_cap, list_cap=list_cap, max_depth=max_depth, depth=depth
+    )
+
+
+def _scrub_arg_tree(args: dict[str, Any], root: Path | None = None) -> dict[str, Any]:
+    """审批卡 fields['args'] 专用：递归脱敏但不截断，避免破坏 bash 完整命令等字段。"""
+    if not isinstance(args, dict):
+        return {}
+    from pipeline.agent.tools import _secret_values
+
+    secrets = _secret_values(root)
+    out = _sanitize_arg_value(args, root=root, secrets=secrets, str_cap=None, list_cap=None, max_depth=8)
+    return out if isinstance(out, dict) else {}
+
+
+def tool_args_view(
+    name: str,
+    args: Any,
+    *,
+    root: Path | None = None,
+    secret_values: list[str] | None = None,
+) -> dict[str, Any] | None:
+    """D176：为实时 `tool` 帧与历史 `history{tool}` 帧构造受控、脱敏的结构化入参视图。
+
+    核心不变量：
+    1. 永不丢弃模型实际传入的任何顶层键（含冲突键、空串、null、未知键、`_raw_arguments`）；
+    2. 全值递归经过 `scrub_secrets` 与控制字符清理，凭据绝不外泄进对话帧；
+    3. 仅对超大字符串/数组做有标注截断，整体 UTF-8 JSON 字节严格 <= TOOL_ARGS_MAX_JSON_BYTES；
+    4. 空 dict 或非 dict 返回 None（无参调用不发冗余 `args` 条件键）。
+    """
+    _ = name
+    if not isinstance(args, dict) or not args:
+        return None
+    if secret_values is None:
+        from pipeline.agent.tools import _secret_values
+
+        secrets = _secret_values(root)
+    else:
+        secrets = secret_values
+    for str_cap, list_cap, max_depth in (
+        (TOOL_ARG_STR_MAX_CHARS, TOOL_ARG_LIST_MAX_ITEMS, 4),
+        (160, 8, 3),
+        (60, 4, 2),
+    ):
+        cand = _sanitize_arg_value(
+            args, root=root, secrets=secrets, str_cap=str_cap, list_cap=list_cap, max_depth=max_depth
+        )
+        if isinstance(cand, dict) and len(json.dumps(cand, ensure_ascii=False).encode("utf-8")) <= TOOL_ARGS_MAX_JSON_BYTES:
+            return cand
+    # 极端宽对象兜底：保留全部顶层键，把每个长值压成紧凑单行摘要
+    compact: dict[str, Any] = {}
+    for k, v in args.items():
+        ck = _scrub_str(str(k), root, secrets)
+        if isinstance(v, (bool, int, float)) or v is None:
+            compact[ck] = _sanitize_arg_value(v, root=root, secrets=secrets, str_cap=32, list_cap=0, max_depth=1)
+        elif isinstance(v, str):
+            compact[ck] = _sanitize_arg_value(v, root=root, secrets=secrets, str_cap=32, list_cap=0, max_depth=1)
+        elif isinstance(v, (list, tuple)):
+            compact[ck] = f"[…共 {len(v)} 项]"
+        elif isinstance(v, dict):
+            compact[ck] = f"{{…共 {len(v)} 键}}"
+        else:
+            compact[ck] = _sanitize_arg_value(str(v), root=root, secrets=secrets, str_cap=32, list_cap=0, max_depth=1)
+    return compact
+
+
+def _short_piece(text: str, limit: int = 40) -> str:
+    s = _clean(text).strip()
+    return f"{s[:limit]}…" if len(s) > limit else s
+
+
+def _edits_content_parts(args: dict[str, Any]) -> list[str]:
+    """同时收集 edits 与 content（不互斥），避免双传冲突时吞掉其中一个参数。"""
+    parts: list[str] = []
+    edits = args.get("edits")
+    content = args.get("content")
+    if edits is not None:
+        if isinstance(edits, list):
+            parts.append(f"局部 {len(edits)} 处")
+        else:
+            parts.append(f"edits={type(edits).__name__}")
+    if content is not None:
+        if isinstance(content, str):
+            parts.append(f"整篇 {len(content.encode('utf-8')) / 1024:.1f} KB")
+        else:
+            parts.append(f"content={type(content).__name__}")
+    return parts
+
+
 def tool_summary(name: str, args: dict[str, Any]) -> str:
-    """`tool{phase:"start"}.summary` 与终端 `[tool]` 回显共用同一规则（§3.1，剥控制字符）。"""
+    """`tool{phase:"start"}.summary` 与终端 `[tool]` 回显共用同一规则（§3.1，剥控制字符）。
+
+    D176：取消所有会吞掉冲突/关键参数的互斥 `if/elif` 与不存在的 schema 键读取；
+    单模式合法调用维持既有简洁文案，冲突或异常传参时如实全部暴露。
+    """
     listed = {
         "view_image": "path",
         "read_status": "episode",
-        "search_notes": "query",
         "web_search": "query",
         "web_fetch": "url",
-        "crawl": "url",
         "list_episodes": None,
     }
     if name == "read_artifact":
+        parts: list[str] = []
+        area = args.get("area")
+        if area is not None and str(area).strip():
+            parts.append(f"[{str(area).strip()}]")
         p = str(args.get("path", "")).strip()
+        if p:
+            parts.append(p)
         segs = args.get("segments")
+        if segs is not None:
+            ss = segs.strip() if isinstance(segs, str) else repr(segs)
+            parts.append(f"段 {ss}" if ss else "段 <空>")
         q = args.get("query")
+        if q is not None:
+            qs = q.strip() if isinstance(q, str) else repr(q)
+            parts.append(f"查 {_short_piece(qs, 40)}" if qs else "查 <空>")
         sl, el = args.get("start_line"), args.get("end_line")
-        if isinstance(segs, str) and segs.strip():
-            detail = f"段 {segs.strip()}"
-        elif isinstance(q, str) and q.strip():
-            qs = q.strip()
-            detail = f"查 {qs[:40] + '…' if len(qs) > 40 else qs}"
-        elif sl is not None or el is not None:
-            detail = f"L{sl if sl is not None else 1}-{el if el is not None else '…'}"
-        else:
-            detail = ""
-        summary = " · ".join(part for part in (p, detail) if part)
+        if sl is not None or el is not None:
+            parts.append(f"L{sl if sl is not None else 1}-{el if el is not None else '…'}")
+        summary = " · ".join(parts)
     elif name == "write_episode_file":
-        # D48：不再显示截断的 JSON（`{"confirmed": false, "content": "# …`）
+        # D48 + D176：同时暴露 edits/content（不互斥）及显式传入的 confirmed
         fn = str(args.get("filename", "")).strip()
-        edits, content = args.get("edits"), args.get("content")
-        if isinstance(edits, list):
-            how = f"局部 {len(edits)} 处"
-        elif isinstance(content, str):
-            how = f"整篇 {len(content.encode('utf-8')) / 1024:.1f} KB"
-        else:
-            how = ""
-        summary = " · ".join(p for p in (fn, how) if p)
+        parts = [fn] if fn else []
+        parts.extend(_edits_content_parts(args))
+        if "confirmed" in args and args.get("confirmed") is not None:
+            cval = args["confirmed"]
+            parts.append(f"confirmed={str(cval).lower() if isinstance(cval, bool) else repr(cval)}")
+        summary = " · ".join(p for p in parts if p)
     elif name == "write_note":
         anime = str(args.get("anime", "")).strip()
-        target = "终审表" if str(args.get("target")) == "review" else "笔记"
-        edits, content = args.get("edits"), args.get("content")
-        how = f"局部 {len(edits)} 处" if isinstance(edits, list) else (
-            f"整篇 {len(content.encode('utf-8')) / 1024:.1f} KB" if isinstance(content, str) else ""
-        )
-        summary = " · ".join(p for p in (anime, target, how) if p)
+        raw_target = args.get("target")
+        if raw_target is None or str(raw_target).strip() == "notes":
+            target = "笔记"
+        elif str(raw_target).strip() == "review":
+            target = "终审表"
+        else:
+            target = f"target={raw_target!r}"
+        report = str(args.get("report", "")).strip()
+        parts = [p for p in (anime, target, report) if p]
+        parts.extend(_edits_content_parts(args))
+        summary = " · ".join(parts)
     elif name == "write_memory":
-        op = str(args.get("op") or args.get("action") or "").strip()
-        scope_m = str(args.get("scope") or "").strip()
-        title = str(args.get("title") or args.get("section") or "").strip()
-        summary = " · ".join(p for p in (op, scope_m, title) if p)
+        # 真实 schema 键：op / target / ids / pattern / evidence / boundary / reason
+        op = str(args.get("op") or "").strip()
+        target = str(args.get("target") or "").strip()
+        ids = args.get("ids")
+        ids_part = ""
+        if isinstance(ids, list) and ids:
+            shown = ",".join(str(x) for x in ids[:3])
+            ids_part = f"{shown}…" if len(ids) > 3 else shown
+        elif ids is not None:
+            ids_part = f"ids={repr(ids)[:24]}"
+        pat = _short_piece(str(args.get("pattern") or ""), 40)
+        summary = " · ".join(p for p in (op, target, ids_part, pat) if p)
     elif name == "cover_edit":
-        src = str(args.get("source") or args.get("image") or "").strip()
-        prompt = str(args.get("prompt") or "").strip()
-        prompt_short = (prompt[:40] + "…") if len(prompt) > 40 else prompt
-        summary = " · ".join(p for p in (src, prompt_short) if p)
+        # 真实 schema 键：source / output / lines
+        src = str(args.get("source") or "").strip()
+        out = str(args.get("output") or "").strip()
+        lines = args.get("lines")
+        line_part = ""
+        if isinstance(lines, list):
+            first_txt = ""
+            for item in lines:
+                if isinstance(item, dict) and str(item.get("text") or "").strip():
+                    first_txt = _short_piece(str(item.get("text")), 24)
+                    break
+            line_part = f"{len(lines)} 行" + (f"「{first_txt}」" if first_txt else "")
+        elif lines is not None:
+            line_part = f"lines={type(lines).__name__}"
+        path_part = f"{src} → {out}" if src and out else (src or (f"→ {out}" if out else ""))
+        summary = " · ".join(p for p in (path_part, line_part) if p)
     elif name == "fact_add":
-        anime = str(args.get("anime") or "").strip()
-        claim = str(args.get("claim") or args.get("fact") or args.get("title") or "").strip()
-        claim_short = (claim[:48] + "…") if len(claim) > 48 else claim
-        summary = " · ".join(p for p in (anime, claim_short) if p)
+        # 真实 schema 键：entries（对象数组）
+        entries = args.get("entries")
+        if isinstance(entries, list):
+            first_claim = ""
+            for item in entries:
+                if isinstance(item, dict) and str(item.get("claim") or "").strip():
+                    first_claim = _short_piece(str(item.get("claim")), 48)
+                    break
+            summary = f"{len(entries)} 条" + (f" · {first_claim}" if first_claim else "")
+        elif entries is not None:
+            summary = f"entries={type(entries).__name__}"
+        else:
+            summary = json.dumps(args, ensure_ascii=False)[:60] if args else ""
     elif name == "acquire_propose":
         raw_cands = args.get("candidates")
         items = [c for c in raw_cands if isinstance(c, dict)] if isinstance(raw_cands, list) else []
         titles = "、".join(str(c.get("title") or "").strip() for c in items[:3] if c.get("title"))
         summary = f"{len(items)} 条候选" + (f" · {titles[:50]}" if titles else "")
     elif name == "browser":
+        parts = []
         act = str(args.get("action", "")).strip()
-        target = str(args.get("url") or args.get("selector") or "").strip()
-        summary = " · ".join(p for p in (act, target) if p)
+        if act:
+            parts.append(act)
+        if str(args.get("url") or "").strip():
+            parts.append(_short_piece(str(args.get("url")), 60))
+        if str(args.get("selector") or "").strip():
+            parts.append(f"selector={_short_piece(str(args.get('selector')), 32)}")
+        if str(args.get("text") or "").strip():
+            parts.append(f"text={_short_piece(str(args.get('text')), 32)}")
+        if str(args.get("expect_text") or "").strip():
+            parts.append(f"expect={_short_piece(str(args.get('expect_text')), 24)}")
+        if str(args.get("name") or "").strip():
+            parts.append(f"name={_short_piece(str(args.get('name')), 24)}")
+        if args.get("scale") is not None:
+            parts.append(f"scale={args.get('scale')}")
+        summary = " · ".join(parts)
     elif name == "run_pipeline":
         summary = str(args.get("command", "")).strip()
     elif name == "bash":
@@ -840,14 +1044,58 @@ def tool_summary(name: str, args: dict[str, Any]) -> str:
         first = lines[0] if lines else ""
         summary = (first[:80] + "…") if len(first) > 80 or len(lines) > 1 else first
     elif name == "chrome":
+        parts = []
         act = str(args.get("action", "")).strip()
-        target = str(args.get("url") or "").strip()
-        if not target and args.get("page_id") is not None:
-            target = f"tab#{args.get('page_id')}"
-        summary = " · ".join(p for p in (act, target) if p)
-    elif name == "search_notes" and args.get("source") == "subs":
-        parts = ["[字幕]", str(args.get("episode", "")).strip(), str(args.get("query", "")).strip()]
-        summary = " ".join(p for p in parts if p)
+        if act:
+            parts.append(act)
+        if args.get("page_id") is not None:
+            parts.append(f"tab#{args.get('page_id')}")
+        nav_t = str(args.get("nav_type") or "").strip()
+        if nav_t and nav_t != "url":
+            parts.append(f"nav={nav_t}")
+        if str(args.get("url") or "").strip():
+            parts.append(_short_piece(str(args.get("url")), 60))
+        if str(args.get("uid") or "").strip():
+            parts.append(f"uid={str(args.get('uid')).strip()}")
+        if args.get("reqid") is not None:
+            parts.append(f"req#{args.get('reqid')}")
+        raw_text = args.get("text")
+        if raw_text is not None:
+            t_str = ", ".join(str(x) for x in raw_text[:3]) if isinstance(raw_text, list) else str(raw_text)
+            if t_str.strip():
+                parts.append(f"text={_short_piece(t_str, 32)}")
+        if args.get("save_evidence"):
+            parts.append("save_evidence")
+        if args.get("full_page"):
+            parts.append("full_page")
+        if args.get("allow_existing"):
+            parts.append("allow_existing")
+        summary = " · ".join(parts)
+    elif name == "search_notes":
+        src = args.get("source")
+        anime = str(args.get("anime", "") or "").strip()
+        ep = str(args.get("episode", "") or "").strip()
+        q = str(args.get("query", "") or "").strip()
+        if src == "subs":
+            parts = ["[字幕]", anime, ep, q]
+            summary = " ".join(p for p in parts if p)
+        elif src is not None and str(src).strip() not in ("", "notes"):
+            parts = [f"[source={src!r}]", anime, ep, q]
+            summary = " ".join(p for p in parts if p)
+        else:
+            parts = [q]
+            if anime:
+                parts.append(f"anime={anime}")
+            if ep:
+                parts.append(f"episode={ep}")
+            summary = " · ".join(p for p in parts if p)
+    elif name == "crawl":
+        parts = [str(args.get("url", "")).strip()]
+        if args.get("stealth"):
+            parts.append("stealth")
+        if args.get("include_refs"):
+            parts.append("含引用")
+        summary = " · ".join(p for p in parts if p)
     elif name in listed:
         key = listed[name]
         summary = "" if key is None else str(args.get(key, "")).strip()
@@ -895,6 +1143,25 @@ def is_duplicate_tool_result(origin: str, content: Any) -> bool:
     return isinstance(err, str) and err.startswith(llm_module.DUPLICATE_ERROR_PREFIX)
 
 
+def is_human_rejected_tool_result(origin: str, content: Any) -> bool:
+    """D176：识别历史记录里由人类审批卡拒绝生成的 synthetic_tool 占位结果（与 D174 同源守住 S9-R1）。
+
+    只认 `origin == "synthetic_tool"`、顶层 `ok is False`、`precheck is not True` 且 `error` 以
+    `HUMAN_REJECT_ERROR_PREFIX` 开头的记录；真实工具返回同名文本或其他合成错误均返回 False。
+    """
+    if origin != "synthetic_tool":
+        return False
+    try:
+        text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+        parsed = json.loads(text)
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(parsed, dict) or parsed.get("ok") is not False or parsed.get("precheck") is True:
+        return False
+    err = parsed.get("error")
+    return isinstance(err, str) and err.startswith(llm_module.HUMAN_REJECT_ERROR_PREFIX)
+
+
 # D118（人选 A）：退出码 1 在这几个命令里是正常结果，不是执行出错——diff / cmp 有差异、grep 没匹配、机检有 FAIL 项。
 # 只改人看的状态口径（工具帧的 `verdict` 键，桌面端显示成中性词、不计回合失败）；模型看到的结果原样不动。
 # 只认「单条简单命令」：带 ; && || | 换行、反引号、$( 的复合命令，退出码不知道是谁给的，照旧算失败。
@@ -903,6 +1170,7 @@ _VERDICT_HEADS: dict[str, str] = {"diff": "有差异", "cmp": "有差异", "grep
                                   "fgrep": "无匹配", "rg": "无匹配"}
 _CHECK_NOT_PASSED = "机检未通过"
 _PRECHECK_BLOCKED = "预检拦截"
+_HUMAN_REJECTED = "已拒绝"
 _COMPOUND = re.compile(r";|&&|\|\||\||\n|`|\$\(")
 _ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _CHECK_SCRIPT = re.compile(r"(?:^|\s)-m\s+pipeline\.check_script(?:\s|$)")
@@ -923,15 +1191,20 @@ def _bash_verdict(command: str) -> str | None:
     return _VERDICT_HEADS.get(head)
 
 
-def tool_verdict(name: str, command: str, content: Any) -> str | None:
-    """D118 + 预检分级：预检拦截或退出码 1 属正常结果时返回中性状态词；其余（含成功 / 真失败）返回 None。"""
+def tool_verdict(
+    name: str, command: str, content: Any, *, human_rejected: bool = False
+) -> str | None:
+    """D118 + 预检分级 + D176 人拒对齐：预检拦截、人类拒绝或退出码 1 属正常结果时返回状态词；其余返回 None。"""
     text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
     try:
         parsed = json.loads(text)
     except (TypeError, json.JSONDecodeError):
         return None
-    if isinstance(parsed, dict) and parsed.get("ok") is False and parsed.get("precheck") is True:
-        return _PRECHECK_BLOCKED
+    if isinstance(parsed, dict) and parsed.get("ok") is False:
+        if parsed.get("precheck") is True:
+            return _PRECHECK_BLOCKED
+        if human_rejected:
+            return _HUMAN_REJECTED
     if name not in ("bash", "run_pipeline"):
         return None
     result = parsed.get("result") if isinstance(parsed, dict) else None
@@ -996,10 +1269,26 @@ def _edits_preview(edits: list[Any]) -> str | None:
     return _clip_preview("\n".join(lines), keep="start") if lines else None
 
 
+def _error_meta_label(err_txt: str) -> str:
+    """D176：把工具失败 error 归类为简短中文元信息，避免紧凑态露出裸 JSON。"""
+    head = err_txt.split(":", 1)[0].strip()
+    return {
+        "ValueError": "参数无效",
+        "TypeError": "参数类型错",
+        "FileNotFoundError": "文件不存在",
+        "PermissionError": "权限拦截",
+        "TimeoutError": "执行超时",
+    }.get(head, "执行出错")
+
+
 def tool_result_preview(
-    name: str, args: dict[str, Any] | None, content: Any
+    name: str,
+    args: dict[str, Any] | None,
+    content: Any,
+    *,
+    human_rejected: bool = False,
 ) -> tuple[str | None, str | None]:
-    """D173（3A）：在 core 侧为工具结果提炼受控的 `(result_meta, result_preview)`。
+    """D173（3A）+ D176：在 core 侧为工具结果提炼受控的 `(result_meta, result_preview)`。
 
     实时 `_on_trace` 与历史 `_send_history` 共用本函数；桌面端不解析工具 JSON，
     且大文件原文绝不整份入帧（硬限 80 字元信息 / 12 行 1500 字预览）。
@@ -1011,9 +1300,16 @@ def tool_result_preview(
         return None, None
     if not isinstance(parsed, dict):
         return None, None
-    if parsed.get("ok") is False and parsed.get("precheck") is True:
+    if parsed.get("ok") is False:
         err_txt = _clean_preview(str(parsed.get("error") or "")).strip("\n")
-        return _PRECHECK_BLOCKED, (_clip_preview(err_txt, keep="start") if err_txt else None)
+        if parsed.get("precheck") is True:
+            return _PRECHECK_BLOCKED, (_clip_preview(err_txt, keep="start") if err_txt else None)
+        if err_txt.startswith(llm_module.DUPLICATE_ERROR_PREFIX):
+            return None, None
+        if human_rejected:
+            return _HUMAN_REJECTED, (_clip_preview(err_txt, keep="start") if err_txt else None)
+        if not isinstance(parsed.get("result"), dict) and err_txt:
+            return _error_meta_label(err_txt), _clip_preview(err_txt, keep="start")
     res = parsed.get("result")
     if not isinstance(res, dict):
         return None, None
@@ -1213,6 +1509,15 @@ def tool_result_preview(
                 preview = _clip_preview(txt, keep="start")
             elif title:
                 meta = title[:RESULT_META_MAX_CHARS]
+            elif res.get("final_url") or res.get("url"):
+                u = _clean(res.get("final_url") or res.get("url") or "").strip()
+                pid = res.get("page_id")
+                act_s = _clean(res.get("action") or "").strip()
+                prefix = f"tab#{pid}" if pid is not None else act_s
+                meta = f"{prefix} · {u}" if prefix and u else (u or prefix)
+            elif res.get("closed") is True or res.get("action") == "close":
+                pid = res.get("page_id")
+                meta = f"已关闭 tab#{pid}" if pid is not None else "已关闭标签页"
     elif name == "write_memory":
         summary = str(res.get("summary") or "").strip()
         after_len = res.get("after_len")
@@ -1346,7 +1651,7 @@ def _tool_request(
     marks = [ln.split("危险标记:", 1)[1].strip() for ln in body if "危险标记:" in ln]
     fields = {
         "tool": name,
-        "args": _jsonable(args),
+        "args": _scrub_arg_tree(_jsonable(args), root=root) if isinstance(args, dict) else _jsonable(args),
         "argv": argv or [],
         "target": _target_of(memory_plan, argv, args),
         "stop_label": stop_label,
@@ -3005,7 +3310,8 @@ class AgentSession:
         """
         name = str(payload.get("name", ""))
         index = int(payload.get("index", 0))
-        if payload.get("phase") == "start":
+        is_start = payload.get("phase") == "start"
+        if is_start:
             args_dict = payload.get("args") if isinstance(payload.get("args"), dict) else {}
             summary = tool_summary(name, args_dict)
             self._tool_summaries[index] = summary
@@ -3014,9 +3320,12 @@ class AgentSession:
                 self._tool_commands[index] = str(args_dict.get("command", ""))
                 self._tool_descriptions[index] = _clean(args_dict.get("description", "")).strip()
             ok, observation = None, None
+            raw_args_for_view: Any = args_dict
         else:
             summary = self._tool_summaries.get(index, "")
             ok, observation = tool_flags(payload.get("content"))
+            popped_args = self._tool_args.pop(index, None)
+            raw_args_for_view = popped_args if popped_args is not None else payload.get("args")
         frame = {
             "turn_id": self._turn_id,
             "phase": payload.get("phase"),
@@ -3027,26 +3336,42 @@ class AgentSession:
             "observation": observation,
             "duplicate": bool(payload.get("duplicate", False)),
         }
+        # D176：实时 start 与 end 帧均透传脱敏后的结构化入参视图（条件键，TS 侧 CONDITIONAL 登记），
+        # 保障非命令行工具展开区及孤立 end 帧均能核对模型真实入参。
+        args_view = tool_args_view(name, raw_args_for_view, root=self.host.root)
+        if args_view is not None:
+            frame["args"] = args_view
         if name == "bash":
             frame["command"] = self._tool_commands.get(index, "")
             frame["description"] = self._tool_descriptions.get(index, "")
-        if payload.get("phase") != "start":
-            # D173（3A）：core 侧受控提炼结果元信息与截断预览（条件键，TS 侧 CONDITIONAL 登记）；读完即 pop 避免大文件内容常驻内存
-            r_meta, r_preview = tool_result_preview(name, self._tool_args.pop(index, None), payload.get("content"))
+        human_rejected = bool(payload.get("human_rejected"))
+        if not is_start:
+            # D173（3A）+ D176：core 侧受控提炼结果元信息与截断预览（条件键，TS 侧 CONDITIONAL 登记）
+            r_meta, r_preview = tool_result_preview(
+                name,
+                raw_args_for_view if isinstance(raw_args_for_view, dict) else None,
+                payload.get("content"),
+                human_rejected=human_rejected,
+            )
             if r_meta is not None:
                 frame["result_meta"] = r_meta
             if r_preview is not None:
                 frame["result_preview"] = r_preview
-        if name == "run_pipeline" and payload.get("phase") != "start":
+        if name == "run_pipeline" and not is_start:
             # D82 §4.7：成功的 tickets open 带交接文本（core 模板生成；条件键，TS 侧 CONDITIONAL 登记）
             from pipeline.agent.tools import ticket_handoff
 
             handoff = ticket_handoff(payload.get("content"), self.host.root)
             if handoff is not None:
                 frame["handoff"] = handoff
-        if payload.get("phase") != "start" and ok is False:
-            # D118：条件键，TS 侧 CONDITIONAL 登记
-            verdict = tool_verdict(name, self._tool_commands.get(index, ""), payload.get("content"))
+        if not is_start and ok is False:
+            # D118 + D176：条件键，TS 侧 CONDITIONAL 登记
+            verdict = tool_verdict(
+                name,
+                self._tool_commands.get(index, ""),
+                payload.get("content"),
+                human_rejected=human_rejected,
+            )
             if verdict is not None:
                 frame["verdict"] = verdict
         self.channel.show("tool", frame)

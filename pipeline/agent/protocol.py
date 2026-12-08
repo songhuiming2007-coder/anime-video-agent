@@ -1104,16 +1104,23 @@ def _scope_of(status) -> str:
 
 
 def _history_calls(message: dict[str, Any], calls: dict[str, tuple[str, Any]]) -> None:
-    """登记 assistant 消息里的 tool_calls：`tool_call_id → (工具名, 参数)`，供随后的 tool 记录回查（D76）。"""
+    """登记 assistant 消息里的 tool_calls：`tool_call_id → (工具名, 参数)`，供随后的 tool 记录回查（D76 / D176）。"""
     for call in message.get("tool_calls") or []:
         fn = (call or {}).get("function") or {}
         call_id, name = str((call or {}).get("id") or ""), fn.get("name")
         if not call_id or not isinstance(name, str):
             continue
-        try:
-            args = json.loads(fn.get("arguments") or "{}")
-        except (TypeError, ValueError):
-            args = {}
+        raw_args = fn.get("arguments")
+        if raw_args is None or raw_args == "":
+            args: Any = {}
+        elif isinstance(raw_args, dict):
+            args = raw_args
+        else:
+            try:
+                parsed = json.loads(raw_args)
+                args = parsed if isinstance(parsed, dict) else {"_raw_arguments": str(raw_args)}
+            except (TypeError, ValueError):
+                args = {"_raw_arguments": str(raw_args)}
         calls[call_id] = (name, args)
 
 
@@ -1130,6 +1137,7 @@ def _send_history(writer: FrameWriter, records: list[dict[str, Any]]) -> None:
 
     index = 0
     calls: dict[str, tuple[str, Any]] = {}
+    cached_secrets: list[str] | None = None
     rolled_back = {
         str(r["turn_id"])
         for r in records
@@ -1245,9 +1253,12 @@ def _send_history(writer: FrameWriter, records: list[dict[str, Any]]) -> None:
             from pipeline.agent.session import (
                 _clean,
                 is_duplicate_tool_result,
+                is_human_rejected_tool_result,
+                tool_args_view,
                 tool_flags,
                 tool_result_preview,
                 tool_summary,
+                tool_verdict,
             )
 
             ok, text = tool_flags(message.get("content"))
@@ -1256,6 +1267,7 @@ def _send_history(writer: FrameWriter, records: list[dict[str, Any]]) -> None:
             if ok is False and is_duplicate_tool_result(origin_str, message.get("content")):
                 # D174：与实时 tool 帧的 duplicate 同口径透传（条件键，仅 True 时带出，过 TX-0 双向对拍）
                 frame["duplicate"] = True
+            human_rejected = ok is False and is_human_rejected_tool_result(origin_str, message.get("content"))
             # D76：按 tool_call_id 回查当时的调用——工具名照实给（查不到为 None，如修复插入的合成结果）；
             # bash 再带完整命令（与 tool 帧同一条件键），继续会话后的旧工具行也能复制
             name, args = calls.get(str(message.get("tool_call_id") or ""), (None, {}))
@@ -1264,6 +1276,14 @@ def _send_history(writer: FrameWriter, records: list[dict[str, Any]]) -> None:
                 hist_summary = tool_summary(name, args)
                 if hist_summary:
                     frame["summary"] = hist_summary
+                # D176：与实时 tool 帧共用 tool_args_view 透传结构化入参（整次回放只取一次密钥列表）
+                if cached_secrets is None:
+                    from pipeline.agent.tools import _secret_values
+
+                    cached_secrets = _secret_values(None)
+                hist_args = tool_args_view(name, args, secret_values=cached_secrets)
+                if hist_args is not None:
+                    frame["args"] = hist_args
             if name == "bash":
                 command = args.get("command") if isinstance(args, dict) else None
                 frame["command"] = command if isinstance(command, str) else ""
@@ -1271,20 +1291,26 @@ def _send_history(writer: FrameWriter, records: list[dict[str, Any]]) -> None:
                 description = args.get("description") if isinstance(args, dict) else None
                 frame["description"] = _clean(description).strip() if isinstance(description, str) else ""
             if isinstance(name, str):
-                # D173（3A）：与实时 tool 帧共用 tool_result_preview，实时与历史预览口径完全一致
+                # D173（3A）+ D176：与实时 tool 帧共用 tool_result_preview，实时与历史预览口径完全一致
                 r_meta, r_preview = tool_result_preview(
-                    name, args if isinstance(args, dict) else None, message.get("content")
+                    name,
+                    args if isinstance(args, dict) else None,
+                    message.get("content"),
+                    human_rejected=human_rejected,
                 )
                 if r_meta is not None:
                     frame["result_meta"] = r_meta
                 if r_preview is not None:
                     frame["result_preview"] = r_preview
             if ok is False and isinstance(name, str):
-                # D118：历史重建的工具行同样带中性状态词（与 tool 帧同一条件键）
-                from pipeline.agent.session import tool_verdict
-
+                # D118 + D176：历史重建的工具行同样带状态词（与 tool 帧同一条件键）
                 command = args.get("command") if isinstance(args, dict) else None
-                verdict = tool_verdict(name, command if isinstance(command, str) else "", message.get("content"))
+                verdict = tool_verdict(
+                    name,
+                    command if isinstance(command, str) else "",
+                    message.get("content"),
+                    human_rejected=human_rejected,
+                )
                 if verdict is not None:
                     frame["verdict"] = verdict
             if name == "run_pipeline":
