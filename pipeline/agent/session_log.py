@@ -38,9 +38,10 @@ from typing import Any, Iterator
 
 SCHEMA = 1
 LOG_NAME = "session.jsonl"
-# shortcut: 与 compact.STATUS_CARD_KEY / FILE_SYNC_KEY / PREFIX 同字面量。本模块零重依赖，不 import compact；改键名时两处一起改。
+# shortcut: 与 compact.STATUS_CARD_KEY / FILE_SYNC_KEY / MODEL_HANDOFF_KEY / PREFIX 同字面量。本模块零重依赖，不 import compact；改键名时两处一起改。
 _STATUS_CARD_KEY = "_ava_status_card"
 _FILE_SYNC_KEY = "_ava_file_sync"
+_MODEL_HANDOFF_KEY = "_ava_model_handoff"
 _STATUS_CARD_PREFIX = "[状态卡]"
 FIRST_USER_CHARS = 60
 #: 选题会话的库级日志目录名（`data/_idea/`）。`_` 前缀：`_episode_name_problem` 禁止这样的期名，
@@ -166,6 +167,7 @@ def list_sessions(raw: bytes) -> list[SessionSummary]:
                 and record.get("origin") in (None, "user")
                 and not message.get(_STATUS_CARD_KEY)
                 and not message.get(_FILE_SYNC_KEY)
+                and not message.get(_MODEL_HANDOFF_KEY)
                 and not (
                     record.get("origin") is None
                     and str(message.get("content") or "").startswith(_STATUS_CARD_PREFIX + "\n")
@@ -711,6 +713,19 @@ def last_script_sync_meta(session: LoadedSession) -> dict[str, Any] | None:
                 "full_read_sha": str(meta.get("full_read_sha") or ""),
                 "stale": bool(meta.get("stale")),
             }
+    return out
+
+
+def last_model(session: LoadedSession) -> str | None:
+    """D106：恢复时带回最后一条有效（非回滚）`turn_end` 记录的模型名，供中途换模型检测交接边界。"""
+    rolled_back = {str(r.get("turn_id")) for r in session.records if r.get("k") == "turn_rollback"}
+    out: str | None = None
+    for record in session.records:
+        if record.get("k") != "turn_end" or str(record.get("turn_id")) in rolled_back:
+            continue
+        model = record.get("model")
+        if isinstance(model, str) and model.strip():
+            out = model.strip()
     return out
 
 

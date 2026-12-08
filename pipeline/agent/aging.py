@@ -9,10 +9,17 @@ from __future__ import annotations
 
 import json
 from collections.abc import Collection
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from pipeline.agent.compact import FILE_SYNC_KEY, message_chars
+from pipeline.agent.compact import (
+    COMPACT_KEY,
+    FILE_SYNC_KEY,
+    MODEL_HANDOFF_KEY,
+    STATUS_CARD_KEY,
+    message_chars,
+)
 
 # 阈值（spec §3.3）：2026-10-10 全量 session.jsonl 实测（含全部 sid、排除回滚消息）——
 # 91 条 tool 消息，中位数 319 字符、P90 = 2,666；>4000 的恰 5 条（5.5%）占 67.8% 字符体量。
@@ -211,7 +218,7 @@ def _placeholder(tool_name: str | None, content: str) -> str:
 
 
 def _last_turn_boundary(messages: list[Any]) -> int | None:
-    """最后一条不带 wrapup / steer（D79）/ file_sync（D172）标记的 user 消息下标（兼容 summary / card 作为起点）。"""
+    """最后一条不带 wrapup / steer（D79）/ file_sync（D172）/ model_handoff（D106）标记的 user 消息下标（兼容 summary / card 作为起点）。"""
     wrapup_key = _wrapup_key()
     steer_key = _steer_key()
     for i in range(len(messages) - 1, -1, -1):
@@ -222,6 +229,7 @@ def _last_turn_boundary(messages: list[Any]) -> int | None:
             and wrapup_key not in message
             and steer_key not in message
             and FILE_SYNC_KEY not in message
+            and MODEL_HANDOFF_KEY not in message
         ):
             return i
     return None
@@ -429,3 +437,283 @@ def age_current_turn_tool_results(
             if _reached_targets():
                 return aged, aged_count
     return aged, aged_count
+
+
+# ---------------------------------------------------------------------------
+# D106：早期助手回复确定性出处加签（请求期纯函数投影，绝不改 session.jsonl / UI）
+# ---------------------------------------------------------------------------
+
+ASSISTANT_PROVENANCE_PREFIX = "[前轮助手回复｜"
+_NEUTRAL_EXIT1_VERDICTS = frozenset({"有差异", "无匹配", "机检未通过"})
+
+
+@dataclass(frozen=True)
+class TurnProvenance:
+    """单个历史回合的确定性工具执行来源摘要（D106）。"""
+
+    kind: str  # "failed_or_unverified" | "no_tools" | "aged_sources" | "verified_in_context"
+    tool_total: int
+    aged_count: int
+    failed_tools: tuple[tuple[str, int], ...] = ()
+    unverified_facts: int = 0
+
+    def detail_text(self) -> str:
+        parts = [f"{name}×{cnt}" for name, cnt in self.failed_tools]
+        if self.unverified_facts > 0:
+            parts.append(f"fact_add未核实×{self.unverified_facts}")
+        return "、".join(parts)
+
+    def prefix_tag(self) -> str | None:
+        """发往模型时加在早期 assistant 文本前的来源标签；原文仍完整在上下文且无失败时返回 None（零开销）。"""
+        if self.kind == "failed_or_unverified":
+            return (
+                f"{ASSISTANT_PROVENANCE_PREFIX}本轮有工具失败/未核实（{self.detail_text()}），"
+                "未获工具证实的说法勿当既定事实沿用]\n"
+            )
+        if self.kind == "no_tools":
+            return (
+                f"{ASSISTANT_PROVENANCE_PREFIX}本轮未调用工具，涉及事实/台词/数据须查工具或核对磁盘产物]\n"
+            )
+        if self.kind == "aged_sources":
+            return (
+                f"{ASSISTANT_PROVENANCE_PREFIX}本轮原始工具返回已老化移出上下文，以下仅为当时转述；"
+                "复核细节请重调工具或查 facts.jsonl/fetch-log]\n"
+            )
+        return None
+
+    def compact_label(self) -> str:
+        """压缩送摘要器时写在 `[i] assistant（…）` 块头的确定性工具来源标签。"""
+        if self.kind == "failed_or_unverified":
+            return f"本轮工具：{self.detail_text()} 失败/未核实"
+        if self.kind == "no_tools":
+            return "本轮工具：0 次"
+        if self.kind == "aged_sources":
+            return f"本轮工具：成功 {self.tool_total} 次，原文已老化"
+        return f"本轮工具：成功 {self.tool_total} 次"
+
+
+def _is_real_user_turn_start(message: Any, wrapup_key: str, steer_key: str) -> bool:
+    return (
+        isinstance(message, dict)
+        and message.get("role") == "user"
+        and wrapup_key not in message
+        and steer_key not in message
+        and FILE_SYNC_KEY not in message
+        and MODEL_HANDOFF_KEY not in message
+        and COMPACT_KEY not in message
+        and STATUS_CARD_KEY not in message
+    )
+
+
+def _is_aged_tool_text(text: str) -> bool:
+    return text.startswith("[工具结果已老化｜") or text.startswith("[文件已过期｜")
+
+
+def _classify_turn_tools(
+    indices: list[int],
+    raw_messages: list[Any],
+    aged_messages: list[Any],
+    call_meta: dict[str, tuple[str, dict[str, Any]]],
+) -> TurnProvenance:
+    from pipeline.agent import llm as llm_mod
+    from pipeline.agent.session import tool_verdict
+
+    tool_total = 0
+    aged_count = 0
+    failed_counts: dict[str, int] = {}
+    unverified_facts = 0
+
+    for idx in indices:
+        raw_msg = raw_messages[idx]
+        if not isinstance(raw_msg, dict) or raw_msg.get("role") != "tool":
+            continue
+        tool_total += 1
+        call_id = str(raw_msg.get("tool_call_id") or "")
+        tool_name, call_args = call_meta.get(call_id, ("", {}))
+        aged_msg = aged_messages[idx] if idx < len(aged_messages) else raw_msg
+        aged_content = aged_msg.get("content") if isinstance(aged_msg, dict) else ""
+        if isinstance(aged_content, str) and _is_aged_tool_text(aged_content):
+            aged_count += 1
+
+        raw_content = raw_msg.get("content")
+        if not isinstance(raw_content, str):
+            continue
+        if _is_aged_tool_text(raw_content):
+            # 已提前老化且无原始 JSON 时，只按老化计数，不误判失败
+            continue
+        try:
+            parsed = json.loads(raw_content)
+        except json.JSONDecodeError:
+            failed_counts[tool_name or "tool"] = failed_counts.get(tool_name or "tool", 0) + 1
+            continue
+        if not isinstance(parsed, dict):
+            failed_counts[tool_name or "tool"] = failed_counts.get(tool_name or "tool", 0) + 1
+            continue
+
+        top_ok = parsed.get("ok")
+        res = parsed.get("result")
+        if top_ok is False:
+            err = str(parsed.get("error") or "")
+            # D174 重复调用防重拦截：数据已在上下文中，不算工具失败
+            if err.startswith(llm_mod.DUPLICATE_ERROR_PREFIX):
+                continue
+            failed_counts[tool_name or "tool"] = failed_counts.get(tool_name or "tool", 0) + 1
+            continue
+        if isinstance(res, dict) and res.get("ok") is False:
+            # D118 退出码 1 属正常结果（diff 有差异 / grep 无匹配 / check_script 机检未通过）不算工具失败
+            cmd = str(call_args.get("command") or "") if isinstance(call_args, dict) else ""
+            verdict = tool_verdict(tool_name, cmd, raw_content)
+            if verdict in _NEUTRAL_EXIT1_VERDICTS:
+                continue
+            failed_counts[tool_name or "tool"] = failed_counts.get(tool_name or "tool", 0) + 1
+            continue
+        if tool_name == "fact_add" and isinstance(res, dict) and isinstance(res.get("results"), list):
+            for item in res["results"]:
+                if not isinstance(item, dict):
+                    continue
+                if (
+                    item.get("ok") is False
+                    or item.get("level") == "未核实"
+                    or item.get("match") == "none"
+                ):
+                    unverified_facts += 1
+
+    if failed_counts or unverified_facts > 0:
+        kind = "failed_or_unverified"
+    elif tool_total == 0:
+        kind = "no_tools"
+    elif aged_count > 0:
+        kind = "aged_sources"
+    else:
+        kind = "verified_in_context"
+    return TurnProvenance(
+        kind=kind,
+        tool_total=tool_total,
+        aged_count=aged_count,
+        failed_tools=tuple(failed_counts.items()),
+        unverified_facts=unverified_facts,
+    )
+
+
+def turn_provenance_by_index(
+    messages: list[Any],
+    *,
+    aged_messages: list[Any] | None = None,
+    exempt_last_turn: bool = True,
+    final_replies_only: bool = False,
+) -> dict[int, TurnProvenance]:
+    """计算历史消息中每条可见 `assistant` 消息所属回合的确定性工具来源（D106）。
+
+    - `exempt_last_turn=True`：只覆盖严格早于 `_last_turn_boundary(messages)` 的已结束回合，
+      保证当前回合零改写、历史前缀跨后续回合单调稳定（保 KV Cache）。
+    - `exempt_last_turn=False`：覆盖全区间（供 `compact.render_transcript` 使用）。
+    """
+    aged_view = (
+        aged_messages
+        if aged_messages is not None and len(aged_messages) == len(messages)
+        else messages
+    )
+    boundary = _last_turn_boundary(messages) if exempt_last_turn else None
+    limit = boundary if boundary is not None else len(messages)
+    if limit <= 0:
+        return {}
+
+    wrapup_key = _wrapup_key()
+    steer_key = _steer_key()
+    call_meta = _tool_calls_meta(messages)
+
+    turns: list[list[int]] = []
+    cur: list[int] = []
+    cur_has_reply = False
+
+    def _flush() -> None:
+        nonlocal cur, cur_has_reply
+        if cur:
+            turns.append(cur)
+        cur = []
+        cur_has_reply = False
+
+    for i in range(limit):
+        msg = messages[i]
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        if role == "system":
+            continue
+        if COMPACT_KEY in msg or MODEL_HANDOFF_KEY in msg:
+            _flush()
+            continue
+        if _is_real_user_turn_start(msg, wrapup_key, steer_key):
+            if cur_has_reply:
+                _flush()
+            cur.append(i)
+            continue
+        cur.append(i)
+        if role in ("assistant", "tool"):
+            cur_has_reply = True
+    _flush()
+
+    out: dict[int, TurnProvenance] = {}
+    for idxs in turns:
+        assistant_idxs = [
+            idx
+            for idx in idxs
+            if isinstance(messages[idx], dict)
+            and messages[idx].get("role") == "assistant"
+            and isinstance(messages[idx].get("content"), str)
+            and messages[idx]["content"].strip()
+        ]
+        if not assistant_idxs:
+            continue
+        if final_replies_only:
+            finals = [idx for idx in assistant_idxs if not messages[idx].get("tool_calls")]
+            if finals:
+                assistant_idxs = finals
+        prov = _classify_turn_tools(idxs, messages, aged_view, call_meta)
+        for a_idx in assistant_idxs:
+            out[a_idx] = prov
+    return out
+
+
+def annotate_assistant_provenance(
+    messages: list[Any],
+    *,
+    aged_messages: list[Any] | None = None,
+    exempt_last_turn: bool = True,
+) -> list[Any]:
+    """D106 请求期纯函数投影：给有证据缺口的早期 `assistant` 回复前置确定性来源标签。
+
+    - 原列表与其中字典一字不动；无需加签的消息复用原对象（零拷贝）；
+    - 对已带 `ASSISTANT_PROVENANCE_PREFIX` 的消息幂等跳过；
+    - 仅作用于 `i < boundary` 的已结束早期回合，不触碰当前回合，保持 KV Cache 前缀稳定。
+    """
+    base = (
+        aged_messages
+        if aged_messages is not None and len(aged_messages) == len(messages)
+        else messages
+    )
+    prov_map = turn_provenance_by_index(
+        messages,
+        aged_messages=base,
+        exempt_last_turn=exempt_last_turn,
+        final_replies_only=True,
+    )
+    if not prov_map:
+        return base
+    out: list[Any] = list(base)
+    changed = False
+    for idx, prov in prov_map.items():
+        tag = prov.prefix_tag()
+        if tag is None:
+            continue
+        msg = out[idx]
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+        content = msg.get("content")
+        if not isinstance(content, str) or not content.strip():
+            continue
+        if content.startswith(ASSISTANT_PROVENANCE_PREFIX):
+            continue
+        out[idx] = {**msg, "content": tag + content}
+        changed = True
+    return out if changed else base

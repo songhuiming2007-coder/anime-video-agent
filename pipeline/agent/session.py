@@ -47,6 +47,7 @@ from pipeline.agent.session_log import (
     SessionLogBroken,
     list_sessions,
     last_context_reading,
+    last_model,
     last_script_sync_meta,
     load_session,
     plan_repairs,
@@ -1946,6 +1947,8 @@ class AgentSession:
         self._google_thoughts_disabled_models: set[str] = set()
         # 当前回合内第几次模型调用（1-based，由 llm.py 经 on_activity 推进；供流式/定型内容块精确按 (turn_id, step) 对齐）
         self._current_step = 0
+        # D106：本回合实际生效的模型名（写入 turn_end.model，供中途换模型检测）
+        self._turn_model: str | None = None
 
     # ---- 会话记录 ----
 
@@ -2191,6 +2194,7 @@ class AgentSession:
             self._flush_text_delta()
         sync_state = getattr(tracker, "script_sync", None) or {}
         sync_meta = None if outcome.get("rollback") else _script_sync_meta(sync_state)
+        recorded_model = None if outcome.get("rollback") else self._turn_model
         with self.interrupt.absorbed():
             self._record({
                 "k": "turn_end",
@@ -2215,6 +2219,7 @@ class AgentSession:
                 "tokens_before": outcome["tokens_before"],
                 "tokens_after": outcome["tokens_after"],
                 "llm_retries": outcome.get("llm_retries", 0),  # D93：本回合模型请求自动重试次数
+                **({"model": recorded_model} if recorded_model else {}),
                 **({"script_sync_meta": sync_meta} if sync_meta is not None else {}),
             })
             if (
@@ -2225,9 +2230,12 @@ class AgentSession:
                 and self.host.sid
             ):
                 _persist_script_sync_snapshot(self._ep_dir, self.host.sid, sync_state)
-            if sync_meta is not None and isinstance(self.host.resume_state, dict):
-                self.host.resume_state["script_sync"] = copy.deepcopy(sync_state)
-                self.host.resume_state["script_sync_meta"] = copy.deepcopy(sync_meta)
+            if isinstance(self.host.resume_state, dict):
+                if sync_meta is not None:
+                    self.host.resume_state["script_sync"] = copy.deepcopy(sync_state)
+                    self.host.resume_state["script_sync_meta"] = copy.deepcopy(sync_meta)
+                if recorded_model:
+                    self.host.resume_state["last_model"] = recorded_model
             if self._log_broken:
                 self.channel.show("notice", {
                     "level": "error", "code": "session_log_broken",
@@ -2258,6 +2266,7 @@ class AgentSession:
             "injected_paths", "active_step_key", "resident_prompt", "active_scope",
             "memory_warn_injected",
             "script_sync",
+            "active_model",
         ):
             value = getattr(saved_tracker, name)
             if isinstance(value, set):
@@ -2365,10 +2374,14 @@ class AgentSession:
                     "injection",
                 )
 
-        if self.host.effective_llm_config(root) is None:
+        eff_cfg = self.host.effective_llm_config(root)
+        if eff_cfg is None:
             return local_directive_message(scope, last_llm_config_error() or "缺少 config/agent.json 或环境变量密钥")
-        # P1-5：仅在确定进入正常回合（非 degraded）后才同步外部改稿，避免降级时落盘孤立 _ava_file_sync
+        # P1-5：仅在确定进入正常回合（非 degraded）后才同步外部改稿与模型交接边界，避免降级时落盘孤立注入
         self._sync_active_script(messages, tracker)
+        current_model = eff_cfg.model_for(llm_module.purpose_for_scope(scope))
+        self._turn_model = current_model or None
+        self._sync_model_handoff(messages, tracker, current_model)
         if annotations:
             from pipeline.agent import vision
 
@@ -2381,6 +2394,40 @@ class AgentSession:
         else:
             self._commit({"role": "user", "content": line}, "user")
         return None
+
+    def _sync_model_handoff(
+        self, messages: list[dict[str, Any]], tracker: Any, current_model: str | None
+    ) -> None:
+        """D106：会话中途切换模型且历史已有助手回复时，注入交接边界阻止新模型把旧模型未核实说法当自己核实过的事实沿用。"""
+        if not current_model:
+            return
+        prev_model = getattr(tracker, "active_model", None)
+        if not prev_model and isinstance(self.host.resume_state, dict):
+            prev_model = self.host.resume_state.get("last_model")
+        has_prior_assistant = any(
+            isinstance(m, dict) and m.get("role") == "assistant" for m in messages
+        )
+        if prev_model and prev_model != current_model and has_prior_assistant:
+            from pipeline.agent.compact import MODEL_HANDOFF_KEY
+
+            handoff_text = (
+                f"[模型切换交接] 此前的助手回复由 {prev_model} 生成，现在起切换为 {current_model}。"
+                "前任模型未落盘至磁盘产物（facts.jsonl、02-script.md、番剧笔记、fetch-log）的事实、引语或数据说法"
+                "不得直接当作已核实事实沿用；涉及核查或引用前须重新调用工具或核对磁盘产物。"
+            )
+            self._commit(
+                {"role": "user", "content": handoff_text, MODEL_HANDOFF_KEY: True},
+                "injection",
+            )
+            self.channel.show(
+                "notice",
+                {
+                    "level": "info",
+                    "code": "model_handoff",
+                    "text": f"模型已由 {prev_model} 切换为 {current_model}（已注入交接边界；严谨事实核查建议另开新会话）。",
+                },
+            )
+        tracker.active_model = current_model
 
     def _status_card(self, scope: str, status: Any) -> str:
         from pipeline.agent.status_card import build_project_card, build_status_card
@@ -2927,7 +2974,15 @@ class AgentSession:
                 assert_egress_boundary(cfg.endpoint, {"messages": kept_wire}, trusted_texts=self._egress_trusted)
             except PermissionError as exc:
                 return fail("egress", f"压缩后留下的原文过不了出网断言（{exc}），不压")
-        request, input_hits = cp.build_summary_request(summary_region, status_card=status_card)
+        facts_dir = self.host.project_dir if self.host.session_kind == "project" else ep_for_pin
+        facts_anchor = cp.facts_disk_anchor(facts_dir)
+        # D106：传老化前的 sent_region 供 render_transcript 精确计算每轮工具来源，同时附磁盘 facts.jsonl 计数锚点
+        request, input_hits = cp.build_summary_request(
+            summary_region,
+            status_card=status_card,
+            raw_region=sent_region,
+            facts_anchor=facts_anchor,
+        )
         if self.channel is not None:
             self.channel.show(
                 "activity",
@@ -2961,7 +3016,10 @@ class AgentSession:
                 disable=True,
             )
 
-        summary = cp.summary_message(cp.annotate_redactions(text, input_hits))
+        summary_body = cp.annotate_redactions(text, input_hits)
+        if facts_anchor and facts_anchor not in summary_body:
+            summary_body = summary_body.rstrip() + "\n\n" + facts_anchor
+        summary = cp.summary_message(summary_body)
         after = cp.compacted_history(messages, cut, summary, card)
         aged_after = aging.age_tool_results(
             after,
@@ -4019,6 +4077,7 @@ def prepare_resume(host: "SessionHost", sid: str) -> dict[str, Any]:
         "resident_sha256": resident_sha,
         "last_seq": loaded.last_seq,
         "last_reading": last_context_reading(loaded),  # D64：(prompt_tokens, prompt_chars)，随 ready 帧下发
+        "last_model": last_model(loaded),  # D106：末条有效 turn_end 的模型名，续聊换模型时触发交接边界
         "script_sync_meta": sync_meta,
         "script_sync": sync_snapshot,
     }

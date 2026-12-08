@@ -209,6 +209,8 @@ class SessionContextTracker:
     # D172：当期活跃稿件同步基准（检测编辑器中的人工改稿，随 _rollback 回退）：
     # path / filename / last_sync_sha / last_sync_text / full_read_sha / full_read_text / stale
     script_sync: dict[str, Any] = field(default_factory=dict)
+    # D106：上一已完成回合生效的模型名（中途 /model 切换时据此注入交接边界，随 _rollback 回退）
+    active_model: str | None = None
 
     def trust(self, texts: list[str]) -> None:
         for text in texts:

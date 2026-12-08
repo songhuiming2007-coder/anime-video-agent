@@ -996,6 +996,10 @@ def test_dispatch_agent_turn_messages_merged_across_turns(tmp_path: Path, monkey
         ]
         assert user_texts == ["第一轮问题", "第二轮问题"]
         assistant_texts = [m["content"] for m in req2_messages if m["role"] == "assistant"]
-        assert assistant_texts == ["这是第一轮回复"]
+        # D106：发往模型的早期 0 工具助手回复在请求期前置确定性来源标签（原文保留且不改内存 messages）
+        assert len(assistant_texts) == 1
+        assert assistant_texts[0].startswith("[前轮助手回复｜本轮未调用工具")
+        assert assistant_texts[0].endswith("\n这是第一轮回复")
+        assert [m["content"] for m in messages if m["role"] == "assistant"] == ["这是第一轮回复", "这是第二轮回复"]
 
 

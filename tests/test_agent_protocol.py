@@ -1383,9 +1383,11 @@ def test_tp16_idea_session_runs_turns_without_writing(world, endpoint, tmp_path)
         names = {t["function"]["name"] for t in endpoint.requests[0].get("tools") or []}
         assert {"read_artifact", "write_episode_file", "run_pipeline", "write_memory",
                 "test_ping", "test_writer", "test_slow", "test_stdin_child"} <= names
-        # 第二轮带着第一轮的历史（同一进程内的 messages 连续）
+        # 第二轮带着第一轮的历史（同一进程内的 messages 连续；D106 请求期给早期 0 工具助手回复前置来源标签）
         contents = [m.get("content") for m in endpoint.requests[1]["messages"]]
-        assert "想做一期杂谈" in contents and "先聊聊" in contents
+        assert "想做一期杂谈" in contents and any(
+            isinstance(c, str) and c.endswith("先聊聊") for c in contents
+        )
         proto_proc.shutdown()
     finally:
         assert proto_proc.finish() == 0

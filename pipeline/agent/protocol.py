@@ -1133,7 +1133,12 @@ def _int_or_zero(value: Any) -> int:
 
 
 def _send_history(writer: FrameWriter, records: list[dict[str, Any]]) -> None:
-    from pipeline.agent.compact import STATUS_CARD_PREFIX, is_file_sync, is_status_card
+    from pipeline.agent.compact import (
+        STATUS_CARD_PREFIX,
+        is_file_sync,
+        is_model_handoff,
+        is_status_card,
+    )
 
     index = 0
     calls: dict[str, tuple[str, Any]] = {}
@@ -1203,7 +1208,7 @@ def _send_history(writer: FrameWriter, records: list[dict[str, Any]]) -> None:
         if kind != "msg":
             continue
         message = record.get("message") or {}
-        if is_file_sync(message):
+        if is_file_sync(message) or is_model_handoff(message):
             continue
         if is_card_record(record, live=False) and record.get("seq") != last_card_seq:
             continue

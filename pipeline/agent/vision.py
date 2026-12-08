@@ -186,6 +186,7 @@ def _turn_boundary(messages: list[Any]) -> int:
             and llm._WRAPUP_KEY not in m
             and llm.STEER_KEY not in m
             and compact.FILE_SYNC_KEY not in m
+            and compact.MODEL_HANDOFF_KEY not in m
         ):
             return i
     return 0

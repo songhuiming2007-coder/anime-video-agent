@@ -48,12 +48,14 @@ from pipeline.agent.aging import (
     age_current_turn_tool_results,
     age_tool_results,
     age_tool_results_at_indices,
+    annotate_assistant_provenance,
     pinned_budget_chars,
 )
 from pipeline.agent.compact import (
     CHARS_PER_TOKEN,
     COMPACT_KEY,
     FILE_SYNC_KEY,
+    MODEL_HANDOFF_KEY,
     STATUS_CARD_KEY,
     CompactConfig,
     CompactConfigError,
@@ -247,7 +249,8 @@ _ANNOTATIONS_KEY = vision.ANNOTATIONS_KEY
 # 进请求体前一律删除的宿主内部字段：档位 + D62 压缩标记（摘要 / 一次性重注入卡）+ D65 收尾标记 + D79 排队标记
 # + D90 图片引用 + 图片区域批注元数据 + 状态卡身份键 + D172 工作文件同步标记
 _INTERNAL_KEYS = frozenset({
-    _TIER_KEY, COMPACT_KEY, _WRAPUP_KEY, STEER_KEY, _IMAGE_KEY, _ANNOTATIONS_KEY, STATUS_CARD_KEY, FILE_SYNC_KEY,
+    _TIER_KEY, COMPACT_KEY, _WRAPUP_KEY, STEER_KEY, _IMAGE_KEY, _ANNOTATIONS_KEY,
+    STATUS_CARD_KEY, FILE_SYNC_KEY, MODEL_HANDOFF_KEY,
 })
 
 # 进程级 WARN 锁存（Spec 7 §1.1 🔵-1）：键 = 配置文件路径 + 问题描述。
@@ -3933,6 +3936,8 @@ def run_tool_loop(
         )
         if intra_turn_aged_indices:
             aged = age_tool_results_at_indices(aged, intra_turn_aged_indices)
+        # D106：请求期确定性出处加签（仅早于本轮边界的已结束回合，保 KV Cache 单调稳定、不改 session.jsonl）
+        aged = annotate_assistant_provenance(msgs, aged_messages=aged, exempt_last_turn=True)
         return aged
 
     def _clear_dedup() -> None:

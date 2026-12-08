@@ -106,6 +106,7 @@ def test_no_models_section_is_byte_identical_to_golden(tmp_path, monkeypatch, ll
     root = _make_root(tmp_path)
     # 工具表冻结成 golden 里生成时刻的快照：Spec 4/5/6/7 加工具不波及这条回归。
     # D43 / Spec 17：build_tool_schemas 不再收 scope，golden 已重生成（四 scope 同一张冻结表）。
+    # D106：早期 0 工具助手回复在请求期前置确定性来源标签，golden 已同步更新。
     monkeypatch.setattr(
         "pipeline.agent.llm.build_tool_schemas",
         lambda root=None: GOLDEN["frozen_tools"],

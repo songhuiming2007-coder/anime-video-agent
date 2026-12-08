@@ -33,6 +33,8 @@ MARK_CARD = "card"
 STATUS_CARD_KEY = "_ava_status_card"
 # D172：当期活跃稿件外部编辑同步注入消息的内部标记（进请求体前由 _INTERNAL_KEYS 剥除）。
 FILE_SYNC_KEY = "_ava_file_sync"
+# D106：会话中途切换模型时的交接边界消息内部标记（进请求体前由 _INTERNAL_KEYS 剥除，历史回放滤除）。
+MODEL_HANDOFF_KEY = "_ava_model_handoff"
 
 # 回落估算的口径：每 token 折多少字符（§4.1 usage=None 时、§4.2 尾部预算一律用它）。
 # spec 原写 ÷4，那是英文口径；本仓会话以中文为主，实测（伪恋期 session.jsonl 的 8 个 turn_end，
@@ -507,6 +509,11 @@ def is_file_sync(message: Any) -> bool:
     return isinstance(message, dict) and bool(message.get(FILE_SYNC_KEY))
 
 
+def is_model_handoff(message: Any) -> bool:
+    """D106：认内部键，标识中途切换模型时由宿主注入的交接边界消息。"""
+    return isinstance(message, dict) and bool(message.get(MODEL_HANDOFF_KEY))
+
+
 def drop_stale_status_cards(messages: list[Any]) -> list[Any]:
     """只留最后一张状态卡。0 或 1 张时返回原列表对象。"""
     last: int | None = None
@@ -608,6 +615,7 @@ SUMMARIZER_INSTRUCTION = """你在为一段长对话做上下文压缩：下面�
 
 ## 4. 事实-出处对照
 后续还要用到的事实（台词、集数、时间码、数字、文件名），一条一行：事实 —— 出处。
+凡标注为「本轮工具：0 次」或含工具失败/未核实的助手回复中的说法，不得记入已核实事实（一律标「（未证实）」或舍弃）。
 
 ## 5. 进行中与下一步
 做到哪一步、下一步具体做什么、有没有在等人答复。
@@ -618,8 +626,56 @@ SUMMARIZER_INSTRUCTION = """你在为一段长对话做上下文压缩：下面�
 - 只写区间里真实出现过的内容；不评价、不建议、不寒暄。"""
 
 
-def render_transcript(region: list[Any]) -> str:
-    """被压缩区间 → 纯文本（送摘要器）。工具调用写出名字与参数，工具结果按 tool_call_id 标注。"""
+def facts_disk_anchor(target_dir: Path | str | None) -> str | None:
+    """D106：若目标目录磁盘存在 `facts.jsonl`，返回确定性的条目分级计数锚点，防压缩摘要脱离事实库。"""
+    if target_dir is None:
+        return None
+    fp = Path(target_dir) / "facts.jsonl"
+    if not fp.is_file():
+        return None
+    try:
+        lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    counts = {"一手": 0, "二手": 0, "待核": 0, "未核实": 0}
+    total = 0
+    for line in lines:
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        total += 1
+        lvl = str(obj.get("level") or "")
+        if lvl in counts:
+            counts[lvl] += 1
+    if total == 0:
+        return None
+    breakdown = " / ".join(f"{k} {v}" for k, v in counts.items() if v > 0)
+    detail = f"（{breakdown}）" if breakdown else ""
+    return (
+        f"[磁盘事实库锚点] facts.jsonl 现存 {total} 条{detail}；"
+        "具体事实与编号以磁盘 facts.jsonl 为准，复核请调 read_artifact(path='facts.jsonl', query=...)，勿凭摘要补编。"
+    )
+
+
+def render_transcript(
+    region: list[Any], *, raw_region: list[Any] | None = None
+) -> str:
+    """被压缩区间 → 纯文本（送摘要器）。工具调用写出名字与参数，工具结果按 tool_call_id 标注。
+
+    D106：若传入老化前的 `raw_region`（与 `region` 等长），在每条 assistant 块头标注该回合的
+    真实工具执行来源（0 次 / 失败 / 原文已老化 / 成功），防止摘要器把无工具或失败回合的编造
+    说法固化进「事实-出处对照」。
+    """
+    from pipeline.agent import aging
+
+    src = raw_region if raw_region is not None and len(raw_region) == len(region) else region
+    prov_map = aging.turn_provenance_by_index(src, aged_messages=region, exempt_last_turn=False)
     blocks: list[str] = []
     for index, message in enumerate(region, start=1):
         if not isinstance(message, dict):
@@ -631,8 +687,14 @@ def render_transcript(region: list[Any]) -> str:
             head = f"[{index}] 当时的期状态卡（已过时）"
         elif is_file_sync(message):
             head = f"[{index}] 系统同步（工作文件更新）"
+        elif is_model_handoff(message):
+            head = f"[{index}] 系统边界（模型切换交接）"
         elif role == "tool":
             head = f"[{index}] 工具结果（{message.get('tool_call_id', '')}）"
+        elif role == "assistant":
+            prov = prov_map.get(index - 1)
+            suffix = f"（{prov.compact_label()}）" if prov is not None else ""
+            head = f"[{index}] assistant{suffix}"
         else:
             head = f"[{index}] {role}"
         parts = [head]
@@ -649,11 +711,19 @@ def render_transcript(region: list[Any]) -> str:
 
 
 def build_summary_request(
-    region: list[Any], *, status_card: str | None = None
+    region: list[Any],
+    *,
+    status_card: str | None = None,
+    raw_region: list[Any] | None = None,
+    facts_anchor: str | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     """摘要器的请求消息与输入侧脱敏命中数（§4.4：输入、输出两侧都过脱敏）。"""
-    transcript, hits = scrub_counted(render_transcript(region))
+    transcript, hits = scrub_counted(render_transcript(region, raw_region=raw_region))
     body = f"# 被压缩区间（共 {len(region)} 条）\n\n{transcript}"
+    if facts_anchor:
+        anchor_clean, anchor_hits = scrub_counted(facts_anchor)
+        hits += anchor_hits
+        body += f"\n\n# 磁盘事实库计数\n\n{anchor_clean}"
     if status_card:
         card, card_hits = scrub_counted(status_card)
         hits += card_hits

@@ -159,7 +159,7 @@
      "role": "system"
     },
     {
-     "content": "上一轮回复",
+     "content": "[前轮助手回复｜本轮未调用工具，涉及事实/台词/数据须查工具或核对磁盘产物]\n上一轮回复",
      "reasoning_content": "私有思考字段",
      "role": "assistant"
     },
@@ -333,7 +333,7 @@
      "role": "system"
     },
     {
-     "content": "上一轮回复",
+     "content": "[前轮助手回复｜本轮未调用工具，涉及事实/台词/数据须查工具或核对磁盘产物]\n上一轮回复",
      "reasoning_content": "私有思考字段",
      "role": "assistant"
     },
@@ -507,7 +507,7 @@
      "role": "system"
     },
     {
-     "content": "上一轮回复",
+     "content": "[前轮助手回复｜本轮未调用工具，涉及事实/台词/数据须查工具或核对磁盘产物]\n上一轮回复",
      "reasoning_content": "私有思考字段",
      "role": "assistant"
     },
@@ -681,7 +681,7 @@
      "role": "system"
     },
     {
-     "content": "上一轮回复",
+     "content": "[前轮助手回复｜本轮未调用工具，涉及事实/台词/数据须查工具或核对磁盘产物]\n上一轮回复",
      "reasoning_content": "私有思考字段",
      "role": "assistant"
     },
