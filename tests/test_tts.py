@@ -507,7 +507,8 @@ class TestQcSkipExemption:
         assert take.qc_skip == "asr-blind" and take.attempts == t.ATTEMPTS
 
     def test_拉丁盲句型主读乱码但仲裁中文骨架过关_首轮放行(self, monkeypatch, tmp_path):
-        """本轮主读失败且失真、仲裁 Whisper 转成中文同音字但中文骨架完整 → 当次放行不再重跑第 2 轮。"""
+        """本轮主读失败且失真、仲裁 Whisper 转成中文同音字但中文骨架完整 → 当次放行不再重跑第 2 轮，
+        且 Take.cer 记录通过复核的仲裁回读 CER 而非主读乱码 CER。"""
         text = "大家好，我是 HuimingSong。"
         monkeypatch.setattr(t, "transcribe", lambda _p: "完全乱码甲乙丙丁")
         monkeypatch.setattr(t, "probe_duration", lambda _p: t.expected_duration(text))
@@ -516,6 +517,19 @@ class TestQcSkipExemption:
         dest = tmp_path / "seg.wav"
         take = t._render_one(self._fake_engine(), t.Segment(1, "1", text), dest)
         assert take.qc_skip == "asr-blind" and take.attempts == 1
+        _, expected_arb_err = t.cer(text, "大家好，我是灰命颂。")
+        assert take.cer == pytest.approx(round(expected_arb_err, 4))
+
+    def test_已豁免歌名不二次触发拉丁盲区覆写cer(self, monkeypatch, tmp_path):
+        """P0-3：歌名已在 cer() 中豁免时，不得再用 _latin_blind_prone 把歌名位中文乱码吞掉放行。"""
+        monkeypatch.setattr(t, "_titles", lambda: ["Silence"])
+        text = "这首歌叫 Silence 很好听"
+        assert t._latin_blind_prone(text) is False
+        assert t._non_latin_readback_passes(text, "这首歌叫乱七八糟十个字很好听") is False
+        take, _ = self._render(
+            monkeypatch, tmp_path, ["这首歌叫乱七八糟十个字很好听"] * 3, text=text,
+        )
+        assert take.qc_skip == "asr-blind" and take.attempts == t.ATTEMPTS
 
     def test_长句低拉丁占比与双字母短词仍走三次重试(self, monkeypatch, tmp_path):
         """长句单拉丁词（6/35=17.1% ≤ 20%）与短句双字母词（AI: L=2 < MIN_EDITS=3）
@@ -569,15 +583,34 @@ class TestQcSkipExemption:
         assert t._asr_blind_prone("他站在那里很久没有说话了。") is False
         assert t._asr_blind_prone("啊呀，他站在那里啊呀啊呀。") is False, "轻声汉字「啊」拼音为单字母 a，不得误判为拉丁字母"
 
-    def test_中文骨架通配符复核纯函数(self):
+    def test_中文骨架通配符复核纯函数(self, monkeypatch):
+        monkeypatch.setattr(t, "_titles", lambda: [])
         # 中文骨架完整 → 通过
         assert t._non_latin_readback_passes("大家好，我是 HuimingSong。", "大家好，我是灰命颂。") is True
         assert t._non_latin_readback_passes("单曲在 Oricon 州榜排在第44位", "单曲在欧瑞康州榜排在第44位") is True
         assert t._non_latin_readback_passes("单曲在 Oricon 榜超过 Gaku 的版本", "单曲在欧瑞康榜超过嘎库的版本") is True
         assert t._non_latin_readback_passes("啊，我是 HuimingSong。", "啊，我是灰命颂。") is True
-        # 纯拉丁句：非空通过，空回读拒绝
+        assert t._non_latin_readback_passes("这是 AVA 做的。", "这是阿瓦做的。") is True
+        assert t._non_latin_readback_passes("这是 AVA 做的。", "这是诶维诶做的。") is True
+        assert t._non_latin_readback_passes("我是 HuimingSong", "我是灰命颂") is True
+        # 纯拉丁句：合理音节预算内通过，空回读或长段跑飞拒绝
         assert t._non_latin_readback_passes("HuimingSong", "灰命颂") is True
         assert t._non_latin_readback_passes("HuimingSong", "") is False
+        assert t._non_latin_readback_passes(
+            "HuimingSong", "灰命颂明天天气真好啊哈哈哈乱七八糟十几个字"
+        ) is False
+        # P0-3：短骨架不得被 MIN_EDITS=3 架空（2–5 字漏读 40%–100% 必拒）
+        assert t._non_latin_readback_passes("我是 HuimingSong", "猫") is False
+        assert t._non_latin_readback_passes("这是 AVA 做的。", "这是阿瓦") is False
+        assert t._non_latin_readback_passes("大家好，我是 HuimingSong。", "大家好灰命颂") is False
+        assert t._non_latin_readback_passes("大家好，我是 HuimingSong。", "大家好，我是") is False
+        # P0-3：有界通配符拦截紧邻拉丁词的尾段跑飞与中段结巴重复
+        assert t._non_latin_readback_passes(
+            "大家好，我是 HuimingSong。", "大家好，我是灰命颂明天天气真好啊哈哈哈乱七八糟十几个字"
+        ) is False
+        assert t._non_latin_readback_passes(
+            "单曲在 Oricon 榜超过 Gaku 的版本", "单曲在欧瑞康榜超过榜超过榜超过嘎库的版本"
+        ) is False
         # 中文骨架漏读或乱码 → 拒绝
         assert t._non_latin_readback_passes("大家好，我是 HuimingSong。", "明天天气不错灰命颂") is False
         assert t._non_latin_readback_passes("单曲在 Oricon 州榜排在第44位", "单曲在欧瑞康") is False
