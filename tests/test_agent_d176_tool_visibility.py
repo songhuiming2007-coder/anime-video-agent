@@ -351,3 +351,131 @@ def test_error_preview_and_human_reject_verdict_live_and_history(tmp_path: Path)
     assert hist_tools[1]["verdict"] == "已拒绝"
     assert hist_tools[1]["result_meta"] == "已拒绝"
     assert hist_tools[2]["args"] == {"_raw_arguments": "{broken-json"}
+
+
+def test_d176_review_hardening_caps_scrubbing_and_malformed_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D176 复审加固（P1-1 ~ P1-4）：
+    1. 宽对象/超长键/孤立 UTF-16 代理/超大整数严格 <= 4096B 且绝不抛异常；
+    2. _tool_request 对含 Path 等非 JSON 对象的 args 保留键并脱敏，不再静默清空为 {}；
+    3. summary / command / description / result_preview / observation 全路径脱敏密钥（实时与历史一致）；
+    4. bash 非字符串 command/description 与破损 JSON 参数在实时 trace 与历史回放完全对齐。
+    """
+    # P1-1：宽对象与超长键守住 4096B 硬上限；孤立代理与 10**5000 不抛异常
+    v_long_key = session.tool_args_view("t", {"k" * 6000: 1}, secret_values=[])
+    assert v_long_key is not None
+    assert len(json.dumps(v_long_key, ensure_ascii=False).encode("utf-8")) <= session.TOOL_ARGS_MAX_JSON_BYTES
+    wide_200 = {f"key_{i:03d}": "x" * 20 for i in range(200)}
+    v_wide = session.tool_args_view("t", wide_200, secret_values=[])
+    assert v_wide is not None
+    assert len(json.dumps(v_wide, ensure_ascii=False).encode("utf-8")) <= session.TOOL_ARGS_MAX_JSON_BYTES
+    assert v_wide.get("_truncated_keys", 0) > 0
+    v_weird = session.tool_args_view("t", {"a": "bad\ud800x", "n": 10**5000, "big": 2**60}, secret_values=[])
+    assert v_weird is not None
+    assert "\ud800" not in str(v_weird["a"])
+    assert isinstance(v_weird["n"], str) and "bits" in v_weird["n"]
+    assert v_weird["big"] == str(2**60)
+
+    # P1-2：_tool_request 审批卡 fields['args'] 对含 Path 对象保留键且脱敏
+    secret = "tvly-d176-secret-leak-987654321"
+    monkeypatch.setenv("TAVILY_API_KEY", secret)
+    req = session._tool_request(
+        "bash",
+        {"path": Path("/tmp/demo"), "command": f"curl https://x.test?k={secret}"},
+        argv=None,
+        ep_dir=tmp_path,
+        status=None,
+        memory_plan=None,
+        turn_id="t1",
+        root=tmp_path,
+    )
+    assert isinstance(req.fields["args"], dict)
+    assert req.fields["args"]["path"] == "/tmp/demo"
+    assert secret not in req.fields["args"]["command"]
+    assert "[已脱敏]" in req.fields["args"]["command"]
+
+    # P1-3：tool_summary / 实时 _on_trace / 历史 _send_history 均不从任何侧信道泄漏密钥
+    summary_leak = session.tool_summary("web_fetch", {"url": f"https://x.test?k={secret}"})
+    assert secret not in summary_leak and "[已脱敏]" in summary_leak
+
+    class _CapChannel:
+        name = "protocol"
+
+        def __init__(self) -> None:
+            self.events: list[tuple[str, dict[str, Any]]] = []
+
+        def show(self, kind: str, payload: dict[str, Any]) -> None:
+            self.events.append((kind, payload))
+
+        def ask(self, req: Any) -> Any:
+            raise AssertionError
+
+    ch = _CapChannel()
+    host = session.SessionHost(ep_dir=None, root=tmp_path, channel=ch, ephemeral=True)
+    sess = host.session(persist=False, scope_mode="creative")
+    sess._turn_id = "t_sec"
+    err_with_secret = json.dumps({"ok": False, "error": f"ValueError: 非法 token（实际收到 {secret!r}）"}, ensure_ascii=False)
+    sess._on_trace({
+        "phase": "start", "index": 0, "name": "bash",
+        "args": {"command": f"echo {secret}", "description": f"查 {secret}"},
+    })
+    sess._on_trace({
+        "phase": "end", "index": 0, "name": "bash",
+        "args": {"command": f"echo {secret}", "description": f"查 {secret}"},
+        "content": err_with_secret,
+    })
+    # P1-4：bash 非字符串 command / description 在实时态发空串（与历史态对齐，不再发 "None"）
+    sess._on_trace({
+        "phase": "start", "index": 1, "name": "bash",
+        "args": {"command": None, "description": 42},
+    })
+    live_tools = [p for k, p in ch.events if k == "tool"]
+    for f in live_tools[:2]:
+        assert secret not in json.dumps(f, ensure_ascii=False)
+    assert live_tools[2]["command"] == ""
+    assert live_tools[2]["description"] == ""
+    assert live_tools[2]["args"] == {"command": None, "description": 42}
+
+    # 历史回放同样全字段脱敏
+    class _ListWriter:
+        def __init__(self) -> None:
+            self.frames: list[dict[str, Any]] = []
+
+        def send(self, frame: dict[str, Any]) -> None:
+            self.frames.append(frame)
+
+    w = _ListWriter()
+    protocol._send_history(
+        w,  # type: ignore[arg-type]
+        [
+            {
+                "k": "msg", "seq": 1, "turn_id": "t_sec", "origin": "assistant",
+                "message": {
+                    "role": "assistant", "content": "",
+                    "tool_calls": [{
+                        "id": "c_sec",
+                        "function": {
+                            "name": "bash",
+                            "arguments": json.dumps({"command": f"echo {secret}", "description": f"查 {secret}"}),
+                        },
+                    }],
+                },
+            },
+            {
+                "k": "msg", "seq": 2, "turn_id": "t_sec", "origin": "tool",
+                "message": {"role": "tool", "tool_call_id": "c_sec", "content": err_with_secret},
+            },
+        ],
+        root=tmp_path,
+    )
+    hist_tool = [f for f in w.frames if f.get("t") == "history" and f.get("role") == "tool"][0]
+    assert secret not in json.dumps(hist_tool, ensure_ascii=False)
+
+    # P1-4：llm._trace_tool_args 保留破损 JSON 原文供实时 trace，与历史 _history_calls 对齐
+    assert llm_mod._trace_tool_args("{broken-json", llm_mod._parse_tool_args("{broken-json")) == {
+        "_raw_arguments": "{broken-json"
+    }
+    assert llm_mod._trace_tool_args("[1, 2]", llm_mod._parse_tool_args("[1, 2]")) == {"_raw_arguments": "[1, 2]"}
+    assert llm_mod._trace_tool_args('{"path": "a.md"}', llm_mod._parse_tool_args('{"path": "a.md"}')) == {"path": "a.md"}
+    assert llm_mod._trace_tool_args("{}", llm_mod._parse_tool_args("{}")) == {}

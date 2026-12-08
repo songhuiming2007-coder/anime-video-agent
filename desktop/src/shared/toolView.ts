@@ -158,7 +158,11 @@ export function toolArgEntries(row: ToolRow): ToolArgEntry[] {
   const entries = Object.entries(row.args);
   const filtered =
     row.name === "bash" && row.command !== null
-      ? entries.filter(([k]) => k !== "command" && k !== "description")
+      ? entries.filter(
+          ([k, v]) =>
+            !(k === "command" && typeof v === "string") &&
+            !(k === "description" && typeof v === "string"),
+        )
       : entries;
   return filtered.map(([key, value]) => {
     const { text, multiline } = formatArgValue(value);

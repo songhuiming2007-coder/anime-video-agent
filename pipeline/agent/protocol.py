@@ -960,7 +960,7 @@ def main(argv: list[str] | None = None) -> int:
                 "content": tracker.get_initial_system_prompt(),
             })
             messages.extend(resume_state["messages"])
-            _send_history(writer, resume_state["records"])
+            _send_history(writer, resume_state["records"], root=paths.ROOT)
     else:
         host.bind_main(messages)
         scope = "project" if is_project else _scope_of(status)
@@ -978,7 +978,7 @@ def main(argv: list[str] | None = None) -> int:
                 "content": tracker.get_initial_system_prompt(),
             })
             messages.extend(resume_state["messages"])
-            _send_history(writer, resume_state["records"])
+            _send_history(writer, resume_state["records"], root=paths.ROOT)
     def _startup_tail() -> None:
         if ep_dir is not None:
             _send_ticket_notices(writer, ep_dir)
@@ -1132,7 +1132,9 @@ def _int_or_zero(value: Any) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) else 0
 
 
-def _send_history(writer: FrameWriter, records: list[dict[str, Any]]) -> None:
+def _send_history(
+    writer: FrameWriter, records: list[dict[str, Any]], *, root: Path | None = None
+) -> None:
     from pipeline.agent.compact import (
         STATUS_CARD_PREFIX,
         is_file_sync,
@@ -1257,6 +1259,8 @@ def _send_history(writer: FrameWriter, records: list[dict[str, Any]]) -> None:
             # 本函数是模块级的，拿不到 main() 里的局部 import（N48 实测 NameError）
             from pipeline.agent.session import (
                 _clean,
+                _scrub_raw,
+                _scrub_str,
                 is_duplicate_tool_result,
                 is_human_rejected_tool_result,
                 tool_args_view,
@@ -1266,9 +1270,13 @@ def _send_history(writer: FrameWriter, records: list[dict[str, Any]]) -> None:
                 tool_verdict,
             )
 
+            if cached_secrets is None:
+                from pipeline.agent.tools import _secret_values
+
+                cached_secrets = _secret_values(root)
             ok, text = tool_flags(message.get("content"))
             frame["ok"] = ok
-            frame["text"] = "" if ok else (text or "")
+            frame["text"] = "" if ok else (_scrub_raw(text, root, cached_secrets) if text else "")
             if ok is False and is_duplicate_tool_result(origin_str, message.get("content")):
                 # D174：与实时 tool 帧的 duplicate 同口径透传（条件键，仅 True 时带出，过 TX-0 双向对拍）
                 frame["duplicate"] = True
@@ -1278,23 +1286,25 @@ def _send_history(writer: FrameWriter, records: list[dict[str, Any]]) -> None:
             name, args = calls.get(str(message.get("tool_call_id") or ""), (None, {}))
             frame["name"] = name
             if isinstance(name, str) and isinstance(args, dict):
-                hist_summary = tool_summary(name, args)
+                hist_summary = tool_summary(name, args, root=root, secret_values=cached_secrets)
                 if hist_summary:
                     frame["summary"] = hist_summary
                 # D176：与实时 tool 帧共用 tool_args_view 透传结构化入参（整次回放只取一次密钥列表）
-                if cached_secrets is None:
-                    from pipeline.agent.tools import _secret_values
-
-                    cached_secrets = _secret_values(None)
-                hist_args = tool_args_view(name, args, secret_values=cached_secrets)
+                hist_args = tool_args_view(name, args, root=root, secret_values=cached_secrets)
                 if hist_args is not None:
                     frame["args"] = hist_args
             if name == "bash":
                 command = args.get("command") if isinstance(args, dict) else None
-                frame["command"] = command if isinstance(command, str) else ""
-                # D80：用途同 tool 帧的条件键（工具行主文本），剥控制字符
+                frame["command"] = (
+                    _scrub_raw(command, root, cached_secrets) if isinstance(command, str) else ""
+                )
+                # D80：用途同 tool 帧的条件键（工具行主文本），剥控制字符并脱敏
                 description = args.get("description") if isinstance(args, dict) else None
-                frame["description"] = _clean(description).strip() if isinstance(description, str) else ""
+                frame["description"] = (
+                    _clean(_scrub_raw(description, root, cached_secrets)).strip()
+                    if isinstance(description, str)
+                    else ""
+                )
             if isinstance(name, str):
                 # D173（3A）+ D176：与实时 tool 帧共用 tool_result_preview，实时与历史预览口径完全一致
                 r_meta, r_preview = tool_result_preview(
@@ -1304,9 +1314,9 @@ def _send_history(writer: FrameWriter, records: list[dict[str, Any]]) -> None:
                     human_rejected=human_rejected,
                 )
                 if r_meta is not None:
-                    frame["result_meta"] = r_meta
+                    frame["result_meta"] = _clean(_scrub_raw(r_meta, root, cached_secrets))
                 if r_preview is not None:
-                    frame["result_preview"] = r_preview
+                    frame["result_preview"] = _scrub_str(r_preview, root, cached_secrets)
             if ok is False and isinstance(name, str):
                 # D118 + D176：历史重建的工具行同样带状态词（与 tool 帧同一条件键）
                 command = args.get("command") if isinstance(args, dict) else None

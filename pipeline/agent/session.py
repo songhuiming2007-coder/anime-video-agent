@@ -773,14 +773,21 @@ def _model_argv_has_options(argv: list[str], ep_dir: Path | None) -> bool:
     return False
 
 
-def _scrub_str(text: str, root: Path | None, secrets: list[str] | None = None) -> str:
+def _scrub_raw(text: str, root: Path | None, secrets: list[str] | None = None) -> str:
+    """清理孤立 UTF-16 代理并按已知密钥列表脱敏（保留换行/制表符供调用方决定后续压缩策略）。"""
+    safe = text.encode("utf-8", errors="replace").decode("utf-8")
     if secrets is None:
         from pipeline.agent.tools import scrub_secrets
 
-        return _clean_preview(scrub_secrets(text, root=root))
+        return scrub_secrets(safe, root=root)
     for v in secrets:
-        text = text.replace(v, "[已脱敏]")
-    return _clean_preview(text)
+        if v:
+            safe = safe.replace(v, "[已脱敏]")
+    return safe
+
+
+def _scrub_str(text: str, root: Path | None, secrets: list[str] | None = None) -> str:
+    return _clean_preview(_scrub_raw(text, root, secrets))
 
 
 def _sanitize_arg_value(
@@ -796,6 +803,11 @@ def _sanitize_arg_value(
     if value is None or isinstance(value, bool):
         return value
     if isinstance(value, int):
+        # 超过 JS 安全整数（2^53-1）转受控字符串；超大整数（>14000 bits）避免触发 Python 4300 位十进制转换限制
+        if value.bit_length() > 53:
+            if value.bit_length() > 14_000:
+                return f"<int ~{value.bit_length()} bits>"
+            return str(value)
         return value
     if isinstance(value, float):
         return value if value == value and value not in (float("inf"), float("-inf")) else str(value)
@@ -852,9 +864,10 @@ def tool_args_view(
     """D176：为实时 `tool` 帧与历史 `history{tool}` 帧构造受控、脱敏的结构化入参视图。
 
     核心不变量：
-    1. 永不丢弃模型实际传入的任何顶层键（含冲突键、空串、null、未知键、`_raw_arguments`）；
-    2. 全值递归经过 `scrub_secrets` 与控制字符清理，凭据绝不外泄进对话帧；
-    3. 仅对超大字符串/数组做有标注截断，整体 UTF-8 JSON 字节严格 <= TOOL_ARGS_MAX_JSON_BYTES；
+    1. 常规调用永不丢弃模型实际传入的任何顶层键（含冲突键、空串、null、未知键、`_raw_arguments`）；
+    2. 全值递归经过 `scrub_secrets`、孤立代理清理、超大整数转串与控制字符清理，凭据绝不外泄且永不抛异常；
+    3. 整体 UTF-8 JSON 字节严格 <= TOOL_ARGS_MAX_JSON_BYTES（极端宽对象截断超长键并按字节预算保留前 N 键，
+       附 `_truncated_keys` 计数）；
     4. 空 dict 或非 dict 返回 None（无参调用不发冗余 `args` 条件键）。
     """
     _ = name
@@ -876,20 +889,36 @@ def tool_args_view(
         )
         if isinstance(cand, dict) and len(json.dumps(cand, ensure_ascii=False).encode("utf-8")) <= TOOL_ARGS_MAX_JSON_BYTES:
             return cand
-    # 极端宽对象兜底：保留全部顶层键，把每个长值压成紧凑单行摘要
+    # 极端宽对象兜底：截断超长键并按字节预算保留前 N 顶层键，严格守住 TOOL_ARGS_MAX_JSON_BYTES
     compact: dict[str, Any] = {}
-    for k, v in args.items():
+    items = list(args.items())
+    for idx_k, (k, v) in enumerate(items):
         ck = _scrub_str(str(k), root, secrets)
+        if len(ck) > 120:
+            ck = f"{ck[:100]}…（键长 {len(ck)}）"
+        if ck in compact:
+            suffix_i = 2
+            while f"{ck}#{suffix_i}" in compact:
+                suffix_i += 1
+            ck = f"{ck}#{suffix_i}"
         if isinstance(v, (bool, int, float)) or v is None:
-            compact[ck] = _sanitize_arg_value(v, root=root, secrets=secrets, str_cap=32, list_cap=0, max_depth=1)
+            cv = _sanitize_arg_value(v, root=root, secrets=secrets, str_cap=32, list_cap=0, max_depth=1)
         elif isinstance(v, str):
-            compact[ck] = _sanitize_arg_value(v, root=root, secrets=secrets, str_cap=32, list_cap=0, max_depth=1)
+            cv = _sanitize_arg_value(v, root=root, secrets=secrets, str_cap=32, list_cap=0, max_depth=1)
         elif isinstance(v, (list, tuple)):
-            compact[ck] = f"[…共 {len(v)} 项]"
+            cv = f"[…共 {len(v)} 项]"
         elif isinstance(v, dict):
-            compact[ck] = f"{{…共 {len(v)} 键}}"
+            cv = f"{{…共 {len(v)} 键}}"
         else:
-            compact[ck] = _sanitize_arg_value(str(v), root=root, secrets=secrets, str_cap=32, list_cap=0, max_depth=1)
+            cv = _sanitize_arg_value(str(v), root=root, secrets=secrets, str_cap=32, list_cap=0, max_depth=1)
+        remaining = len(items) - idx_k - 1
+        trial = {**compact, ck: cv}
+        if remaining > 0:
+            trial["_truncated_keys"] = remaining
+        if len(json.dumps(trial, ensure_ascii=False).encode("utf-8")) > TOOL_ARGS_MAX_JSON_BYTES:
+            compact["_truncated_keys"] = len(items) - idx_k
+            break
+        compact[ck] = cv
     return compact
 
 
@@ -916,8 +945,14 @@ def _edits_content_parts(args: dict[str, Any]) -> list[str]:
     return parts
 
 
-def tool_summary(name: str, args: dict[str, Any]) -> str:
-    """`tool{phase:"start"}.summary` 与终端 `[tool]` 回显共用同一规则（§3.1，剥控制字符）。
+def tool_summary(
+    name: str,
+    args: dict[str, Any],
+    *,
+    root: Path | None = None,
+    secret_values: list[str] | None = None,
+) -> str:
+    """`tool{phase:"start"}.summary` 与终端 `[tool]` 回显共用同一规则（§3.1，剥控制字符并脱敏密钥）。
 
     D176：取消所有会吞掉冲突/关键参数的互斥 `if/elif` 与不存在的 schema 键读取；
     单模式合法调用维持既有简洁文案，冲突或异常传参时如实全部暴露。
@@ -1102,7 +1137,7 @@ def tool_summary(name: str, args: dict[str, Any]) -> str:
         summary = "" if key is None else str(args.get(key, "")).strip()
     else:
         summary = json.dumps(args, ensure_ascii=False)[:60] if args else ""
-    return _clean(summary)
+    return _clean(_scrub_raw(summary, root, secret_values))
 
 
 def tool_flags(content: Any) -> tuple[bool | None, str | None]:
@@ -1652,7 +1687,7 @@ def _tool_request(
     marks = [ln.split("危险标记:", 1)[1].strip() for ln in body if "危险标记:" in ln]
     fields = {
         "tool": name,
-        "args": _scrub_arg_tree(_jsonable(args), root=root) if isinstance(args, dict) else _jsonable(args),
+        "args": _scrub_arg_tree(args, root=root) if isinstance(args, dict) else _scrub_str(str(args), root),
         "argv": argv or [],
         "target": _target_of(memory_plan, argv, args),
         "stop_label": stop_label,
@@ -1924,6 +1959,7 @@ class AgentSession:
         self._tool_args: dict[int, dict[str, Any]] = {}  # D173：本条回复内 index → start 帧的 args（end 帧提炼结果预览用）
         self._tool_commands: dict[int, str] = {}   # D76：bash 调用 index → 完整命令（摘要只有 80 字，复制要原文）
         self._tool_descriptions: dict[int, str] = {}  # D80：bash 调用 index → 模型给的用途（工具行主文本）
+        self._turn_secrets: list[str] | None = None  # D176：单回合内缓存已知密钥列表，避免每条工具重复扫盘
         # D62 上下文压缩：摘要器失败 / 膨胀 / 压不了之后本会话不再自动压缩（spec §4.5）
         self.auto_compact_disabled = False
         self._compact_warned: set[str] = set()   # 「自动压缩不可用」只提示一次
@@ -2088,6 +2124,7 @@ class AgentSession:
         self._tool_commands.clear()
         self._tool_descriptions.clear()
         self._tool_args.clear()
+        self._turn_secrets = None
         self._ep_dir = self.host.ep_dir if ep_dir is _HOST_EP else (
             Path(ep_dir).resolve() if ep_dir is not None else None  # type: ignore[arg-type]
         )
@@ -3369,19 +3406,34 @@ class AgentSession:
         name = str(payload.get("name", ""))
         index = int(payload.get("index", 0))
         is_start = payload.get("phase") == "start"
+        if self._turn_secrets is None:
+            from pipeline.agent.tools import _secret_values
+
+            self._turn_secrets = _secret_values(self._root or self.host.root)
+        secrets = self._turn_secrets
         if is_start:
             args_dict = payload.get("args") if isinstance(payload.get("args"), dict) else {}
-            summary = tool_summary(name, args_dict)
+            summary = tool_summary(name, args_dict, root=self.host.root, secret_values=secrets)
             self._tool_summaries[index] = summary
             self._tool_args[index] = dict(args_dict)
             if name == "bash":
-                self._tool_commands[index] = str(args_dict.get("command", ""))
-                self._tool_descriptions[index] = _clean(args_dict.get("description", "")).strip()
+                raw_cmd = args_dict.get("command")
+                raw_desc = args_dict.get("description")
+                self._tool_commands[index] = (
+                    _scrub_raw(raw_cmd, self.host.root, secrets) if isinstance(raw_cmd, str) else ""
+                )
+                self._tool_descriptions[index] = (
+                    _clean(_scrub_raw(raw_desc, self.host.root, secrets)).strip()
+                    if isinstance(raw_desc, str)
+                    else ""
+                )
             ok, observation = None, None
             raw_args_for_view: Any = args_dict
         else:
             summary = self._tool_summaries.get(index, "")
             ok, observation = tool_flags(payload.get("content"))
+            if observation is not None:
+                observation = _scrub_raw(observation, self.host.root, secrets)
             popped_args = self._tool_args.pop(index, None)
             raw_args_for_view = popped_args if popped_args is not None else payload.get("args")
         frame = {
@@ -3396,7 +3448,7 @@ class AgentSession:
         }
         # D176：实时 start 与 end 帧均透传脱敏后的结构化入参视图（条件键，TS 侧 CONDITIONAL 登记），
         # 保障非命令行工具展开区及孤立 end 帧均能核对模型真实入参。
-        args_view = tool_args_view(name, raw_args_for_view, root=self.host.root)
+        args_view = tool_args_view(name, raw_args_for_view, root=self.host.root, secret_values=secrets)
         if args_view is not None:
             frame["args"] = args_view
         if name == "bash":
@@ -3412,9 +3464,9 @@ class AgentSession:
                 human_rejected=human_rejected,
             )
             if r_meta is not None:
-                frame["result_meta"] = r_meta
+                frame["result_meta"] = _clean(_scrub_raw(r_meta, self.host.root, secrets))
             if r_preview is not None:
-                frame["result_preview"] = r_preview
+                frame["result_preview"] = _scrub_str(r_preview, self.host.root, secrets)
         if name == "run_pipeline" and not is_start:
             # D82 §4.7：成功的 tickets open 带交接文本（core 模板生成；条件键，TS 侧 CONDITIONAL 登记）
             from pipeline.agent.tools import ticket_handoff

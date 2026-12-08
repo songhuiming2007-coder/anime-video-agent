@@ -3421,6 +3421,23 @@ def _parse_tool_args(raw: Any) -> dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {}
 
 
+def _trace_tool_args(raw: Any, parsed: dict[str, Any]) -> dict[str, Any]:
+    """D176：实时 trace 侧保留无法解析为 JSON 对象的原始 arguments（与 protocol._history_calls 同口径）。"""
+    if parsed or raw is None or raw == "" or isinstance(raw, dict):
+        return parsed
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return parsed
+        try:
+            obj = json.loads(s)
+            if isinstance(obj, dict):
+                return obj
+        except (TypeError, ValueError):
+            pass
+    return {"_raw_arguments": str(raw)}
+
+
 @dataclass(frozen=True)
 class Decision:
     """结构化的人审/放行决定（Spec 9 §4.1）。
@@ -4784,7 +4801,9 @@ def run_tool_loop(
             par_state["next_index"] = j
             function = call.get("function") or {}
             name = str(function.get("name", ""))
-            args = _parse_tool_args(function.get("arguments"))
+            raw_arg = function.get("arguments")
+            args = _parse_tool_args(raw_arg)
+            trace_args = _trace_tool_args(raw_arg, args)
             live["name"] = name
             key = dedup_key(name, args)
             if key in dedup:
@@ -4793,6 +4812,7 @@ def run_tool_loop(
                 duplicates_rejected += 1
                 batch_entries.append({
                     "kind": "duplicate", "index": j, "call": call, "name": name, "args": args,
+                    "trace_args": trace_args,
                     "aged_exhausted": key in aged_exhausted,
                 })
                 live["call"] = None
@@ -4807,7 +4827,7 @@ def run_tool_loop(
             if not par_decision.ok:
                 batch_entries.append({
                     "kind": "rejected", "index": j, "call": call, "name": name,
-                    "args": args, "decision": par_decision,
+                    "args": args, "trace_args": trace_args, "decision": par_decision,
                 })
                 live["call"] = None
                 par_state["next_index"] = j + 1
@@ -4815,7 +4835,8 @@ def run_tool_loop(
             if par_decision.provenance == "human":
                 # 已由人审批准：保留已拿到的 decision，在前面并发项完成后串行执行（不二次弹卡）
                 human_tail = {
-                    "index": j, "call": call, "name": name, "args": args, "decision": par_decision,
+                    "index": j, "call": call, "name": name, "args": args,
+                    "trace_args": trace_args, "decision": par_decision,
                 }
                 stop_at = j + 1
                 live["call"] = None
@@ -4824,7 +4845,7 @@ def run_tool_loop(
             exec_ctx = replace(context, confirmed=True, human_approved=False, bound=None)
             entry = {
                 "kind": "run", "index": j, "call": call, "name": name,
-                "args": args, "exec_ctx": exec_ctx,
+                "args": args, "trace_args": trace_args, "exec_ctx": exec_ctx,
             }
             batch_entries.append(entry)
             runnable.append(entry)
@@ -4843,11 +4864,12 @@ def run_tool_loop(
                 call = entry["call"]
                 name = entry["name"]
                 args = entry["args"]
+                trace_args = entry.get("trace_args", args)
                 live["index"] = j
                 live["name"] = name
                 if entry["kind"] == "duplicate":
                     dup_out = _duplicate_outcome(name, aged_exhausted=bool(entry.get("aged_exhausted")))
-                    _trace(control, j, name, args, duplicate=True)
+                    _trace(control, j, name, trace_args, duplicate=True)
                     with _deferring(control):
                         try:
                             control.commit(  # type: ignore[union-attr]
@@ -4856,10 +4878,10 @@ def run_tool_loop(
                         finally:
                             committed_set.add(j)
                     batch_used_chars += len(json.dumps(dup_out, ensure_ascii=False))
-                    _trace(control, j, name, args, content=dup_out, duplicate=True)
+                    _trace(control, j, name, trace_args, content=dup_out, duplicate=True)
                 elif entry["kind"] == "rejected":
                     rejected = _reject_outcome(entry["decision"])
-                    _trace(control, j, name, args)
+                    _trace(control, j, name, trace_args)
                     with _deferring(control):
                         try:
                             control.commit(  # type: ignore[union-attr]
@@ -4869,11 +4891,11 @@ def run_tool_loop(
                             committed_set.add(j)
                     batch_used_chars += len(json.dumps(rejected, ensure_ascii=False))
                     _trace(
-                        control, j, name, args, content=rejected,
+                        control, j, name, trace_args, content=rejected,
                         human_rejected=(entry["decision"].provenance == "human"),
                     )
                 else:
-                    _trace(control, j, name, args)
+                    _trace(control, j, name, trace_args)
                     if control.on_exec_started is not None:  # type: ignore[union-attr]
                         control.on_exec_started(str(call.get("id", "")), name)  # type: ignore[union-attr]
                     active_tools[j] = {
@@ -4887,7 +4909,7 @@ def run_tool_loop(
                         outcome = _exec_parallel_item(name, args, entry["exec_ctx"])
                     finally:
                         active_tools.pop(j, None)
-                    _trace(control, j, name, args, content=vision.split_outcome(outcome)[0])
+                    _trace(control, j, name, trace_args, content=vision.split_outcome(outcome)[0])
                     outcome, out_len = _maybe_spill_single_outcome(
                         outcome,
                         call_id=str(call.get("id") or f"p{j}"),
@@ -4912,7 +4934,7 @@ def run_tool_loop(
             now_ms = int(time.time() * 1000)
             for entry in batch_entries:
                 if entry["kind"] == "run":
-                    _trace(control, entry["index"], entry["name"], entry["args"])
+                    _trace(control, entry["index"], entry["name"], entry.get("trace_args", entry["args"]))
                     if control.on_exec_started is not None:  # type: ignore[union-attr]
                         control.on_exec_started(  # type: ignore[union-attr]
                             str(entry["call"].get("id", "")), entry["name"]
@@ -4943,7 +4965,7 @@ def run_tool_loop(
                         done_outcomes[e["index"]] = outcome
                         active_tools.pop(e["index"], None)
                         _trace(
-                            control, e["index"], e["name"], e["args"],
+                            control, e["index"], e["name"], e.get("trace_args", e["args"]),
                             content=vision.split_outcome(outcome)[0],
                         )
                     if completed and active_tools:
@@ -4972,9 +4994,10 @@ def run_tool_loop(
                 call = entry["call"]
                 name = entry["name"]
                 args = entry["args"]
+                trace_args = entry.get("trace_args", args)
                 if entry["kind"] == "duplicate":
                     dup_out = _duplicate_outcome(name, aged_exhausted=bool(entry.get("aged_exhausted")))
-                    _trace(control, j, name, args, duplicate=True)
+                    _trace(control, j, name, trace_args, duplicate=True)
                     with _deferring(control):
                         try:
                             control.commit(  # type: ignore[union-attr]
@@ -4983,10 +5006,10 @@ def run_tool_loop(
                         finally:
                             committed_set.add(j)
                     batch_used_chars += len(json.dumps(dup_out, ensure_ascii=False))
-                    _trace(control, j, name, args, content=dup_out, duplicate=True)
+                    _trace(control, j, name, trace_args, content=dup_out, duplicate=True)
                 elif entry["kind"] == "rejected":
                     rejected = _reject_outcome(entry["decision"])
-                    _trace(control, j, name, args)
+                    _trace(control, j, name, trace_args)
                     with _deferring(control):
                         try:
                             control.commit(  # type: ignore[union-attr]
@@ -4996,7 +5019,7 @@ def run_tool_loop(
                             committed_set.add(j)
                     batch_used_chars += len(json.dumps(rejected, ensure_ascii=False))
                     _trace(
-                        control, j, name, args, content=rejected,
+                        control, j, name, trace_args, content=rejected,
                         human_rejected=(entry["decision"].provenance == "human"),
                     )
                 else:
@@ -5018,13 +5041,14 @@ def run_tool_loop(
             call = human_tail["call"]
             name = human_tail["name"]
             args = human_tail["args"]
+            tail_trace_args = human_tail.get("trace_args", args)
             tail_decision = human_tail["decision"]
             live["index"] = j
             live["call"] = call
             live["name"] = name
             live["args"] = args
             live["stage"] = "tool"
-            _trace(control, j, name, args)
+            _trace(control, j, name, tail_trace_args)
             if control.on_exec_started is not None:  # type: ignore[union-attr]
                 control.on_exec_started(str(call.get("id", "")), name)  # type: ignore[union-attr]
             exec_ctx = replace(
@@ -5048,7 +5072,7 @@ def run_tool_loop(
             kind = lookup_kind(name, args)
             if kind is not None:
                 lookups[kind] += 1
-            _trace(control, j, name, args, content=vision.split_outcome(outcome)[0])
+            _trace(control, j, name, tail_trace_args, content=vision.split_outcome(outcome)[0])
             raw_outcome = outcome
             outcome, tail_len = _maybe_spill_single_outcome(
                 outcome,
@@ -5220,7 +5244,9 @@ def run_tool_loop(
                 live["call"] = call
                 function = call.get("function") or {}
                 name = str(function.get("name", ""))
-                args = _parse_tool_args(function.get("arguments"))
+                raw_arg = function.get("arguments")
+                args = _parse_tool_args(raw_arg)
+                trace_args = _trace_tool_args(raw_arg, args)
                 live["name"] = name
                 live["args"] = args
                 tool_calls_made += 1
@@ -5240,11 +5266,11 @@ def run_tool_loop(
                     if key in dedup:
                         duplicates_rejected += 1
                         dup_out = _duplicate_outcome(name, aged_exhausted=key in aged_exhausted)
-                        _trace(control, index, name, args, duplicate=True)
+                        _trace(control, index, name, trace_args, duplicate=True)
                         control.commit(  # type: ignore[union-attr]
                             _tool_message(call, dup_out), "synthetic_tool"
                         )
-                        _trace(control, index, name, args, content=dup_out, duplicate=True)
+                        _trace(control, index, name, trace_args, content=dup_out, duplicate=True)
                         index += 1
                         continue
                     dedup[key] = None  # 预登记：中断落在这里也算「已调过」
@@ -5254,18 +5280,18 @@ def run_tool_loop(
                 live["stage"] = "tool"
                 if not decision.ok:
                     rejected = _reject_outcome(decision)
-                    _trace(control, index, name, args)
+                    _trace(control, index, name, trace_args)
                     control.commit(  # type: ignore[union-attr]
                         _tool_message(call, rejected), "synthetic_tool"
                     )
                     _trace(
-                        control, index, name, args, content=rejected,
+                        control, index, name, trace_args, content=rejected,
                         human_rejected=(decision.provenance == "human"),
                     )
                     index += 1
                     continue
 
-                _trace(control, index, name, args)
+                _trace(control, index, name, trace_args)
                 if control.on_exec_started is not None:  # type: ignore[union-attr]
                     control.on_exec_started(str(call.get("id", "")), name)  # type: ignore[union-attr]
                 live["outcome"] = None
@@ -5313,7 +5339,7 @@ def run_tool_loop(
                         raise
                     live["stage"] = "tool"
                 # 人看的工具帧同样不带 view_image 的私有图片键，且在批溢出落盘前预览（与并行批同口径，避免渲染 0 B）
-                _trace(control, index, name, args, content=vision.split_outcome(outcome)[0])
+                _trace(control, index, name, trace_args, content=vision.split_outcome(outcome)[0])
                 raw_outcome = outcome
                 outcome, out_len = _maybe_spill_single_outcome(
                     outcome,

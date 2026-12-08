@@ -742,6 +742,20 @@ describe("单一权威运行态 formatActivity 与高上下文 /compact 建议",
       args: { command: "ls", timeout: 99 },
     });
     expect(toolArgEntries(bashExtra)).toEqual([{ key: "timeout", text: "99", multiline: false }]);
+    // P1-4：bash 非字符串 description 或 null command 不得被过滤隐身
+    const bashBadDesc = tool("bash", false, {
+      command: "ls",
+      args: { command: "ls", description: 42 },
+    });
+    expect(toolArgEntries(bashBadDesc)).toEqual([{ key: "description", text: "42", multiline: false }]);
+    const bashNullCmd = tool("bash", false, {
+      command: null,
+      args: { command: null, description: 42 },
+    });
+    expect(toolArgEntries(bashNullCmd)).toEqual([
+      { key: "command", text: "null", multiline: false },
+      { key: "description", text: "42", multiline: false },
+    ]);
 
     // 人类拒绝：verdict="已拒绝" → note 态，不计失败，紧凑态展示原因
     const rej = tool("bash", false, {

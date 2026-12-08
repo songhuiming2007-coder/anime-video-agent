@@ -7,6 +7,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { cardParts, cardPhrase, type ClaimsReason, type ContextReading, type ConvRow, type ThinkingRow, type ToolRow } from "../shared/convFold";
 import type { ConvActivity } from "../shared/convFrames";
+import { stringifyLossless } from "../shared/losslessJson";
 import type { ConvPhase } from "../shared/protocol";
 import {
   collapsedLabel,
@@ -1098,7 +1099,7 @@ const ToolLine = memo(function ToolLine({
                 <div className="conv-tool-args-head">
                   <span className="conv-tool-lbl">调用参数（{argEntries.length}）</span>
                   <CopyButton
-                    text={JSON.stringify(row.args, null, 2)}
+                    text={stringifyLossless(row.args, 2) ?? ""}
                     label="复制参数 JSON"
                     ariaLabel="复制参数 JSON"
                     testId="tool-args-copy"
