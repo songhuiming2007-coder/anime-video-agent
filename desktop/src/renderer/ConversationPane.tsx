@@ -5,7 +5,7 @@
 // 常规回合（工具 ≤ 6）全量扁平直出，超长回合（> 6）仅收拢早期连续成功步骤为按类计数折条；
 // 工具块附带受控结果元信息与紧凑预览，思考块流式展开、定型自动收拢，支持点击与 Ctrl+O / Ctrl+T 全局切换。
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { cardParts, cardPhrase, type ContextReading, type ConvRow, type ThinkingRow, type ToolRow } from "../shared/convFold";
+import { cardParts, cardPhrase, type ClaimsReason, type ContextReading, type ConvRow, type ThinkingRow, type ToolRow } from "../shared/convFold";
 import type { ConvActivity } from "../shared/convFrames";
 import type { ConvPhase } from "../shared/protocol";
 import {
@@ -1252,6 +1252,7 @@ const Footer = memo(function Footer({
   brief,
   stopped,
   claims,
+  claimsReason,
   llmCalls,
   toolCalls,
   enter,
@@ -1260,6 +1261,7 @@ const Footer = memo(function Footer({
   brief: string;
   stopped: string;
   claims: readonly string[];
+  claimsReason?: ClaimsReason;
   llmCalls: number;
   toolCalls: number;
   enter: string;
@@ -1271,10 +1273,19 @@ const Footer = memo(function Footer({
   return (
     <>
       {claims.length > 0 && (
-        // D105（人选 B）：回复下方单独一条警示，列出没有工具记录支撑的核查措辞；只提示，不拦截
-        <div className={`conv-notice conv-notice--warn${enter}`} data-testid="unbacked-claims" role="note">
+        // D105（人选 B）+ D54：回复下方单独一条警示，列出没有成功工具记录支撑的核查措辞；只提示，不拦截
+        <div
+          className={`conv-notice conv-notice--warn${enter}`}
+          data-testid="unbacked-claims"
+          data-reason={claimsReason ?? "no_tools"}
+          role="note"
+        >
           <Icon name="alert" size="sm" />
-          <span>本回合没有调用任何工具。回复里说的「{claims.join("」「")}」没有本回合的工具记录：指的是前几轮的查证就往上对照，否则按未核实看待。</span>
+          <span>
+            {claimsReason === "all_tools_failed"
+              ? `本回合工具调用全部失败或未执行，没有任何成功的查证记录。回复里说的「${claims.join("」「")}」缺乏工具证实：指的是前几轮的查证就往上对照，否则按未核实看待。`
+              : `本回合没有调用任何工具。回复里说的「${claims.join("」「")}」没有本回合的工具记录：指的是前几轮的查证就往上对照，否则按未核实看待。`}
+          </span>
         </div>
       )}
       <div className={`conv-foot${enter}`} data-testid="conv-row" data-kind="footer" data-tools={String(toolCalls)}>
@@ -1493,7 +1504,7 @@ const Row = memo(function Row({
         </div>
       );
     case "footer":
-      return <Footer text={row.text} brief={row.brief} stopped={row.stopped} claims={row.claims} llmCalls={row.llmCalls} toolCalls={row.toolCalls} enter={enter} />;
+      return <Footer text={row.text} brief={row.brief} stopped={row.stopped} claims={row.claims} claimsReason={row.claimsReason} llmCalls={row.llmCalls} toolCalls={row.toolCalls} enter={enter} />;
     case "historySeparator":
       // 去掉底层记录文件名，同时遵守红线 3 / TG-14
       return (

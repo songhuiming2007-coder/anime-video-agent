@@ -481,6 +481,50 @@ describe("D105 没调工具却声称核查过", () => {
     const rows = foldConv([...prev, ...turn("好的。", 0)]).rows.filter((r) => r.k === "footer");
     expect(rows.map((r) => (r.k === "footer" ? r.claims : null))).toEqual([[], []]);
   });
+
+  it("D54：本回合全部工具均失败（或人类拒绝）仍声称核查过 → 报 all_tools_failed", () => {
+    const entries: ConvEntry[] = [
+      { k: "user", at: 1, text: "帮我分析本地 Melt 音频" },
+      { k: "frame", at: 2, frame: F("tool", { turn_id: "t1", phase: "start", index: 0, name: "bash", summary: "python -c 'import librosa'", ok: null, observation: null, duplicate: false }, 2) },
+      { k: "frame", at: 3, frame: F("tool", { turn_id: "t1", phase: "end", index: 0, name: "bash", summary: "python -c 'import librosa'", ok: false, observation: '{"ok":true,"result":{"ok":false,"returncode":1}}', duplicate: false }, 3) },
+      { k: "frame", at: 4, frame: F("tool", { turn_id: "t1", phase: "start", index: 1, name: "write_episode_file", summary: "write", ok: null, observation: null, duplicate: false }, 4) },
+      { k: "frame", at: 5, frame: F("tool", { turn_id: "t1", phase: "end", index: 1, name: "write_episode_file", summary: "write", ok: false, observation: '{"ok":false,"error":"人类拒绝执行该工具调用"}', verdict: "已拒绝", duplicate: false }, 5) },
+      { k: "frame", at: 6, frame: F("assistant", { turn_id: "t1", kind: "answer", text: "经逐条核对与复核，已查实前奏结构。" }, 6) },
+      { k: "frame", at: 7, frame: fin(2) },
+    ];
+    const foot = foldConv(entries).rows.find((r) => r.k === "footer");
+    expect(foot?.k === "footer" ? foot.claims : null).toEqual(["逐条核对", "复核", "查实"]);
+    expect(foot?.k === "footer" ? foot.claimsReason : null).toBe("all_tools_failed");
+  });
+
+  it("D54 不误报：有 1 个成功、或 D118 中性退出码 1、或 D174 重复防重、或只写否定核查词均不报", () => {
+    const withTool = (toolEnd: Record<string, unknown>, reply = "已复核查实。"): ConvEntry[] => [
+      { k: "user", at: 1, text: "查一下" },
+      { k: "frame", at: 2, frame: F("tool", { turn_id: "t1", phase: "start", index: 0, name: "bash", summary: "cmd", ok: null, observation: null, duplicate: false }, 2) },
+      { k: "frame", at: 3, frame: F("tool", { turn_id: "t1", phase: "end", index: 0, name: "bash", summary: "cmd", observation: null, duplicate: false, ...toolEnd }, 3) },
+      { k: "frame", at: 4, frame: F("assistant", { turn_id: "t1", kind: "answer", text: reply }, 4) },
+      { k: "frame", at: 5, frame: fin(1) },
+    ];
+    // 成功工具不报
+    expect(claimsOf(withTool({ ok: true }))).toEqual([]);
+    // D118 中性退出码 1（有差异）不报
+    expect(claimsOf(withTool({ ok: false, verdict: "有差异" }))).toEqual([]);
+    // D174 重复拦截（数据已在上下文）不报
+    expect(claimsOf(withTool({ ok: false, duplicate: true }))).toEqual([]);
+    // 全部失败但回复如实写「未核实」不报
+    expect(claimsOf(withTool({ ok: false }, "工具报错了，这条暂时未核实。"))).toEqual([]);
+    // 部分成功（1 败 1 胜）不报
+    const mixed: ConvEntry[] = [
+      { k: "user", at: 1, text: "查一下" },
+      { k: "frame", at: 2, frame: F("tool", { turn_id: "t1", phase: "start", index: 0, name: "bash", summary: "bad", ok: null, observation: null, duplicate: false }, 2) },
+      { k: "frame", at: 3, frame: F("tool", { turn_id: "t1", phase: "end", index: 0, name: "bash", summary: "bad", ok: false, observation: "err", duplicate: false }, 3) },
+      { k: "frame", at: 4, frame: F("tool", { turn_id: "t1", phase: "start", index: 1, name: "read_status", summary: "status", ok: null, observation: null, duplicate: false }, 4) },
+      { k: "frame", at: 5, frame: F("tool", { turn_id: "t1", phase: "end", index: 1, name: "read_status", summary: "status", ok: true, observation: null, duplicate: false }, 5) },
+      { k: "frame", at: 6, frame: F("assistant", { turn_id: "t1", kind: "answer", text: "已复核查实。" }, 6) },
+      { k: "frame", at: 7, frame: fin(2) },
+    ];
+    expect(claimsOf(mixed)).toEqual([]);
+  });
 });
 
 describe("D173 思考块流式与定型、结果摘要、0 工具页脚透明度、历史 turn_end 回放", () => {

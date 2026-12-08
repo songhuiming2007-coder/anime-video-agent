@@ -3,7 +3,7 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test, type Page } from "@playwright/test";
-import { assistant, startFakeLlm } from "./fakeLlm";
+import { assistant, startFakeLlm, toolCalls } from "./fakeLlm";
 import { launchSession, realCoreFixture } from "./sessionFixtures";
 
 const SHOTS = process.env.AVA_SHOTS;
@@ -50,6 +50,19 @@ test("D105 没调工具却声称核查过：回复下方警示", async () => {
     await expect(warn).toContainText("本回合没有调用任何工具");
     await expect(warn).toContainText("「调取」「复核」「一手物证」「查实」");
     await shoot(page, "d105-unbacked-claims");
+
+    // D54：调用的工具全部失败（0 次成功），模型仍声称「复核」「查实」→ 弹出 all_tools_failed 警示
+    llm.push(
+      toolCalls({ name: "read_artifact", args: { path: "not-exists-d54.md" } }),
+      assistant("我已逐条核对并复核完原稿，查实无需改动。"),
+    );
+    await send(page, "再核一下不存在的文件");
+    const warns = page.getByTestId("unbacked-claims");
+    await expect(warns).toHaveCount(2);
+    const d54Warn = warns.nth(1);
+    await expect(d54Warn).toHaveAttribute("data-reason", "all_tools_failed");
+    await expect(d54Warn).toContainText("本回合工具调用全部失败或未执行");
+    await expect(d54Warn).toContainText("「逐条核对」「复核」「查实」");
   } finally {
     await L.app.close().catch(() => undefined);
     await llm.close();

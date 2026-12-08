@@ -67,6 +67,8 @@ export type AssistantRow = {
   state?: BlockState;
 };
 
+export type ClaimsReason = "no_tools" | "all_tools_failed";
+
 export type ConvRow =
   | { k: "user"; at: number; text: string; annotations?: ImageAnnotation[]; hist?: true; steer?: true }
   | ThinkingRow
@@ -83,6 +85,7 @@ export type ConvRow =
       stopped: string;
       brief: string;
       claims: string[];
+      claimsReason?: ClaimsReason;
       llmCalls: number;
       toolCalls: number;
       thoughtsTokens: number | null;
@@ -285,12 +288,47 @@ function turnReplyText(rows: readonly ConvRow[]): string {
   return parts.join("\n");
 }
 
-/** 0 次工具调用却声称核查过 → 那些措辞；否则空。0 次模型调用或 /compact 回合不判 */
-function unbackedClaims(f: OutFrame, rows: readonly ConvRow[]): string[] {
+/** 本回合（上一个非插话用户消息之后）的全部工具行 */
+function turnToolRows(rows: readonly ConvRow[]): ToolRow[] {
+  const out: ToolRow[] = [];
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const r = rows[i];
+    if ((r.k === "user" && !r.steer) || r.k === "footer") break;
+    if (r.k === "tool") out.unshift(r);
+  }
+  return out;
+}
+
+/** D54：未产生任何成功证据的工具结局（真执行失败或人类拒绝执行；排除成功、未结束、D174 重复防重、D118 中性退出码 1） */
+function isUnbackedToolFailure(r: ToolRow): boolean {
+  return r.ok === false && !r.duplicate && (r.verdict === null || r.verdict === "已拒绝");
+}
+
+/**
+ * D105 + D54：0 次工具调用，或本回合全部工具调用均失败/未执行（0 次成功、0 次中性有效结果）却声称核查过 → 那些措辞与原因；
+ * 否则空。0 次模型调用、/compact 回合或本回合工具行不完整（不可证伪）时不判。
+ */
+function unbackedClaimsInfo(
+  f: OutFrame,
+  rows: readonly ConvRow[],
+): { claims: string[]; reason?: ClaimsReason } {
   const stopped = String(f.stopped ?? "done");
-  if (stopped === "compacted" || stopped === "not_compacted") return [];
-  if (f.tool_calls !== 0 || !(Number(f.llm_calls) > 0)) return [];
-  return claimWords(turnReplyText(rows));
+  if (stopped === "compacted" || stopped === "not_compacted") return { claims: [] };
+  if (!(Number(f.llm_calls) > 0)) return { claims: [] };
+  const toolCalls = countOf(f.tool_calls);
+  if (toolCalls === 0) {
+    const claims = claimWords(turnReplyText(rows));
+    return claims.length > 0 ? { claims, reason: "no_tools" } : { claims: [] };
+  }
+  if (toolCalls !== null && toolCalls > 0) {
+    const tools = turnToolRows(rows);
+    // 不可证伪不误报：仅当观测到全部 toolCalls 且每一条都未产生成功/中性证据时才告警
+    if (tools.length >= toolCalls && tools.every(isUnbackedToolFailure)) {
+      const claims = claimWords(turnReplyText(rows));
+      return claims.length > 0 ? { claims, reason: "all_tools_failed" } : { claims: [] };
+    }
+  }
+  return { claims: [] };
 }
 
 function durationBrief(durationS: number | null): string | null {
@@ -376,13 +414,15 @@ function makeFooterRow(f: OutFrame, at: number, rows: readonly ConvRow[], hist?:
   const toolCalls = countOf(f.tool_calls) ?? 0;
   const thoughtsTokens = countOf(f.thoughts_tokens);
   const durationS = typeof f.duration_s === "number" && Number.isFinite(f.duration_s) ? f.duration_s : null;
+  const claimInfo = unbackedClaimsInfo(f, rows);
   return {
     k: "footer",
     at,
     text: footerText(f),
     stopped,
     brief: footerBrief(f),
-    claims: unbackedClaims(f, rows),
+    claims: claimInfo.claims,
+    ...(claimInfo.reason ? { claimsReason: claimInfo.reason } : {}),
     llmCalls,
     toolCalls,
     thoughtsTokens,
