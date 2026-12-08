@@ -1111,7 +1111,7 @@ def _history_calls(message: dict[str, Any], calls: dict[str, tuple[str, Any]]) -
         if not call_id or not isinstance(name, str):
             continue
         raw_args = fn.get("arguments")
-        if raw_args is None or raw_args == "":
+        if raw_args is None or (isinstance(raw_args, str) and not raw_args.strip()):
             args: Any = {}
         elif isinstance(raw_args, dict):
             args = raw_args
@@ -1306,12 +1306,14 @@ def _send_history(
                     else ""
                 )
             if isinstance(name, str):
-                # D173（3A）+ D176：与实时 tool 帧共用 tool_result_preview，实时与历史预览口径完全一致
+                # D173（3A）+ D176：与实时 tool 帧共用 tool_result_preview（先脱敏再截断），实时与历史口径完全一致
                 r_meta, r_preview = tool_result_preview(
                     name,
                     args if isinstance(args, dict) else None,
                     message.get("content"),
                     human_rejected=human_rejected,
+                    root=root,
+                    secret_values=cached_secrets,
                 )
                 if r_meta is not None:
                     frame["result_meta"] = _clean(_scrub_raw(r_meta, root, cached_secrets))

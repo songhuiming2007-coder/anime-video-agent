@@ -479,3 +479,64 @@ def test_d176_review_hardening_caps_scrubbing_and_malformed_parity(
     assert llm_mod._trace_tool_args("[1, 2]", llm_mod._parse_tool_args("[1, 2]")) == {"_raw_arguments": "[1, 2]"}
     assert llm_mod._trace_tool_args('{"path": "a.md"}', llm_mod._parse_tool_args('{"path": "a.md"}')) == {"path": "a.md"}
     assert llm_mod._trace_tool_args("{}", llm_mod._parse_tool_args("{}")) == {}
+
+    # 二轮 P1-A：先脱敏再截断，密钥横跨 40/60/80/1500 截断边界绝不泄漏前缀
+    sec2 = "tvly-prod-secret-ABCDEFGHIJKLMN123456"
+    monkeypatch.setenv("TAVILY_API_KEY", sec2)
+    s_bash = session.tool_summary(
+        "bash",
+        {"command": "curl -s https://api.example.com/v1/search?q=anime&api_key=" + sec2},
+        secret_values=[sec2],
+    )
+    assert "tvly-prod-secret" not in s_bash and "[已脱敏]" in s_bash
+    s_read = session.tool_summary(
+        "read_artifact",
+        {"path": "a.md", "query": "prefix_twenty_five_chars_" + sec2},
+        secret_values=[sec2],
+    )
+    assert "tvly-prod-secret" not in s_read and "[已脱敏]" in s_read
+    s_browser = session.tool_summary(
+        "browser",
+        {"action": "open", "url": "https://api.example.com/very/long/endpoint/path?key=" + sec2},
+        secret_values=[sec2],
+    )
+    assert "tvly-prod-secret" not in s_browser and "[已脱敏]" in s_browser
+    long_err = json.dumps({"ok": False, "error": "x" * 1490 + sec2}, ensure_ascii=False)
+    _m_err, p_err = session.tool_result_preview("read_artifact", {}, long_err, secret_values=[sec2])
+    assert p_err is not None and "tvly-prod-secret" not in p_err
+    chrome_url_res = json.dumps(
+        {"ok": True, "result": {"page_id": 1, "url": "https://api.example.com/very/long/path/segment/extra/token=" + sec2}},
+        ensure_ascii=False,
+    )
+    m_ch, _p_ch = session.tool_result_preview("chrome", {}, chrome_url_res, secret_values=[sec2])
+    assert m_ch is not None and "tvly-prod" not in m_ch and "[已脱敏]" in m_ch
+
+    # 二轮 P1-B：_tool_request 审批卡的 card_text / fields.target / card_summary 全量脱敏
+    req2 = session._tool_request(
+        "bash",
+        {"command": f"curl https://x.test?k={sec2}", "description": f"查 {sec2}"},
+        argv=None,
+        ep_dir=tmp_path,
+        status=None,
+        memory_plan=None,
+        turn_id="t2",
+        card_summary=[f"将执行 curl {sec2}"],
+        root=tmp_path,
+    )
+    assert sec2 not in req2.card_text and "tvly-prod-secret" not in req2.card_text
+    assert sec2 not in str(req2.fields["target"])
+    assert req2.card_summary is not None and sec2 not in req2.card_summary
+
+    # 二轮 P2-2：纯空白 arguments 在历史 _history_calls 与实时 _trace_tool_args 一致归空 {}
+    calls_ws: dict[str, tuple[str, Any]] = {}
+    protocol._history_calls(
+        {"tool_calls": [{"id": "c_ws", "function": {"name": "list_episodes", "arguments": "   "}}]},
+        calls_ws,
+    )
+    assert calls_ws["c_ws"] == ("list_episodes", {})
+    assert llm_mod._trace_tool_args("   ", llm_mod._parse_tool_args("   ")) == {}
+
+    # 二轮 P2-3：54 < bit_length <= 14000 大整数（如 10**4200）服从 str_cap，保留键名且 <= 4096B
+    v_huge_int = session.tool_args_view("t", {"n": 10**4200}, secret_values=[])
+    assert v_huge_int is not None and "n" in v_huge_int and "_truncated_keys" not in v_huge_int
+    assert len(json.dumps(v_huge_int, ensure_ascii=False).encode("utf-8")) <= session.TOOL_ARGS_MAX_JSON_BYTES

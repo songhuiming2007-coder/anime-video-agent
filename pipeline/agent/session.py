@@ -790,6 +790,28 @@ def _scrub_str(text: str, root: Path | None, secrets: list[str] | None = None) -
     return _clean_preview(_scrub_raw(text, root, secrets))
 
 
+def _scrub_obj_strings(
+    value: Any, root: Path | None, secrets: list[str], *, depth: int = 0
+) -> Any:
+    """递归对结构内字符串字段做密钥脱敏与孤立代理清理（不截断、不改结构），保证摘要与预览先脱敏再截断。"""
+    if not secrets or depth > 6:
+        return value
+    if isinstance(value, str):
+        return _scrub_raw(value, root, secrets)
+    if isinstance(value, dict):
+        return {
+            (_scrub_raw(k, root, secrets) if isinstance(k, str) else k): _scrub_obj_strings(
+                v, root, secrets, depth=depth + 1
+            )
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_scrub_obj_strings(x, root, secrets, depth=depth + 1) for x in value]
+    if isinstance(value, tuple):
+        return tuple(_scrub_obj_strings(x, root, secrets, depth=depth + 1) for x in value)
+    return value
+
+
 def _sanitize_arg_value(
     value: Any,
     *,
@@ -803,11 +825,15 @@ def _sanitize_arg_value(
     if value is None or isinstance(value, bool):
         return value
     if isinstance(value, int):
-        # 超过 JS 安全整数（2^53-1）转受控字符串；超大整数（>14000 bits）避免触发 Python 4300 位十进制转换限制
+        # 超过 JS 安全整数（2^53-1）转受控字符串并服从 str_cap（保住键名与 4KB 上限）；
+        # 超大整数（>14000 bits）避免触发 Python 4300 位十进制转换限制
         if value.bit_length() > 53:
             if value.bit_length() > 14_000:
                 return f"<int ~{value.bit_length()} bits>"
-            return str(value)
+            s = str(value)
+            if str_cap is not None and len(s) > str_cap:
+                return f"{s[: max(1, str_cap - 1)]}…（共 {len(s)} 位）"
+            return s
         return value
     if isinstance(value, float):
         return value if value == value and value not in (float("inf"), float("-inf")) else str(value)
@@ -843,13 +869,18 @@ def _sanitize_arg_value(
     )
 
 
-def _scrub_arg_tree(args: dict[str, Any], root: Path | None = None) -> dict[str, Any]:
+def _scrub_arg_tree(
+    args: dict[str, Any], root: Path | None = None, *, secret_values: list[str] | None = None
+) -> dict[str, Any]:
     """审批卡 fields['args'] 专用：递归脱敏但不截断，避免破坏 bash 完整命令等字段。"""
     if not isinstance(args, dict):
         return {}
-    from pipeline.agent.tools import _secret_values
+    if secret_values is None:
+        from pipeline.agent.tools import _secret_values
 
-    secrets = _secret_values(root)
+        secrets = _secret_values(root)
+    else:
+        secrets = secret_values
     out = _sanitize_arg_value(args, root=root, secrets=secrets, str_cap=None, list_cap=None, max_depth=8)
     return out if isinstance(out, dict) else {}
 
@@ -955,8 +986,17 @@ def tool_summary(
     """`tool{phase:"start"}.summary` 与终端 `[tool]` 回显共用同一规则（§3.1，剥控制字符并脱敏密钥）。
 
     D176：取消所有会吞掉冲突/关键参数的互斥 `if/elif` 与不存在的 schema 键读取；
-    单模式合法调用维持既有简洁文案，冲突或异常传参时如实全部暴露。
+    单模式合法调用维持既有简洁文案，冲突或异常传参时如实全部暴露；
+    所有分支先对入参字符串脱敏再截断，杜绝密钥横跨截断边界时前缀明文泄漏。
     """
+    if secret_values is None:
+        from pipeline.agent.tools import _secret_values
+
+        secrets = _secret_values(root)
+    else:
+        secrets = secret_values
+    if secrets and isinstance(args, dict):
+        args = _scrub_obj_strings(args, root, secrets)
     listed = {
         "view_image": "path",
         "read_status": "episode",
@@ -1137,7 +1177,7 @@ def tool_summary(
         summary = "" if key is None else str(args.get(key, "")).strip()
     else:
         summary = json.dumps(args, ensure_ascii=False)[:60] if args else ""
-    return _clean(_scrub_raw(summary, root, secret_values))
+    return _clean(_scrub_raw(summary, root, secrets))
 
 
 def tool_flags(content: Any) -> tuple[bool | None, str | None]:
@@ -1323,11 +1363,13 @@ def tool_result_preview(
     content: Any,
     *,
     human_rejected: bool = False,
+    root: Path | None = None,
+    secret_values: list[str] | None = None,
 ) -> tuple[str | None, str | None]:
     """D173（3A）+ D176：在 core 侧为工具结果提炼受控的 `(result_meta, result_preview)`。
 
     实时 `_on_trace` 与历史 `_send_history` 共用本函数；桌面端不解析工具 JSON，
-    且大文件原文绝不整份入帧（硬限 80 字元信息 / 12 行 1500 字预览）。
+    先对已解析字段全量脱敏再按硬限截断（80 字元信息 / 12 行 1500 字预览），防密钥横跨截断边界泄漏。
     """
     raw = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
     try:
@@ -1336,6 +1378,14 @@ def tool_result_preview(
         return None, None
     if not isinstance(parsed, dict):
         return None, None
+    if secret_values is None:
+        from pipeline.agent.tools import _secret_values
+
+        secrets = _secret_values(root)
+    else:
+        secrets = secret_values
+    if secrets:
+        parsed = _scrub_obj_strings(parsed, root, secrets)
     if parsed.get("ok") is False:
         err_txt = _clean_preview(str(parsed.get("error") or "")).strip("\n")
         if parsed.get("precheck") is True:
@@ -1350,6 +1400,8 @@ def tool_result_preview(
     if not isinstance(res, dict):
         return None, None
     safe_args = args if isinstance(args, dict) else {}
+    if secrets and safe_args:
+        safe_args = _scrub_obj_strings(safe_args, root, secrets)
 
     meta: str | None = None
     preview: str | None = None
@@ -1669,14 +1721,32 @@ def _tool_request(
     if loop_label:
         stop_label = loop_label if stop_label is None else f"{stop_label}；{loop_label}"
 
+    from pipeline.agent.tools import _secret_values
+
+    secrets = _secret_values(root)
+    card_args = (
+        _scrub_obj_strings(args, root, secrets)
+        if secrets and isinstance(args, dict) and name not in ("write_episode_file", "write_note")
+        else args
+    )
+    mem_preview = (
+        [_scrub_raw(str(ln), root, secrets) for ln in render_plan_preview(memory_plan)]
+        if memory_plan
+        else None
+    )
+    cmd_preview = (
+        [_scrub_raw(str(ln), root, secrets) for ln in command_preview]
+        if command_preview is not None
+        else None
+    )
     card = render_approval_card(
         name,
-        args,
+        card_args,
         argv=argv,
         stop_label=stop_label,
         episode_dir=ep_dir,
-        memory_preview=render_plan_preview(memory_plan) if memory_plan else None,
-        command_preview=command_preview,
+        memory_preview=mem_preview,
+        command_preview=cmd_preview,
         root=root,
     )
     body = card.split("\n")
@@ -1687,12 +1757,16 @@ def _tool_request(
     marks = [ln.split("危险标记:", 1)[1].strip() for ln in body if "危险标记:" in ln]
     fields = {
         "tool": name,
-        "args": _scrub_arg_tree(args, root=root) if isinstance(args, dict) else _scrub_str(str(args), root),
-        "argv": argv or [],
-        "target": _target_of(memory_plan, argv, args),
+        "args": (
+            _scrub_arg_tree(args, root=root, secret_values=secrets)
+            if isinstance(args, dict)
+            else _scrub_str(str(args), root, secrets)
+        ),
+        "argv": [_scrub_raw(str(x), root, secrets) for x in (argv or [])],
+        "target": _scrub_raw(_target_of(memory_plan, argv, args), root, secrets),
         "stop_label": stop_label,
-        "danger": _clean(marks[0] if marks else "无"),
-        "memory_preview": list(render_plan_preview(memory_plan)) if memory_plan else [],
+        "danger": _clean(_scrub_raw(marks[0] if marks else "无", root, secrets)),
+        "memory_preview": list(mem_preview) if mem_preview else [],
     }
     return HumanRequest(
         request_id=new_request_id(),
@@ -1700,12 +1774,16 @@ def _tool_request(
         # §3.1：回合内的请求带本回合 turn_id（M9 实测此前写死 None，review_tool_call 收到的 turn_id 白传）
         turn_id=turn_id,
         title=f"工具审查: {name}",
-        card_text="\n".join(body),
+        card_text=_scrub_raw("\n".join(body), root, secrets),
         fields=fields,
         # ADR-0030 决策 5：bash 硬危险 / cloud 卡多一个「本会话都批准」（排在中间：终端 y 取首项、其余取末项）
         options=("approve", SESSION_ALLOW_DECISION, "reject") if session_allow else ("approve", "reject"),
         feedback_allowed=True,
-        card_summary="\n".join(_clean(ln) for ln in card_summary) if card_summary else None,
+        card_summary=(
+            _scrub_raw("\n".join(_clean(ln) for ln in card_summary), root, secrets)
+            if card_summary
+            else None
+        ),
     )
 
 
@@ -3461,12 +3539,14 @@ class AgentSession:
             frame["description"] = self._tool_descriptions.get(index, "")
         human_rejected = bool(payload.get("human_rejected"))
         if not is_start:
-            # D173（3A）+ D176：core 侧受控提炼结果元信息与截断预览（条件键，TS 侧 CONDITIONAL 登记）
+            # D173（3A）+ D176：core 侧受控提炼结果元信息与截断预览（先脱敏再截断；条件键，TS 侧 CONDITIONAL 登记）
             r_meta, r_preview = tool_result_preview(
                 name,
                 raw_args_for_view if isinstance(raw_args_for_view, dict) else None,
                 payload.get("content"),
                 human_rejected=human_rejected,
+                root=self.host.root,
+                secret_values=secrets,
             )
             if r_meta is not None:
                 frame["result_meta"] = _clean(_scrub_raw(r_meta, self.host.root, secrets))
