@@ -167,7 +167,10 @@ def test_t_d42_1_idea_persists_and_always_resumes(world, endpoint, tmp_path) -> 
         assert second.finish() == 0
     request = endpoint.requests[mark]["messages"]
     contents = [m.get("content") for m in request]
-    assert {"想做一期杂谈", "先聊聊", "换个角度", "接着聊", "刚才聊到哪了"} <= set(contents)
+    # D106：早期 0 工具助手回复在发往模型时前置确定性来源标签，原文保留在末尾且盘上 session.jsonl 原文不变
+    assert {"想做一期杂谈", "换个角度", "刚才聊到哪了"} <= set(contents)
+    for expected in ("先聊聊", "接着聊"):
+        assert any(isinstance(c, str) and c.endswith(expected) for c in contents), expected
     # messages[0] 是本进程现装的 idea 常驻层（不取盘上那份）；状态卡是独立 user 消息
     assert request[0]["role"] == "system"
     assert "模式: 选题会话（无期）" not in request[0]["content"]
@@ -230,7 +233,10 @@ def test_t_d42_2_migration_full_chain(world, endpoint, tmp_path, monkeypatch, ca
         assert cont.finish() == 0
     request = endpoint.requests[mark]["messages"]
     contents = [str(m.get("content")) for m in request]
-    assert "帮我定一个选题草案" in contents and "草案：张力是「守护与放手」" in contents
+    # D106：早期 0 工具助手回复在发往模型时前置确定性来源标签，原文保留在末尾
+    assert "帮我定一个选题草案" in contents and any(
+        c.endswith("草案：张力是「守护与放手」") for c in contents
+    )
     assert "Creative" in request[0]["content"] or "creative" in request[0]["content"]
     assert "模式: 选题会话（无期）" not in request[0]["content"]
     runbook = (REPO / "docs" / "runbook" / "01-topic.md").read_text(encoding="utf-8").strip()

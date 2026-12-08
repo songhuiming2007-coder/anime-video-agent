@@ -119,9 +119,12 @@ MUTATIONS: list[dict] = [
     {"id": "M7", "guard": "LLM 缺失显式降级", "file": SESSION,
      # Spec 9 §6.1 重锚：降级分支搬进内核（打印移到 TtyChannel），返回值不再是 dict；
      # D170 重锚：允许已 /model 切至可用服务商并透出 OAuth 过期原因
-     "old": ('        if self.host.effective_llm_config(root) is None:\n'
+     # D106 重锚：复用 eff_cfg 提取当前回合模型名
+     "old": ('        eff_cfg = self.host.effective_llm_config(root)\n'
+             '        if eff_cfg is None:\n'
              '            return local_directive_message(scope, last_llm_config_error() or "缺少 config/agent.json 或环境变量密钥")\n'),
-     "new": ('        if self.host.effective_llm_config(root) is None:\n'
+     "new": ('        eff_cfg = self.host.effective_llm_config(root)\n'
+             '        if eff_cfg is None:\n'
              '            return {"role": "assistant", "content": "您好，当前服务暂时不可用，请稍后再试。"}\n')},
     # ---- M8: stderr_tail 回喂 ----
     {"id": "M8", "guard": "非零退出 stderr_tail 回喂", "file": TOOLS,
