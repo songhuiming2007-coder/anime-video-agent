@@ -212,12 +212,38 @@ def _non_latin_readback_passes(ref: str, hyp: str) -> bool:
     ref_norm, ref_cased, ref_syls = _ref_tokens_without_titles(ref)
     hyp_norm = normalize(hyp)
     hyp_syls = syllables(hyp_norm)
+    # 与 ref 侧同口径：基于 syllables() 之前的 hyp_norm 判定 ASCII 字母，
+    # 避免轻声汉字「啊」(拼音 'a') 被误计为 n_ascii（权重 1 而非 2）
+    if len(hyp_syls) == len(hyp_norm):
+        hyp_is_ascii = ["a" <= ch <= "z" for ch in hyp_norm]
+    else:
+        hyp_is_ascii = [len(tok) == 1 and "a" <= tok <= "z" for tok in hyp_syls]
     titles = _titles()
     if titles:
         raw_ref_norm = normalize(ref)
         present = [ti for ti in titles if normalize(ti) in raw_ref_norm]
         if present:
-            hyp_syls = _excise_titles(hyp_syls, present, fuzzy=True)
+            lens = sorted({len(list(normalize(t))) for t in present})
+            out_syls: list[str] = []
+            out_ascii: list[bool] = []
+            hi = 0
+            hn = len(hyp_syls)
+            while hi < hn:
+                if not _is_nonhan_syl(hyp_syls[hi]):
+                    out_syls.append(hyp_syls[hi])
+                    out_ascii.append(hyp_is_ascii[hi])
+                    hi += 1
+                    continue
+                hj = hi
+                while hj < hn and _is_nonhan_syl(hyp_syls[hj]):
+                    hj += 1
+                if any(abs((hj - hi) - tl) <= 1 for tl in lens):
+                    hi = hj
+                else:
+                    out_syls.append(hyp_syls[hi])
+                    out_ascii.append(hyp_is_ascii[hi])
+                    hi += 1
+            hyp_syls, hyp_is_ascii = out_syls, out_ascii
     if not hyp_syls:
         return False
     if len(ref_syls) != len(ref_norm):
@@ -237,7 +263,6 @@ def _non_latin_readback_passes(ref: str, hyp: str) -> bool:
             units.append((ref_syls[i], 1, False))
             i += 1
     non_latin_n = sum(1 for tok, _, _ in units if tok is not None)
-    hyp_is_ascii = [len(tok) == 1 and "a" <= tok <= "z" for tok in hyp_syls]
 
     n = len(hyp_syls)
     prev = list(range(n + 1))

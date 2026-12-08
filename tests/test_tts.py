@@ -604,9 +604,12 @@ class TestQcSkipExemption:
         assert t._non_latin_readback_passes("这是 AVA 做的。", "这是阿瓦") is False
         assert t._non_latin_readback_passes("大家好，我是 HuimingSong。", "大家好灰命颂") is False
         assert t._non_latin_readback_passes("大家好，我是 HuimingSong。", "大家好，我是") is False
-        # P0-3：有界通配符拦截紧邻拉丁词的尾段跑飞与中段结巴重复
+        # P0-3：有界通配符拦截紧邻拉丁词的尾段跑飞与中段结巴重复（含轻声汉字「啊」不得按 ASCII 权重 1 误放行）
         assert t._non_latin_readback_passes(
             "大家好，我是 HuimingSong。", "大家好，我是灰命颂明天天气真好啊哈哈哈乱七八糟十几个字"
+        ) is False
+        assert t._non_latin_readback_passes(
+            "大家好，我是 HuimingSong。", "大家好，我是灰命颂啊啊啊啊啊啊啊"
         ) is False
         assert t._non_latin_readback_passes(
             "单曲在 Oricon 榜超过 Gaku 的版本", "单曲在欧瑞康榜超过榜超过榜超过嘎库的版本"
