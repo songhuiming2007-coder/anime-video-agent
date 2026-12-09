@@ -273,11 +273,8 @@ ARIA2C_BATCH_JOBS = 5
 _ARIA2C_HTTP_PROTOCOLS = frozenset({"", "http", "https"})
 #: DASH 轨扩展名安全白名单（防恶意 info.json 借 ext 注入 aria2c -i 指令行或路径穿越）
 _SAFE_EXT_RE = re.compile(r"^[a-z0-9]{1,8}$")
-#: Set-Cookie 属性名集合（RFC 6265），清洗 yt-dlp `cookies` 字段为合法 `Cookie:` 请求头时剔除
-_SET_COOKIE_ATTRS = frozenset({
-    "domain", "path", "expires", "max-age", "version",
-    "samesite", "comment", "commenturl", "port", "priority", "partitioned",
-})
+#: Cookie 头禁止控制字符（防 CRLF / 控制符注入）
+_COOKIE_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
 def is_youtube_url(url: str) -> bool:
@@ -484,24 +481,83 @@ def _is_http_direct_format(fmt: dict) -> bool:
     return proto in _ARIA2C_HTTP_PROTOCOLS
 
 
-def _sanitize_cookie_header(raw_cookies: str) -> str:
-    """将 yt-dlp `cookies` 字段（Set-Cookie 属性串）清洗为符合 RFC 6265 的 HTTP `Cookie:` 值（纯函数）。
+def _cookie_domain_matches(cookie_domain: str, target_host: str) -> bool:
+    """RFC 6265 §5.1.3 域匹配（纯函数）：防止 `.youtube.com` 凭据跨站泄漏至 `googlevideo.com`。"""
+    cd = cookie_domain.strip().lstrip(".").lower()
+    th = target_host.strip().lower()
+    if not cd or not th:
+        return False
+    return th == cd or th.endswith("." + cd)
 
-    yt-dlp 出于 GHSA-v8mc-9377-rwjj 将 cookie 连同 `Domain=...; Path=/; Secure; Expires=...`
-    拼进 `info["cookies"]`；直接塞入 `Cookie:` 头会把属性名当成 Cookie 名发往目标站。
+
+def _cookie_path_matches(cookie_path: str, target_path: str) -> bool:
+    """RFC 6265 §5.1.4 路径匹配（纯函数）。"""
+    cp = cookie_path.strip()
+    if not cp:
+        return True
+    tp = target_path or "/"
+    if tp == cp:
+        return True
+    prefix = cp if cp.endswith("/") else cp + "/"
+    return tp.startswith(prefix)
+
+
+def _sanitize_cookie_header(
+    raw_cookies: str,
+    *,
+    target_url: str = "",
+    allow_unscoped: bool = True,
+) -> str:
+    """将 yt-dlp `cookies` 字段（`LenientSimpleCookie` 编码的 Set-Cookie 串）解码并按目标域过滤为
+    RFC 6265 HTTP `Cookie:` 值（纯函数，D179 P1-2）。
+
+    1. 使用 `yt_dlp.cookies.LenientSimpleCookie`（缺依赖时退回 `http.cookies.SimpleCookie`）
+       正确解码双引号与八进制转义（如 `PREF="f1=50000000"`、`WEIRD="a\\073b=1\\054c"`），
+       同时兼容含 `==` 的真实 YouTube Cookie 值；
+    2. 严格按 `Domain` / `Path` / `Secure` 核对 `target_url`：绝不将 `root["cookies"]` 中的
+       `.youtube.com` 主站凭据发往 `googlevideo.com` 等第三方 CDN（防 GHSA-v8mc-9377-rwjj）。
     """
+    if not raw_cookies or not raw_cookies.strip():
+        return ""
+    try:
+        from yt_dlp.cookies import LenientSimpleCookie
+
+        jar = LenientSimpleCookie()
+    except ImportError:
+        from http.cookies import SimpleCookie
+
+        jar = SimpleCookie()
+    try:
+        jar.load(raw_cookies)
+    except Exception:
+        return ""
+
+    parsed = urlparse(target_url) if target_url else None
+    target_host = (parsed.hostname or "").lower() if parsed else ""
+    target_path = (parsed.path or "/") if parsed else "/"
+    target_is_https = (parsed.scheme.lower() == "https") if parsed else False
+
     pairs: list[str] = []
     seen_names: set[str] = set()
-    for seg in re.split(r"[;\r\n]+", raw_cookies):
-        part = seg.strip()
-        if not part or "=" not in part:
+    for morsel in jar.values():
+        ks = str(morsel.key).strip()
+        vs = str(morsel.value)
+        if not ks or any(ch.isspace() for ch in ks):
             continue
-        k, v = part.split("=", 1)
-        ks, vs = k.strip(), v.strip()
-        if not ks or ks.lower() in _SET_COOKIE_ATTRS:
+        if _COOKIE_CTRL_RE.search(ks) or _COOKIE_CTRL_RE.search(vs):
             continue
-        if any(ch.isspace() for ch in ks) or "\r" in vs or "\n" in vs:
-            continue
+        if target_url:
+            if morsel.get("secure") and not target_is_https:
+                continue
+            dom = str(morsel.get("domain") or "").strip()
+            if dom:
+                if not _cookie_domain_matches(dom, target_host):
+                    continue
+            elif not allow_unscoped:
+                continue
+            cpath = str(morsel.get("path") or "").strip()
+            if cpath and not _cookie_path_matches(cpath, target_path):
+                continue
         if ks in seen_names:
             continue
         seen_names.add(ks)
@@ -522,9 +578,16 @@ def _extract_format_headers(fmt: dict, root: dict) -> tuple[tuple[str, str], ...
             if ks.lower() == "cookie":
                 has_cookie = True
             headers.append((ks, vs))
-    cookie_val = fmt.get("cookies") or root.get("cookies")
-    if not has_cookie and isinstance(cookie_val, str):
-        cleaned = _sanitize_cookie_header(cookie_val)
+    target_url = str(fmt.get("url") or "").strip()
+    if not has_cookie:
+        fmt_ck = fmt.get("cookies")
+        root_ck = root.get("cookies")
+        cleaned = ""
+        if isinstance(fmt_ck, str) and fmt_ck.strip():
+            cleaned = _sanitize_cookie_header(fmt_ck, target_url=target_url, allow_unscoped=True)
+        elif isinstance(root_ck, str) and root_ck.strip():
+            # root["cookies"] 归属主站页（如 youtube.com），仅当显式 Domain 匹配流主机或 fmt is root 时才发送
+            cleaned = _sanitize_cookie_header(root_ck, target_url=target_url, allow_unscoped=(fmt is root))
         if cleaned:
             headers.append(("Cookie", cleaned))
     return tuple(headers)

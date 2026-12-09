@@ -975,19 +975,24 @@ class TestTwoStageBatchPureD179:
         work = tmp_path / "work"
         dest = tmp_path / "incoming"
 
-        # 1) 双流 DASH (mp4 + m4a，故意反序 [audio, video]) → Set-Cookie 属性清洗 + 空 fmt http_headers 回落 root
-        raw_yt_cookies = (
-            "SID=abc123; Domain=.youtube.com; Path=/; Secure; "
-            "Expires=Wed, 21 Oct 2026 07:28:00 GMT; Version=0; HSID=xyz789; HttpOnly; SameSite=Lax"
+        # 1) 双流 DASH (mp4 + m4a，故意反序 [audio, video]) →
+        #    LenientSimpleCookie 引号/八进制解码 + 按目标域过滤防 root .youtube.com 凭据跨站泄漏给 googlevideo.com
+        raw_fmt_cookies = (
+            "GV=ok123; Domain=.googlevideo.com; Path=/; Secure; "
+            "PREF=\"f1=50000000&tz=Asia.Shanghai\"; Domain=.googlevideo.com; Path=/; "
+            "WEIRD=\"a\\073b=1\\054c\"; Domain=.googlevideo.com; Path=/; "
+            "SID=secret_yt; Domain=.youtube.com; Path=/; Secure; HttpOnly; "
+            "__Secure-3PSID=g.a000==; Domain=.youtube.com; Path=/; Secure"
         )
         info_dash = {
             "id": "aaaaaaaaaaa",
             "http_headers": {"User-Agent": "RootUA/1"},
+            "cookies": "ROOT_SID=leak_me; Domain=.youtube.com; Path=/; Secure; BARE_ROOT=leak2",
             "requested_formats": [
                 {"url": "https://rr1.googlevideo.com/a", "ext": "m4a", "vcodec": "none", "acodec": "mp4a",
                  "protocol": "https", "http_headers": {"User-Agent": "UA/1", "Bad": "x\r\ninject"}},
                 {"url": "https://rr1.googlevideo.com/v", "ext": "mp4", "vcodec": "avc1", "acodec": "none",
-                 "protocol": "https", "http_headers": {}, "cookies": raw_yt_cookies},
+                 "protocol": "https", "http_headers": {}, "cookies": raw_fmt_cookies},
             ],
         }
         p_dash = A.extract_aria2c_plan(info_dash, slug="song1", work_dir=work, dest_dir=dest)
@@ -996,14 +1001,21 @@ class TestTwoStageBatchPureD179:
         assert p_dash.merge_inputs == (work / "song1.video.mp4", work / "song1.audio.m4a")
         assert len(p_dash.streams) == 2
         assert ("User-Agent", "RootUA/1") in p_dash.streams[0].headers
-        assert ("Cookie", "SID=abc123; HSID=xyz789") in p_dash.streams[0].headers
-        assert all("Domain=" not in v and "Secure" not in v for _, v in p_dash.streams[0].headers)
+        # 视频轨只带匹配 .googlevideo.com 且已解码的 Cookie，绝不带 .youtube.com 凭据
+        assert ("Cookie", "GV=ok123; PREF=f1=50000000&tz=Asia.Shanghai; WEIRD=a;b=1,c") in p_dash.streams[0].headers
+        assert all("secret_yt" not in v and "Domain=" not in v and "Secure" not in v for _, v in p_dash.streams[0].headers)
+        # 音频轨未自带 fmt["cookies"]，不得把 root["cookies"] 的 .youtube.com 或无域凭据泄漏给 googlevideo.com
+        assert all(k.lower() != "cookie" for k, _ in p_dash.streams[1].headers)
         assert all(k != "Bad" for k, _ in p_dash.streams[1].headers)
+        # Secure cookie 不得发往明文 http://
+        assert A._sanitize_cookie_header(
+            "GV=ok; Domain=.googlevideo.com; Secure", target_url="http://rr1.googlevideo.com/v"
+        ) == ""
 
         txt = A.format_aria2c_input(p_dash.streams)
         assert "https://rr1.googlevideo.com/v\n" in txt
         assert "  out=song1.video.mp4\n" in txt
-        assert "  header=Cookie: SID=abc123; HSID=xyz789\n" in txt
+        assert "  header=Cookie: GV=ok123; PREF=f1=50000000&tz=Asia.Shanghai; WEIRD=a;b=1,c\n" in txt
 
         # 2) 混合编码 webm + m4a → .mkv 无损混流
         info_mixed = {
@@ -1331,4 +1343,47 @@ class TestCmdFetchTwoStageD179:
         monkeypatch.setattr(A, "yt_dlp_argv", lambda: (_ for _ in ()).throw(SystemExit("FAIL 找不到 yt-dlp")))
         assert A.cmd_fetch("1,2,4") == 1
         assert (repo / "曲目乙.mp4").is_file() and (repo / "直链丁.mp4").is_file()
+
+    def test_单条路径_fetch_ready_item捕获PermissionError顺延also及dry_run_planned_any(self, repo, monkeypatch):
+        """Round-2 P1-6：直接走 _fetch_ready_item 单条路径，验证 PermissionError/SystemExit 与 planned_any。"""
+        import json as J
+        import subprocess
+        from pathlib import Path
+        from pipeline.agent import web_browser
+
+        cands = J.loads((repo / "candidates.json").read_text(encoding="utf-8"))
+        # #2 带一个直链 also；#3 带一个同样缺 cookie 的页面 also（全源皆败）
+        cands[1]["also"] = ["https://cdn.example.com/single-backup2.mp4"]
+        cands[2]["also"] = ["https://www.youtube.com/watch?v=ddddddddddd"]
+        (repo / "candidates.json").write_text(J.dumps(cands, ensure_ascii=False), encoding="utf-8")
+
+        def raise_perm(url):
+            if "youtube" in url or "youtu.be" in url:
+                raise PermissionError("缺 Firefox cookies.sqlite")
+            return None
+
+        monkeypatch.setattr(web_browser, "cookies_spec_for", raise_perm)
+
+        # 1) 单条无 also 遇 PermissionError → 不漏未捕获异常，正常收口返回 1
+        assert A.cmd_fetch("1") == 1
+        assert not (repo / "曲目甲.mp4").exists()
+
+        # 2) 单条有 also 遇 PermissionError → dry_run=True 主源跳过、also 成功规划 → planned_any=True 返回 0
+        monkeypatch.setattr(A.subprocess, "run", lambda *a, **k: pytest.fail("dry_run 不得执行子进程"))
+        assert A.cmd_fetch("2", dry_run=True) == 0
+
+        # 3) 多源全败（主源与 also 均抛 PermissionError）+ dry_run=True → planned_any=False 必须返回 1
+        assert A.cmd_fetch("3", dry_run=True) == 1
+
+        # 4) 实际执行单条 #2 → 主源捕获 PermissionError 并顺延直链 also 成功落盘
+        def fake_curl(argv, *a, **k):
+            assert argv[0] == "curl"
+            Path(argv[argv.index("-o") + 1]).write_bytes(b"SINGLE_ALSO")
+            return subprocess.CompletedProcess(argv, 0)
+
+        monkeypatch.setattr(A.subprocess, "run", fake_curl)
+        assert A.cmd_fetch("2") == 0
+        assert (repo / "曲目乙.mp4").read_bytes() == b"SINGLE_ALSO"
+        ledger = J.loads((repo / "fetched.json").read_text(encoding="utf-8"))
+        assert len(ledger) == 1 and ledger[0]["url"] == "https://cdn.example.com/single-backup2.mp4"
 
