@@ -193,6 +193,18 @@ def _levenshtein_syls(a: list[str], b: list[str]) -> int:
     return prev[-1]
 
 
+def _hyp_nonhan_mask(norm: str, syls: list[str]) -> list[bool]:
+    """按归一化原始字符码位判定每个音节是否属于非汉字/非数字（英日字母/假名）段（D177 P1-1）。
+
+    `pypinyin` `Style.TONE3` 对轻声汉字（「的/了/着/啊/吧/吗/呢/们」等）不附声调数字，
+    仅靠 `_is_nonhan_syl()`（不含数字）会把轻声汉字误判为非汉字，与相邻未豁免拉丁词粘连
+    （如 `Oricon` + `的` → `oriconde`），击穿 `protected_runs` 保护并把「的」一并误挖。
+    """
+    if len(syls) == len(norm):
+        return [not ("\u4e00" <= ch <= "\u9fff") and not ch.isdigit() for ch in norm]
+    return [_is_nonhan_syl(tok) for tok in syls]
+
+
 def _latin_span_fits(run_len: int, is_acronym: bool, n_han: int, n_ascii: int) -> bool:
     """单个连续拉丁字母段在回读中可合法对应的音节数上界（防无界通配符吞噬尾段跑飞/中段重复/邻字幻觉）。
 
@@ -255,18 +267,19 @@ def _non_latin_readback_passes(ref: str, hyp: str) -> bool:
         present = [ti for ti in titles if normalize(ti) in raw_ref_norm]
         if present:
             lens = sorted({len(list(normalize(t))) for t in present})
+            nonhan_mask = _hyp_nonhan_mask(hyp_norm, hyp_syls)
             out_syls: list[str] = []
             out_ascii: list[bool] = []
             hi = 0
             hn = len(hyp_syls)
             while hi < hn:
-                if not _is_nonhan_syl(hyp_syls[hi]):
+                if not nonhan_mask[hi]:
                     out_syls.append(hyp_syls[hi])
                     out_ascii.append(hyp_is_ascii[hi])
                     hi += 1
                     continue
                 hj = hi
-                while hj < hn and _is_nonhan_syl(hyp_syls[hj]):
+                while hj < hn and nonhan_mask[hj]:
                     hj += 1
                 span_str = "".join(hyp_syls[hi:hj])
                 if span_str in protected_runs:
@@ -276,9 +289,10 @@ def _non_latin_readback_passes(ref: str, hyp: str) -> bool:
                 elif any(abs((hj - hi) - tl) <= 1 for tl in lens):
                     hi = hj
                 else:
-                    out_syls.append(hyp_syls[hi])
-                    out_ascii.append(hyp_is_ascii[hi])
-                    hi += 1
+                    # 整段保留并推进到 hj，绝不 hi+=1 左滑把长词后半截误切进 ±1 窗口
+                    out_syls.extend(hyp_syls[hi:hj])
+                    out_ascii.extend(hyp_is_ascii[hi:hj])
+                    hi = hj
             hyp_syls, hyp_is_ascii = out_syls, out_ascii
     if not hyp_syls:
         return False
@@ -385,7 +399,10 @@ def _non_latin_readback_passes(ref: str, hyp: str) -> bool:
     wild_spans.reverse()
 
     # 逐拉丁段窗口净吸收检验：每个未豁免拉丁词必须真实贡献 ≥ min_span 的额外音节，
-    # 彻底阻断「拉丁词漏读却删除/错移相邻汉字反吃」的套利路径
+    # 彻底阻断「拉丁词漏读却删除/错移相邻汉字反吃」的套利路径。
+    # 保守取舍（P2-1）：对于 5 字母 2 汉音节词（如 Apple→艾波、Light→莱特），若紧邻同时发生
+    # 1 字掉落或 Whisper 合音，净增益为 1 < min_span(2) 将拒绝首轮豁免转回重试——宁可多试一次，
+    # 也不冒放走真实漏读的风险。
     for idx_w, (u_idx, run_len, k_i, j_i) in enumerate(wild_spans):
         if k_i >= j_i:
             return False
@@ -716,13 +733,14 @@ def _excise_titles(
     fuzzy: bool = False,
     *,
     protected_runs: frozenset[str] = frozenset(),
+    nonhan_mask: list[bool] | None = None,
 ) -> list[str]:
     """从音节序列里挖掉歌名。
 
     ref 侧精确匹配（歌名原文经过 normalize 后的字符序列）；
     hyp 侧模糊挖（Whisper 念岔的变体，如 EUTERPE），按「连续非中文段」的长度
     滑动窗口找与某个歌名长度差 ≤ 1 的一段挖掉——歌名念岔后长度基本不变，
-    而中文音节是带数字的拼音（yi1/jin4），与英日字母音节天然可区分。
+    优先使用 `nonhan_mask` 按原始码位区分汉字（避免轻声汉字「的/了/着/啊」无声调数字被误判为非汉字）。
     窗口只给 ±1：±2 实测误挖（段落 5.1 的「クランテイエンロ」8 音节
     被 Planetes 的 8±2 窗口误命中，而该句根本没有 Planetes）。
     `protected_runs` 传入 ref 去歌名后的未豁免连续拉丁词集合，防止 hyp 中原样直出且长度
@@ -749,18 +767,19 @@ def _excise_titles(
                 i += 1
         return out
 
-    # 模糊匹配：hyp 侧。找所有连续非中文段（不含数字的音节），
-    # 长度与任一歌名差 ≤ 1 就挖掉（跳过原样命中 ref 未豁免拉丁词的连续段）。
+    # 模糊匹配：hyp 侧。找所有连续非中文/非数字段，
+    # 长度与任一歌名差 ≤ 1 就挖掉（跳过原样命中 ref 未豁免拉丁词的连续段，且未命中时整段跳过不左滑半截词尾）。
+    mask = nonhan_mask if (nonhan_mask is not None and len(nonhan_mask) == n) else [_is_nonhan_syl(s) for s in syls]
     out: list[str] = []
     lens = sorted({len(list(normalize(t))) for t in titles})
     i = 0
     while i < n:
-        if not _is_nonhan_syl(syls[i]):
+        if not mask[i]:
             out.append(syls[i])
             i += 1
             continue
         j = i
-        while j < n and _is_nonhan_syl(syls[j]):
+        while j < n and mask[j]:
             j += 1
         span_len = j - i
         if protected_runs and "".join(syls[i:j]) in protected_runs:
@@ -769,8 +788,8 @@ def _excise_titles(
         elif any(abs(span_len - tl) <= 1 for tl in lens):
             i = j  # 挖掉整段
         else:
-            out.append(syls[i])
-            i += 1
+            out.extend(syls[i:j])
+            i = j
     return out
 
 
@@ -784,18 +803,20 @@ def cer(ref: str, hyp: str) -> tuple[int, float]:
     窗口），歌名念岔不计入 CER。歌名前后的中文照常参与比对。
     """
     titles = _titles()
-    a, b = syllables(normalize(ref)), syllables(normalize(hyp))
+    ref_norm, hyp_norm = normalize(ref), normalize(hyp)
+    a, b = syllables(ref_norm), syllables(hyp_norm)
     if titles:
         # 只豁免**这句话里真的出现**的歌名（2026-08-16 审计 2-18）：hyp 侧的
         # 模糊挖除按长度窗口找变体，窗口若对准全部歌名，正文里无关的英文/
         # 日文词（如 "coding" 长 6，落在 エウテルペ(5)±1 窗内）会被误挖——
         # ref 侧保留、hyp 侧被挖，CER 凭空虚高，误杀重试。收窄到 ref 侧
         # 出现的歌名，与歌名无关的句子不再有窗口。
-        present = [ti for ti in titles if normalize(ti) in normalize(ref)]
+        present = [ti for ti in titles if normalize(ti) in ref_norm]
         ref_no_titles, _, _ = _ref_tokens_without_titles(ref)
         protected = _unexempt_latin_runs(ref_no_titles)
+        hyp_mask = _hyp_nonhan_mask(hyp_norm, b)
         a = _excise_titles(a, present, fuzzy=False)
-        b = _excise_titles(b, present, fuzzy=True, protected_runs=protected)
+        b = _excise_titles(b, present, fuzzy=True, protected_runs=protected, nonhan_mask=hyp_mask)
     if not a:
         return (len(b), 1.0 if b else 0.0)
     prev = list(range(len(b) + 1))

@@ -610,6 +610,16 @@ class TestQcSkipExemption:
             "这首名为赛伦斯的单曲在当年发售首周就凭借话题度在榜单上冲进了前五十名",
         ) is False
 
+        # 6) Round-2 P1-1：轻声汉字（的/了/着/啊 等无声调数字）紧邻拉丁词时不粘连击穿保护，
+        #    长词（如 CloverWorks）也不因左滑 i+=1 被拦腰斩断半截词尾
+        assert t.cer("Silence 是 Oricon 的冠军单曲", "Silence 是 Oricon 的冠军单曲") == (0, 0.0)
+        assert t.cer("Silence 是 CloverWorks 的代表作", "Silence 是 CloverWorks 的代表作") == (0, 0.0)
+        long_de = "这首名为 Silence 的单曲在当年发售首周就凭借话题度拿了 Oricon 的第一名"
+        assert t._non_latin_readback_passes(
+            long_de,
+            "这首名为赛伦斯的单曲在当年发售首周就凭借话题度拿了 Oricon 的第一名",
+        ) is True
+
     def test_短拉丁专名低占比叠加噪音致CER越线_中文骨架完整首轮放行(self, monkeypatch, tmp_path):
         """D177：拉丁占比 ≤20%（如 Oricon 6/35=17.1%）叠加轻微噪音或已豁免歌名漏挖致总 CER 越线，
         但中文主干回读完整且时长/死寂达标时，首轮即按 asr-blind 放行，不再空烧重试。"""
