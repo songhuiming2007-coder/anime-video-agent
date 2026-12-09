@@ -20,3 +20,14 @@
 | 换 TTS 引擎 / 音色 | `cpm`、歌名秒数、读音表条目 | `project.json` `script.cpm`；`voice.json` `titles` / `readings_provenance` | manifest 复算；`tts probe`；按 `readings_provenance` 复测 |
 | 换参考音频 / TTS 引擎 | `icl_anchor_audio` / `icl_anchor_text` | `config/voice.json` | 成对同步重制或清空，否则指纹失效重配 |
 | 换 embedding 模型 / provider | `PRESENCE_BAND` / 0.45 / `ccip_*` | `clips.py` / `subindex.py` / `project.json` | 重建索引并按新 provider 重标 |
+
+## 三、企划视频素材库（`raw/<池>/`）分桶约定
+- **适用范围**：企划/纪录片类 SP 池（如 `Aimer`、`supercell`、`EGOIST`）；常规季番（`S01`/`S02`/`OVA` 子目录）保持原状不动。
+- **一级分桶与命名**：按媒介形态与素材角色分为 6 个一级子目录，兜底 `_未归类/`；文件名一律保留 `SPxx-<slug>.<ext>` 主键前缀（`vindex`、`shots` 与文案锚点均按 `SPxx` 主键寻址，不依赖平铺）：
+  - `MV/`（官方 MV、官方原曲视频、Special Video）
+  - `现场-Live/`（演唱会全场/单曲 Live、直播录像、纪录短片、访谈与幕后映像）
+  - `动画-OPED/`（关联动画无字幕 OP/ED、番宣 PV、动画剪辑）
+  - `空镜-BRoll/`（实景延时、城市/场馆/录音棚/乐器/氛围视频素材）
+  - `静图-盘面扫图/`（专辑/单曲封面、封底、Obi、booklet、官方画册/立绘微动视频）
+  - `静图-史料截图/`（新闻照片、官网/访谈/榜单/Wiki 网页截图与技术图示微动视频）
+- **入库与批量整理**：新素材经 `acquire register <文件> --pool <池> --bucket <桶名>` 直接落桶（`--bucket` 仅收合法单级目录名；`next_key` 递归扫描 `raw/<池>/` 全树防撞号）。存量平铺池与分桶调整走 `tools/raw_bucketize.py <池> --map <json> [--apply]`，默认预览、`--apply` 时同步更新 `sources.json`（`path` 与 `bucket`）、`shots/<池>_SPxx.json`（`meta.source`）、`incoming/fetched.json`（`file`）、已完结期 `04-clips*.json`（`source`），并刷新 `raw/<池>/README.md` 索引表；无需重跑 `shots build` 或 `vindex`。

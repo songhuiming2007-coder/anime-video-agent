@@ -379,7 +379,8 @@ def _sha256(path: Path) -> str:
 def register(video: Path, anime: str, season: int, episode: int,
              path: Path | None = None, sp: int | None = None,
              title: str | None = None,
-             sub_path: Path | None = None, still: bool = False) -> dict:
+             sub_path: Path | None = None, still: bool = False,
+             bucket: str | None = None) -> dict:
     """把一集片源登记进 sources.json，登记前强制过完整性校验。
 
     渲染阶段要从 (season, episode) 找到 mkv，而索引里只有集号没有路径——
@@ -416,6 +417,8 @@ def register(video: Path, anime: str, season: int, episode: int,
         entry["title"] = title
     if still:
         entry["still"] = True
+    if bucket:
+        entry["bucket"] = bucket
     db.setdefault(anime, {})[key] = entry
     path.parent.mkdir(parents=True, exist_ok=True)
     paths.atomic_write(path, json.dumps(db, ensure_ascii=False, indent=2))

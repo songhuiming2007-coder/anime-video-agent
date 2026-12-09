@@ -6,7 +6,7 @@
 
     python -m pipeline.acquire gate <文件或目录>              # 质量门禁 → 逐项判据
     python -m pipeline.acquire fetch <候选号> [--dry-run]     # 从 candidates.json 抓 → incoming/
-    python -m pipeline.acquire register <文件> --pool EGOIST [--as SP19] [--waive 理由]
+    python -m pipeline.acquire register <文件> --pool EGOIST [--bucket MV] [--as SP19] [--waive 理由]
         → 复用 `ingest.register`（登记前强制过 intact）+ 落到 sources.json；
           不给 --as 自动取池里下一个号，图片自动转 12 s 微动视频（D59；D84 由 6 s 改 12 s）
     python -m pipeline.acquire register <文件> --to-patch <期目录>   # 挪进本期 patch_assets/
@@ -407,6 +407,23 @@ def register_key(text: str) -> int:
 _SP_PREFIX = re.compile(rf"^SP({SP_NUM})(?!\d)")
 
 
+#: 企划 SP 池的标准一级分桶（docs/runbook/00-phase0-calibration.md §三）。
+#: 校验器只限制「合法单级目录名」而不锁死枚举，方便未来企划按需扩桶；此表供帮助信息与 README 排序用。
+RAW_BUCKETS = ("MV", "现场-Live", "动画-OPED", "空镜-BRoll", "静图-盘面扫图", "静图-史料截图", "_未归类")
+_BUCKET_BAD = re.compile(r'[/\\:*?"<>|]')
+
+
+def validate_bucket(name: str) -> str:
+    """校验素材池一级分桶名：拒绝空串、隐藏目录、路径分隔符与非法文件名字符。"""
+    clean = name.strip()
+    if not clean or clean in (".", "..") or clean.startswith(".") or _BUCKET_BAD.search(clean):
+        raise SystemExit(
+            f"FAIL 分桶名不合法：{name!r}（须为单级目录名，不含路径分隔符或非法字符；"
+            f"标准桶：{' / '.join(RAW_BUCKETS)}）"
+        )
+    return clean
+
+
 def next_key(registered: set[str], raw_names: list[str]) -> int:
     """池里下一个空号：已登记集键与 `raw/<池>/` 里文件名前缀的最大号 +1（D59）。
 
@@ -744,22 +761,25 @@ def _gate_failed(vs: list[Verdict], *, waive: str | None, force: bool) -> None:
 
 
 def cmd_register(file: Path, *, pool: str, key: int | None = None, force: bool = False,
-                 waive: str | None = None) -> int:
+                 waive: str | None = None, bucket: str | None = None) -> int:
     """登记进 sources.json。**复用 `ingest.register`**（登记前强制过 intact），
-    另做几件它不管的事：集键冲突、自动取号、门禁复核、图片转码、落到池的 raw 目录。
+    另做几件它不管的事：集键冲突、自动取号、门禁复核、图片转码、落到池的 raw 目录（可选一级分桶）。
 
-    为什么要挪文件：池素材全在 `data/library/raw/<池>/`，**集键与文件名同号**（可加语义
+    为什么要挪文件：池素材全在 `data/library/raw/<池>/`（或 `<池>/<桶>/`），**集键与文件名同号**（可加语义
     后缀，如 SP41-Aimer_ninelie_MV.mp4）是这套目录能看懂的约定（E1 产物即状态）。
     放进来的东西留在 incoming/ 会让池分叉两处。
     """
     from . import ingest
 
+    clean_bucket = validate_bucket(bucket) if bucket is not None else None
     sources = ingest.SOURCES
     db = json.loads(sources.read_text(encoding="utf-8")) if sources.exists() else {}
     have = db.get(pool, {})
     raw_dir = paths.DATA / "library" / "raw" / pool
     if key is None:
-        key = next_key(set(have), sorted(f.name for f in raw_dir.iterdir()) if raw_dir.is_dir() else [])
+        # 递归扫描池目录：分桶后文件落在 raw/<池>/<桶>/，只看 iterdir() 会漏掉子目录里未登记的同号残留
+        raw_names = sorted(f.name for f in raw_dir.rglob("*") if f.is_file()) if raw_dir.is_dir() else []
+        key = next_key(set(have), raw_names)
         print(f"  自动取号：{pool}/SP{key:02d}（池里最后一个号 +1）")
     k = f"SP{key:02d}"
     if k in have:
@@ -802,7 +822,8 @@ def cmd_register(file: Path, *, pool: str, key: int | None = None, force: bool =
         raise SystemExit(f"FAIL 认不出素材类型（后缀 {file.suffix}），register 只收视频或图片")
 
     slug = slugify((led or {}).get("title") or original.stem)
-    dest = raw_dir / f"{k}-{slug}{file.suffix.lower()}"
+    dest_dir = raw_dir / clean_bucket if clean_bucket else raw_dir
+    dest = dest_dir / f"{k}-{slug}{file.suffix.lower()}"
     dest.parent.mkdir(parents=True, exist_ok=True)
     if file.resolve() != dest.resolve():
         if dest.exists():
@@ -815,7 +836,7 @@ def cmd_register(file: Path, *, pool: str, key: int | None = None, force: bool =
     rel = dest.relative_to(paths.ROOT) if dest.is_relative_to(paths.ROOT) else dest
     entry = ingest_register(rel, anime=pool, season=1, episode=0, sp=key,
                             title=(led or {}).get("title"), path=sources,
-                            still=file is not original)
+                            still=file is not original, bucket=clean_bucket)
     print(f"  已登记 {pool}/{k}：{entry['width']}×{entry['height']} "
           f"{entry['duration']:.1f}s fps={entry['fps']}")
     entries = ledger_load()
@@ -962,6 +983,8 @@ def main() -> None:
     dest.add_argument("--to-patch", type=Path, metavar="期目录",
                       help="不登记，挪进该期 patch_assets/（期内补料，接 ingest_patch）")
     r.add_argument("--as", dest="key", metavar="SPxx", help="不给就取池里下一个号")
+    r.add_argument("--bucket", metavar="桶名",
+                   help=f"素材池一级分桶（如 {' / '.join(RAW_BUCKETS[:-1])}）")
     r.add_argument("--waive", metavar="理由", help="门禁不过也登记：人同意后写明理由（卡上标 [门禁豁免]）")
     r.add_argument("--force", action="store_true", help="终端旧口径，同 --waive 但不留理由；agent 路径拒收")
 
@@ -984,12 +1007,12 @@ def main() -> None:
         raise SystemExit(cmd_forget(a.no))
     if a.cmd == "register":
         if a.to_patch is not None:
-            if a.key or a.waive or a.force:
-                raise SystemExit("FAIL --to-patch 只挪文件，不接 --as / --waive / --force")
+            if a.key or a.bucket or a.waive or a.force:
+                raise SystemExit("FAIL --to-patch 只挪文件，不接 --as / --bucket / --waive / --force")
             raise SystemExit(cmd_to_patch(a.file, a.to_patch))
         raise SystemExit(cmd_register(a.file, pool=a.pool,
                                       key=register_key(a.key) if a.key else None,
-                                      force=a.force, waive=a.waive))
+                                      force=a.force, waive=a.waive, bucket=a.bucket))
 
 
 if __name__ == "__main__":

@@ -238,6 +238,20 @@ def test_ao4_已有号往后接(repo: Path):
 
 
 @needs_ffmpeg
+def test_ao4_分桶登记且递归防撞号(repo: Path):
+    orphan = repo / "data/library/raw/POOL/空镜-BRoll/SP05-orphan.mp4"
+    orphan.parent.mkdir(parents=True, exist_ok=True)
+    orphan.write_bytes(b"\0")
+    clip = _mp4(repo / "data/library/incoming/mv.mp4")
+    assert A.cmd_register(clip, pool="POOL", bucket="MV") == 0
+    db = json.loads((repo / "data/library/sources.json").read_text(encoding="utf-8"))
+    assert "SP06" in db["POOL"]
+    assert db["POOL"]["SP06"]["bucket"] == "MV"
+    assert db["POOL"]["SP06"]["path"].startswith("data/library/raw/POOL/MV/SP06-")
+    assert (repo / db["POOL"]["SP06"]["path"]).is_file()
+
+
+@needs_ffmpeg
 def test_ao4_门禁不过拒_给理由才登记(repo: Path, capsys):
     inc = repo / "data/library/incoming"
     img = _png(inc / "small.png", 800, 800)  # 缩进安全框要放大 1.30 倍（D123）

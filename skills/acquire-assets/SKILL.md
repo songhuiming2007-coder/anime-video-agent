@@ -19,7 +19,7 @@ description: 为素材池检索并扩充素材（Live/MV/扫图/访谈），产�
    - 人点名后 `acquire fetch <号>`（仅抓结论为「可下载」项；核不上换出处页重提）。
 2. **门禁**：`acquire gate <文件>`，判据表原样给人看。
 3. **登记选池（D129）**：gate 无 FAIL 才提议 `acquire register`（gate FAIL 但人坚持收须人批 `--waive "<理由>"`，不得自决）；图片登记自动转 12s 1080p 微动视频（23.976fps / `-an`）。
-   - **企划卷**：一律 `--pool <企划名>` 进企划池（单次用图亦然，供跨卷回扣与 2× 复用计数）；
+   - **企划卷**：一律 `--pool <企划名> --bucket <桶名>` 进企划池（单次用图亦然，供跨卷回扣与 2× 复用计数；桶名按 `docs/runbook/00-phase0-calibration.md` §三选 `MV` / `现场-Live` / `动画-OPED` / `空镜-BRoll` / `静图-盘面扫图` / `静图-史料截图`）；
    - **普通期**：`--to-patch <期目录>` 进补丁池，接 `ingest_patch`（只写锚点加 `--anchor-only`）。
 4. **番池 SP 入库全链**（让素材可被检索，不止写锚点）：
    1. `shots calibrate <样本>` → 人定阈值 → `calibration set visual.scene_threshold.<池>[/SPnn] <值> --evidence "…"`；
