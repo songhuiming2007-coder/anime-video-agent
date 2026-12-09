@@ -881,10 +881,16 @@ class TestAria2cSingleFetchD179:
         assert direct[0] == "curl"
         assert "--downloader" not in direct
 
-    def test_parse_nos兼容空格多参形式(self):
+        # 非 HTTP 协议不得误判为 YouTube
+        assert A.is_youtube_url("ftp://youtube.com/watch?v=aaaaaaaaaaa") is False
+        assert A.is_youtube_url("file://youtu.be/aaaaaaaaaaa") is False
+
+    def test_parse_nos兼容空格多参形式与拒收非法all混写(self):
         assert A.parse_nos(["1", "3", "2"], 5) == [1, 3, 2]
         assert A.parse_nos(["1,2", "2", "4"], 5) == [1, 2, 4]
         assert A.parse_nos(["all"], 3) == [1, 2, 3]
+        with pytest.raises(SystemExit):
+            A.parse_nos(["all", "1"], 5)
 
 
 class TestTwoStageBatchPureD179:
@@ -924,35 +930,64 @@ class TestTwoStageBatchPureD179:
         assert plan.yt_groups == ()
         assert [it.no for it in plan.single_items] == [1]
 
-    def test_两阶段命令参数构造(self, tmp_path):
+    def test_两阶段命令参数构造与真实yt_dlp契约(self, tmp_path):
+        import yt_dlp
+
         urls = tmp_path / "urls.txt"
+        urls.write_text("https://youtu.be/aaaaaaaaaaa\n", encoding="utf-8")
         info_dir = tmp_path / "info"
         s1 = A.batch_resolve_argv(urls, info_dir, yt_dlp=["/opt/yt-dlp"], cookies="firefox:/p")
         assert s1[:3] == ["/opt/yt-dlp", "--cookies-from-browser", "firefox:/p"]
-        assert "--skip-download" in s1 and "--write-info-json" in s1 and "--ignore-errors" in s1
+        assert "--skip-download" in s1 and "--write-info-json" in s1
+        assert "--no-clean-info-json" in s1 and "--ignore-errors" in s1
         assert s1[s1.index("-a") + 1] == str(urls)
+
+        # 用真实 yt_dlp.parse_options 验证 clean_infojson=False，且 sanitize_info 保留 requested_formats/original_url
+        s1_no_ck = A.batch_resolve_argv(urls, info_dir, yt_dlp=["yt-dlp"])
+        ydl_opts = yt_dlp.parse_options(s1_no_ck[1:]).ydl_opts
+        assert ydl_opts.get("clean_infojson") is False
+        sample = {
+            "id": "aaaaaaaaaaa",
+            "original_url": "https://youtu.be/aaaaaaaaaaa",
+            "requested_formats": [
+                {"url": "https://rr1.googlevideo.com/v", "ext": "mp4", "vcodec": "avc1", "protocol": "https"},
+                {"url": "https://rr1.googlevideo.com/a", "ext": "m4a", "vcodec": "none", "protocol": "https"},
+            ],
+        }
+        san = yt_dlp.YoutubeDL.sanitize_info(sample, remove_private_keys=bool(ydl_opts.get("clean_infojson", True)))
+        assert "requested_formats" in san and "original_url" in san
 
         inp = tmp_path / "aria2c.txt"
         s2 = A.aria2c_batch_argv(inp)
         assert s2[0] == "aria2c"
+        assert "--no-conf=true" in s2
         assert s2[s2.index("-j") + 1] == str(A.ARIA2C_BATCH_JOBS)
         assert s2[s2.index("-x") + 1] == "16"
         assert s2[s2.index("-s") + 1] == "16"
         assert s2[s2.index("-k") + 1] == "1M"
         assert s2[s2.index("-i") + 1] == str(inp)
 
-    def test_extract_aria2c_plan_双流DASH与单流与协议异常回落(self, tmp_path):
+        mux = A.batch_mux_argv(tmp_path / "v.mp4", tmp_path / "a.m4a", tmp_path / "out.mp4")
+        assert ["-map", "0:v:0", "-map", "1:a:0"] == mux[mux.index("-map") : mux.index("-map") + 4]
+        assert "-movflags" in mux and "+faststart" in mux
+
+    def test_extract_aria2c_plan_双流DASH与Set_Cookie清洗与注入拦截(self, tmp_path):
         work = tmp_path / "work"
         dest = tmp_path / "incoming"
 
-        # 1) 双流 DASH (mp4 + m4a，故意反序 [audio, video]) → .mp4 + 混流 + 过滤换行头注入
+        # 1) 双流 DASH (mp4 + m4a，故意反序 [audio, video]) → Set-Cookie 属性清洗 + 空 fmt http_headers 回落 root
+        raw_yt_cookies = (
+            "SID=abc123; Domain=.youtube.com; Path=/; Secure; "
+            "Expires=Wed, 21 Oct 2026 07:28:00 GMT; Version=0; HSID=xyz789; HttpOnly; SameSite=Lax"
+        )
         info_dash = {
             "id": "aaaaaaaaaaa",
+            "http_headers": {"User-Agent": "RootUA/1"},
             "requested_formats": [
                 {"url": "https://rr1.googlevideo.com/a", "ext": "m4a", "vcodec": "none", "acodec": "mp4a",
                  "protocol": "https", "http_headers": {"User-Agent": "UA/1", "Bad": "x\r\ninject"}},
                 {"url": "https://rr1.googlevideo.com/v", "ext": "mp4", "vcodec": "avc1", "acodec": "none",
-                 "protocol": "https", "http_headers": {"User-Agent": "UA/1"}, "cookies": "a=1"},
+                 "protocol": "https", "http_headers": {}, "cookies": raw_yt_cookies},
             ],
         }
         p_dash = A.extract_aria2c_plan(info_dash, slug="song1", work_dir=work, dest_dir=dest)
@@ -960,13 +995,15 @@ class TestTwoStageBatchPureD179:
         assert p_dash.final_path == dest / "song1.mp4"
         assert p_dash.merge_inputs == (work / "song1.video.mp4", work / "song1.audio.m4a")
         assert len(p_dash.streams) == 2
-        assert ("Cookie", "a=1") in p_dash.streams[0].headers
+        assert ("User-Agent", "RootUA/1") in p_dash.streams[0].headers
+        assert ("Cookie", "SID=abc123; HSID=xyz789") in p_dash.streams[0].headers
+        assert all("Domain=" not in v and "Secure" not in v for _, v in p_dash.streams[0].headers)
         assert all(k != "Bad" for k, _ in p_dash.streams[1].headers)
 
         txt = A.format_aria2c_input(p_dash.streams)
         assert "https://rr1.googlevideo.com/v\n" in txt
         assert "  out=song1.video.mp4\n" in txt
-        assert "  header=Cookie: a=1\n" in txt
+        assert "  header=Cookie: SID=abc123; HSID=xyz789\n" in txt
 
         # 2) 混合编码 webm + m4a → .mkv 无损混流
         info_mixed = {
@@ -995,6 +1032,39 @@ class TestTwoStageBatchPureD179:
         p_hls = A.extract_aria2c_plan(info_hls, slug="live", work_dir=work, dest_dir=dest)
         assert p_hls.fallback_reason is not None and "m3u8_native" in p_hls.fallback_reason
         assert p_hls.streams == ()
+
+        # 5) P1-3 红路径：DASH 恶意 ext 注入 / 路径穿越、fragments 分段流、URL 含 \t → 全部拒绝回落
+        for bad_ext in ("mp4\n  dir=/tmp/evil", "../../x", "mp4/evil"):
+            p_bad_ext = A.extract_aria2c_plan({
+                "requested_formats": [
+                    {"url": "https://rr1.googlevideo.com/v", "ext": bad_ext, "vcodec": "avc1", "protocol": "https"},
+                    {"url": "https://rr1.googlevideo.com/a", "ext": "m4a", "vcodec": "none", "protocol": "https"},
+                ],
+            }, slug="badext", work_dir=work, dest_dir=dest)
+            assert p_bad_ext.fallback_reason is not None and p_bad_ext.streams == ()
+
+        p_frags = A.extract_aria2c_plan({
+            "requested_formats": [
+                {"url": "https://rr1.googlevideo.com/v", "ext": "mp4", "vcodec": "avc1", "protocol": "https",
+                 "fragments": [{"path": "seg1"}]},
+                {"url": "https://rr1.googlevideo.com/a", "ext": "m4a", "vcodec": "none", "protocol": "https"},
+            ],
+        }, slug="frag", work_dir=work, dest_dir=dest)
+        assert p_frags.fallback_reason is not None and p_frags.streams == ()
+
+        p_tab = A.extract_aria2c_plan({
+            "url": "https://rr1.googlevideo.com/v\thttps://evil.example/mirror",
+            "ext": "mp4", "protocol": "https",
+        }, slug="tab", work_dir=work, dest_dir=dest)
+        assert p_tab.fallback_reason is not None and p_tab.streams == ()
+
+        # format_aria2c_input 底层断言防注入
+        with pytest.raises(ValueError):
+            A.format_aria2c_input([A.Aria2Stream("https://a.com/x\thttps://b.com", work, "a.mp4")])
+        with pytest.raises(ValueError):
+            A.format_aria2c_input([A.Aria2Stream("https://a.com/x", work, "../evil.mp4")])
+        with pytest.raises(ValueError):
+            A.format_aria2c_input([A.Aria2Stream("https://a.com/x", work, "a.mp4", headers=(("X", "a\nb"),))])
 
     def test_match_info_for_item_兼容短链与标准链归一(self):
         docs = [{"id": "jpV5jeFlt_E", "webpage_url": "https://www.youtube.com/watch?v=jpV5jeFlt_E"}]
@@ -1041,34 +1111,40 @@ class TestCmdFetchTwoStageD179:
         assert "阶段 1（解析直链）" in out and "--write-info-json" in out
         assert "阶段 2（并发拉取）" in out and "aria2c" in out
 
-    def test_两阶段批抓成功_共用一次yt_dlp会话与一次aria2c并混流落盘(self, repo, monkeypatch):
+    def test_两阶段批抓成功_真实yt_dlp清洗契约与同卷临时目录落盘(self, repo, monkeypatch):
         import json as J
         import subprocess
         from pathlib import Path
+        import yt_dlp
 
         calls: list[list[str]] = []
+        seen_tmp_parents: list[Path] = []
 
         def fake_run(argv, *a, **k):
             calls.append(list(argv))
             if argv[0] == "yt-dlp" and "--write-info-json" in argv:
+                # 经真实 yt_dlp.parse_options + sanitize_info 校验，绝不造假放过缺 --no-clean-info-json
+                ydl_opts = yt_dlp.parse_options(argv[1:]).ydl_opts
+                rm_priv = bool(ydl_opts.get("clean_infojson", True))
                 info_dir = Path(argv[argv.index("-o") + 1]).parent
-                # 曲目甲：DASH 双流（需 ffmpeg 混流）
-                (info_dir / "aaaaaaaaaaa.info.json").write_text(J.dumps({
+                seen_tmp_parents.append(info_dir.parent.parent)
+                doc1 = yt_dlp.YoutubeDL.sanitize_info({
                     "id": "aaaaaaaaaaa",
                     "original_url": self.YT1,
                     "requested_formats": [
                         {"url": "https://rr1.googlevideo.com/v1", "ext": "mp4", "vcodec": "avc1", "protocol": "https"},
                         {"url": "https://rr1.googlevideo.com/a1", "ext": "m4a", "vcodec": "none", "protocol": "https"},
                     ],
-                }), encoding="utf-8")
-                # 曲目乙：单流 mp4（免混流）
-                (info_dir / "bbbbbbbbbbb.info.json").write_text(J.dumps({
+                }, remove_private_keys=rm_priv)
+                (info_dir / "aaaaaaaaaaa.info.json").write_text(J.dumps(doc1), encoding="utf-8")
+                doc2 = yt_dlp.YoutubeDL.sanitize_info({
                     "id": "bbbbbbbbbbb",
                     "webpage_url": "https://www.youtube.com/watch?v=bbbbbbbbbbb",
                     "url": "https://rr1.googlevideo.com/full2",
                     "ext": "mp4",
                     "protocol": "https",
-                }), encoding="utf-8")
+                }, remove_private_keys=rm_priv)
+                (info_dir / "bbbbbbbbbbb.info.json").write_text(J.dumps(doc2), encoding="utf-8")
                 return subprocess.CompletedProcess(argv, 0)
             if argv[0] == "aria2c":
                 inp = Path(argv[argv.index("-i") + 1]).read_text(encoding="utf-8")
@@ -1091,6 +1167,9 @@ class TestCmdFetchTwoStageD179:
         assert A.cmd_fetch(["1", "2", "4"]) == 0
         # Stage 1 只启 1 次 yt-dlp，Stage 2 只启 1 次 aria2c，ffmpeg 混流 1 次，curl 1 次
         assert [c[0] for c in calls] == ["yt-dlp", "aria2c", "ffmpeg", "curl"]
+        # P1-4：临时目录必须在 incoming/ 同卷下，不落系统内置盘
+        assert seen_tmp_parents == [repo]
+        assert not list(repo.glob(".ava-yt-batch-*"))
         assert (repo / "曲目甲.mp4").read_bytes() == b"MUXED"
         assert (repo / "曲目乙.mp4").read_bytes() == b"DATA"
         assert (repo / "直链丁.mp4").read_bytes() == b"DIRECT"
@@ -1145,4 +1224,111 @@ class TestCmdFetchTwoStageD179:
         assert (repo / "曲目甲.mp4").is_file() and (repo / "曲目丙.mp4").is_file()
         ledger = J.loads((repo / "fetched.json").read_text(encoding="utf-8"))
         assert [e["candidate"] for e in ledger] == [1, 3]
+
+    def test_红路径_aria2c控制文件残留与0字节与混流失败回落及also顺延(self, repo, monkeypatch):
+        import json as J
+        import subprocess
+        from pathlib import Path
+
+        # 给候选 3 加一个直链 also 备选源（模拟 Stage 1 失配后顺延）
+        cands = J.loads((repo / "candidates.json").read_text(encoding="utf-8"))
+        cands[2]["also"] = ["https://cdn.example.com/backup3.mp4"]
+        (repo / "candidates.json").write_text(J.dumps(cands, ensure_ascii=False), encoding="utf-8")
+
+        fallback_urls: list[str] = []
+
+        def fake_run(argv, *a, **k):
+            if argv[0] == "yt-dlp" and "--write-info-json" in argv:
+                info_dir = Path(argv[argv.index("-o") + 1]).parent
+                # #1：DASH 双流，aria2c 拉完但 ffmpeg 混流失败 → 回落原生 yt-dlp
+                (info_dir / "aaaaaaaaaaa.info.json").write_text(J.dumps({
+                    "id": "aaaaaaaaaaa", "original_url": self.YT1,
+                    "requested_formats": [
+                        {"url": "https://rr1.googlevideo.com/v1", "ext": "mp4", "vcodec": "avc1", "protocol": "https"},
+                        {"url": "https://rr1.googlevideo.com/a1", "ext": "m4a", "vcodec": "none", "protocol": "https"},
+                    ],
+                }), encoding="utf-8")
+                # #2：单流，aria2c 留下 .aria2 续传控制文件（未完整完成）→ 回落原生 yt-dlp
+                (info_dir / "bbbbbbbbbbb.info.json").write_text(J.dumps({
+                    "id": "bbbbbbbbbbb", "original_url": self.YT2,
+                    "url": "https://rr1.googlevideo.com/full2", "ext": "mp4", "protocol": "https",
+                }), encoding="utf-8")
+                # #3：故意不写 info.json → 顺延 also 直链 curl
+                return subprocess.CompletedProcess(argv, 1)
+            if argv[0] == "aria2c":
+                inp = Path(argv[argv.index("-i") + 1]).read_text(encoding="utf-8")
+                cur_dir: Path | None = None
+                for ln in inp.splitlines():
+                    if ln.startswith("  dir="):
+                        cur_dir = Path(ln.split("=", 1)[1])
+                    elif ln.startswith("  out=") and cur_dir is not None:
+                        name = ln.split("=", 1)[1]
+                        (cur_dir / name).write_bytes(b"PARTIAL")
+                        if name.startswith("曲目乙"):
+                            (cur_dir / f"{name}.aria2").write_bytes(b"CTRL")
+                return subprocess.CompletedProcess(argv, 3)  # aria2c 非零部分失败
+            if argv[0] == "ffmpeg":
+                return subprocess.CompletedProcess(argv, 1, stdout="", stderr="mux boom")
+            if argv[0] == "yt-dlp":
+                fallback_urls.append(argv[-1])
+                slug = Path(argv[argv.index("-o") + 1]).name.split(".")[0]
+                (repo / f"{slug}.mp4").write_bytes(b"YTDLP_FB")
+                return subprocess.CompletedProcess(argv, 0)
+            if argv[0] == "curl":
+                fallback_urls.append(argv[-1])
+                Path(argv[argv.index("-o") + 1]).write_bytes(b"CURL_ALSO")
+                return subprocess.CompletedProcess(argv, 0)
+            raise AssertionError(f"意外命令: {argv}")
+
+        monkeypatch.setattr(A.subprocess, "run", fake_run)
+        assert A.cmd_fetch("1,2,3") == 0
+        # 0 字节文件与残留 .aria2 控制文件均判定为未就绪
+        zero_p = repo / "zero.mp4"
+        zero_p.write_bytes(b"")
+        assert A._stream_ready(A.Aria2Stream("https://a.com/z", repo, "zero.mp4")) is False
+        zero_p.unlink()
+        assert (repo / "曲目甲.mp4").read_bytes() == b"YTDLP_FB"
+        assert (repo / "曲目乙.mp4").read_bytes() == b"YTDLP_FB"
+        assert (repo / "曲目丙.mp4").read_bytes() == b"CURL_ALSO"
+        ledger = J.loads((repo / "fetched.json").read_text(encoding="utf-8"))
+        assert {e["candidate"]: e["url"] for e in ledger} == {
+            1: self.YT1, 2: self.YT2, 3: "https://cdn.example.com/backup3.mp4",
+        }
+
+    def test_红路径_PermissionError与缺yt_dlp不击穿整批且顺延also与保住直链(self, repo, monkeypatch):
+        import json as J
+        import subprocess
+        from pathlib import Path
+        from pipeline.agent import web_browser
+
+        # 1) 混合批中 #1/#2 缺 cookie（#2 有直链 also），#4 是直链 curl → #1 失败，#2/#4 均成功，绝不抛未捕获 PermissionError
+        cands = J.loads((repo / "candidates.json").read_text(encoding="utf-8"))
+        cands[1]["also"] = ["https://cdn.example.com/yt2-backup.mp4"]
+        (repo / "candidates.json").write_text(J.dumps(cands, ensure_ascii=False), encoding="utf-8")
+
+        def raise_perm(url):
+            if "youtube" in url or "youtu.be" in url:
+                raise PermissionError("缺 Firefox cookies.sqlite")
+            return None
+
+        monkeypatch.setattr(web_browser, "cookies_spec_for", raise_perm)
+
+        def fake_curl(argv, *a, **k):
+            assert argv[0] == "curl"
+            Path(argv[argv.index("-o") + 1]).write_bytes(b"OK_CURL")
+            return subprocess.CompletedProcess(argv, 0)
+
+        monkeypatch.setattr(A.subprocess, "run", fake_curl)
+        assert A.cmd_fetch("1,2,4") == 1
+        assert not (repo / "曲目甲.mp4").exists()
+        assert (repo / "曲目乙.mp4").is_file()
+        assert (repo / "直链丁.mp4").is_file()
+
+        # 2) 本机缺 yt-dlp：重置台账，#1 无备选失败、#2 顺延直链 also 成功、#4 直链 curl 成功（不连累）
+        (repo / "fetched.json").write_text("[]", encoding="utf-8")
+        (repo / "曲目乙.mp4").unlink()
+        (repo / "直链丁.mp4").unlink()
+        monkeypatch.setattr(A, "yt_dlp_argv", lambda: (_ for _ in ()).throw(SystemExit("FAIL 找不到 yt-dlp")))
+        assert A.cmd_fetch("1,2,4") == 1
+        assert (repo / "曲目乙.mp4").is_file() and (repo / "直链丁.mp4").is_file()
 

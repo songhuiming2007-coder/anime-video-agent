@@ -271,11 +271,21 @@ ARIA2C_ARGS = "-x 16 -s 16 -k 1M"
 ARIA2C_BATCH_JOBS = 5
 #: aria2c 仅接受纯 HTTP/HTTPS 直链流；HLS(m3u8)/分段 DASH 清单须回落原生 yt-dlp
 _ARIA2C_HTTP_PROTOCOLS = frozenset({"", "http", "https"})
+#: DASH 轨扩展名安全白名单（防恶意 info.json 借 ext 注入 aria2c -i 指令行或路径穿越）
+_SAFE_EXT_RE = re.compile(r"^[a-z0-9]{1,8}$")
+#: Set-Cookie 属性名集合（RFC 6265），清洗 yt-dlp `cookies` 字段为合法 `Cookie:` 请求头时剔除
+_SET_COOKIE_ATTRS = frozenset({
+    "domain", "path", "expires", "max-age", "version",
+    "samesite", "comment", "commenturl", "port", "priority", "partitioned",
+})
 
 
 def is_youtube_url(url: str) -> bool:
-    """URL 是否属于 YouTube 域（精确主机名匹配，防子串伪造）。"""
-    host = (urlparse(str(url or "").strip()).hostname or "").lower()
+    """URL 是否属于 YouTube 域（须为 http/https 且精确主机名匹配，防非 HTTP 协议与子串伪造）。"""
+    parsed = urlparse(str(url or "").strip())
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").lower()
     return host in _YOUTUBE_HOSTS
 
 
@@ -405,13 +415,18 @@ def batch_resolve_argv(
     yt_dlp: list[str] | None = None,
     cookies: str | None = None,
 ) -> list[str]:
-    """两阶段批抓 Stage 1：单会话 `yt-dlp --skip-download --write-info-json` 共用 JS 求解缓存。"""
+    """两阶段批抓 Stage 1：单会话 `yt-dlp --skip-download --write-info-json --no-clean-info-json` 共用 JS 求解缓存。
+
+    必须传 `--no-clean-info-json`：yt-dlp 默认 `clean_infojson=True` 会在落盘前剔除
+    `requested_formats` 与 `original_url`，导致 DASH 双流直链无法供 Stage 2 提取。
+    """
     cmd = yt_dlp or ["yt-dlp"]
     return cmd + [
         *(["--cookies-from-browser", cookies] if cookies else []),
         "--no-playlist",
         "--skip-download",
         "--write-info-json",
+        "--no-clean-info-json",
         "--ignore-errors",
         "-f", "bv*+ba/b",
         "-o", str(info_dir / "%(id)s.%(ext)s"),
@@ -420,11 +435,12 @@ def batch_resolve_argv(
 
 
 def aria2c_batch_argv(input_file: Path, *, jobs: int = ARIA2C_BATCH_JOBS) -> list[str]:
-    """两阶段批抓 Stage 2：`aria2c` 并发多连接分段拉取命令。"""
+    """两阶段批抓 Stage 2：`aria2c` 并发多连接分段拉取命令（`--no-conf=true` 隔绝本机全局配置）。"""
     if jobs < 1:
         raise ValueError(f"jobs 必须 ≥1，收到 {jobs}")
     return [
         "aria2c",
+        "--no-conf=true",
         "-j", str(jobs),
         "-x", "16",
         "-s", "16",
@@ -439,11 +455,13 @@ def aria2c_batch_argv(input_file: Path, *, jobs: int = ARIA2C_BATCH_JOBS) -> lis
 
 
 def batch_mux_argv(video_path: Path, audio_path: Path, out_path: Path) -> list[str]:
-    """DASH 双流无损混流命令（`-c copy`，mp4 附 `+faststart`）。"""
+    """DASH 双流无损混流命令（显式 `-map 0:v:0 -map 1:a:0` + `-c copy`，mp4 附 `+faststart`）。"""
     argv = [
         "ffmpeg", "-nostdin", "-v", "error", "-y",
         "-i", str(video_path),
         "-i", str(audio_path),
+        "-map", "0:v:0",
+        "-map", "1:a:0",
         "-c", "copy",
     ]
     if out_path.suffix.lower() == ".mp4":
@@ -454,7 +472,10 @@ def batch_mux_argv(video_path: Path, audio_path: Path, out_path: Path) -> list[s
 
 def _is_http_direct_format(fmt: dict) -> bool:
     url = str(fmt.get("url") or "").strip()
-    if not url or "\n" in url or "\r" in url:
+    if not url or any(ch.isspace() for ch in url):
+        return False
+    # 分段流（DASH/HLS fragments）不能当作单文件直链交给 aria2c
+    if fmt.get("fragments"):
         return False
     scheme = urlparse(url).scheme.lower()
     if scheme not in ("http", "https"):
@@ -463,8 +484,34 @@ def _is_http_direct_format(fmt: dict) -> bool:
     return proto in _ARIA2C_HTTP_PROTOCOLS
 
 
+def _sanitize_cookie_header(raw_cookies: str) -> str:
+    """将 yt-dlp `cookies` 字段（Set-Cookie 属性串）清洗为符合 RFC 6265 的 HTTP `Cookie:` 值（纯函数）。
+
+    yt-dlp 出于 GHSA-v8mc-9377-rwjj 将 cookie 连同 `Domain=...; Path=/; Secure; Expires=...`
+    拼进 `info["cookies"]`；直接塞入 `Cookie:` 头会把属性名当成 Cookie 名发往目标站。
+    """
+    pairs: list[str] = []
+    seen_names: set[str] = set()
+    for seg in re.split(r"[;\r\n]+", raw_cookies):
+        part = seg.strip()
+        if not part or "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        ks, vs = k.strip(), v.strip()
+        if not ks or ks.lower() in _SET_COOKIE_ATTRS:
+            continue
+        if any(ch.isspace() for ch in ks) or "\r" in vs or "\n" in vs:
+            continue
+        if ks in seen_names:
+            continue
+        seen_names.add(ks)
+        pairs.append(f"{ks}={vs}")
+    return "; ".join(pairs)
+
+
 def _extract_format_headers(fmt: dict, root: dict) -> tuple[tuple[str, str], ...]:
-    raw = fmt.get("http_headers") if isinstance(fmt.get("http_headers"), dict) else root.get("http_headers")
+    fmt_hdrs = fmt.get("http_headers")
+    raw = fmt_hdrs if (isinstance(fmt_hdrs, dict) and fmt_hdrs) else root.get("http_headers")
     headers: list[tuple[str, str]] = []
     has_cookie = False
     if isinstance(raw, dict):
@@ -477,9 +524,9 @@ def _extract_format_headers(fmt: dict, root: dict) -> tuple[tuple[str, str], ...
             headers.append((ks, vs))
     cookie_val = fmt.get("cookies") or root.get("cookies")
     if not has_cookie and isinstance(cookie_val, str):
-        cs = cookie_val.strip()
-        if cs and "\r" not in cs and "\n" not in cs:
-            headers.append(("Cookie", cs))
+        cleaned = _sanitize_cookie_header(cookie_val)
+        if cleaned:
+            headers.append(("Cookie", cleaned))
     return tuple(headers)
 
 
@@ -504,6 +551,12 @@ def extract_aria2c_plan(
     不适合 `aria2c` 的流（如 HLS `m3u8_native`、分段 DASH 清单、缺直链或异常后缀）
     不强行拉取，通过 `fallback_reason` 显式指示回落单条原生 `yt-dlp`。
     """
+    if not slug or "/" in slug or "\\" in slug or ".." in slug or "\r" in slug or "\n" in slug:
+        return ResolvedItemPlan(
+            streams=(),
+            final_path=dest_dir / "fallback.mp4",
+            fallback_reason="输出文件名 slug 含非法路径或换行字符，回落原生 yt-dlp",
+        )
     req_fmts = info.get("requested_formats")
     if isinstance(req_fmts, list) and req_fmts:
         if len(req_fmts) != 2 or not all(isinstance(f, dict) for f in req_fmts):
@@ -518,7 +571,7 @@ def extract_aria2c_plan(
             return ResolvedItemPlan(
                 streams=(),
                 final_path=dest_dir / f"{slug}.mp4",
-                fallback_reason=f"流协议（{protos}）不支持 aria2c 分段直拉，回落原生 yt-dlp",
+                fallback_reason=f"流协议（{protos}）或分段格式不支持 aria2c 分段直拉，回落原生 yt-dlp",
             )
         # 区分视频轨与音频轨（不假设 requested_formats 永远是 [video, audio]）
         if f0.get("vcodec") == "none" and f1.get("vcodec") != "none":
@@ -527,6 +580,12 @@ def extract_aria2c_plan(
             v_fmt, a_fmt = f0, f1
         v_ext = (str(v_fmt.get("ext") or "mp4").lower().lstrip(".")) or "mp4"
         a_ext = (str(a_fmt.get("ext") or "m4a").lower().lstrip(".")) or "m4a"
+        if not (_SAFE_EXT_RE.fullmatch(v_ext) and _SAFE_EXT_RE.fullmatch(a_ext)):
+            return ResolvedItemPlan(
+                streams=(),
+                final_path=dest_dir / f"{slug}.mp4",
+                fallback_reason="DASH 流后缀含非法字符，拒绝写入 aria2c 清单并回落原生 yt-dlp",
+            )
         v_name = f"{slug}.video.{v_ext}"
         a_name = f"{slug}.audio.{a_ext}"
         out_ext = _mux_container_ext(v_ext, a_ext)
@@ -554,13 +613,13 @@ def extract_aria2c_plan(
         return ResolvedItemPlan(
             streams=(),
             final_path=dest_dir / f"{slug}.mp4",
-            fallback_reason=f"单流协议（{proto}）不支持 aria2c 分段直拉，回落原生 yt-dlp",
+            fallback_reason=f"单流协议（{proto}）或分段格式不支持 aria2c 分段直拉，回落原生 yt-dlp",
         )
     ext = (str(info.get("ext") or "mp4").lower().lstrip(".")) or "mp4"
-    if f".{ext}" not in VIDEO_EXT:
+    if not _SAFE_EXT_RE.fullmatch(ext) or f".{ext}" not in VIDEO_EXT:
         return ResolvedItemPlan(
             streams=(),
-            final_path=dest_dir / f"{slug}.{ext}",
+            final_path=dest_dir / f"{slug}.mp4",
             fallback_reason=f"单流后缀 .{ext} 不在视频白名单，回落原生 yt-dlp",
         )
     out_name = f"{slug}.{ext}"
@@ -579,13 +638,29 @@ def extract_aria2c_plan(
 
 
 def format_aria2c_input(streams: Sequence[Aria2Stream]) -> str:
-    """序列化 `aria2c -i` 输入文件文本（纯函数，敏感 Cookie 仅落临时目录不进日志）。"""
+    """序列化 `aria2c -i` 输入文件文本（纯函数，严格防换行/制表符指令注入，敏感 Cookie 仅落临时目录不进日志）。"""
     lines: list[str] = []
     for st in streams:
+        if not st.url or any(ch.isspace() for ch in st.url):
+            raise ValueError(f"aria2c URL 含非法空白或控制字符: {st.url!r}")
+        out_dir_s = str(st.out_dir)
+        if "\r" in out_dir_s or "\n" in out_dir_s:
+            raise ValueError(f"aria2c dir 含非法换行符: {out_dir_s!r}")
+        if (
+            not st.out_name
+            or "\r" in st.out_name
+            or "\n" in st.out_name
+            or "/" in st.out_name
+            or "\\" in st.out_name
+            or ".." in st.out_name
+        ):
+            raise ValueError(f"aria2c out 含非法路径或换行符: {st.out_name!r}")
         lines.append(st.url)
-        lines.append(f"  dir={st.out_dir}")
+        lines.append(f"  dir={out_dir_s}")
         lines.append(f"  out={st.out_name}")
         for k, v in st.headers:
+            if "\r" in k or "\n" in k or "\r" in v or "\n" in v:
+                raise ValueError(f"aria2c header 含非法换行符: {k!r}")
             lines.append(f"  header={k}: {v}")
     return "\n".join(lines) + ("\n" if lines else "")
 
@@ -1020,16 +1095,31 @@ def _fetch_ready_item(
     if not urls:
         raise SystemExit("没有可用下载源")
     last_err = ""
+    planned_any = False
     for idx, url in enumerate(urls):
         # 只有页面那一支才找 yt-dlp：直链走 curl，本机没装 yt-dlp 不该连累它（N35）
-        yt_dlp = yt_dlp_argv() if pick_fetcher(url) == "yt-dlp" else None
-        cookies = None
-        if yt_dlp:
-            from pipeline.agent.web_browser import cookies_spec_for
-            cookies = cookies_spec_for(url)
+        try:
+            yt_dlp = yt_dlp_argv() if pick_fetcher(url) == "yt-dlp" else None
+            cookies = None
+            if yt_dlp:
+                from pipeline.agent.web_browser import cookies_spec_for
+                cookies = cookies_spec_for(url)
+        except PermissionError as e:
+            last_err = str(e)
+            if len(urls) == 1:
+                raise SystemExit(last_err) from e
+            print(f"  该源失败（{last_err}）" + ("，换备选源" if idx < len(urls) - 1 else ""))
+            continue
+        except SystemExit as e:
+            last_err = str(e.code)
+            if len(urls) == 1:
+                raise
+            print(f"  该源失败（{last_err}）" + ("，换备选源" if idx < len(urls) - 1 else ""))
+            continue
         argv = fetch_argv(url, dest, item.slug, yt_dlp=yt_dlp, cookies=cookies, has_aria2c=has_aria2c)
         is_primary = (urls_override is None and idx == 0)
         print(("  执行：" if is_primary else "  换备选源执行：") + " ".join(argv))
+        planned_any = True
         if dry_run:
             continue
         proc = subprocess.run(argv)
@@ -1045,7 +1135,7 @@ def _fetch_ready_item(
         # S9：工具原文照抄，不压成一句「下载失败」；换源信息是给人看的证据
         last_err = f"{pick_fetcher(url)} 退出码 {proc.returncode}"
         print(f"  该源失败（{last_err}）" + ("，换备选源" if idx < len(urls) - 1 else ""))
-    if dry_run:
+    if dry_run and planned_any:
         return
     raise SystemExit(f"全部 {len(urls)} 个源都没抓成（最后：{last_err}）；修好或换源后重跑同一条命令即可续传")
 
@@ -1090,7 +1180,9 @@ def _fetch_youtube_batch(
     # 回落队列：(item, urls_override_or_None, has_aria2c_override)
     fallbacks: list[tuple[FetchItem, Sequence[str] | None, bool | None]] = []
 
-    with tempfile.TemporaryDirectory(prefix="ava-yt-batch-") as tmp_str:
+    dest.mkdir(parents=True, exist_ok=True)
+    # 临时目录放在 dest 同卷（incoming/ 下隐藏目录），大件 MV 不占内置盘且落盘走同卷原子 os.replace
+    with tempfile.TemporaryDirectory(prefix=".ava-yt-batch-", dir=dest) as tmp_str:
         tmp = Path(tmp_str)
         info_dir = tmp / "info"
         work_dir = tmp / "work"
@@ -1160,10 +1252,10 @@ def _fetch_youtube_batch(
                         print(f"  候选 #{it.no} 混流失败（{err_tail[0]}），回落原生 yt-dlp")
                         fallbacks.append((it, None, False))
                         continue
-                    shutil.move(str(tmp_out), str(item_plan.final_path))
+                    os.replace(tmp_out, item_plan.final_path)
                 else:
                     src_file = item_plan.streams[0].out_dir / item_plan.streams[0].out_name
-                    shutil.move(str(src_file), str(item_plan.final_path))
+                    os.replace(src_file, item_plan.final_path)
                 _record_fetched(it.no, it.candidate, it.url, item_plan.final_path)
 
     for it, urls_ov, aria_ov in fallbacks:
@@ -1254,16 +1346,21 @@ def cmd_fetch(no, *, dry_run: bool = False) -> int:
     yt_candidates = [it for it in ready if pick_fetcher(it.url) == "yt-dlp" and is_youtube_url(it.url)]
     yt_dlp_cmd: list[str] | None = None
     planned_ready: list[FetchItem] = list(ready)
+    also_fallbacks: list[tuple[FetchItem, tuple[str, ...]]] = []
 
     if has_aria2c and len(yt_candidates) >= 2:
         try:
             yt_dlp_cmd = yt_dlp_argv()
         except SystemExit as e:
-            # 本机缺 yt-dlp：只让 YouTube 候选报错，不连累同批直链 curl（N35）
-            for it in yt_candidates:
-                fails += 1
-                print(f"  候选 #{it.no} 未抓成：{e.code}")
+            # 本机缺 yt-dlp：只让 YouTube 主源报错，不连累同批直链 curl（N35），有 also 备选源则转试备选
             yt_nos = {it.no for it in yt_candidates}
+            for it in yt_candidates:
+                if it.also:
+                    print(f"  候选 #{it.no} 主源不可用（{e.code}），转试 {len(it.also)} 个备选源")
+                    also_fallbacks.append((it, it.also))
+                else:
+                    fails += 1
+                    print(f"  候选 #{it.no} 未抓成：{e.code}")
             planned_ready = [it for it in ready if it.no not in yt_nos]
         else:
             from pipeline.agent.web_browser import cookies_spec_for
@@ -1273,8 +1370,12 @@ def cmd_fetch(no, *, dry_run: bool = False) -> int:
                     try:
                         ck = cookies_spec_for(it.url)
                     except PermissionError as e:
-                        fails += 1
-                        print(f"  候选 #{it.no} 未抓成：{e}")
+                        if it.also:
+                            print(f"  候选 #{it.no} 主源缺 Cookie（{e}），转试 {len(it.also)} 个备选源")
+                            also_fallbacks.append((it, it.also))
+                        else:
+                            fails += 1
+                            print(f"  候选 #{it.no} 未抓成：{e}")
                         continue
                     enriched.append(replace(it, cookies=ck))
                 else:
@@ -1289,6 +1390,13 @@ def cmd_fetch(no, *, dry_run: bool = False) -> int:
     for it in plan.single_items:
         try:
             _fetch_ready_item(it, dest=dest, dry_run=dry_run)
+        except SystemExit as e:
+            fails += 1
+            print(f"  候选 #{it.no} 未抓成：{e.code}")
+
+    for it, also_urls in also_fallbacks:
+        try:
+            _fetch_ready_item(it, dest=dest, dry_run=dry_run, urls_override=also_urls)
         except SystemExit as e:
             fails += 1
             print(f"  候选 #{it.no} 未抓成：{e.code}")
