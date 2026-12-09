@@ -33,7 +33,9 @@ import re
 import shutil
 import subprocess
 import sys
-from dataclasses import dataclass
+import tempfile
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -48,6 +50,7 @@ from .candidates import (
     TYPES,
     _line_of,
     candidates_path,
+    canonical_media_url,
     first_seen_as,
     incoming,
     ledger_load,
@@ -248,7 +251,37 @@ def dup_verdicts(*, url: str, slug: str, seen_urls: set[str],
     ]
 
 
-# ---------- 抓取命令（纯函数：选工具 + 造命令） ----------
+# ---------- 抓取命令（纯函数：选工具 + 造命令 + 批量两阶段规划） ----------
+
+#: 实测 YouTube 单连接流常被服务端限速在 ~20 KiB/s（ADR-0021 / D179），
+#: 用 aria2c 多连接分段可提速约 10 倍；B 站 CDN 对高并发 Range 易 403/限流且原生满速，
+#: HLS/m3u8 站点也不宜强制外挂 aria2c，因此自动分段加速限定于 YouTube 域。
+_YOUTUBE_HOSTS = frozenset({
+    "youtube.com",
+    "www.youtube.com",
+    "m.youtube.com",
+    "music.youtube.com",
+    "youtube-nocookie.com",
+    "www.youtube-nocookie.com",
+    "youtu.be",
+})
+#: aria2c 单文件分段参数（00-phase0-calibration.md §一实测值：16 连接 / 16 分段 / 1 MiB 块）
+ARIA2C_ARGS = "-x 16 -s 16 -k 1M"
+#: 批量并发槽位数（00-phase0-calibration.md §一实测 `-j 5`）
+ARIA2C_BATCH_JOBS = 5
+#: aria2c 仅接受纯 HTTP/HTTPS 直链流；HLS(m3u8)/分段 DASH 清单须回落原生 yt-dlp
+_ARIA2C_HTTP_PROTOCOLS = frozenset({"", "http", "https"})
+
+
+def is_youtube_url(url: str) -> bool:
+    """URL 是否属于 YouTube 域（精确主机名匹配，防子串伪造）。"""
+    host = (urlparse(str(url or "").strip()).hostname or "").lower()
+    return host in _YOUTUBE_HOSTS
+
+
+def aria2c_available() -> bool:
+    """本机 PATH 中是否安装 `aria2c`。"""
+    return shutil.which("aria2c") is not None
 
 
 def pick_fetcher(url: str) -> str:
@@ -262,24 +295,317 @@ def pick_fetcher(url: str) -> str:
 
 
 def fetch_argv(url: str, dest_dir: Path, slug: str, *, yt_dlp: list[str] | None = None,
-               cookies: str | None = None) -> list[str]:
+               cookies: str | None = None, has_aria2c: bool | None = None) -> list[str]:
     """要执行的抓取命令（`--dry-run` 打印的就是它）。
 
     cookies 是 yt-dlp 的 `--cookies-from-browser` 规格（如 `firefox:data/browser-profile-firefox`），
     来自 `cookies_spec_for`：域在 web.json browser.cookies_for 里才挂。ava 不碰 cookie 本体，
     profile 目录交给 yt-dlp 自己读（ADR-0021）。
+
+    D179：当 `pick_fetcher(url) == "yt-dlp"`、目标为 YouTube 域且检测到本机 `aria2c` 时，
+    自动附加 `--downloader aria2c --downloader-args "aria2c:-x 16 -s 16 -k 1M"` 分段提速；
+    未装 `aria2c` 或非 YouTube 站点（B 站等）与直链 `curl` 静默走原生路径，不报错。
+    `has_aria2c` 允许纯函数单测显式注入；为 None 时通过 `aria2c_available()` 动态探测。
     """
     if pick_fetcher(url) == "curl":
         return ["curl", "-L", "-C", "-", "--fail", "-o", str(dest_dir / f"{slug}{Path(urlparse(url).path).suffix.lower()}"), url]
     cmd = (yt_dlp or ["yt-dlp"])
+    use_aria2c = (aria2c_available() if has_aria2c is None else bool(has_aria2c)) and is_youtube_url(url)
     return cmd + [
         *(["--cookies-from-browser", cookies] if cookies else []),
         "--no-playlist", "--newline", "--continue",
+        *(["--downloader", "aria2c", "--downloader-args", f"aria2c:{ARIA2C_ARGS}"] if use_aria2c else []),
         "-f", "bv*+ba/b",
         "--merge-output-format", "mp4",
         "-o", str(dest_dir / f"{slug}.%(ext)s"),
         url,
     ]
+
+
+@dataclass(frozen=True)
+class FetchItem:
+    """已过核对闸门与查重、待执行下载的候选条目。"""
+
+    no: int
+    candidate: dict
+    slug: str
+    url: str
+    also: tuple[str, ...] = ()
+    cookies: str | None = None
+
+
+@dataclass(frozen=True)
+class BatchPlan:
+    """批量抓取执行规划：同站同 cookies 的 ≥2 条 YouTube 候选走两阶段批抓，其余逐条执行。"""
+
+    yt_groups: tuple[tuple[str | None, tuple[FetchItem, ...]], ...]
+    single_items: tuple[FetchItem, ...]
+
+
+@dataclass(frozen=True)
+class Aria2Stream:
+    """aria2c `-i` 输入文件中的单条直链下载任务。"""
+
+    url: str
+    out_dir: Path
+    out_name: str
+    headers: tuple[tuple[str, str], ...] = ()
+
+
+@dataclass(frozen=True)
+class ResolvedItemPlan:
+    """单条 `.info.json` 经纯函数解析后的 Stage 2 下载与混流方案。"""
+
+    streams: tuple[Aria2Stream, ...]
+    final_path: Path
+    merge_inputs: tuple[Path, Path] | None = None
+    fallback_reason: str | None = None
+
+
+def plan_fetch_batch(items: Sequence[FetchItem], *, has_aria2c: bool) -> BatchPlan:
+    """规划多候选下载路径（D179）：
+
+    - `has_aria2c=False` 时全部回落逐条执行（原生 `yt-dlp` / `curl`）；
+    - `has_aria2c=True` 时，将 YouTube 页面候选按 `cookies` 规格分组：
+      组内 ≥2 条走单会话 `yt-dlp --skip-download --write-info-json` 共用 JS 求解缓存 +
+      `aria2c` 并发拉取；单条 YouTube 仍走单次 `fetch_argv`（已自带 `--downloader aria2c`，
+      省去拆两阶段开销）；B 站与直链 `curl` 保持逐条执行不受影响。
+    """
+    if not has_aria2c:
+        return BatchPlan(yt_groups=(), single_items=tuple(items))
+
+    buckets: dict[str | None, list[FetchItem]] = {}
+    order: list[str | None] = []
+    non_yt: list[FetchItem] = []
+    for item in items:
+        if pick_fetcher(item.url) == "yt-dlp" and is_youtube_url(item.url):
+            if item.cookies not in buckets:
+                buckets[item.cookies] = []
+                order.append(item.cookies)
+            buckets[item.cookies].append(item)
+        else:
+            non_yt.append(item)
+
+    yt_groups: list[tuple[str | None, tuple[FetchItem, ...]]] = []
+    singles: list[FetchItem] = []
+    for ck in order:
+        grp = buckets[ck]
+        if len(grp) >= 2:
+            yt_groups.append((ck, tuple(grp)))
+        else:
+            singles.extend(grp)
+    singles.extend(non_yt)
+    return BatchPlan(yt_groups=tuple(yt_groups), single_items=tuple(singles))
+
+
+def batch_resolve_argv(
+    urls_file: Path,
+    info_dir: Path,
+    *,
+    yt_dlp: list[str] | None = None,
+    cookies: str | None = None,
+) -> list[str]:
+    """两阶段批抓 Stage 1：单会话 `yt-dlp --skip-download --write-info-json` 共用 JS 求解缓存。"""
+    cmd = yt_dlp or ["yt-dlp"]
+    return cmd + [
+        *(["--cookies-from-browser", cookies] if cookies else []),
+        "--no-playlist",
+        "--skip-download",
+        "--write-info-json",
+        "--ignore-errors",
+        "-f", "bv*+ba/b",
+        "-o", str(info_dir / "%(id)s.%(ext)s"),
+        "-a", str(urls_file),
+    ]
+
+
+def aria2c_batch_argv(input_file: Path, *, jobs: int = ARIA2C_BATCH_JOBS) -> list[str]:
+    """两阶段批抓 Stage 2：`aria2c` 并发多连接分段拉取命令。"""
+    if jobs < 1:
+        raise ValueError(f"jobs 必须 ≥1，收到 {jobs}")
+    return [
+        "aria2c",
+        "-j", str(jobs),
+        "-x", "16",
+        "-s", "16",
+        "-k", "1M",
+        "--continue=true",
+        "--auto-file-renaming=false",
+        "--allow-overwrite=true",
+        "--console-log-level=warn",
+        "--summary-interval=0",
+        "-i", str(input_file),
+    ]
+
+
+def batch_mux_argv(video_path: Path, audio_path: Path, out_path: Path) -> list[str]:
+    """DASH 双流无损混流命令（`-c copy`，mp4 附 `+faststart`）。"""
+    argv = [
+        "ffmpeg", "-nostdin", "-v", "error", "-y",
+        "-i", str(video_path),
+        "-i", str(audio_path),
+        "-c", "copy",
+    ]
+    if out_path.suffix.lower() == ".mp4":
+        argv += ["-movflags", "+faststart"]
+    argv.append(str(out_path))
+    return argv
+
+
+def _is_http_direct_format(fmt: dict) -> bool:
+    url = str(fmt.get("url") or "").strip()
+    if not url or "\n" in url or "\r" in url:
+        return False
+    scheme = urlparse(url).scheme.lower()
+    if scheme not in ("http", "https"):
+        return False
+    proto = str(fmt.get("protocol") or "").strip().lower()
+    return proto in _ARIA2C_HTTP_PROTOCOLS
+
+
+def _extract_format_headers(fmt: dict, root: dict) -> tuple[tuple[str, str], ...]:
+    raw = fmt.get("http_headers") if isinstance(fmt.get("http_headers"), dict) else root.get("http_headers")
+    headers: list[tuple[str, str]] = []
+    has_cookie = False
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            ks, vs = str(k).strip(), str(v).strip()
+            if not ks or not vs or "\r" in ks or "\n" in ks or "\r" in vs or "\n" in vs:
+                continue
+            if ks.lower() == "cookie":
+                has_cookie = True
+            headers.append((ks, vs))
+    cookie_val = fmt.get("cookies") or root.get("cookies")
+    if not has_cookie and isinstance(cookie_val, str):
+        cs = cookie_val.strip()
+        if cs and "\r" not in cs and "\n" not in cs:
+            headers.append(("Cookie", cs))
+    return tuple(headers)
+
+
+def _mux_container_ext(v_ext: str, a_ext: str) -> str:
+    """按视频/音频轨后缀选择零转码 `-c copy` 容器（均在 `VIDEO_EXT` 白名单内）。"""
+    if v_ext in ("mp4", "m4v") and a_ext in ("m4a", "mp4", "aac"):
+        return ".mp4"
+    if v_ext == "webm" and a_ext == "webm":
+        return ".webm"
+    return ".mkv"
+
+
+def extract_aria2c_plan(
+    info: dict,
+    *,
+    slug: str,
+    work_dir: Path,
+    dest_dir: Path,
+) -> ResolvedItemPlan:
+    """将单条 yt-dlp `.info.json` 转为 Stage 2 `aria2c` 下载与可选混流方案。
+
+    不适合 `aria2c` 的流（如 HLS `m3u8_native`、分段 DASH 清单、缺直链或异常后缀）
+    不强行拉取，通过 `fallback_reason` 显式指示回落单条原生 `yt-dlp`。
+    """
+    req_fmts = info.get("requested_formats")
+    if isinstance(req_fmts, list) and req_fmts:
+        if len(req_fmts) != 2 or not all(isinstance(f, dict) for f in req_fmts):
+            return ResolvedItemPlan(
+                streams=(),
+                final_path=dest_dir / f"{slug}.mp4",
+                fallback_reason=f"非双流 DASH 格式（{len(req_fmts)} 路流），回落原生 yt-dlp",
+            )
+        f0, f1 = req_fmts[0], req_fmts[1]
+        if not (_is_http_direct_format(f0) and _is_http_direct_format(f1)):
+            protos = "/".join(str(f.get("protocol") or "?") for f in req_fmts)
+            return ResolvedItemPlan(
+                streams=(),
+                final_path=dest_dir / f"{slug}.mp4",
+                fallback_reason=f"流协议（{protos}）不支持 aria2c 分段直拉，回落原生 yt-dlp",
+            )
+        # 区分视频轨与音频轨（不假设 requested_formats 永远是 [video, audio]）
+        if f0.get("vcodec") == "none" and f1.get("vcodec") != "none":
+            v_fmt, a_fmt = f1, f0
+        else:
+            v_fmt, a_fmt = f0, f1
+        v_ext = (str(v_fmt.get("ext") or "mp4").lower().lstrip(".")) or "mp4"
+        a_ext = (str(a_fmt.get("ext") or "m4a").lower().lstrip(".")) or "m4a"
+        v_name = f"{slug}.video.{v_ext}"
+        a_name = f"{slug}.audio.{a_ext}"
+        out_ext = _mux_container_ext(v_ext, a_ext)
+        return ResolvedItemPlan(
+            streams=(
+                Aria2Stream(
+                    url=str(v_fmt["url"]).strip(),
+                    out_dir=work_dir,
+                    out_name=v_name,
+                    headers=_extract_format_headers(v_fmt, info),
+                ),
+                Aria2Stream(
+                    url=str(a_fmt["url"]).strip(),
+                    out_dir=work_dir,
+                    out_name=a_name,
+                    headers=_extract_format_headers(a_fmt, info),
+                ),
+            ),
+            final_path=dest_dir / f"{slug}{out_ext}",
+            merge_inputs=(work_dir / v_name, work_dir / a_name),
+        )
+
+    if not _is_http_direct_format(info):
+        proto = str(info.get("protocol") or "未知")
+        return ResolvedItemPlan(
+            streams=(),
+            final_path=dest_dir / f"{slug}.mp4",
+            fallback_reason=f"单流协议（{proto}）不支持 aria2c 分段直拉，回落原生 yt-dlp",
+        )
+    ext = (str(info.get("ext") or "mp4").lower().lstrip(".")) or "mp4"
+    if f".{ext}" not in VIDEO_EXT:
+        return ResolvedItemPlan(
+            streams=(),
+            final_path=dest_dir / f"{slug}.{ext}",
+            fallback_reason=f"单流后缀 .{ext} 不在视频白名单，回落原生 yt-dlp",
+        )
+    out_name = f"{slug}.{ext}"
+    return ResolvedItemPlan(
+        streams=(
+            Aria2Stream(
+                url=str(info["url"]).strip(),
+                out_dir=work_dir,
+                out_name=out_name,
+                headers=_extract_format_headers(info, info),
+            ),
+        ),
+        final_path=dest_dir / out_name,
+        merge_inputs=None,
+    )
+
+
+def format_aria2c_input(streams: Sequence[Aria2Stream]) -> str:
+    """序列化 `aria2c -i` 输入文件文本（纯函数，敏感 Cookie 仅落临时目录不进日志）。"""
+    lines: list[str] = []
+    for st in streams:
+        lines.append(st.url)
+        lines.append(f"  dir={st.out_dir}")
+        lines.append(f"  out={st.out_name}")
+        for k, v in st.headers:
+            lines.append(f"  header={k}: {v}")
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
+def match_info_for_item(url: str, info_docs: Sequence[dict]) -> dict | None:
+    """将候选 URL 与 Stage 1 产出的 `.info.json` 列表配对（规范形优先，兼容短链/参数归一）。"""
+    want_canon = canonical_media_url(url)
+    for doc in info_docs:
+        orig = str(doc.get("original_url") or "")
+        page = str(doc.get("webpage_url") or "")
+        if url in (orig, page):
+            return doc
+        if orig and canonical_media_url(orig) == want_canon:
+            return doc
+        if page and canonical_media_url(page) == want_canon:
+            return doc
+        vid = str(doc.get("id") or "").strip()
+        if vid and want_canon == f"youtube:{vid}":
+            return doc
+    return None
 
 
 # ---------- 可得性探针（只解析不下载，弹卡；B2，2026-10-10） ----------
@@ -289,9 +615,13 @@ PROBE_TIMEOUT_S = 150   # yt-dlp -J 解析大站慢一点正常；curl HEAD 由 
 _LOGIN_HINTS = ("sign in", "log in", "login", "ログイン", "members", "会员", "付费")
 
 
-def parse_nos(text: str, total: int) -> list[int]:
-    """「3」/「1,3,5」/「all」→ 候选号列表（保序去重）；越界、空、非数字都 SystemExit。"""
-    t = str(text).strip().lower()
+def parse_nos(text: str | int | Sequence[str | int], total: int) -> list[int]:
+    """「3」/「1,3,5」/「["1", "2", "3"]」/「all」→ 候选号列表（保序去重）；越界、空、非数字都 SystemExit。"""
+    if isinstance(text, (list, tuple)):
+        raw = ",".join(str(x) for x in text)
+    else:
+        raw = str(text)
+    t = raw.strip().lower()
     if t == "all":
         return list(range(1, total + 1))
     out: list[int] = []
@@ -619,14 +949,39 @@ def cmd_gate(target: Path, *, expected_dur: float | None = None) -> int:
     return 1 if worst == "FAIL" else 0
 
 
-def _fetch_one(no: int, c: dict, *, dry_run: bool) -> None:
-    """抓一条候选：主源失败按 `also` 顺次换源，台账记实际命中的 URL。失败抛 SystemExit，由 cmd_fetch 收口。"""
-    dest = incoming()
+def _record_fetched(no: int, c: dict, url: str, path: Path) -> None:
+    """将已落盘的单个候选写入 fetched.json 台账并打印下一步指引。"""
+    entries = ledger_load()
+    rel = str(path)
+    entries.append({
+        "url": url,
+        "title": c["title"],
+        "type": c["type"],
+        "source": c["source"],
+        "candidate": no,
+        "file": rel,
+        "as": None,
+        "why": c["why"],
+        "expected_dur": c.get("expected_dur"),
+    })
+    ledger_save(entries)
+    print(f"  → 落盘 {rel}；台账 +1（下一步：acquire gate {rel}，免卡）")
+
+
+def _prepare_fetch_item(
+    no: int,
+    c: dict,
+    *,
+    dest: Path,
+    extra_seen_urls: set[str] | None = None,
+    extra_seen_slugs: set[str] | None = None,
+) -> FetchItem:
+    """抓取前校验（查重 + 同名冲突），通过返回 `FetchItem`；失败抛 SystemExit。"""
     slug = slugify(c["title"])
     entries = ledger_load()
     urls = [c["url"], *[u for u in c.get("also") or [] if isinstance(u, str)]]
-    seen = ledger_seen_urls(entries)
-    names = {f.stem for f in dest.iterdir()}
+    seen = ledger_seen_urls(entries) | (extra_seen_urls or set())
+    names = {f.stem for f in dest.iterdir()} | (extra_seen_slugs or set())
     # 主源与备选源都要过 URL 查重；同名查重只验一次（第二个起传空集，不重复报）
     dvs = [v for j, u in enumerate(urls)
            for v in dup_verdicts(url=u, slug=slug, seen_urls=seen,
@@ -645,41 +1000,180 @@ def _fetch_one(no: int, c: dict, *, dry_run: bool) -> None:
                else "一个台账里没有记录的文件")
         raise SystemExit(f"没抓：文件名 {slug} 已被{who}占用，但这条链接没抓过——是两条不同素材撞名。"
                          "改 candidates.json 里这一条的 title 让它们区分开再抓；不要 forget，那会移走另一条的记录")
+    if extra_seen_urls is not None:
+        extra_seen_urls.update(urls)
+    if extra_seen_slugs is not None:
+        extra_seen_slugs.add(slug)
+    return FetchItem(no=no, candidate=c, slug=slug, url=urls[0], also=tuple(urls[1:]))
 
+
+def _fetch_ready_item(
+    item: FetchItem,
+    *,
+    dest: Path,
+    dry_run: bool,
+    urls_override: Sequence[str] | None = None,
+    has_aria2c: bool | None = None,
+) -> None:
+    """对已过查重的单条候选逐源尝试下载，成功记台账；全源失败抛 SystemExit。"""
+    urls = list(urls_override) if urls_override is not None else [item.url, *item.also]
+    if not urls:
+        raise SystemExit("没有可用下载源")
     last_err = ""
-    for url in urls:
+    for idx, url in enumerate(urls):
         # 只有页面那一支才找 yt-dlp：直链走 curl，本机没装 yt-dlp 不该连累它（N35）
         yt_dlp = yt_dlp_argv() if pick_fetcher(url) == "yt-dlp" else None
         cookies = None
         if yt_dlp:
             from pipeline.agent.web_browser import cookies_spec_for
             cookies = cookies_spec_for(url)
-        argv = fetch_argv(url, dest, slug, yt_dlp=yt_dlp, cookies=cookies)
-        print(("  执行：" if url == urls[0] else "  换备选源执行：") + " ".join(argv))
+        argv = fetch_argv(url, dest, item.slug, yt_dlp=yt_dlp, cookies=cookies, has_aria2c=has_aria2c)
+        is_primary = (urls_override is None and idx == 0)
+        print(("  执行：" if is_primary else "  换备选源执行：") + " ".join(argv))
         if dry_run:
             continue
         proc = subprocess.run(argv)
         if proc.returncode == 0:
-            made = [f for f in dest.iterdir() if f.stem.startswith(slug) and f.suffix.lower() in VIDEO_EXT + IMAGE_EXT]
+            made = [f for f in dest.iterdir() if f.stem.startswith(item.slug) and f.suffix.lower() in VIDEO_EXT + IMAGE_EXT]
             if not made:
                 # D140：退出码 0 不等于抓成。认不出产物时曾把 incoming/ 目录本身写进台账，回执照报「落盘」
-                last_err = f"{pick_fetcher(url)} 退出码 0，但 incoming/ 里没有以「{slug}」开头的视频或图片文件"
-                print(f"  该源失败（{last_err}）" + ("，换备选源" if url != urls[-1] else ""))
+                last_err = f"{pick_fetcher(url)} 退出码 0，但 incoming/ 里没有以「{item.slug}」开头的视频或图片文件"
+                print(f"  该源失败（{last_err}）" + ("，换备选源" if idx < len(urls) - 1 else ""))
                 continue
-            rel = str(made[0])
-            entries.append({"url": url, "title": c["title"], "type": c["type"],
-                            "source": c["source"], "candidate": no, "file": rel,
-                            "as": None, "why": c["why"],
-                            "expected_dur": c.get("expected_dur")})
-            ledger_save(entries)
-            print(f"  → 落盘 {rel}；台账 +1（下一步：acquire gate {rel}，免卡）")
+            _record_fetched(item.no, item.candidate, url, made[0])
             return
         # S9：工具原文照抄，不压成一句「下载失败」；换源信息是给人看的证据
         last_err = f"{pick_fetcher(url)} 退出码 {proc.returncode}"
-        print(f"  该源失败（{last_err}）" + ("，换备选源" if url != urls[-1] else ""))
+        print(f"  该源失败（{last_err}）" + ("，换备选源" if idx < len(urls) - 1 else ""))
     if dry_run:
         return
     raise SystemExit(f"全部 {len(urls)} 个源都没抓成（最后：{last_err}）；修好或换源后重跑同一条命令即可续传")
+
+
+def _fetch_one(no: int, c: dict, *, dry_run: bool) -> None:
+    """抓一条候选：主源失败按 `also` 顺次换源，台账记实际命中的 URL。失败抛 SystemExit，由 cmd_fetch 收口。"""
+    dest = incoming()
+    item = _prepare_fetch_item(no, c, dest=dest)
+    _fetch_ready_item(item, dest=dest, dry_run=dry_run)
+
+
+def _stream_ready(st: Aria2Stream) -> bool:
+    """aria2c 单流产物是否完整落盘（存在、非空、无 `.aria2` 续传控制残留）。"""
+    p = st.out_dir / st.out_name
+    ctrl = st.out_dir / f"{st.out_name}.aria2"
+    return p.is_file() and p.stat().st_size > 0 and not ctrl.exists()
+
+
+def _fetch_youtube_batch(
+    group: Sequence[FetchItem],
+    *,
+    cookies: str | None,
+    dest: Path,
+    yt_dlp: list[str],
+    dry_run: bool,
+) -> int:
+    """D179 两阶段批抓：单会话 `yt-dlp --skip-download --write-info-json` 共用 JS 求解缓存
+    → `aria2c` 并发分段拉取 → 必要时 `ffmpeg -c copy` 无损混流落盘并逐条记台账。
+
+    失败条目如实报错或回落单条原生 `yt-dlp`（含 `also` 备选源），绝不阻断或抹掉同批已成功条目。
+    """
+    nos_label = ",".join(f"#{it.no}" for it in group)
+    print(f"\n[两阶段批抓] YouTube 同站 {len(group)} 条（{nos_label}）：单会话解析直链 + aria2c 并发拉取")
+    if dry_run:
+        stage1 = batch_resolve_argv(Path("<tmp>/urls.txt"), Path("<tmp>/info"), yt_dlp=yt_dlp, cookies=cookies)
+        stage2 = aria2c_batch_argv(Path("<tmp>/aria2c-input.txt"))
+        print("  阶段 1（解析直链）：" + " ".join(stage1))
+        print("  阶段 2（并发拉取）：" + " ".join(stage2))
+        return 0
+
+    fails = 0
+    # 回落队列：(item, urls_override_or_None, has_aria2c_override)
+    fallbacks: list[tuple[FetchItem, Sequence[str] | None, bool | None]] = []
+
+    with tempfile.TemporaryDirectory(prefix="ava-yt-batch-") as tmp_str:
+        tmp = Path(tmp_str)
+        info_dir = tmp / "info"
+        work_dir = tmp / "work"
+        info_dir.mkdir()
+        work_dir.mkdir()
+        urls_file = tmp / "urls.txt"
+        urls_file.write_text("\n".join(it.url for it in group) + "\n", encoding="utf-8")
+
+        stage1_argv = batch_resolve_argv(urls_file, info_dir, yt_dlp=yt_dlp, cookies=cookies)
+        print("  阶段 1（解析直链）：" + " ".join(stage1_argv))
+        proc1 = subprocess.run(stage1_argv)
+
+        info_docs: list[dict] = []
+        for jf in sorted(info_dir.glob("*.info.json")):
+            try:
+                doc = json.loads(jf.read_text(encoding="utf-8"))
+                if isinstance(doc, dict):
+                    info_docs.append(doc)
+            except (OSError, ValueError) as ex:
+                print(f"  WARN 无法解析信息文件 {jf.name}：{ex}")
+
+        aria_items: list[tuple[FetchItem, ResolvedItemPlan]] = []
+        all_streams: list[Aria2Stream] = []
+        for it in group:
+            doc = match_info_for_item(it.url, info_docs)
+            if doc is None:
+                if it.also:
+                    print(f"  候选 #{it.no} 批量解析未产出信息文件，转试 {len(it.also)} 个备选源")
+                    fallbacks.append((it, it.also, None))
+                else:
+                    fails += 1
+                    print(f"  候选 #{it.no} 未抓成：批量解析阶段未产出信息文件（yt-dlp 退出码 {proc1.returncode}）")
+                continue
+            item_plan = extract_aria2c_plan(doc, slug=it.slug, work_dir=work_dir, dest_dir=dest)
+            if item_plan.fallback_reason:
+                print(f"  候选 #{it.no} {item_plan.fallback_reason}")
+                fallbacks.append((it, None, False))
+                continue
+            aria_items.append((it, item_plan))
+            all_streams.extend(item_plan.streams)
+
+        if all_streams:
+            aria_input = tmp / "aria2c-input.txt"
+            aria_input.write_text(format_aria2c_input(all_streams), encoding="utf-8")
+            stage2_argv = aria2c_batch_argv(aria_input)
+            print("  阶段 2（并发拉取）：" + " ".join(stage2_argv))
+            proc2 = subprocess.run(stage2_argv)
+            if proc2.returncode != 0:
+                print(f"  WARN aria2c 退出码 {proc2.returncode}，逐条核验已完成文件并对缺失项回落原生 yt-dlp")
+
+            for it, item_plan in aria_items:
+                if not all(_stream_ready(st) for st in item_plan.streams):
+                    print(f"  候选 #{it.no} aria2c 拉取未完整完成，回落原生 yt-dlp")
+                    fallbacks.append((it, None, False))
+                    continue
+                if item_plan.merge_inputs is not None:
+                    v_path, a_path = item_plan.merge_inputs
+                    tmp_out = work_dir / item_plan.final_path.name
+                    mux = subprocess.run(
+                        batch_mux_argv(v_path, a_path, tmp_out),
+                        capture_output=True,
+                        text=True,
+                    )
+                    if mux.returncode != 0 or not tmp_out.is_file() or tmp_out.stat().st_size == 0:
+                        tmp_out.unlink(missing_ok=True)
+                        err_tail = (mux.stderr or "").strip().splitlines()[-1:] or [f"退出码 {mux.returncode}"]
+                        print(f"  候选 #{it.no} 混流失败（{err_tail[0]}），回落原生 yt-dlp")
+                        fallbacks.append((it, None, False))
+                        continue
+                    shutil.move(str(tmp_out), str(item_plan.final_path))
+                else:
+                    src_file = item_plan.streams[0].out_dir / item_plan.streams[0].out_name
+                    shutil.move(str(src_file), str(item_plan.final_path))
+                _record_fetched(it.no, it.candidate, it.url, item_plan.final_path)
+
+    for it, urls_ov, aria_ov in fallbacks:
+        try:
+            _fetch_ready_item(it, dest=dest, dry_run=False, urls_override=urls_ov, has_aria2c=aria_ov)
+        except SystemExit as e:
+            fails += 1
+            print(f"  候选 #{it.no} 未抓成：{e.code}")
+
+    return fails
 
 
 def checks_path() -> Path:
@@ -723,25 +1217,82 @@ def cmd_check(no: str) -> int:
 
 
 def cmd_fetch(no, *, dry_run: bool = False) -> int:
-    """抓候选：单号「3」、逗号批「1,3,5」或「all」。单条失败不阻塞整批，成功逐条记台账。
+    """抓候选：单号「3」、逗号批「1,3,5」、多参数「1 3 5」或「all」。单条失败不阻塞整批，成功逐条记台账。
 
     D100：只抓最近一次核对结论为「可下载」的（`acquire check`），其余拒并说原因。
+    D179：同批含 ≥2 条同 cookies 规格的 YouTube 候选且本机可用 `aria2c` 时，自动走两阶段批抓
+    （单会话 `yt-dlp --skip-download --write-info-json` 共用 JS 求解缓存 + `aria2c` 并发分段拉取）；
+    其余候选（单条、非 YouTube、直链 curl、未装 aria2c）保持逐条抓取，失败项互不阻塞。
     """
     cp = candidates_path()
     if not cp.exists():
         raise SystemExit(f"FAIL 没有候选清单 {cp}——先按 skills/acquire-assets/SKILL.md 检索并写出它")
     cands = load_candidates(cp.read_text(encoding="utf-8"))
-    idxs = parse_nos(str(no), len(cands))
+    idxs = parse_nos(no, len(cands))
+    dest = incoming()
     fails = 0
+    ready: list[FetchItem] = []
+    batch_seen_urls: set[str] = set()
+    batch_seen_slugs: set[str] = set()
+
     for i in idxs:
         try:
             refusal = fetch_refusal(cands[i - 1])
             if refusal:
                 raise SystemExit(refusal)
-            _fetch_one(i, cands[i - 1], dry_run=dry_run)
+            item = _prepare_fetch_item(
+                i, cands[i - 1], dest=dest,
+                extra_seen_urls=batch_seen_urls,
+                extra_seen_slugs=batch_seen_slugs,
+            )
+            ready.append(item)
         except SystemExit as e:
             fails += 1
             print(f"  候选 #{i} 未抓成：{e.code}")
+
+    has_aria2c = aria2c_available()
+    yt_candidates = [it for it in ready if pick_fetcher(it.url) == "yt-dlp" and is_youtube_url(it.url)]
+    yt_dlp_cmd: list[str] | None = None
+    planned_ready: list[FetchItem] = list(ready)
+
+    if has_aria2c and len(yt_candidates) >= 2:
+        try:
+            yt_dlp_cmd = yt_dlp_argv()
+        except SystemExit as e:
+            # 本机缺 yt-dlp：只让 YouTube 候选报错，不连累同批直链 curl（N35）
+            for it in yt_candidates:
+                fails += 1
+                print(f"  候选 #{it.no} 未抓成：{e.code}")
+            yt_nos = {it.no for it in yt_candidates}
+            planned_ready = [it for it in ready if it.no not in yt_nos]
+        else:
+            from pipeline.agent.web_browser import cookies_spec_for
+            enriched: list[FetchItem] = []
+            for it in ready:
+                if pick_fetcher(it.url) == "yt-dlp" and is_youtube_url(it.url):
+                    try:
+                        ck = cookies_spec_for(it.url)
+                    except PermissionError as e:
+                        fails += 1
+                        print(f"  候选 #{it.no} 未抓成：{e}")
+                        continue
+                    enriched.append(replace(it, cookies=ck))
+                else:
+                    enriched.append(it)
+            planned_ready = enriched
+
+    plan = plan_fetch_batch(planned_ready, has_aria2c=has_aria2c and yt_dlp_cmd is not None)
+    for ck, group in plan.yt_groups:
+        assert yt_dlp_cmd is not None
+        fails += _fetch_youtube_batch(group, cookies=ck, dest=dest, yt_dlp=yt_dlp_cmd, dry_run=dry_run)
+
+    for it in plan.single_items:
+        try:
+            _fetch_ready_item(it, dest=dest, dry_run=dry_run)
+        except SystemExit as e:
+            fails += 1
+            print(f"  候选 #{it.no} 未抓成：{e.code}")
+
     if len(idxs) > 1 or fails:
         print(f"\n抓取整批：{len(idxs) - fails}/{len(idxs)} 成功" + (f"，{fails} 失败" if fails else ""))
     return 1 if fails else 0
@@ -968,7 +1519,7 @@ def main() -> None:
     g.add_argument("--expected-dur", type=float, help="声明时长（秒），用来算时长偏差")
 
     f = sub.add_parser("fetch", help="从 candidates.json 抓候选到 incoming/（单条失败不阻塞整批）")
-    f.add_argument("no", help="候选号：1 / 1,3,5 / all")
+    f.add_argument("no", nargs="+", help="候选号：1 / 1,3,5 / 1 3 5 / all")
     f.add_argument("--dry-run", action="store_true", help="只打印将执行的命令")
 
     p = sub.add_parser("probe", help="可得性探针：只解析不下载，fetch 前先探（死链/要登录/画质/时长）")
@@ -998,7 +1549,7 @@ def main() -> None:
     if a.cmd == "gate":
         raise SystemExit(cmd_gate(a.target, expected_dur=a.expected_dur))
     if a.cmd == "fetch":
-        raise SystemExit(cmd_fetch(a.no, dry_run=a.dry_run))
+        raise SystemExit(cmd_fetch(",".join(a.no), dry_run=a.dry_run))
     if a.cmd == "probe":
         raise SystemExit(cmd_probe(a.no))
     if a.cmd == "check":
