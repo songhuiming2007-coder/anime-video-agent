@@ -535,6 +535,7 @@ class TestQcSkipExemption:
     def test_长句低拉丁占比与双字母短词_中文骨架破损仍走三次重试(self, monkeypatch, tmp_path):
         """D177：去掉 >20% 前置门槛后，低拉丁占比长句与双字母短词仍受中文骨架复核硬拦截——
         中文主干漏读、错读或乱码时不得首轮放行，照常重试 3 次。"""
+        monkeypatch.setattr(t, "_titles", lambda: [])
         long_text = "这张单曲在当年发售首周就凭借话题度在 Oricon 榜单上冲进了前五十名的好成绩"
         # 1) 完全乱码
         take_long, _ = self._render(monkeypatch, tmp_path, self._REAL_HEARD, text=long_text)
@@ -553,6 +554,61 @@ class TestQcSkipExemption:
         assert take_ai_bad.qc_skip == "asr-blind" and take_ai_bad.attempts == t.ATTEMPTS
         take_ai_gib, _ = self._render(monkeypatch, tmp_path, self._REAL_HEARD, text="这是 AI 做的。")
         assert take_ai_gib.qc_skip == "asr-blind" and take_ai_gib.attempts == t.ATTEMPTS
+
+    def test_D177复审红路径_原样短词禁混吃邻字且漏读拉丁禁偷吃汉字(self, monkeypatch, tmp_path):
+        """D177 复审加固（P1-1 / P2-1）：
+        1. 原样听清的极短拉丁词（如 B站）不得白吞紧邻中文幻觉字；
+        2. 拉丁词完全漏读时（Oricon / OP+ED / AVA），DP 不得靠删/改相邻汉字反吃来绕过罚分；
+        3. 歌名与未豁免拉丁词长度差 ≤1（如 Silence(7) vs Oricon(6)）时，hyp 模糊挖除不串扰误删原样 Oricon。
+        """
+        monkeypatch.setattr(t, "_titles", lambda: [])
+
+        # 1) 单字母原样 B + 紧邻中文幻觉「乱」+ 尾漏「好看」（纯中文错率 3/11=27.3%）→ 拦截
+        b_text = "他在B站发的视频特别好看"
+        b_bad = "他在B乱站发的视频特别"
+        assert t._latin_span_fits(1, True, 1, 1) is False
+        assert t._non_latin_readback_passes(b_text, b_bad) is False
+        take_b, _ = self._render(monkeypatch, tmp_path, [b_bad] * 3, text=b_text)
+        assert take_b.attempts == t.ATTEMPTS
+        # 合法对照：B→必 且中文完整（叠加轻微 1 错字）仍正常过骨架
+        assert t._non_latin_readback_passes(b_text, "他在必站发的视频特别好看") is True
+        # 半英半汉长词合法转写仍保留
+        assert t._non_latin_readback_passes("这部番由 CloverWorks 制作", "这部番由 Clover沃克斯 制作") is True
+
+        # 2) Oricon 完全漏读 + 尾漏 4 字 → 拦截（防删除「度在」反吃偷渡）
+        oricon_text = "这张单曲在当年发售首周就凭借话题度在 Oricon 榜单上冲进了前五十名的好成绩"
+        oricon_drop = "这张单曲在当年发售首周就凭借话题度在榜单上冲进了前五十名"
+        assert t._non_latin_readback_passes(oricon_text, oricon_drop) is False
+        take_o, _ = self._render(monkeypatch, tmp_path, [oricon_drop] * 3, text=oricon_text)
+        assert take_o.attempts == t.ATTEMPTS
+
+        # 3) OP / ED 双双漏读 + 尾漏 6 字 → 拦截
+        oped_text = "这首动画主题曲在整整一季的播出期间分别作为前半段的 OP 以及后半段高潮部分的 ED 反复出现过很多次"
+        oped_drop = "这首动画主题曲在整整一季的播出期间分别作为前半段的以及后半段高潮部分的反复"
+        assert t._non_latin_readback_passes(oped_text, oped_drop) is False
+        # 仅漏读 ED 而 Oricon 正常读出（防止长拉丁词补贴漏读短词）→ 仍拦截
+        assert t._non_latin_readback_passes(
+            "前半段的 Oricon 很好听，后半段的 ED 更好听",
+            "前半段的Oricon很好听，后半段的更好听",
+        ) is False
+
+        # 4) 短句 AVA 完全漏读（含原字偷吃与替换型偷吃）→ 拦截
+        assert t._non_latin_readback_passes("这首歌是 AVA 写的。", "这首歌是写的。") is False
+        assert t._non_latin_readback_passes("这首歌是 AVA 写的。", "这首歌思写的。") is False
+
+        # 5) P2-1：歌名 Silence(7) 与未豁免 Oricon(6) 同句，hyp 原样直出 Oricon 不被 ±1 窗误挖
+        monkeypatch.setattr(t, "_titles", lambda: ["Silence"])
+        ed_same, err_same = t.cer("Silence 在 Oricon 排第一", "Silence 在 Oricon 排第一")
+        assert ed_same == 0 and err_same == 0.0
+        long_mix = "这首名为 Silence 的单曲在当年发售首周就凭借话题度在 Oricon 榜单上冲进了前五十名"
+        assert t._non_latin_readback_passes(
+            long_mix,
+            "这首名为赛伦斯的单曲在当年发售首周就凭借话题度在 Oricon 榜单上冲进了前五十名",
+        ) is True
+        assert t._non_latin_readback_passes(
+            long_mix,
+            "这首名为赛伦斯的单曲在当年发售首周就凭借话题度在榜单上冲进了前五十名",
+        ) is False
 
     def test_短拉丁专名低占比叠加噪音致CER越线_中文骨架完整首轮放行(self, monkeypatch, tmp_path):
         """D177：拉丁占比 ≤20%（如 Oricon 6/35=17.1%）叠加轻微噪音或已豁免歌名漏挖致总 CER 越线，

@@ -173,10 +173,35 @@ def _asr_blind_prone(text: str) -> bool:
     return bool(_KANA.search(text)) or _latin_blind_prone(text)
 
 
+def _unexempt_latin_runs(ref_norm: str) -> frozenset[str]:
+    """提取去歌名后归一化文本中的全部连续 ASCII 拉丁段（纯函数，用于保护 hyp 侧免被歌名长度窗误挖）。"""
+    return frozenset(re.findall(r"[a-z]+", ref_norm))
+
+
+def _levenshtein_syls(a: list[str], b: list[str]) -> int:
+    """音节序列标准 Levenshtein 编辑距离（纯函数）。"""
+    if not a:
+        return len(b)
+    if not b:
+        return len(a)
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        prev = cur
+    return prev[-1]
+
+
 def _latin_span_fits(run_len: int, is_acronym: bool, n_han: int, n_ascii: int) -> bool:
-    """单个连续拉丁字母段在回读中可合法对应的音节数上界（防无界通配符吞噬尾段跑飞/中段重复）。
+    """单个连续拉丁字母段在回读中可合法对应的音节数上界（防无界通配符吞噬尾段跑飞/中段重复/邻字幻觉）。
 
     取值依据（按音节-字母物理比例，非拍脑袋魔数）：
+    - 混吃约束（`n_ascii > 0 and n_han > 0`，2026-12-09 D177 复审加固）：
+      当回读已直出 `n_ascii` 个 ASCII 字母时，仅剩余 `rem = run_len - n_ascii` 个未覆盖拉丁位；
+      `rem <= 0`（例如 `B`→`B乱`、`OP`→`OP乱`、`Oricon`→`Oricon乱`）严禁再吞噬紧邻汉字；
+      短缩略词剩位按每字母至多 1 汉字（`n_han <= rem`），常规长词须 `rem >= 2` 且 `2 * n_han <= rem + 1`
+      （保留 `CloverWorks`→`Clover沃克斯` 等半英半汉合法转写，同时单调不减，保持 DP 内 `break` 严格成立）。
     - 短全大写缩略词（`is_acronym and run_len <= 6`，如 AVA/BGM/OST/HTML/EGOIST）：可逐字母
       拼读（1 字母约 1 音节，多音节字母如 S/M/H 留 +1 余量，单字母保底 2）→ `n_han + n_ascii <= max(2, run_len + 1)`；
     - 常规/驼峰/长拉丁词（如 HuimingSong/Oricon/Gaku/CloverWorks）：英/日罗马音/拼音平均 ≥2 字母对应
@@ -184,26 +209,38 @@ def _latin_span_fits(run_len: int, is_acronym: bool, n_han: int, n_ascii: int) -
       （下限 4）→ `2 * n_han + n_ascii <= max(4, run_len + 3)`（例：Gaku(4)≤3 汉音节、Oricon(6)≤4、
       HuimingSong(11)≤7、CloverWorks(11)≤7，且完整直出 ASCII 字母恒通过）。
     """
+    if n_ascii > 0 and n_han > 0:
+        rem = run_len - n_ascii
+        if rem <= 0:
+            return False
+        if is_acronym and run_len <= 6:
+            return n_han <= rem
+        return rem >= 2 and (2 * n_han) <= (rem + 1)
     if is_acronym and run_len <= 6:
         return (n_han + n_ascii) <= max(2, run_len + 1)
     return (2 * n_han + n_ascii) <= max(4, run_len + 3)
 
 
 def _non_latin_readback_passes(ref: str, hyp: str) -> bool:
-    """拉丁盲句型的有界通配符中文骨架复核（D167 / 2026-12-08 复审加固）。
+    """拉丁盲句型的有界通配符中文骨架复核（D167 / D177 复审加固）。
 
-    1. 与 `cer()` 同口径先剔除本句命中的 `titles` 豁免歌名（ref 精确、hyp 模糊 ±1），
-       避免已豁免歌名被误当通配符吞掉大段中文乱码从而覆写 `cer()`；
+    1. 与 `cer()` 同口径先剔除本句命中的 `titles` 豁免歌名（ref 精确、hyp 模糊 ±1，且跳过与
+       ref 未豁免拉丁词完全相等的连续段，防歌名长度窗误挖原样未豁免拉丁词）；
     2. 将剩余连续 ASCII 拉丁段折为**有界通配符**：
        - 下界：`run_len >= 5` 至少匹配 2 个回读音节（防长拉丁词完全漏读时仅偷吃 1 个相邻汉字过关），
          `run_len <= 4` 至少 1 个音节（保留 Key→奇 等单音节专名）；
-       - 上界：按 `_latin_span_fits` 限制可吸收的汉字/ASCII 音节数，超出部分按插入计编辑距离，
-         拦截紧邻拉丁词的尾段跑飞与中段结巴重复；
-    3. 骨架判据严格按 `edits / non_latin_n <= MAX_CER`（不沿用段落级 `MIN_EDITS = 3` 豁免，
+       - 上界：按 `_latin_span_fits` 限制可吸收的汉字/ASCII 音节数，禁止原样直出后混吃邻近汉字，
+         超出部分按插入计编辑距离，拦截紧邻拉丁词的尾段跑飞与中段结巴重复；
+    3. 防偷吃检验（逐拉丁段窗口净吸收增益）：回溯最优对齐后，对每个拉丁段 `W_i` 取其被相邻通配符
+       隔开的纯中文窗口 `(C_{i-1}, W_i, C_i)` vs `H_i`，计算移除 `W_i` 后的纯中文编辑距离 `ed_without`
+       与含 `W_i` 的编辑距离 `ed_with` 之差 `gain = ed_without - ed_with`；要求 `W_i` 未漏读且
+       `gain >= min_span(W_i)`，彻底阻断拉丁词完全漏读时靠删除/错移相邻汉字反吃以规避 `run_len` 罚分；
+    4. 骨架判据严格按 `edits / non_latin_n <= MAX_CER`（不沿用段落级 `MIN_EDITS = 3` 豁免，
        避免 2–5 字短中文骨架漏读 40%–100% 仍被放行）；纯拉丁句（`non_latin_n == 0`）要求
        回读非空且完全落入拉丁音节预算内（`edits == 0`）。
     """
     ref_norm, ref_cased, ref_syls = _ref_tokens_without_titles(ref)
+    protected_runs = _unexempt_latin_runs(ref_norm)
     hyp_norm = normalize(hyp)
     hyp_syls = syllables(hyp_norm)
     # 与 ref 侧同口径：基于 syllables() 之前的 hyp_norm 判定 ASCII 字母，
@@ -231,7 +268,12 @@ def _non_latin_readback_passes(ref: str, hyp: str) -> bool:
                 hj = hi
                 while hj < hn and _is_nonhan_syl(hyp_syls[hj]):
                     hj += 1
-                if any(abs((hj - hi) - tl) <= 1 for tl in lens):
+                span_str = "".join(hyp_syls[hi:hj])
+                if span_str in protected_runs:
+                    out_syls.extend(hyp_syls[hi:hj])
+                    out_ascii.extend(hyp_is_ascii[hi:hj])
+                    hi = hj
+                elif any(abs((hj - hi) - tl) <= 1 for tl in lens):
                     hi = hj
                 else:
                     out_syls.append(hyp_syls[hi])
@@ -258,15 +300,29 @@ def _non_latin_readback_passes(ref: str, hyp: str) -> bool:
             i += 1
     non_latin_n = sum(1 for tok, _, _ in units if tok is not None)
 
+    m_u = len(units)
     n = len(hyp_syls)
-    prev = list(range(n + 1))
-    for tok, run_len, is_acronym in units:
-        cur = [0] * (n + 1)
+    dp: list[list[int]] = [[0] * (n + 1) for _ in range(m_u + 1)]
+    bt: list[list[tuple[str, int]]] = [[("start", 0)] * (n + 1) for _ in range(m_u + 1)]
+    for j in range(1, n + 1):
+        dp[0][j] = j
+        bt[0][j] = ("ins", j - 1)
+
+    for u in range(1, m_u + 1):
+        tok, run_len, is_acronym = units[u - 1]
+        prev_row = dp[u - 1]
+        cur_row = dp[u]
+        bt_row = bt[u]
         if tok is None:
             min_span = 2 if run_len >= 5 else 1
-            cur[0] = prev[0] + run_len
+            cur_row[0] = prev_row[0] + run_len
+            bt_row[0] = ("miss", 0)
             for j in range(1, n + 1):
-                best = min(prev[j] + run_len, cur[j - 1] + 1)
+                best = prev_row[j] + run_len
+                best_op: tuple[str, int] = ("miss", j)
+                if cur_row[j - 1] + 1 < best:
+                    best = cur_row[j - 1] + 1
+                    best_op = ("ins", j - 1)
                 n_han = 0
                 n_ascii = 0
                 for k in range(j - 1, -1, -1):
@@ -276,19 +332,79 @@ def _non_latin_readback_passes(ref: str, hyp: str) -> bool:
                         n_han += 1
                     if not _latin_span_fits(run_len, is_acronym, n_han, n_ascii):
                         break
-                    if (n_han + n_ascii) >= min_span and prev[k] < best:
-                        best = prev[k]
-                cur[j] = best
+                    if (n_han + n_ascii) >= min_span:
+                        cand = prev_row[k]
+                        # 与 miss/ins 平局时优先选择消费通配符，避免把合法匹配误判为漏读
+                        if cand < best or (cand == best and best_op[0] != "wild"):
+                            best = cand
+                            best_op = ("wild", k)
+                cur_row[j] = best
+                bt_row[j] = best_op
         else:
-            cur[0] = prev[0] + 1
+            cur_row[0] = prev_row[0] + 1
+            bt_row[0] = ("del", 0)
             for j in range(1, n + 1):
                 cost = 0 if tok == hyp_syls[j - 1] else 1
-                cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
-        prev = cur
-    edits = prev[n]
+                best = prev_row[j - 1] + cost
+                best_op = ("diag", j - 1)
+                if prev_row[j] + 1 < best:
+                    best = prev_row[j] + 1
+                    best_op = ("del", j)
+                if cur_row[j - 1] + 1 < best:
+                    best = cur_row[j - 1] + 1
+                    best_op = ("ins", j - 1)
+                cur_row[j] = best
+                bt_row[j] = best_op
+
+    edits = dp[m_u][n]
     if non_latin_n == 0:
-        return edits == 0
-    return edits / non_latin_n <= MAX_CER
+        if edits != 0:
+            return False
+    elif edits / non_latin_n > MAX_CER:
+        return False
+
+    # 回溯每个拉丁通配符实际消费的 hyp 切片 [k_i, j_i)
+    wild_spans: list[tuple[int, int, int, int]] = []
+    u, j = m_u, n
+    while u > 0 or j > 0:
+        op, prev_j = bt[u][j]
+        if op == "ins":
+            j = prev_j
+        elif op in ("diag", "del"):
+            u -= 1
+            j = prev_j
+        elif op == "wild":
+            wild_spans.append((u - 1, units[u - 1][1], prev_j, j))
+            u -= 1
+            j = prev_j
+        elif op == "miss":
+            wild_spans.append((u - 1, units[u - 1][1], j, j))
+            u -= 1
+        else:
+            break
+    wild_spans.reverse()
+
+    # 逐拉丁段窗口净吸收检验：每个未豁免拉丁词必须真实贡献 ≥ min_span 的额外音节，
+    # 彻底阻断「拉丁词漏读却删除/错移相邻汉字反吃」的套利路径
+    for idx_w, (u_idx, run_len, k_i, j_i) in enumerate(wild_spans):
+        if k_i >= j_i:
+            return False
+        left_u = wild_spans[idx_w - 1][0] + 1 if idx_w > 0 else 0
+        right_u = wild_spans[idx_w + 1][0] if idx_w + 1 < len(wild_spans) else m_u
+        left_h = wild_spans[idx_w - 1][3] if idx_w > 0 else 0
+        right_h = wild_spans[idx_w + 1][2] if idx_w + 1 < len(wild_spans) else n
+
+        left_zh = [units[x][0] for x in range(left_u, u_idx) if units[x][0] is not None]
+        right_zh = [units[x][0] for x in range(u_idx + 1, right_u) if units[x][0] is not None]
+        ed_with = (
+            _levenshtein_syls(left_zh, hyp_syls[left_h:k_i])
+            + _levenshtein_syls(right_zh, hyp_syls[j_i:right_h])
+        )
+        ed_without = _levenshtein_syls(left_zh + right_zh, hyp_syls[left_h:right_h])
+        min_span = 2 if run_len >= 5 else 1
+        if (ed_without - ed_with) < min_span:
+            return False
+    return True
 
 # 归一化时丢掉的东西：标点、空白、以及口播里不发音的符号
 _DROP = re.compile(r"[\s，。、；：？！…—－·\-—\"'“”‘’《》〈〉（）()\[\]【】,.;:?!~]+")
@@ -594,7 +710,13 @@ def _is_nonhan_syl(s: str) -> bool:
     return not any(ch.isdigit() for ch in s)
 
 
-def _excise_titles(syls: list[str], titles: list[str], fuzzy: bool = False) -> list[str]:
+def _excise_titles(
+    syls: list[str],
+    titles: list[str],
+    fuzzy: bool = False,
+    *,
+    protected_runs: frozenset[str] = frozenset(),
+) -> list[str]:
     """从音节序列里挖掉歌名。
 
     ref 侧精确匹配（歌名原文经过 normalize 后的字符序列）；
@@ -603,6 +725,8 @@ def _excise_titles(syls: list[str], titles: list[str], fuzzy: bool = False) -> l
     而中文音节是带数字的拼音（yi1/jin4），与英日字母音节天然可区分。
     窗口只给 ±1：±2 实测误挖（段落 5.1 的「クランテイエンロ」8 音节
     被 Planetes 的 8±2 窗口误命中，而该句根本没有 Planetes）。
+    `protected_runs` 传入 ref 去歌名后的未豁免连续拉丁词集合，防止 hyp 中原样直出且长度
+    巧合落入歌名 ±1 窗内的未豁免专名（如 Silence(7) 误挖 Oricon(6)）被串扰删除。
     """
     if not titles:
         return syls
@@ -626,7 +750,7 @@ def _excise_titles(syls: list[str], titles: list[str], fuzzy: bool = False) -> l
         return out
 
     # 模糊匹配：hyp 侧。找所有连续非中文段（不含数字的音节），
-    # 长度与任一歌名差 ≤ 1 就挖掉。
+    # 长度与任一歌名差 ≤ 1 就挖掉（跳过原样命中 ref 未豁免拉丁词的连续段）。
     out: list[str] = []
     lens = sorted({len(list(normalize(t))) for t in titles})
     i = 0
@@ -639,7 +763,10 @@ def _excise_titles(syls: list[str], titles: list[str], fuzzy: bool = False) -> l
         while j < n and _is_nonhan_syl(syls[j]):
             j += 1
         span_len = j - i
-        if any(abs(span_len - tl) <= 1 for tl in lens):
+        if protected_runs and "".join(syls[i:j]) in protected_runs:
+            out.extend(syls[i:j])
+            i = j
+        elif any(abs(span_len - tl) <= 1 for tl in lens):
             i = j  # 挖掉整段
         else:
             out.append(syls[i])
@@ -665,7 +792,10 @@ def cer(ref: str, hyp: str) -> tuple[int, float]:
         # ref 侧保留、hyp 侧被挖，CER 凭空虚高，误杀重试。收窄到 ref 侧
         # 出现的歌名，与歌名无关的句子不再有窗口。
         present = [ti for ti in titles if normalize(ti) in normalize(ref)]
-        a, b = _excise_titles(a, present, fuzzy=False), _excise_titles(b, present, fuzzy=True)
+        ref_no_titles, _, _ = _ref_tokens_without_titles(ref)
+        protected = _unexempt_latin_runs(ref_no_titles)
+        a = _excise_titles(a, present, fuzzy=False)
+        b = _excise_titles(b, present, fuzzy=True, protected_runs=protected)
     if not a:
         return (len(b), 1.0 if b else 0.0)
     prev = list(range(len(b) + 1))
