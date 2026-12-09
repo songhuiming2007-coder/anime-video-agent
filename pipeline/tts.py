@@ -147,34 +147,28 @@ def _ref_tokens_without_titles(text: str) -> tuple[str, str, list[str]]:
 
 
 def _latin_blind_prone(text: str) -> bool:
-    """拉丁专名在 cer() 中的单字母音节权重是否足以独自击穿双越线（D167 / 2026-12-08）。
+    """剔除本句已豁免的 `titles` 歌名后，是否仍含未豁免 ASCII 拉丁字母（D177）。
 
-    推导依据（零拍脑袋常数，直接复用现行门禁 readback_passes 与 cer() 歌名豁免口径）：
-    - 先与 `cer()` 同口径剔除本句已豁免的 `titles` 歌名，避免已被 `cer()` 挖除的歌名二次触发盲区放行；
-    - `syllables(normalize(ref))` 对每个汉字产 1 个拼音 token，对每个 ASCII 拉丁字母各产
-      1 个单字母 token（如 `HuimingSong` = 11 tokens，`Oricon` = 6 tokens）；
-    - 当 ASR 将 L 个拉丁字母转写为 k 个同音汉字（与单字母 token 完全不相交）时，仅此一项即
-      产生编辑距离 max(L, k) >= L，CER >= L / N（N = 剔除豁免歌名后的总音节数）；
-    - 现行门禁 `readback_passes(edits, err)` 为 `err <= MAX_CER or edits < MIN_EDITS`；
-      因此拉丁同音转写独自击穿双越线的精确充要条件是 `not readback_passes(L, L / N)`
-      （即 L >= MIN_EDITS 且 L / N > MAX_CER）。
+    D167 曾额外要求剩余拉丁字母数独自击穿 `MIN_EDITS`/`MAX_CER`（>20%），
+    导致长句里未豁免拉丁词占比 ≤20% 却叠加已豁免歌名漏挖等轻微噪音使总 CER 越线时，
+    跳过了 `_non_latin_readback_passes` 复核而空烧重试、触发段内种子重排。
+    D177 移除该 >20% 前置门槛：只要剔除豁免歌名后仍含 ASCII 拉丁字母，且总 CER 越线，
+    即交由 `_non_latin_readback_passes` 用有界通配符严格核查中文骨架（不沿用 `MIN_EDITS` 豁免）；
+    不含拉丁字母的纯中文句与仅含已豁免歌名的句子返回 False，保持零行为放宽。
     """
     norm, _cased, syls = _ref_tokens_without_titles(text)
     if not norm or not syls:
         return False
-    latin = sum(1 for ch in norm if "a" <= ch <= "z")
-    if latin == 0:
-        return False
-    return not readback_passes(latin, latin / len(syls))
+    return any("a" <= ch <= "z" for ch in norm)
 
 
 def _asr_blind_prone(text: str) -> bool:
-    """回读几乎必然失真的句型（D167）：含假名，或拉丁字母权重足以独自击穿双越线。
+    """回读可能因跨语种转写失真的句型（D167 / D177）：含假名，或含未豁免拉丁字母。
 
-    含假名句（Whisper 易切语言模式把整句写乱）与高拉丁占比句（ASR 必然将拉丁字母转成
-    同音汉字而独自击穿 MAX_CER + MIN_EDITS）的 CER 失败来自 ASR 转写能力而非 TTS 种子；
-    其中纯拉丁盲句型在 `_render_one` 中还须经 `_non_latin_readback_passes` 证实中文骨架
-    未破损且拉丁位无跑飞/重复后才提前豁免。
+    含假名句（Whisper 易切语言模式把整句写乱）与含未豁免拉丁字母句（ASR 常将拉丁专名
+    转写成同音汉字）的 CER 越线可能来自 ASR 转写能力而非 TTS 种子；
+    其中纯拉丁句型在 `_render_one` 中须经 `_non_latin_readback_passes` 证实中文骨架
+    未破损且拉丁位无跑飞/重复后才提前放行，纯中文句不进入此分支。
     """
     return bool(_KANA.search(text)) or _latin_blind_prone(text)
 
@@ -2742,12 +2736,12 @@ def _render_one(
         sent = (f"第 {seg.label[len(overlay_label) + 1:]} 句" if overlay_label and seg.label != overlay_label else "")
         _progress_note(f"{sent}第 {attempt} 次不过：{last}")
 
-        # D167（2026-12-08 修订）：
+        # D167 / D177：
         # - 含假名句：Whisper 易切语言模式把整句写乱，ok_dur/ok_gap 达标即按 asr-blind 放行；
-        # - 拉丁字母权重独自击穿双越线（_latin_blind_prone，已与 cer() 同口径剔除豁免歌名）：
-        #   经有界通配符中文骨架复核 `_non_latin_readback_passes`（本轮主读或仲裁任一过关），
+        # - 含未豁免拉丁字母句（_latin_blind_prone，已与 cer() 同口径剔除豁免歌名，不设 >20% 前置门槛）：
+        #   总 CER 越线时经有界通配符中文骨架复核 `_non_latin_readback_passes`（本轮主读或仲裁任一过关），
         #   证实仅拉丁专名被同音转写、中文主干无漏读/跑飞/重复后当次放行；否则照常重试。
-        # 时长与句内死寂照常拦，不设首轮限制（某次时长不达标重试后，下次达标当次放行）。
+        # 纯中文句不进本分支；时长与句内死寂照常拦，不设首轮限制（某次时长不达标重试后，下次达标当次放行）。
         blind_exempt = False
         blind_err = err
         if not ok_cer and ok_dur and ok_gap and _asr_blind_prone(seg.text):

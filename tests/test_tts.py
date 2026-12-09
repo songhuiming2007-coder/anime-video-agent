@@ -531,14 +531,71 @@ class TestQcSkipExemption:
         )
         assert take.qc_skip == "asr-blind" and take.attempts == t.ATTEMPTS
 
-    def test_长句低拉丁占比与双字母短词仍走三次重试(self, monkeypatch, tmp_path):
-        """长句单拉丁词（6/35=17.1% ≤ 20%）与短句双字母词（AI: L=2 < MIN_EDITS=3）
-        同音转写本身可过检，CER 不过说明有真缺陷，不属于必盲句型、照常重试 3 次。"""
+    def test_长句低拉丁占比与双字母短词_中文骨架破损仍走三次重试(self, monkeypatch, tmp_path):
+        """D177：去掉 >20% 前置门槛后，低拉丁占比长句与双字母短词仍受中文骨架复核硬拦截——
+        中文主干漏读、错读或乱码时不得首轮放行，照常重试 3 次。"""
         long_text = "这张单曲在当年发售首周就凭借话题度在 Oricon 榜单上冲进了前五十名的好成绩"
+        # 1) 完全乱码
         take_long, _ = self._render(monkeypatch, tmp_path, self._REAL_HEARD, text=long_text)
         assert take_long.qc_skip == "asr-blind" and take_long.attempts == t.ATTEMPTS
-        take_ai, _ = self._render(monkeypatch, tmp_path, self._REAL_HEARD, text="这是 AI 做的。")
-        assert take_ai.qc_skip == "asr-blind" and take_ai.attempts == t.ATTEMPTS
+        # 2) 拉丁词被转成同音汉字，但中文主干漏掉大段（10/29 = 34.5% > 20%）→ 必须拦截重试
+        take_drop, _ = self._render(
+            monkeypatch, tmp_path,
+            ["这张单曲在当年发售首周在欧瑞康榜单上冲进了前五十名"] * 3,
+            text=long_text,
+        )
+        assert take_drop.qc_skip == "asr-blind" and take_drop.attempts == t.ATTEMPTS
+        # 3) 双字母短词 AI，中文骨架错字 1/4 = 25% > 20% → 必须拦截重试
+        take_ai_bad, _ = self._render(
+            monkeypatch, tmp_path, ["这是阿瓦做错"] * 3, text="这是 AI 做的。",
+        )
+        assert take_ai_bad.qc_skip == "asr-blind" and take_ai_bad.attempts == t.ATTEMPTS
+        take_ai_gib, _ = self._render(monkeypatch, tmp_path, self._REAL_HEARD, text="这是 AI 做的。")
+        assert take_ai_gib.qc_skip == "asr-blind" and take_ai_gib.attempts == t.ATTEMPTS
+
+    def test_短拉丁专名低占比叠加噪音致CER越线_中文骨架完整首轮放行(self, monkeypatch, tmp_path):
+        """D177：拉丁占比 ≤20%（如 Oricon 6/35=17.1%）叠加轻微噪音或已豁免歌名漏挖致总 CER 越线，
+        但中文主干回读完整且时长/死寂达标时，首轮即按 asr-blind 放行，不再空烧重试。"""
+        monkeypatch.setattr(t, "_titles", lambda: [])
+        # 1) Oricon (6/35=17.1% ≤ 20%) + 2 处轻微中文听岔 → 总 CER 8/35=22.9% > 20%，
+        #    但去拉丁后中文主干错率 2/29=6.9% ≤ 20% → 首轮放行
+        long_text = "这张单曲在当年发售首周就凭借话题度在 Oricon 榜单上冲进了前五十名的好成绩"
+        heard_noise = "这张单曲在当年发售首周就凭借话题度在欧瑞康榜单上冲进了前五十名滴好成积"
+        edits, err = t.cer(long_text, heard_noise)
+        assert not t.readback_passes(edits, err), "前置条件：总 CER 必须确实越线"
+        take_long, dest = self._render(monkeypatch, tmp_path, [heard_noise], text=long_text)
+        assert take_long.qc_skip == "asr-blind" and take_long.attempts == 1
+        assert dest.exists()
+
+        # 2) Oricon (6/40=15.0% ≤ 20%) + 已豁免歌名 Silence 被转写为中文「赛伦斯」漏挖 →
+        #    总 CER 9/40=22.5% > 20%，但中文骨架错率 3/34=8.8% ≤ 20% → 首轮放行
+        monkeypatch.setattr(t, "_titles", lambda: ["Silence"])
+        title_text = "这首名为 Silence 的单曲在当年发售首周就凭借话题度在 Oricon 榜单上冲进了前五十名"
+        heard_leak = "这首名为赛伦斯的单曲在当年发售首周就凭借话题度在欧瑞康榜单上冲进了前五十名"
+        edits2, err2 = t.cer(title_text, heard_leak)
+        assert not t.readback_passes(edits2, err2), "前置条件：歌名漏挖+低占比拉丁词叠加使总 CER 越线"
+        take_leak, _ = self._render(monkeypatch, tmp_path, [heard_leak], text=title_text)
+        assert take_leak.qc_skip == "asr-blind" and take_leak.attempts == 1
+
+        # 3) 双字母短词 AI (L=2 < MIN_EDITS) 转写溢出 3 音节致总 CER 3/6=50% 越线，中文骨架 0 错 → 首轮放行
+        monkeypatch.setattr(t, "_titles", lambda: [])
+        ai_text = "这是 AI 做的。"
+        heard_ai = "这是诶艾伊做的。"
+        edits3, err3 = t.cer(ai_text, heard_ai)
+        assert not t.readback_passes(edits3, err3), "前置条件：总 CER 越线"
+        take_ai, _ = self._render(monkeypatch, tmp_path, [heard_ai], text=ai_text)
+        assert take_ai.qc_skip == "asr-blind" and take_ai.attempts == 1
+
+    def test_纯中文句略超CER不进拉丁盲区放行_零行为回归(self, monkeypatch, tmp_path):
+        """D177 守卫：不含拉丁字母的纯中文句 CER 越线时绝不首轮豁免，仍按原逻辑重试。"""
+        text = "他站在那里很久没有说话了，心里非常平静。"
+        slightly_bad = "他站在那里很久没有说话了，心里全都错啦。"  # 4/16 = 25% > 20%, edits=4 >= 3
+        edits, err = t.cer(text, slightly_bad)
+        assert not t.readback_passes(edits, err)
+        assert t._latin_blind_prone(text) is False
+        assert t._asr_blind_prone(text) is False
+        take, _ = self._render(monkeypatch, tmp_path, [slightly_bad, text], text=text)
+        assert take.qc_skip is None and take.attempts == 2
 
     def test_盲句型时长不达标仍重试_下次达标即放行(self, monkeypatch, tmp_path):
         """时长是盲句上唯一客观的判据：它不达标那次是真缺陷，照旧重试；
@@ -567,19 +624,20 @@ class TestQcSkipExemption:
         with pytest.raises(SystemExit):
             t._render_one(self._fake_engine(), t.Segment(1, "1", text), tmp_path / "seg.wav")
 
-    def test_盲句型判据函数(self):
+    def test_盲句型判据函数(self, monkeypatch):
+        monkeypatch.setattr(t, "_titles", lambda: [])
         assert t._asr_blind_prone("エウテルペ Silence") is True
         assert t._asr_blind_prone("大家好，我是 HuimingSong。") is True
         assert t._asr_blind_prone("单曲在 Oricon 榜超过 Gaku 的版本") is True
         assert t._asr_blind_prone("单曲在 Oricon 州榜排在第44位") is True
         assert t._asr_blind_prone("这是 AVA 做的。") is True
-        assert t._asr_blind_prone("这是 AI 做的。") is False, "L=2 < MIN_EDITS=3，不算必盲"
+        assert t._asr_blind_prone("这是 AI 做的。") is True, "D177：含未豁免拉丁字母即进中文骨架复核，不设 MIN_EDITS 前置门槛"
         assert t._asr_blind_prone(
             "这张单曲在当年发售首周就凭借话题度在 Oricon 榜单上冲进了前五十名的好成绩"
-        ) is False, "L=6/N=35=17.1% <= 20%，不算必盲"
+        ) is True, "D177：含未豁免拉丁词即进中文骨架复核，不设 >20% 前置门槛"
         assert t._asr_blind_prone(
             "这首动画主题曲在整整一季的播出期间分别作为前半段的 OP 以及后半段高潮部分的 ED 反复出现过很多次"
-        ) is False, "长句含两个双字母词 L=4/N=46=8.7% <= 20%，堵住旧 >=2 词判据误豁免"
+        ) is True, "D177：低占比拉丁词交由 _non_latin_readback_passes 查中文骨架"
         assert t._asr_blind_prone("他站在那里很久没有说话了。") is False
         assert t._asr_blind_prone("啊呀，他站在那里啊呀啊呀。") is False, "轻声汉字「啊」拼音为单字母 a，不得误判为拉丁字母"
 

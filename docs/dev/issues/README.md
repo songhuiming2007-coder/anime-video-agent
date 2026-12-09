@@ -12,7 +12,6 @@
 | D92 | 复现中（2026-10-17） | 做片期模型反复先斩后奏、抢拍板或过度请示 | `config/agent/scopes/{production,director,creative}.md`、`pipeline/agent/tools.py` | D78, D90, ADR-0030 | 2026-10-14 规程与工具描述首轮收口后，10-16/10-17 supercell 卷一仍复现擅自改稿与未查旧期经验即张口编造；待进一步收紧硬约束或机制拦截。 |
 | D101 | 待处理（2026-10-15） | 文案浮夸腔残留与「娓娓道来」叙事感待 A/B | `skills/write-script/SKILL.md`、`pipeline/paths.py`、`docs/WORKFLOW.md` | D100 | 说明书与 runbook 标题已改中性并增 `语体:` 字段；待定两项：① 终稿样例驱动「娓娓道来」的下一轮 A/B；② `paths.py` excepthook / runbook 正文残余「严禁」与停机点叹号是否统一改中性。 |
 | D129 | 待人审（2026-10-20） | 企划卷补料一律进企划池的规程已起草待审 | `skills/acquire-assets/SKILL.md`、`skills/write-script/SKILL.md` | D121, D126, D127 | 人定「企划卷补料一律进企划池，补丁池仅归独立期」，对应两份 skill 条文已起草；待人审阅确认后移出。 |
-| D177 | 待处理（2026-12-09） | TTS 拉丁专名首轮即放行应去掉 `_latin_blind_prone` >20% 前置门槛，直接以中文主干回读为准 | `pipeline/tts.py::{_latin_blind_prone,_non_latin_readback_passes,_render_one}` | D161, D167, N22 | 现行 D167 要求剩余拉丁字母数独自超过 `MAX_CER`（20%）才触发 `_non_latin_readback_passes`；长句里未豁免拉丁词占比 ≤20% 却叠加已豁免歌名漏挖等噪音使总 CER 越线时，仍会空烧重试并触发段内种子不一致重排。下一步：移除 >20% 前置门槛，只要句子含拉丁字且总 CER 越线即调用 `_non_latin_readback_passes` 查中文主干，中文主干 + 时长 + 死寂全过则第 1 次即放行归 03.5 人耳。 |
 | D178 | 待处理（2026-12-09） | 长企划卷（200+ 段）支持多张云端小卡分片并行跑 TTS 并自动合并 `manifest.json` | `pipeline/tts.py`、`pipeline/cloud.py` | D102 | 200+ 段超长卷单张 L4 全量配音耗时超 1 小时，而 Colab 侧高端卡（A100/G4/H100）常年无容量；单账号可改用多槽位小卡并行提速。下一步：设计 `tts run --shard k/N`（按原段号切片，严格保持原段 `index` 派生种子与单期指纹一致，产出独立分片清单）及 `cloud` 多槽位分发/拉回/无损合并 `manifest.json` 的机制，避免手工切稿导致种子漂移或锁冲突。 |
 | D179 | 待处理（2026-12-09） | `pipeline/acquire.py` 下载器支持自动探测 `aria2c` 分段提速，并提供批量两阶段下载能力 | `pipeline/acquire.py::fetch_argv`、`docs/runbook/00-phase0-calibration.md` | ADR-0021 | 实测 YouTube 单连接流常被服务端限速在 ~20 KiB/s，而 `aria2c -x 16 -s 16 -k 1M` 分段拉取单曲提速约 10 倍；批量多 URL 独立调用 `yt-dlp` 还会每条重复 ~60s JS 求解。下一步：① `fetch_argv()` 检测到 `shutil.which("aria2c")` 时对非直链/YouTube 源自动附加 `--downloader aria2c --downloader-args "aria2c:-x 16 -s 16 -k 1M"`（未装则回落原生）；② 评估为多候选批抓提供单会话解析直链 + `aria2c` 并发拉取封装，补齐单测。 |
 
@@ -29,6 +28,7 @@
 | D173 | 待人验收（2026-12-04，`7dada38`） | 对话流模型行为展示重构（1A/2A/3A/4A） | `pipeline/agent/{llm,session,protocol}.py`、`desktop/src/renderer/ConversationPane.tsx` | D80, D105, D118, D172 | 已按方案 `1A/2A/3A/4A` 完成展开态、底栏工具数、结果元信息/预览、流式思考与历史对齐，两轮红队清零；待打包真机验收。 |
 | D174 | 待人验收（2026-12-05，`5b2803a`） | 重复调用防重拦截改为中性展示，不误报整轮失败 | `pipeline/agent/{llm,session,protocol}.py`、`desktop/src/shared/{convFold,toolView}.ts` | D118, D166, D173 | `duplicate=true` 已改为中性 `note`（「已跳过（重复）」），不染红、不计回合失败且可随长回合收拢；待打包真机验收。 |
 | D176 | 待人验收（2026-12-08，`da2c94d`） | 对话流工具入参透明化、摘要去吞参及人拒对齐「已拒绝」 | `pipeline/agent/{llm,session,protocol,tools}.py`、`desktop/src/renderer/ConversationPane.tsx` | D118, D159, D173, D174 | 实时/历史全链脱敏透传 `args`（≤4 KB）、修复 `tool_summary` 9 处吞参、校验报错回显、展开区方案 A 键值表与人拒「已拒绝」三轮审查清零；待打包真机验收。 |
+| D177 | 待人验收（2026-12-09） | TTS 拉丁专名首轮即放行应去掉 `_latin_blind_prone` >20% 前置门槛，直接以中文主干回读为准 | `pipeline/tts.py::{_latin_blind_prone,_non_latin_readback_passes,_render_one}` | D161, D167, N22 | 已移除 `_latin_blind_prone` 的 `>20%` / `MIN_EDITS` 前置门槛，含未豁免拉丁字母且总 CER 越线即走 `_non_latin_readback_passes` 复核中文骨架（纯中文句与仅含已豁免歌名句零放宽）；单测与变异检验通过，待下期配音实测验收并审阅 `STANDARD.md`/`07-qc.md` 文案同步。 |
 
 ---
 
