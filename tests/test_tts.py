@@ -159,11 +159,23 @@ class TestSpeakable:
     """
 
     def test_弯引号剥掉(self):
-        assert t.speakable("谁更该“赢”。") == "谁更该赢。"
+        # D180：句中弯引号边界保留逗号气口，句末邻近句号不补多余逗号
+        assert t.speakable("谁更该“赢”。") == "谁更该，赢。"
 
     def test_各类引号括号都剥(self):
         for s in ('"a"', "'a'", "「a」", "『a』", "《a》", "（a）", "(a)", "【a】", "[a]"):
             assert t.speakable(s) == "a", s
+
+    def test_书名号与引号边界保留停顿且不产生多余逗号(self, monkeypatch):
+        """D180：中文包裹标点在句中边界转为逗号气口，不撕裂英文撇号，不改纯中文句。"""
+        monkeypatch.setattr(t, "_injections", lambda: {})
+        monkeypatch.setattr(t, "_readings", lambda: {})
+        assert t.speakable("第六张单曲 CD《StarRingChild EP》。") == "第六张单曲 CD，StarRingChild EP。"
+        assert t.speakable("《Z 高达》《ZZ 高达》") == "Z 高达，ZZ 高达"
+        assert t.speakable("写下了：「你好」——接着唱。") == "写下了：你好——接着唱。"
+        assert t.speakable("他唱出了「瑰丽的高音」。") == "他唱出了，瑰丽的高音。"
+        assert t.speakable("Rockin'on Japan 与 Heaven's Feel") == "Rockinon Japan 与 Heavens Feel"
+        assert t.speakable("不含书名号的普通句子。") == "不含书名号的普通句子。"
 
     def test_控制停顿的标点必须保留(self):
         # 逗号、句号、破折号决定 IndexTTS 在哪断气口。剥了语速会乱。

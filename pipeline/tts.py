@@ -1923,6 +1923,31 @@ TRIM_PAD_S = 0.030
 #
 # 字幕那一侧不受影响——引号照常显示，剥的只是喂给合成器的那份文本。
 _MUTE = re.compile(r"[“”‘’\"'「」『』《》〈〉（）()\[\]【】]")
+# D180（2026-12-09）：中文包裹类引号/书名号不再一律删空导致专名与正文黏连（`CD《StarRingChild》`→`CDStarRingChild`），
+# 改为在两侧均邻近发音正文且无既有停顿标点时转成逗号 `，` 给出气口（本地 MLX Qwen3-TTS 实测：
+# 删空在《Kowairo》与「比弦乐器……」处均 0ms 停顿；转 `，` 后两处分别产出 260–280ms 与 580ms 自然停顿，
+# 书名号连排场景产出 380–560ms 停顿，Whisper 回读零额外音节）。ASCII 引号/撇号与括号仍静默剥除，
+# 避免撕裂英文缩写/所有格（`we'll`、`Rockin'on`、`Heaven's Feel`）。
+_PAUSE_MARKS = re.compile(r"[“”‘’「」『』《》〈〉【】]+")
+_SILENT_MUTE = re.compile(r"[\"'（）()\[\]]")
+_BOUNDARY_PUNCT = frozenset("，。！？；：、—…,.!?;: \t\n")
+
+
+def _mute_for_speech(s: str) -> str:
+    """剥除纯书面符号，同时在中文书名号/引号边界保留逗号气口（D180）。纯函数。"""
+    s = _SILENT_MUTE.sub("", s)
+
+    def _repl(m: re.Match[str]) -> str:
+        left = s[:m.start()].rstrip()
+        right = s[m.end():].lstrip()
+        if not left or not right:
+            return ""
+        if left[-1] in _BOUNDARY_PUNCT or right[0] in _BOUNDARY_PUNCT:
+            return ""
+        return "，"
+
+    s = _PAUSE_MARKS.sub(_repl, s)
+    return re.sub(r"[ \t]+，", "，", s)
 
 
 @lru_cache(maxsize=8)
@@ -1999,7 +2024,7 @@ def speakable_traced(
     顺序反过来（readings 全覆盖在前）也不行：那会把 60 余个已在拼音表里的词
     从「拼音直注」降级成「同音字替换」，是拿强手段换弱手段。
     """
-    s = _MUTE.sub("", s)
+    s = _mute_for_speech(s)
     inj = _injections()
     if overlay:
         from . import corrections
@@ -2997,7 +3022,10 @@ def _render_one(
 #        `icl_anchor_audio`/`icl_anchor_text`（默认音色替换 ICL 声学前缀并钉死 ref_audio
 #        原始 x-vector，命名音色不继承）；主/子解码采样升至 S1 甜点
 #        （0.82/35/p0.93，子 0.65/28/p0.90）；Take 记录 `emotion_anchor` 实现段级精准增量复用。
-SYNTH_LOGIC_VERSION = 9
+#  10 —— 书名号/引号边界气口停顿（2026-12-09，D180）：`speakable_traced` 改用 `_mute_for_speech`，
+#        中文包裹标点（《》「」『』“”〈〉【】）在两侧均有正文且不邻近既有标点时转成逗号 `，`，
+#        不再删成空串导致歌名与引语和正文黏连；不含此类标点的纯中文段 speakable 不变，零额外重配。
+SYNTH_LOGIC_VERSION = 10
 
 
 def _voice_fingerprint(cfg: dict) -> dict:
