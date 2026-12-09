@@ -293,9 +293,11 @@ class ToolVerdict:
     allow_key: str | None = None
     # D81 §4.4 卡上绑定：弹卡时写入卡面所依据的状态（00-project.md 的 base_sha）；只在人批那一支带进 Decision
     bind: dict | None = None
-    # ADR-0030 修订：云端会话一次授权作用域 `(subcmd, effective_provider, norm_slot)`
+    # ADR-0030 修订：云端会话一次授权作用域 `(subcmd, effective_provider, norm_slot)`（单槽位）
     cloud_scope: tuple[str, str, str] | None = None
-    # 本次调用属于白名单常规 `cloud run`（无 --force），若对应 `(provider, slot)` 已在本次会话获批开机则自动放行
+    # D178：多槽位 `--slots` 调用的逐槽位授权作用域集合（不退化为单槽位 `default`）
+    cloud_scopes: tuple[tuple[str, str, str], ...] = ()
+    # 本次调用属于白名单常规 `cloud run`（无 --force），若对应 `(provider, slot)`（或多槽位全部槽位）已在本次会话获批开机则自动放行
     cloud_run_auto_eligible: bool = False
 
 
@@ -354,6 +356,31 @@ def _cloud_scope_from_argv(
     norm_slot = _resolve_cloud_norm_slot(slot_flag, sub=sub)
     eff_prov = cloud.resolve_effective_cloud_provider_for_agent(prov_flag, norm_slot, sub, root=root)
     return sub, eff_prov, norm_slot, rest, prov_flag, slot_flag
+
+
+def _extract_cloud_slots_for_review(raw_rest: Sequence[str]) -> list[str] | None:
+    """从规范化 `pipeline.cloud` 参数中提取 `--slots` 多槽位列表（纯函数，P0-3 防越权绕过）。"""
+    from pipeline import cloud
+
+    tokens = [str(t) for t in raw_rest]
+    found: str | None = None
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--slots" and i + 1 < len(tokens):
+            found = tokens[i + 1]
+            i += 2
+        elif tok.startswith("--slots="):
+            found = tok.split("=", 1)[1]
+            i += 1
+        else:
+            i += 1
+    if found is None:
+        return None
+    try:
+        return cloud.parse_slots_arg(found)
+    except ValueError:
+        return None
 
 
 def _is_auto_allowable_cloud_run(raw_rest: Sequence[str]) -> bool:
@@ -596,6 +623,7 @@ def review_tool_call(
     allow_key: str | None = None
     verdict_bind: dict[str, Any] | None = None
     cloud_scope: tuple[str, str, str] | None = None
+    cloud_scopes: tuple[tuple[str, str, str], ...] = ()
     cloud_run_auto_eligible = False
     if name == "bash":
         from pipeline.agent.status_card import bash_danger_tags
@@ -670,24 +698,41 @@ def review_tool_call(
             from pipeline import cloud
 
             sub = rest[0]
-            norm_slot = _resolve_cloud_norm_slot(slot_flag, sub=sub)
-            eff_prov = cloud.resolve_effective_cloud_provider_for_agent(
-                prov_flag, norm_slot, sub, root=root
-            )
             is_help = _has_help_flag(raw_rest)
-            recreate_or_auto = sub == "up" and (
-                norm_slot == "auto"
-                or any(t == "--recreate" or t.startswith("--recreate=") for t in rest[1:])
-            )
-            if not is_help and not (sub == "up" and norm_slot == "auto"):
-                cloud_scope = (sub, eff_prov, norm_slot)
-            if sub == "run" and not is_help:
-                cloud_run_auto_eligible = _is_auto_allowable_cloud_run(raw_rest)
-            if recreate_or_auto or is_help:
-                allow_key = None
+            multi_slots = _extract_cloud_slots_for_review(raw_rest)
+            if multi_slots:
+                # D178 P0-3：多槽位 `--slots` 逐槽位绑定真实 (provider, slot)，绝不退化为 default 越权放行
+                slot_pairs = [
+                    (s, cloud.resolve_effective_cloud_provider_for_agent(prov_flag, s, sub, root=root))
+                    for s in multi_slots
+                ]
+                if not is_help:
+                    cloud_scopes = tuple((sub, ep, s) for s, ep in slot_pairs)
+                if sub == "run" and not is_help:
+                    cloud_run_auto_eligible = _is_auto_allowable_cloud_run(raw_rest)
+                if is_help:
+                    allow_key = None
+                else:
+                    norm_pairs = ",".join(f"{ep}:{s}" for ep, s in sorted({(ep, s) for s, ep in slot_pairs}))
+                    allow_key = f"run_pipeline:cloud {sub}:slots:{norm_pairs}"
             else:
-                # 始终绑定实际生效的 (provider, slot)，防止 cloud use 切换后端后跨后端越权放行
-                allow_key = f"run_pipeline:cloud {sub}:{eff_prov}:{norm_slot}"
+                norm_slot = _resolve_cloud_norm_slot(slot_flag, sub=sub)
+                eff_prov = cloud.resolve_effective_cloud_provider_for_agent(
+                    prov_flag, norm_slot, sub, root=root
+                )
+                recreate_or_auto = sub == "up" and (
+                    norm_slot == "auto"
+                    or any(t == "--recreate" or t.startswith("--recreate=") for t in rest[1:])
+                )
+                if not is_help and not (sub == "up" and norm_slot == "auto"):
+                    cloud_scope = (sub, eff_prov, norm_slot)
+                if sub == "run" and not is_help:
+                    cloud_run_auto_eligible = _is_auto_allowable_cloud_run(raw_rest)
+                if recreate_or_auto or is_help:
+                    allow_key = None
+                else:
+                    # 始终绑定实际生效的 (provider, slot)，防止 cloud use 切换后端后跨后端越权放行
+                    allow_key = f"run_pipeline:cloud {sub}:{eff_prov}:{norm_slot}"
         elif _human_gated(module, rest):
             # D82 §4.4：逐条人审的模块命令（Code Freeze 四条例外写 config/ + tickets open）：每次弹卡，不开放「本会话都批准」
             pass
@@ -714,6 +759,7 @@ def review_tool_call(
         allow_key=allow_key,
         bind=verdict_bind,
         cloud_scope=cloud_scope,
+        cloud_scopes=cloud_scopes,
         cloud_run_auto_eligible=cloud_run_auto_eligible,
     )
 
@@ -3628,6 +3674,19 @@ class AgentSession:
             )
             self.channel.show("echo", {"text": f"[云端已授权] run_pipeline:cloud run:{eff_prov}:{norm_slot}"})
             return Decision(ok=True, provenance="session_allow", allow_key=f"cloud_session:{eff_prov}:{norm_slot}")
+        if (
+            verdict.cloud_run_auto_eligible
+            and verdict.cloud_scopes
+            and all((p, s) in self.host.cloud_session_authorized for _, p, s in verdict.cloud_scopes)
+        ):
+            # D178 P0-3：多槽位 `--slots` 仅当涉及的全部 `(provider, slot)` 均已获批开机时才自动放行
+            scope_tag = ",".join(f"{p}:{s}" for _, p, s in verdict.cloud_scopes)
+            log_approval_decision(
+                self.host.ep_dir, name, str(request.fields.get("target", "")), "y",
+                latency_s=None, channel="cloud_session",
+            )
+            self.channel.show("echo", {"text": f"[云端已授权] run_pipeline:cloud run:slots:{scope_tag}"})
+            return Decision(ok=True, provenance="session_allow", allow_key=f"cloud_session:slots:{scope_tag}")
         if verdict.allow_key is not None and verdict.allow_key in self.host.session_allow:
             # ADR-0030 决策 5：本会话已「都批准」过同类：不出卡，审批日志照记一行（可追溯谁放的行）
             log_approval_decision(

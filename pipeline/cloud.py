@@ -1823,8 +1823,32 @@ def plan_sharded_slots(slots: str | Sequence[str]) -> list[tuple[str, str]]:
 
 
 def shard_pull_excludes() -> list[str]:
-    """分片拉回 `03-audio/` 时的排除列表（纯函数）：绝不覆盖本地主 `manifest.json` 与 `corrections.json`。"""
+    """分片拉回 `03-audio/` 时的防御排除列表（纯函数）：绝不覆盖本地主 `manifest.json` 与 `corrections.json`。"""
     return ["manifest.json", "corrections.json", "attic/", ".tts*.lock"]
+
+
+def shard_pull_whitelist_for_segments(segs: Sequence[Any], shard_spec: str) -> list[str]:
+    """按全量段落列表与分片规格 `k/N` 计算该分片专属可拉回文件名白名单（纯函数，P0-2）。
+
+    仅包含 `manifest.shard-k-of-N.json` 与本片 `seg-XX.wav`，彻底隔绝兄弟槽位旧音频、
+    旧拆法残留 `manifest.shard-*-of-M.json` 及主 `manifest.json` / `corrections.json` / `attic/`。
+    """
+    from . import tts as tts_mod
+
+    k, n = parse_shard_spec(shard_spec)
+    target = tts_mod.shard_segments(list(segs), k, n)
+    return [tts_mod.shard_manifest_name(k, n), *(f"seg-{s.index:02d}.wav" for s in target)]
+
+
+def shard_pull_allowed_files(ep_dir: Path, shard_spec: str) -> list[str]:
+    """基于本地 `02-script.md` 计算分片 `k/N` 专属拉回文件白名单；缺稿件时诚实失败。"""
+    from . import tts as tts_mod
+
+    script = ep_dir / "02-script.md"
+    if not script.is_file():
+        raise ValueError(f"找不到 {script}，无法计算分片 {shard_spec} 专属文件白名单（拒绝整目录盲拉）")
+    segs = tts_mod.parse_script(script)
+    return shard_pull_whitelist_for_segments(segs, shard_spec)
 
 
 def extract_shard_from_extra(extra_args: str | Sequence[str]) -> str | None:
@@ -2029,6 +2053,17 @@ def build_remote_run_command(
         if extra_args:
             validated = validate_extra_args(extra_args)
             if validated:
+                shard_spec = extract_shard_from_extra(validated)
+                if shard_spec is not None:
+                    if task != "tts":
+                        raise ValueError("参数 --shard 仅支持 tts 任务")
+                    val_tokens = shlex.split(validated)
+                    for tok in val_tokens:
+                        flag = tok.split("=", 1)[0] if tok.startswith("--") else ""
+                        if flag in ("--redo", "--apply-patch", "--allow-engine-mix"):
+                            raise ValueError(
+                                f"参数 --shard 与 {flag} 互斥（分片模式仅用于整期切片并行合成）"
+                            )
                 extra += f" {validated}"
         cmd = (
             f"cd {remote_root} && "
@@ -2389,7 +2424,7 @@ def _extract_provider_from_extra(extra: list[str]) -> tuple[str | None, list[str
 
 
 def _extract_slots_from_extra(extra: list[str]) -> tuple[str | None, list[str]]:
-    """从 `cloud run` 的 `extra` 中剥离 `--slots`（纯函数），保持 `_extract_cloud_flags_from_extra` 签名兼容。"""
+    """从 `cloud run` 的 `extra` 中剥离 `--slots`（纯函数），重复指定直接报错而非静默覆盖。"""
     found_slots: str | None = None
     rest: list[str] = []
     i = 0
@@ -2400,17 +2435,28 @@ def _extract_slots_from_extra(extra: list[str]) -> tuple[str | None, list[str]]:
                 raise ValueError("--slots 缺少值")
             val = extra[i + 1]
             parse_slots_arg(val)
+            if found_slots is not None:
+                raise ValueError("--slots 不能重复指定")
             found_slots = val
             i += 2
         elif tok.startswith("--slots="):
             val = tok.split("=", 1)[1]
             parse_slots_arg(val)
+            if found_slots is not None:
+                raise ValueError("--slots 不能重复指定")
             found_slots = val
             i += 1
         else:
             rest.append(tok)
             i += 1
     return found_slots, rest
+
+
+def _strip_leading_remainder_sep(tokens: list[str]) -> list[str]:
+    """剥离 `argparse.REMAINDER` 在控制旗标提取后残留的单个前导 `--` 分隔符（纯函数，P2-4）。"""
+    if tokens and tokens[0] == "--":
+        return list(tokens[1:])
+    return list(tokens)
 
 
 def _extract_run_control_flags(
@@ -2786,8 +2832,14 @@ def run_rsync(
     src: str,
     dst: str,
     extra_excludes: list[str] | None = None,
+    *,
+    only_files: list[str] | None = None,
 ) -> subprocess.CompletedProcess:
-    """执行安全 rsync 增量同步。"""
+    """执行安全 rsync 增量同步。
+
+    当 `only_files` 给定（分片拉回白名单模式，P0-2）时，在防御排除之后仅 `--include` 白名单内的
+    顶层文件并以 `--exclude *` 封口，绝不同步兄弟槽位旧音频、旧拆法分片清单或主 `manifest.json`。
+    """
     excludes = [
         "*.local.json",
         ".git",
@@ -2798,9 +2850,13 @@ def run_rsync(
     if extra_excludes:
         excludes.extend(extra_excludes)
 
-    exclude_args = []
+    filter_args: list[str] = []
     for ex in excludes:
-        exclude_args.extend(["--exclude", ex])
+        filter_args.extend(["--exclude", ex])
+    if only_files is not None:
+        for fname in only_files:
+            filter_args.extend(["--include", fname])
+        filter_args.extend(["--exclude", "*"])
 
     cmd = [
         "rsync",
@@ -2809,7 +2865,7 @@ def run_rsync(
         "--checksum",
         "-e",
         " ".join(shlex.quote(a) for a in ssh_base()),
-        *exclude_args,
+        *filter_args,
         src,
         dst,
     ]
@@ -3301,7 +3357,12 @@ def cmd_wait(args: argparse.Namespace) -> int:
         job_id = session_name
         if not any(j["job_id"] == job_id for j in jobs):
             task_hint = session_name.removeprefix("ava-")
-            match = cloud_drive.latest_job_for(drive_root, task=task_hint) or (jobs[0] if jobs else None)
+            expected_shard = getattr(args, "_expected_shard", None)
+            match = (
+                cloud_drive.latest_job_for(drive_root, task=task_hint, shard_spec=expected_shard)
+                or cloud_drive.latest_job_for(drive_root, task=task_hint)
+                or (jobs[0] if jobs else None)
+            )
             if not match:
                 print("FAIL Drive 队列中没有任何任务可等待", file=sys.stderr)
                 return 1
@@ -6508,8 +6569,13 @@ def _verify_pulled_outputs(
     slot: str = DEFAULT_SLOT,
     rsync_failed: bool = False,
     expected_shard: str | None = None,
+    shard_only: bool = False,
 ) -> int:
-    """统一校验从云端拉回的本期产物（SSH 与 Drive 后端共用；兼容单卡全量与多槽位分片清单）。"""
+    """统一校验从云端拉回的本期产物（SSH 与 Drive 后端共用；兼容单卡全量与多槽位分片清单）。
+
+    当 `shard_only=True`（多槽位分片拉回，只同步 `03-audio/`）时，仅校验本分片清单与传输状态，
+    不因槽位历史会话里曾跑过 `probe`/`captions` 而误报拒合（P1-6）。
+    """
     session_tasks: list[str] = []
     session_shard: str | None = None
     sfile = session_file_for(provider, slot, migrate=False)
@@ -6536,7 +6602,19 @@ def _verify_pulled_outputs(
     verified_any = False
     has_failure = bool(rsync_failed)
 
-    if session_tasks or expected_shard:
+    if shard_only and shard_mf is not None:
+        if shard_mf.exists():
+            try:
+                json.loads(shard_mf.read_text(encoding="utf-8"))
+                print(f"[OK] 03-audio/{shard_mf.name} 结构校验通过。")
+                verified_any = True
+            except Exception as e:
+                print(f"FAIL 拉回的分片清单 {shard_mf.name} 损坏: {e}", file=sys.stderr)
+                has_failure = True
+        else:
+            print(f"FAIL 本次分片 tts 任务未拉回 03-audio/{shard_mf.name}", file=sys.stderr)
+            has_failure = True
+    elif session_tasks or expected_shard:
         if "probe" in session_tasks:
             if probe_log.exists():
                 print(f"[OK] 03-audio/probe.log 已拉回: {probe_log.read_text(encoding='utf-8').strip()[:80]}")
@@ -6648,6 +6726,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         extra_wait, extra_no_auto_sync, extra_w_int, extra_w_to, clean_extra = _extract_run_control_flags(
             rest_after_slots
         )
+        clean_extra = _strip_leading_remainder_sep(clean_extra)
     except ValueError as exc:
         raise SystemExit(f"FAIL {exc}") from exc
 
@@ -6658,7 +6737,10 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     cli_prov = extra_provider if extra_provider is not None else getattr(args, "provider", None)
     cli_slot = extra_slot if extra_slot is not None else getattr(args, "slot", None)
-    cli_slots = extra_slots if extra_slots is not None else getattr(args, "slots", None)
+    top_slots = getattr(args, "slots", None)
+    if extra_slots is not None and top_slots is not None:
+        raise SystemExit("FAIL --slots 不能重复指定")
+    cli_slots = extra_slots if extra_slots is not None else top_slots
 
     if cli_slots is not None:
         if cli_slot is not None:
@@ -6702,15 +6784,20 @@ def cmd_run(args: argparse.Namespace) -> int:
         if do_wait and launched:
             for p in launched:
                 print(f"\n[*] [多槽位等待] 槽位 {p['slot']}（分片 {p['shard']}）...")
-                wrc = cmd_wait(argparse.Namespace(
-                    provider=cli_prov,
-                    slot=p["slot"],
-                    session=p["session"],
-                    session_opt=None,
-                    interval=wait_interval if wait_interval is not None else 15.0,
-                    timeout=wait_timeout if wait_timeout is not None else 1800.0,
-                    raw=False,
-                ))
+                try:
+                    wrc = cmd_wait(argparse.Namespace(
+                        provider=cli_prov,
+                        slot=p["slot"],
+                        session=p["session"],
+                        session_opt=None,
+                        interval=wait_interval if wait_interval is not None else 15.0,
+                        timeout=wait_timeout if wait_timeout is not None else 1800.0,
+                        raw=False,
+                        _expected_shard=p["shard"],
+                    ))
+                except SystemExit as ex:
+                    print(f"FAIL 槽位 {p['slot']}（分片 {p['shard']}）等待异常退出：{ex.code}", file=sys.stderr)
+                    wrc = 1
                 if wrc != 0:
                     failed_slots.append(f"{p['slot']}({p['shard']}:wait)")
 
@@ -6946,18 +7033,42 @@ def cmd_pull(args: argparse.Namespace) -> int:
         # 多槽位分片拉回只同步音频目录，避免互相覆盖其他产物
         sync_items = ["03-audio/"]
 
+    shard_allowed_files: list[str] | None = None
+    if eff_shard:
+        try:
+            shard_allowed_files = shard_pull_allowed_files(ep_dir, eff_shard)
+        except ValueError as exc:
+            raise SystemExit(f"FAIL {exc}") from exc
+
     if provider == "colab-drive":
         drive_root = _require_drive_root(ctx)
         active = cloud_drive.active_drive_jobs(drive_root)
         if active:
             print(f"[*] 提示: Drive 队列仍有未完成任务 ({active})")
-        job_id, pulled = cloud_drive.pull_drive_outputs(drive_root, ep_dir, rel_path, sync_items)
+        if eff_shard and shard_allowed_files is not None:
+            job_id, pulled = cloud_drive.pull_drive_outputs(
+                drive_root,
+                ep_dir,
+                rel_path,
+                sync_items,
+                only_names_by_item={"03-audio": set(shard_allowed_files)},
+                exclude_names_by_item={"03-audio": set(shard_pull_excludes())},
+                shard_spec=eff_shard,
+            )
+        else:
+            job_id, pulled = cloud_drive.pull_drive_outputs(drive_root, ep_dir, rel_path, sync_items)
         if not job_id:
             print(f"[*] Drive 队列尚未找到 {rel_path} 的任务输出。")
         else:
             for item in pulled:
                 print(f"  ✓ 已从 Drive ({job_id}) 拉取: {item}")
-        return _verify_pulled_outputs(ep_dir, provider=provider, slot=slot, expected_shard=eff_shard)
+        return _verify_pulled_outputs(
+            ep_dir,
+            provider=provider,
+            slot=slot,
+            expected_shard=eff_shard,
+            shard_only=bool(expected_shard),
+        )
 
     _require_local_cloudflared(ctx["profile"])
     host = ctx["host"]
@@ -6987,7 +7098,12 @@ def cmd_pull(args: argparse.Namespace) -> int:
             skipped_optional += 1
             continue
         if eff_shard and src.rstrip("/").endswith("/03-audio"):
-            res = run_rsync(f"{host}:{src}", dst, extra_excludes=shard_pull_excludes())
+            res = run_rsync(
+                f"{host}:{src}",
+                dst,
+                extra_excludes=shard_pull_excludes(),
+                only_files=shard_allowed_files,
+            )
         else:
             res = run_rsync(f"{host}:{src}", dst)
         if res.returncode == 0:
@@ -7001,7 +7117,12 @@ def cmd_pull(args: argparse.Namespace) -> int:
         print(f"  （已跳过 {skipped_optional} 项远端尚未生成的可选产物）")
 
     return _verify_pulled_outputs(
-        ep_dir, provider=provider, slot=slot, rsync_failed=rsync_failed, expected_shard=eff_shard
+        ep_dir,
+        provider=provider,
+        slot=slot,
+        rsync_failed=rsync_failed,
+        expected_shard=eff_shard,
+        shard_only=bool(expected_shard),
     )
 
 
@@ -7289,7 +7410,10 @@ def validate_cloud_cli_args(
                 _, extra_slot_v, rest_after_cloud = _extract_cloud_flags_from_extra(raw_extra)
                 extra_slots_v, rest_after_slots = _extract_slots_from_extra(rest_after_cloud)
                 _, _, w_int, w_to, clean_extra = _extract_run_control_flags(rest_after_slots)
+                clean_extra = _strip_leading_remainder_sep(clean_extra)
                 eff_slot = extra_slot_v if extra_slot_v is not None else slot_val
+                if extra_slots_v is not None and slots_val is not None:
+                    return False, "--slots 不能重复指定"
                 eff_slots = extra_slots_v if extra_slots_v is not None else slots_val
                 if getattr(ns, "wait_interval", None) is not None and ns.wait_interval <= 0:
                     return False, f"--wait-interval 必须大于 0: {ns.wait_interval}"

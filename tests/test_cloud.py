@@ -4080,7 +4080,53 @@ class TestMultiSlotShardedTtsD178:
         bad3, m3 = cloud.validate_cloud_cli_args(["run", str(ep), "captions", "--slots", "t1,t2"], root=tmp_path)
         assert not bad3 and "仅支持 tts" in m3
 
-    def test_cmd_run与cmd_pull多槽位分片分发拉回与自动合并(self, tmp_path, monkeypatch):
+        # P1-7：单槽位 --shard 与互斥参数及冲突重复 --shard 在审批前预检即拦截（绝不裸抛或烧审批）
+        for bad_args in (
+            ["run", str(ep), "tts", "--", "--shard", "1/2", "--redo", "1"],
+            ["run", str(ep), "tts", "--", "--shard", "1/2", "--apply-patch"],
+            ["run", str(ep), "tts", "--", "--shard", "1/2", "--allow-engine-mix"],
+            ["run", str(ep), "tts", "--", "--shard", "1/2", "--shard", "2/2"],
+        ):
+            ok_b, msg_b = cloud.validate_cloud_cli_args(bad_args, root=tmp_path)
+            assert not ok_b, f"{bad_args} 应被拦截，实际通过"
+            assert "互斥" in msg_b or "重复" in msg_b
+
+        # P2-4：--slots 重复指定报错不静默覆盖；--slots t1,t2 -- --wait 剥离残留 -- 合法通过
+        ok_dup1, msg_dup1 = cloud.validate_cloud_cli_args(
+            ["run", str(ep), "tts", "--slots", "t1,t2", "--slots", "t3,t4"], root=tmp_path
+        )
+        assert not ok_dup1 and "重复" in msg_dup1
+        ok_dup2, msg_dup2 = cloud.validate_cloud_cli_args(
+            ["run", "--slots", "t1,t2", str(ep), "tts", "--slots", "t3,t4"], root=tmp_path
+        )
+        assert not ok_dup2 and "重复" in msg_dup2
+        ok_wait, msg_wait = cloud.validate_cloud_cli_args(
+            ["run", str(ep), "tts", "--slots", "t1,t2", "--", "--wait"], root=tmp_path
+        )
+        assert ok_wait, msg_wait
+
+    def test_run_rsync_only_files精确生成白名单与兜底排除(self, monkeypatch):
+        import subprocess
+
+        seen: list[list[str]] = []
+        monkeypatch.setattr(
+            subprocess, "run",
+            lambda cmd, **kw: (seen.append(list(cmd)) or subprocess.CompletedProcess(cmd, 0, "", "")),
+        )
+        cloud.run_rsync(
+            "host:/r/03-audio/", "/local/03-audio/",
+            extra_excludes=cloud.shard_pull_excludes(),
+            only_files=["manifest.shard-2-of-2.json", "seg-02.wav"],
+        )
+        cmd = seen[0]
+        # 防御排除在前，随后 --include 本片白名单，最后 --exclude * 彻底封死兄弟槽位旧文件
+        inc_idx = cmd.index("--include")
+        star_idx = len(cmd) - 1 - cmd[::-1].index("*")
+        assert cmd[star_idx - 1] == "--exclude"
+        assert cmd.index("manifest.json") < inc_idx < star_idx
+        assert "manifest.shard-2-of-2.json" in cmd and "seg-02.wav" in cmd
+
+    def test_cmd_run与cmd_pull多槽位分片分发拉回与白名单防覆写及自动合并(self, tmp_path, monkeypatch):
         import struct
         import subprocess
         import wave
@@ -4116,10 +4162,10 @@ class TestMultiSlotShardedTtsD178:
         monkeypatch.setattr(cloud, "_ensure_remote_code_synced", lambda *a, **k: None)
         monkeypatch.setattr(cloud, "_require_local_cloudflared", lambda *a, **k: None)
 
-        # 为两槽位创建活跃会话，验证 tts_shard 落账
-        for s in ("t1", "t2"):
+        # 为两槽位创建活跃会话，并故意在 t2 塞入历史 probe/captions（验证 P1-6 不误拒）
+        for s, old_tasks in (("t1", []), ("t2", ["probe", "captions"])):
             sf = cloud.session_file_for("colab", s, migrate=False)
-            sf.write_text(json.dumps({"provider": "colab", "slot": s, "tasks": []}), encoding="utf-8")
+            sf.write_text(json.dumps({"provider": "colab", "slot": s, "tasks": old_tasks}), encoding="utf-8")
 
         launched_cmds: list[tuple[str, str]] = []
 
@@ -4145,44 +4191,92 @@ class TestMultiSlotShardedTtsD178:
         assert json.loads(cloud.session_file_for("colab", "t1", migrate=False).read_text())["tts_shard"] == "1/2"
         assert json.loads(cloud.session_file_for("colab", "t2", migrate=False).read_text())["tts_shard"] == "2/2"
 
-        # 2) 多槽位拉回：校验 rsync 传了 shard_pull_excludes（不覆写 manifest.json），且全齐后自动合并
+        # 1b) P1-7：--slots --wait 遇首槽位 SystemExit 时不中断等待第二槽位
+        waited_slots: list[str] = []
+
+        def fake_wait(ns):
+            waited_slots.append(ns.slot)
+            if ns.slot == "t1":
+                raise SystemExit("FAIL t1 隧道断开")
+            return 0
+
+        monkeypatch.setattr(cloud, "cmd_wait", fake_wait)
+        rc_wait_fail = cloud.cmd_run(argparse.Namespace(
+            provider="colab", slot=None, slots="t1,t2", target=ep, task="tts",
+            extra=[], wait=True, no_auto_sync=True, wait_interval=None, wait_timeout=None,
+        ))
+        assert rc_wait_fail == 1
+        assert waited_slots == ["t1", "t2"]
+
+        # 2) 多槽位拉回（P0-2 + P1-6 + P1-8）：构造模拟远端目录，其中 t2 故意藏有旧版截断 seg-01.wav、
+        #    脏 manifest.json 与旧拆法 manifest.shard-1-of-3.json；按 only_files 过滤模拟真实 rsync 行为
         vo_hash = tts_mod.compute_script_vo_hash(ep / "02-script.md")
         fp = {
             "engine": "qwen3_tts_cuda", "model": "Qwen3", "ref_audio": "r.wav", "icl_anchor_audio": None,
             "readings": "r1", "injections": "i1", "synth_logic": tts_mod.SYNTH_LOGIC_VERSION,
         }
-        rsync_calls: list[tuple[str, str, list[str] | None]] = []
 
-        def write_wav(p: Path):
+        def write_wav(p: Path, secs: float = 1.2):
+            nframes = int(round(24000 * secs))
             with wave.open(str(p), "wb") as w:
                 w.setnchannels(1); w.setsampwidth(2); w.setframerate(24000)
-                w.writeframes(struct.pack("<1000h", *([1000] * 1000)))
+                w.writeframes(struct.pack(f"<{nframes}h", *([500] * nframes)))
 
-        def fake_rsync(src: str, dst: str, extra_excludes=None):
-            rsync_calls.append((src, dst, list(extra_excludes) if extra_excludes is not None else None))
-            out_dir = Path(dst)
-            out_dir.mkdir(parents=True, exist_ok=True)
-            k = 1 if src.startswith("ava-colab-t1:") else 2
-            write_wav(out_dir / f"seg-{k:02d}.wav")
+        remote_t1 = tmp_path / "remote_t1"
+        remote_t2 = tmp_path / "remote_t2"
+        remote_t1.mkdir()
+        remote_t2.mkdir()
+        for k, rdir in ((1, remote_t1), (2, remote_t2)):
+            write_wav(rdir / f"seg-{k:02d}.wav", secs=1.2)
             row = {
                 "index": k, "label": str(k), "text": f"第{'一' if k == 1 else '二'}段。",
                 "file": f"seg-{k:02d}.wav", "duration": 1.2, "cer": 0.0, "attempts": 1,
                 "sentences": [{"text": f"第{'一' if k == 1 else '二'}段。", "start": 0.0, "duration": 0.5}],
-                "seeds_used": [7], "synth_logic": tts_mod.SYNTH_LOGIC_VERSION,
+                "seeds_used": [7], "seed_base": 7, "synth_logic": tts_mod.SYNTH_LOGIC_VERSION,
             }
-            (out_dir / f"manifest.shard-{k}-of-2.json").write_text(json.dumps({
+            (rdir / f"manifest.shard-{k}-of-2.json").write_text(json.dumps({
                 "script_vo_hash": vo_hash, **fp,
                 "shard": {"index": k, "total": 2, "expected_total_segments": 2},
                 "total_duration": 1.2, "human_review": None, "segments": [row],
             }, ensure_ascii=False), encoding="utf-8")
+        # 在 t2 远端故意埋雷：旧兄弟 seg-01.wav（短 0.1s）、脏 manifest.json、旧分片 manifest.shard-1-of-3.json
+        write_wav(remote_t2 / "seg-01.wav", secs=0.1)
+        (remote_t2 / "manifest.json").write_text("{\"stale\": true}", encoding="utf-8")
+        (remote_t2 / "manifest.shard-1-of-3.json").write_text("{}", encoding="utf-8")
+
+        rsync_calls: list[tuple[str, str, list[str] | None, list[str] | None]] = []
+
+        def fake_rsync(src: str, dst: str, extra_excludes=None, *, only_files=None):
+            rsync_calls.append((
+                src, dst,
+                list(extra_excludes) if extra_excludes is not None else None,
+                list(only_files) if only_files is not None else None,
+            ))
+            out_dir = Path(dst)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            rdir = remote_t1 if src.startswith("ava-colab-t1:") else remote_t2
+            excl_set = set(extra_excludes or ())
+            for f in rdir.iterdir():
+                if not f.is_file():
+                    continue
+                if f.name in excl_set:
+                    continue
+                if only_files is not None and f.name not in only_files:
+                    continue
+                (out_dir / f.name).write_bytes(f.read_bytes())
             return subprocess.CompletedProcess(["rsync"], 0, stdout="", stderr="")
 
         monkeypatch.setattr(cloud, "run_rsync", fake_rsync)
         rc_pull = cloud.cmd_pull(argparse.Namespace(provider="colab", slot=None, slots="t1,t2", target=ep))
         assert rc_pull == 0
         assert len(rsync_calls) == 2
-        for _, _, excl in rsync_calls:
+        assert rsync_calls[0][3] == ["manifest.shard-1-of-2.json", "seg-01.wav"]
+        assert rsync_calls[1][3] == ["manifest.shard-2-of-2.json", "seg-02.wav"]
+        for _, _, excl, _ in rsync_calls:
             assert excl is not None and "manifest.json" in excl and "corrections.json" in excl
+        # 确认 t2 的旧 seg-01.wav（0.1s）没有覆写 t1 的新 seg-01.wav（1.2s），且未拖回旧 1-of-3 清单
+        assert tts_mod._probe_wav_duration(ep / "03-audio" / "seg-01.wav") == pytest.approx(1.2, abs=0.01)
+        assert not (ep / "03-audio" / "manifest.shard-1-of-3.json").exists()
         merged = json.loads((ep / "03-audio" / "manifest.json").read_text(encoding="utf-8"))
         assert [r["index"] for r in merged["segments"]] == [1, 2]
 
@@ -4190,16 +4284,139 @@ class TestMultiSlotShardedTtsD178:
         (ep / "03-audio" / "manifest.json").unlink()
         (ep / "03-audio" / "manifest.shard-2-of-2.json").unlink()
 
-        def fake_rsync_partial(src: str, dst: str, extra_excludes=None):
+        def fake_rsync_partial(src: str, dst: str, extra_excludes=None, *, only_files=None):
             if src.startswith("ava-colab-t2:"):
                 return subprocess.CompletedProcess(["rsync"], 23, stdout="", stderr="connection lost")
-            return fake_rsync(src, dst, extra_excludes=extra_excludes)
+            return fake_rsync(src, dst, extra_excludes=extra_excludes, only_files=only_files)
 
         monkeypatch.setattr(cloud, "run_rsync", fake_rsync_partial)
         rc_fail = cloud.cmd_pull(argparse.Namespace(provider="colab", slot=None, slots="t1,t2", target=ep))
         assert rc_fail == 1
         assert (ep / "03-audio" / "manifest.shard-1-of-2.json").is_file()
         assert not (ep / "03-audio" / "manifest.json").exists()
+
+    def test_cmd_pull多槽位colab_drive严格按白名单拉回不覆写manifest与corrections与兄弟音频(
+        self, tmp_path, monkeypatch
+    ):
+        """P0-2 红路径：colab-drive 多槽位拉回时不得覆写本地 manifest.json / corrections.json / attic / 兄弟 WAV。"""
+        import struct
+        import wave
+        from pipeline import cloud_drive, paths
+        from pipeline import tts as tts_mod
+
+        data = tmp_path / "data"
+        (data / "library").mkdir(parents=True)
+        (data / "cloud" / "sessions").mkdir(parents=True)
+        cfg_dir = tmp_path / "config"
+        cfg_dir.mkdir(parents=True)
+        ep = data / "episodes" / "01-drive"
+        local_audio = ep / "03-audio"
+        (local_audio / "attic").mkdir(parents=True)
+        (ep / "02-script.md").write_text(
+            "## 段落 1\n配音：第一段。\n\n## 段落 2\n配音：第二段。\n", encoding="utf-8"
+        )
+        # 本地预置珍贵的 human_review、corrections.json 与 attic 快照
+        (local_audio / "manifest.json").write_text(
+            json.dumps({"human_review": {"voice_stability": 5}}, ensure_ascii=False), encoding="utf-8"
+        )
+        (local_audio / "corrections.json").write_text('{"keep": "local"}', encoding="utf-8")
+        (local_audio / "attic" / "local_snap.wav").write_bytes(b"LOCAL_ATTIC")
+
+        drive_root = tmp_path / "drive"
+        drive_root.mkdir()
+        (cfg_dir / "cloud.json").write_text(json.dumps({"provider": "colab-drive"}), encoding="utf-8")
+        (cfg_dir / "cloud.local.json").write_text(json.dumps({
+            "active_provider": "colab-drive",
+            "profiles": {
+                "colab-drive": {
+                    "drive_root": str(drive_root),
+                    "slots": {
+                        "d1": {"drive_root": str(drive_root)},
+                        "d2": {"drive_root": str(drive_root)},
+                    },
+                }
+            },
+        }), encoding="utf-8")
+
+        monkeypatch.setattr(paths, "ROOT", tmp_path)
+        monkeypatch.setattr(paths, "DATA", data)
+        monkeypatch.setattr(paths, "CONFIG", cfg_dir)
+
+        def write_wav(p: Path, secs: float = 1.0):
+            nframes = int(round(24000 * secs))
+            with wave.open(str(p), "wb") as w:
+                w.setnchannels(1); w.setsampwidth(2); w.setframerate(24000)
+                w.writeframes(struct.pack(f"<{nframes}h", *([300] * nframes)))
+
+        vo_hash = tts_mod.compute_script_vo_hash(ep / "02-script.md")
+        fp = {
+            "engine": "qwen3_tts_cuda", "model": "Qwen3", "ref_audio": "r.wav", "icl_anchor_audio": None,
+            "readings": "r1", "injections": "i1", "synth_logic": tts_mod.SYNTH_LOGIC_VERSION,
+        }
+        rel_path = "data/episodes/01-drive"
+        for k in (1, 2):
+            job_id = f"ep_tts_20261209_00000{k}"
+            jdir = cloud_drive.submit_drive_job(
+                drive_root, job_id=job_id, task="tts", ep_rel_path=rel_path, extra_args=f"--shard {k}/2"
+            )
+            out_a = jdir / "output" / rel_path / "03-audio"
+            (out_a / "attic").mkdir(parents=True)
+            write_wav(out_a / f"seg-{k:02d}.wav", secs=1.0)
+            row = {
+                "index": k, "label": str(k), "text": f"第{'一' if k == 1 else '二'}段。",
+                "file": f"seg-{k:02d}.wav", "duration": 1.0, "cer": 0.0, "attempts": 1,
+                "sentences": [{"text": f"第{'一' if k == 1 else '二'}段。", "start": 0.0, "duration": 0.5}],
+                "seeds_used": [7], "seed_base": 7, "synth_logic": tts_mod.SYNTH_LOGIC_VERSION,
+            }
+            (out_a / f"manifest.shard-{k}-of-2.json").write_text(json.dumps({
+                "script_vo_hash": vo_hash, **fp,
+                "shard": {"index": k, "total": 2, "expected_total_segments": 2},
+                "total_duration": 1.0, "human_review": None, "segments": [row],
+            }, ensure_ascii=False), encoding="utf-8")
+            # 在两个 Drive 输出中都埋入干扰文件：脏 manifest/corrections/attic 与兄弟旧 WAV（0.1s）
+            (out_a / "manifest.json").write_text('{"corrupt": true}', encoding="utf-8")
+            (out_a / "corrections.json").write_text('{"evil": true}', encoding="utf-8")
+            (out_a / "attic" / "remote_evil.wav").write_bytes(b"EVIL")
+            if k == 2:
+                write_wav(out_a / "seg-01.wav", secs=0.1)
+
+        rc = cloud.cmd_pull(argparse.Namespace(provider="colab-drive", slot=None, slots="d1,d2", target=ep))
+        assert rc == 0
+        # 本地 corrections.json / attic / human_review 与兄弟新音频 seg-01.wav 均完整保住
+        assert (local_audio / "corrections.json").read_text(encoding="utf-8") == '{"keep": "local"}'
+        assert not (local_audio / "attic" / "remote_evil.wav").exists()
+        assert (local_audio / "attic" / "local_snap.wav").read_bytes() == b"LOCAL_ATTIC"
+        assert tts_mod._probe_wav_duration(local_audio / "seg-01.wav") == pytest.approx(1.0, abs=0.01)
+        merged = json.loads((local_audio / "manifest.json").read_text(encoding="utf-8"))
+        assert merged["human_review"] == {"voice_stability": 5}
+        assert [r["index"] for r in merged["segments"]] == [1, 2]
+
+    def test_cmd_push多槽位依次推送与单槽位失败汇报(self, tmp_path, monkeypatch):
+        from pipeline import paths
+
+        data = tmp_path / "data"
+        (data / "library").mkdir(parents=True)
+        ep = data / "episodes" / "01-push"
+        ep.mkdir(parents=True)
+        monkeypatch.setattr(paths, "ROOT", tmp_path)
+        monkeypatch.setattr(paths, "DATA", data)
+
+        pushed: list[str] = []
+        orig_push = cloud.cmd_push
+
+        def spy_push(ns):
+            if getattr(ns, "slots", None):
+                return orig_push(ns)
+            pushed.append(ns.slot)
+            if ns.slot == "s2":
+                raise SystemExit("FAIL s2 不可达")
+            return 0
+
+        monkeypatch.setattr(cloud, "cmd_push", spy_push)
+        rc = orig_push(argparse.Namespace(provider="colab", slot=None, slots="s1,s2,s3", target=ep, with_audio=False))
+        assert rc == 1
+        assert pushed == ["s1", "s2", "s3"]
+
 
 
 

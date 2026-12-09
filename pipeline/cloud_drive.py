@@ -15,9 +15,11 @@
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 import re
+import shlex
 import shutil
 import time
 from datetime import datetime
@@ -86,11 +88,37 @@ def is_drive_reachable(drive_root: Path | None) -> bool:
         return False
 
 
-def _copy_tree_filtered(src: Path, dst: Path, *, exclude_attic: bool = True) -> list[str]:
-    """递归复制文件到 dst，过滤本地机密（*.local.json）与缓存文件，返回复制的相对路径列表。"""
+def _matches_exclude(name: str, parts: set[str], exclude_patterns: set[str]) -> bool:
+    for pat in exclude_patterns:
+        if pat.endswith("/"):
+            if pat.rstrip("/") in parts:
+                return True
+        elif fnmatch.fnmatch(name, pat) or any(fnmatch.fnmatch(pt, pat) for pt in parts):
+            return True
+    return False
+
+
+def _copy_tree_filtered(
+    src: Path,
+    dst: Path,
+    *,
+    exclude_attic: bool = True,
+    exclude_names: set[str] | None = None,
+    only_names: set[str] | None = None,
+) -> list[str]:
+    """递归复制文件到 dst，过滤本地机密（*.local.json）与缓存文件，返回复制的相对路径列表。
+
+    当 `only_names` 给定（分片白名单拉回模式）时，仅复制 `src` 顶层位于白名单中且未命中
+    `exclude_names` 的普通文件，绝不进入 `attic/` 或覆写兄弟槽位音频与主 `manifest.json`。
+    """
     copied: list[str] = []
+    excl_pats = set(exclude_names or ())
     if src.is_file():
         if src.name.endswith(".local.json") or src.name in _SYNC_EXCLUDE_NAMES or src.suffix == ".pyc":
+            return copied
+        if excl_pats and _matches_exclude(src.name, {src.name}, excl_pats):
+            return copied
+        if only_names is not None and src.name not in only_names:
             return copied
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
@@ -100,12 +128,29 @@ def _copy_tree_filtered(src: Path, dst: Path, *, exclude_attic: bool = True) -> 
     if not src.is_dir():
         return copied
 
+    if only_names is not None:
+        dst.mkdir(parents=True, exist_ok=True)
+        for item in sorted(src.iterdir()):
+            if not item.is_file():
+                continue
+            if item.name not in only_names:
+                continue
+            if item.name.endswith(".local.json") or item.name in _SYNC_EXCLUDE_NAMES or item.suffix == ".pyc":
+                continue
+            if excl_pats and _matches_exclude(item.name, {item.name}, excl_pats):
+                continue
+            shutil.copy2(item, dst / item.name)
+            copied.append(item.name)
+        return copied
+
     for item in sorted(src.rglob("*")):
         rel = item.relative_to(src)
         parts = set(rel.parts)
         if parts & (_SYNC_EXCLUDE_NAMES if exclude_attic else (_SYNC_EXCLUDE_NAMES - {"attic"})):
             continue
         if item.name.endswith(".local.json") or item.suffix == ".pyc":
+            continue
+        if excl_pats and _matches_exclude(item.name, parts, excl_pats):
             continue
         target = dst / rel
         if item.is_dir():
@@ -312,14 +357,34 @@ def active_drive_jobs(drive_root: Path) -> list[str]:
     ]
 
 
+def _request_shard_spec(extra_args: str) -> str | None:
+    """从 Drive 任务请求 `extra_args` 中提取规范 `--shard k/N`（纯函数）。"""
+    if not extra_args:
+        return None
+    try:
+        tokens = shlex.split(str(extra_args))
+    except ValueError:
+        return None
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--shard" and i + 1 < len(tokens):
+            return tokens[i + 1].strip()
+        if tok.startswith("--shard="):
+            return tok.split("=", 1)[1].strip()
+        i += 1
+    return None
+
+
 def latest_job_for(
     drive_root: Path,
     *,
     ep_rel_path: str | None = None,
     lib_pool: str | None = None,
     task: str | None = None,
+    shard_spec: str | None = None,
 ) -> dict[str, Any] | None:
-    """查找最近一次匹配本期或番池的任务记录。"""
+    """查找最近一次匹配本期或番池的任务记录（可选按 `--shard k/N` 精确过滤）。"""
     for item in list_drive_jobs(drive_root):
         req = item["request"]
         if task is not None and req.get("task") != task:
@@ -327,6 +392,8 @@ def latest_job_for(
         if ep_rel_path is not None and req.get("ep_rel_path") != ep_rel_path:
             continue
         if lib_pool is not None and req.get("lib_pool") != lib_pool:
+            continue
+        if shard_spec is not None and _request_shard_spec(str(req.get("extra_args") or "")) != shard_spec:
             continue
         return item
     return None
@@ -351,12 +418,20 @@ def pull_drive_outputs(
     rel_path: str,
     sync_items: list[str],
     job_id: str | None = None,
+    *,
+    only_names_by_item: dict[str, set[str]] | None = None,
+    exclude_names_by_item: dict[str, set[str]] | None = None,
+    shard_spec: str | None = None,
 ) -> tuple[str | None, list[str]]:
-    """从 Drive 任务输出目录拉回本期产物，返回 (命中 job_id, 已拉回项列表)。"""
+    """从 Drive 任务输出目录拉回本期产物，返回 (命中 job_id, 已拉回项列表)。
+
+    分片拉回时由调用方传入 `only_names_by_item`、`exclude_names_by_item` 与 `shard_spec`，
+    精确限定只复制该分片专属文件且不覆盖主 `manifest.json` / `corrections.json` / `attic/` 与兄弟音频。
+    """
     item = (
         next((j for j in list_drive_jobs(drive_root) if j["job_id"] == job_id), None)
         if job_id
-        else latest_job_for(drive_root, ep_rel_path=rel_path)
+        else latest_job_for(drive_root, ep_rel_path=rel_path, shard_spec=shard_spec)
     )
     if not item:
         return None, []
@@ -370,12 +445,20 @@ def pull_drive_outputs(
         if not src.exists():
             continue
         dst = ep_dir / clean
+        only_names = (only_names_by_item or {}).get(clean)
+        excl_names = (exclude_names_by_item or {}).get(clean)
         if src.is_dir():
-            files = _copy_tree_filtered(src, dst, exclude_attic=False)
+            files = _copy_tree_filtered(
+                src,
+                dst,
+                exclude_attic=bool(only_names is not None or excl_names is not None),
+                exclude_names=excl_names,
+                only_names=only_names,
+            )
             if files:
                 pulled.append(f"{clean}/ ({len(files)} 文件)")
         else:
-            if _copy_tree_filtered(src, dst):
+            if _copy_tree_filtered(src, dst, exclude_names=excl_names, only_names=only_names):
                 pulled.append(clean)
     return item["job_id"], pulled
 

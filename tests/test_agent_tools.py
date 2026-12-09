@@ -1937,3 +1937,34 @@ def test_cloud_episode_autofill_symlink_fold_and_pre_approval_validation(tmp_pat
     )
     assert not ok_evil, "data/episodes/ 内指向外部目录的软链逃逸必须被拦截"
     assert "符号链接逃逸" in msg_evil or "期目录参数非法" in msg_evil
+
+
+def test_d178_tts_merge_shards自动补位与cloud_slots全命令预检(tmp_path):
+    """D178 P0-4 / P0-5：tts merge-shards 自动补齐期目录；cloud push/pull/run --slots 正常解析与路径折回。"""
+    repo = tmp_path / "repo"
+    ext_data = tmp_path / "ext_ssd" / "data"
+    ep_real = ext_data / "episodes" / "01-long"
+    ep_real.mkdir(parents=True)
+    repo.mkdir()
+    (repo / "data").symlink_to(ext_data)
+
+    # P0-4：tts merge-shards 自动补齐期目录，支持 --shards 与 --cleanup
+    ok_ms, msg_ms, argv_ms = validate_pipeline_command(
+        "tts merge-shards --shards 3 --cleanup", ep_dir=ep_real, root=repo
+    )
+    assert ok_ms, msg_ms
+    assert argv_ms[3:5] == ["merge-shards", str(ep_real.resolve())]
+    assert "--shards" in argv_ms and "--cleanup" in argv_ms
+
+    # P0-5：cloud run / push / pull 带 --slots（含省略期目录、相对路径与外置盘绝对路径折回）
+    for cmd, expect_sub in (
+        ("cloud run --slots t1,t2 tts", ["run", "--slots", "t1,t2", "data/episodes/01-long", "tts"]),
+        ("cloud push --slots t1,t2 data/episodes/01-long", ["push", "--slots", "t1,t2", "data/episodes/01-long"]),
+        ("cloud pull --slots t1,t2 data/episodes/01-long", ["pull", "--slots", "t1,t2", "data/episodes/01-long"]),
+        (f"cloud run --slots t1,t2 {ep_real} tts", ["run", "--slots", "t1,t2", "data/episodes/01-long", "tts"]),
+        ("cloud pull --slots t1,t2", ["pull", "data/episodes/01-long", "--slots", "t1,t2"]),
+    ):
+        ok_c, msg_c, argv_c = validate_pipeline_command(cmd, ep_dir=ep_real, root=repo)
+        assert ok_c, f"{cmd} -> {msg_c}"
+        assert argv_c[3:] == expect_sub
+

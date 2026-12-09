@@ -565,6 +565,8 @@ def _parse_captions_extra_tokens(extra_args: str, ep_rel_path: str) -> list[str]
     while i < len(tokens):
         t = tokens[i]
         if t.startswith("--"):
+            if t == "--shard" or t.startswith("--shard="):
+                raise ValueError("参数 --shard 仅支持 tts 任务")
             if t in cloud.EXTRA_ARG_BOOLEAN:
                 extra_flags.append(t)
                 i += 1

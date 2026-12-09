@@ -4688,7 +4688,8 @@ class TestTtsShardingD178:
 
             def synthesize(self, text, dest, attempt, seed=0, emo_params=None, voice=None):
                 wav_text_map[dest] = text
-                TestTtsShardingD178._write_pcm_wav(dest, secs=0.3)
+                # 按估算时长写入真实 PCM WAV 帧数，确保实测 WAV 时长与 manifest 严格吻合（S1）
+                TestTtsShardingD178._write_pcm_wav(dest, secs=max(0.25, round(t.expected_duration(text), 3)))
 
         def fake_transcribe(p: Path) -> str:
             txt = wav_text_map[p]
@@ -4700,14 +4701,7 @@ class TestTtsShardingD178:
 
         def fake_probe_duration(p: Path) -> float:
             with wave.open(str(p), "rb") as w:
-                n_frames = w.getnframes()
-                sr = w.getframerate()
-            # 裸句估算时长 + 段尾真实补零秒数（体现 pause_after 差异）
-            raw_s = n_frames / sr
-            if p in wav_text_map:
-                return round(t.expected_duration(wav_text_map[p]), 3)
-            # _pad_tail 写完后，dest 不在 wav_text_map 里，按帧数增幅反映真实尾静音秒数
-            return round(1.5 + max(0.0, raw_s - 0.3), 3)
+                return round(w.getnframes() / w.getframerate(), 3)
 
         monkeypatch.setattr(t, "Engine", StubEngine)
         monkeypatch.setattr(t, "transcribe", fake_transcribe)
@@ -4856,7 +4850,45 @@ class TestTtsShardingD178:
             t.merge_shard_manifests([(1, 2, d1), (2, 2, d2_bad_meta)], segs,
                                     expected_vo_hash="hash-ok", existing_files=files)
 
-    def test_merge_shards_损坏wav拒合且不落盘残缺manifest_互斥参数拒收(self, tmp_path, monkeypatch):
+        # 10) P2-3：NaN / Inf 非有限数拦截
+        for bad_num in (float("nan"), float("inf")):
+            with pytest.raises(ValueError, match="duration"):
+                t.merge_shard_manifests(
+                    [(1, 2, d1), (2, 2, shard_doc(2, 2, [row(3, duration=bad_num), row(4)]))],
+                    segs, expected_vo_hash="hash-ok", existing_files=files,
+                )
+            with pytest.raises(ValueError, match="cer"):
+                t.merge_shard_manifests(
+                    [(1, 2, d1), (2, 2, shard_doc(2, 2, [row(3, cer=bad_num), row(4)]))],
+                    segs, expected_vo_hash="hash-ok", existing_files=files,
+                )
+
+        # 11) P2-3：跨槽位 seed_base 不一致拦截（防止不同 voice.cloud.json seed_offset 混血）
+        d1_sb = shard_doc(1, 2, [row(1, seed_base=7), row(2, seed_base=7)])
+        d2_sb_diff = shard_doc(2, 2, [row(3, seed_base=99), row(4, seed_base=99)])
+        with pytest.raises(ValueError, match="seed_base 不一致"):
+            t.merge_shard_manifests(
+                [(1, 2, d1_sb), (2, 2, d2_sb_diff)], segs,
+                expected_vo_hash="hash-ok", existing_files=files,
+            )
+
+        # 12) P1-8：实测 WAV 时长与清单声明偏差 > 0.15s 拒合（拦截兄弟槽位覆盖或截断）
+        wav_durs = {f"seg-{i:02d}.wav": 2.0 for i in range(1, 5)}
+        ok_dur = t.merge_shard_manifests(
+            [(1, 2, d1), (2, 2, d2)], segs,
+            expected_vo_hash="hash-ok", existing_files=files, existing_wav_durations=wav_durs,
+        )
+        assert len(ok_dur["segments"]) == 4
+        with pytest.raises(ValueError, match="实测时长"):
+            t.merge_shard_manifests(
+                [(1, 2, d1), (2, 2, d2)], segs,
+                expected_vo_hash="hash-ok", existing_files=files,
+                existing_wav_durations={**wav_durs, "seg-03.wav": 0.05},
+            )
+
+    def test_merge_shards_损坏wav与时长失配拒合_定向合并旧残留与cleanup_互斥锁校验(
+        self, tmp_path, monkeypatch, capsys
+    ):
         data = tmp_path / "data"
         (data / "library").mkdir(parents=True)
         ep = data / "episodes" / "01-badwav"
@@ -4876,22 +4908,166 @@ class TestTtsShardingD178:
                 "index": k, "label": str(k), "text": f"{'一' if k == 1 else '二'}段。",
                 "file": f"seg-{k:02d}.wav", "duration": 1.0, "cer": 0.0, "attempts": 1,
                 "sentences": [{"text": f"{'一' if k == 1 else '二'}段。", "start": 0.0, "duration": 0.6}],
-                "seeds_used": [7], "synth_logic": t.SYNTH_LOGIC_VERSION,
+                "seeds_used": [7], "seed_base": 7, "synth_logic": t.SYNTH_LOGIC_VERSION,
             }
             (audio / f"manifest.shard-{k}-of-2.json").write_text(json.dumps({
                 "script_vo_hash": vo_hash, **fp,
                 "shard": {"index": k, "total": 2, "expected_total_segments": 2},
                 "total_duration": 1.0, "human_review": None, "segments": [row],
             }, ensure_ascii=False), encoding="utf-8")
-        self._write_pcm_wav(audio / "seg-01.wav")
-        (audio / "seg-02.wav").write_bytes(b"NOT_A_WAV_HEADER")
 
+        # 1) 损坏 WAV 拒合
+        self._write_pcm_wav(audio / "seg-01.wav", secs=1.0)
+        (audio / "seg-02.wav").write_bytes(b"NOT_A_WAV_HEADER")
         with pytest.raises(SystemExit, match="缺少有效音频文件 seg-02.wav"):
             t.merge_shards(ep, expected_total=2)
         assert not (audio / "manifest.json").exists(), "校验失败绝不能写出残缺 manifest.json"
 
-        # --shard 与互斥参数
+        # 2) P1-8：合法 WAV 头但实测时长 0.2s 与声明 1.0s 失配 → 拒合
+        self._write_pcm_wav(audio / "seg-02.wav", secs=0.2)
+        with pytest.raises(SystemExit, match="实测时长"):
+            t.merge_shards(ep, expected_total=2)
+        assert not (audio / "manifest.json").exists()
+
+        # 3) P1-8：补齐正确 1.0s WAV，同时放一份旧拆法残留 manifest.shard-1-of-3.json：
+        #    不传 expected_total 时仍拒合；显式传 expected_total=2 时 WARN 旧残留并成功合并，cleanup=True 清理本次分片
+        self._write_pcm_wav(audio / "seg-02.wav", secs=1.0)
+        (audio / "manifest.shard-1-of-3.json").write_text("{}", encoding="utf-8")
+        with pytest.raises(SystemExit, match="多种分片总数"):
+            t.merge_shards(ep)
+        capsys.readouterr()
+        t.merge_shards(ep, expected_total=2, cleanup=True)
+        err_msg = capsys.readouterr().err
+        assert "旧拆法残留分片清单" in err_msg
+        assert (audio / "manifest.json").is_file()
+        assert not (audio / "manifest.shard-1-of-2.json").exists()
+        assert not (audio / "manifest.shard-2-of-2.json").exists()
+        assert (audio / "manifest.shard-1-of-3.json").is_file(), "cleanup 只清本次合并的 *-of-2.json"
+
+        # 4) P0-6：分片锁与主锁 / 异 N 分片锁交叉互斥；同 N 不同 k 允许并存
+        with t._synth_lock(audio):
+            with pytest.raises(SystemExit, match="主配音/合并进程"):
+                with t._synth_lock(audio, lock_name=".tts.shard-1-of-3.lock"):
+                    pass
+        with t._synth_lock(audio, lock_name=".tts.shard-1-of-3.lock"):
+            with pytest.raises(SystemExit, match="分片配音进程"):
+                with t._synth_lock(audio):
+                    pass
+            with pytest.raises(SystemExit, match="不同拆法"):
+                with t._synth_lock(audio, lock_name=".tts.shard-1-of-2.lock"):
+                    pass
+            # 同 N=3 不同 k=2 允许并发
+            with t._synth_lock(audio, lock_name=".tts.shard-2-of-3.lock"):
+                assert (audio / ".tts.shard-1-of-3.lock").is_file()
+                assert (audio / ".tts.shard-2-of-3.lock").is_file()
+
+        # 5) --shard 与互斥参数
         for kw in ({"redo": ["1"]}, {"apply_patch": True}, {"review": {"voice_stability": 4}}, {"allow_engine_mix": True}):
             with pytest.raises(SystemExit, match="互斥"):
                 t.run(ep, shard="1/2", **kw)
+
+    def test_分片中断续跑复用_含百段seg100与多句拆句段全量等价(self, tmp_path, monkeypatch):
+        """P2-5 补盲：覆盖 index>=100（seg-100.wav）、多句拆句段（seg.index*100+i 子句序）
+        的分片与全量 100% 等价，以及分片中途中断后的增量复用不重复合成已完成段。"""
+        import wave
+
+        data = tmp_path / "data"
+        (data / "library").mkdir(parents=True)
+        ep_full = data / "episodes" / "03-full-100"
+        ep_sh = data / "episodes" / "03-shard-100"
+        ep_full.mkdir(parents=True)
+        ep_sh.mkdir(parents=True)
+        cfg_dir = tmp_path / "config"
+        cfg_dir.mkdir()
+        (cfg_dir / "ref.wav").write_bytes(b"a")
+        cfg_path = cfg_dir / "voice.json"
+        cfg_path.write_text(json.dumps({
+            "engine": "qwen3_tts", "model": "mlx-community/M-test",
+            "ref_audio": str(cfg_dir / "ref.wav"), "seed_offset": 11,
+            "emotions": {"平静叙述": {"emo_vector": None, "emo_alpha": 1.0}},
+            "speed": {"慢": 0.92, "中": 1.0, "快": 1.08},
+        }, ensure_ascii=False), encoding="utf-8")
+
+        # 构造 100 段稿件，其中第 100 段为需要按句拆分的多句长段（触发 seg.index*100+i 子句重试派生）
+        long_100 = (
+            "这是一段超过九十字用来触发按句拆分逻辑的收尾总评段落。"
+            "第二句用来验证第一百段拆句之后每句都按原段号一百来派生重试种子与拼接句级时间戳。"
+            "第三句继续补足字数确保拆句逻辑在分片模式与全量模式下得到逐毫秒一致的产物结果。"
+        )
+        blocks = [f"## 段落 {i}\n配音：第{i}段短句。\n" for i in range(1, 100)]
+        blocks.append(f"## 段落 100\n配音：{long_100}\n")
+        script_md = "\n".join(blocks)
+        (ep_full / "02-script.md").write_text(script_md, encoding="utf-8")
+        (ep_sh / "02-script.md").write_text(script_md, encoding="utf-8")
+
+        monkeypatch.setattr(paths, "DATA", data)
+        monkeypatch.setattr(paths, "CONFIG", cfg_dir)
+        monkeypatch.setattr(t, "_asr_backends", lambda: ("stub", None))
+        wav_text_map: dict[Path, str] = {}
+        synth_calls: list[tuple[str, int]] = []
+
+        class StubEngine:
+            def __init__(self, cfg):
+                self.kind = cfg["engine"]
+                self.cfg = cfg
+                self.seed_offset = int(cfg.get("seed_offset", 0))
+                self.segment_seeds = {}
+
+            def synthesize(self, text, dest, attempt, seed=0, emo_params=None, voice=None):
+                wav_text_map[dest] = text
+                synth_calls.append((text, seed))
+                TestTtsShardingD178._write_pcm_wav(dest, secs=max(0.25, round(t.expected_duration(text), 3)))
+
+        def fake_transcribe(p: Path) -> str:
+            txt = wav_text_map[p]
+            # 让第 100 段第 2 子句首轮故意失真 → 触发重试种子 2000 + 100*100 + 2 + 11 = 12013
+            if "第二句用来验证第一百段" in txt and p.name.endswith(".1.wav"):
+                return "完全错误的乱码内容甲乙丙丁"
+            return txt
+
+        def fake_probe_duration(p: Path) -> float:
+            with wave.open(str(p), "rb") as w:
+                return round(w.getnframes() / w.getframerate(), 3)
+
+        def fake_concat(parts: list[Path], out: Path, gap: float = 0.0) -> None:
+            total_frames = 0
+            sr = 24000
+            for idx_p, pp in enumerate(parts):
+                with wave.open(str(pp), "rb") as w:
+                    total_frames += w.getnframes()
+                    sr = w.getframerate()
+                if idx_p + 1 < len(parts) and gap > 0:
+                    total_frames += int(round(sr * gap))
+            TestTtsShardingD178._write_pcm_wav(out, secs=total_frames / sr, sr=sr)
+
+        monkeypatch.setattr(t, "Engine", StubEngine)
+        monkeypatch.setattr(t, "transcribe", fake_transcribe)
+        monkeypatch.setattr(t, "probe_duration", fake_probe_duration)
+        monkeypatch.setattr(t, "_concat_with_gap", fake_concat)
+        monkeypatch.setattr(t, "_trim_silence", lambda _p, check_tail=False: None)
+        monkeypatch.setattr(t, "_longest_gap", lambda _p: 0.0)
+
+        # 全量跑 100 段 vs 4 分片跑（第 4 片含 seg-100.wav）
+        full_mf = json.loads(t.run(ep_full, cfg_path=cfg_path).read_text(encoding="utf-8"))
+        for k in (1, 2, 3, 4):
+            t.run(ep_sh, cfg_path=cfg_path, shard=f"{k}/4")
+
+        # 模拟分片 4 中途中断后重跑：已落盘 25 段应全量复用（0 次新合成），删掉 seg-100.wav 后只补配第 100 段
+        synth_calls.clear()
+        t.run(ep_sh, cfg_path=cfg_path, shard="4/4")
+        assert synth_calls == [], "分片重跑未变段应 100% 增量复用"
+        (ep_sh / "03-audio" / "seg-100.wav").unlink()
+        t.run(ep_sh, cfg_path=cfg_path, shard="4/4")
+        assert len(synth_calls) == 8 and all(txt in long_100 for txt, _ in synth_calls), (
+            "仅重配第 100 段（首轮 4 次触发段内种子不一致重排再跑 4 次 = 8 次，76..99 段 0 次重配）"
+        )
+        # 实证首轮第 2 子句确实使用了 2000 + seg.index(100)*100 + 子句序(2) + seed_offset(11) = 12013
+        assert any("第二句用来验证第一百段" in txt and sd == 12013 for txt, sd in synth_calls)
+
+        merged_mf = json.loads(t.merge_shards(ep_sh, expected_total=4).read_text(encoding="utf-8"))
+        assert merged_mf == full_mf
+        seg100 = merged_mf["segments"][-1]
+        assert seg100["index"] == 100 and seg100["file"] == "seg-100.wav"
+        assert len(seg100["sentences"]) == 3
+        assert seg100["seeds_used"] == [11, 11, 11]
 

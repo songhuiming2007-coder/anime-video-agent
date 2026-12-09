@@ -345,3 +345,11 @@ def test_ensure_colab_flash_attn_回滚损坏清理与T4降级(monkeypatch, tmp_
     )
     assert colab_worker.ensure_colab_flash_attn(venv_py) == (False, False)
     assert not [c for c in cmds if c[:3] == ["uv", "pip", "install"]]
+
+
+def test_parse_captions_extra_tokens_拒绝tts专用shard参数():
+    """D178 P1-7：captions 任务不得透传 tts 专属 --shard 参数。"""
+    for raw in ("--shard 1/2", "--shard=1/2", "SP01 --shard 2/3"):
+        with pytest.raises(ValueError, match="仅支持 tts"):
+            colab_worker._parse_captions_extra_tokens(raw, "data/episodes/01-test")
+

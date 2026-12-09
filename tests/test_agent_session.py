@@ -2537,3 +2537,62 @@ def test_cloud_session_authorization_survives_large_output_spill(monkeypatch, tm
     assert "argv" not in (tool_msgs[0].get("result") or {})
     assert (tool_msgs[2].get("result") or {}).get("spilled") is True
     assert "argv" not in (tool_msgs[2].get("result") or {})
+
+
+def test_d178_cloud_slots审批绑定多槽位集合_禁止default越权放行(tmp_path):
+    """D178 P0-3：cloud run --slots t1,t2,t3 不得退化为 default 槽位；仅授权 default 或部分槽位时必须弹卡。"""
+    from pipeline.agent.session import (
+        AgentSession,
+        HumanAnswer,
+        SessionHost,
+        review_tool_call,
+    )
+
+    repo = tmp_path / "repo"
+    ep = repo / "data" / "episodes" / "01-slots"
+    ep.mkdir(parents=True)
+    (repo / "config").mkdir()
+
+    v = review_tool_call(
+        "run_pipeline",
+        {"command": "cloud run tts --slots t1,t2,t3"},
+        ep_dir=ep,
+        root=repo,
+        scope="pipeline",
+        session_kind="episode",
+    )
+    assert v.action == "ask"
+    assert v.cloud_scope is None, "多槽位不得退化为单槽位 cloud_scope=(..., default)"
+    assert v.cloud_scopes == (("run", "autodl", "t1"), ("run", "autodl", "t2"), ("run", "autodl", "t3"))
+    assert v.allow_key == "run_pipeline:cloud run:slots:autodl:t1,autodl:t2,autodl:t3"
+    assert v.cloud_run_auto_eligible is True
+
+    # 验证 AgentSession._review：仅批准过 default 或仅批准过 t1,t2 时，必须弹卡不可免卡；全部 t1,t2,t3 获批后才免卡
+    asked = {"n": 0}
+
+    class _StubChannel:
+        def show(self, *_a, **_k):
+            pass
+
+        def ask(self, req):
+            asked["n"] += 1
+            return HumanAnswer(request_id=req.request_id, decision="reject", feedback="", latency_s=0.0, channel="test")
+
+    host = SessionHost(ep, root=repo, channel=_StubChannel(), ephemeral=True)
+    sess = AgentSession(host, scope_mode="pipeline", persist=False)
+
+    # 1) 仅授权 default → 必须弹卡，绝不越权放行 t1,t2,t3
+    host.cloud_session_authorized = {("autodl", "default")}
+    dec1 = sess._review("run_pipeline", {"command": "cloud run tts --slots t1,t2,t3"}, "t1", None, repo, None)
+    assert dec1.ok is False and asked["n"] == 1
+
+    # 2) 仅授权 t1,t2（缺 t3）→ 仍必须弹卡
+    host.cloud_session_authorized = {("autodl", "t1"), ("autodl", "t2")}
+    dec2 = sess._review("run_pipeline", {"command": "cloud run tts --slots t1,t2,t3"}, "t2", None, repo, None)
+    assert dec2.ok is False and asked["n"] == 2
+
+    # 3) 全部 t1,t2,t3 均已在本会话获批开机 → 允许免卡自动放行
+    host.cloud_session_authorized = {("autodl", "t1"), ("autodl", "t2"), ("autodl", "t3")}
+    dec3 = sess._review("run_pipeline", {"command": "cloud run tts --slots t1,t2,t3"}, "t3", None, repo, None)
+    assert dec3.ok is True and asked["n"] == 2
+

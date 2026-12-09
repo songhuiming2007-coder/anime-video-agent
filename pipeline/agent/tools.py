@@ -675,9 +675,9 @@ def _positional_refusal(module: str, args: list[str]) -> str | None:
 _CLOUD_EPISODE_SUBCOMMANDS = frozenset({"push", "pull", "run"})
 _CLOUD_TOP_VALUED_FLAGS = frozenset({"--provider", "--slot", "--instance"})
 _CLOUD_SUB_VALUED_FLAGS: dict[str, frozenset[str]] = {
-    "push": _CLOUD_TOP_VALUED_FLAGS,
-    "pull": _CLOUD_TOP_VALUED_FLAGS,
-    "run": _CLOUD_TOP_VALUED_FLAGS | frozenset({"--wait-interval", "--wait-timeout"}),
+    "push": _CLOUD_TOP_VALUED_FLAGS | frozenset({"--slots"}),
+    "pull": _CLOUD_TOP_VALUED_FLAGS | frozenset({"--slots"}),
+    "run": _CLOUD_TOP_VALUED_FLAGS | frozenset({"--slots", "--wait-interval", "--wait-timeout"}),
 }
 _CLOUD_SUB_BOOL_FLAGS: dict[str, frozenset[str]] = {
     "push": frozenset({"--with-audio"}),
@@ -945,9 +945,9 @@ def validate_pipeline_command(
                             "scout", "ingest_patch", "fact_review"):
                 if not pos_args:
                     args = [str(ep_path)] + args
-                elif module == "tts" and pos_args == ["run"]:
-                    run_idx = args.index("run")
-                    args = args[:run_idx + 1] + [str(ep_path)] + args[run_idx + 1:]
+                elif module == "tts" and pos_args in (["run"], ["merge-shards"]):
+                    sub_idx = args.index(pos_args[0])
+                    args = args[:sub_idx + 1] + [str(ep_path)] + args[sub_idx + 1:]
             elif module == "tickets":
                 # D82 §4.1：只给 open 与不带位置参数的 list 补期目录；show <工单号> 不补（补了多一个位置参数被 D53 预检拒）
                 if pos_args in (["open"], ["list"]):
