@@ -6,6 +6,7 @@
 - **选曲时机**：Phase 0 通过 `pipeline.bgm`（`scan`/`extract`/`register`）建可选曲库；普通期具体选曲待 03 配音后由人耳定并回写 `01-topic.md`（支持 `BGM:` 多首列表 `@N秒` 拼接及老格式 `BGM正文/中段/结尾`）。
 - **响度与 cue**：曲目表无实测 `lufs` 一律拒用（归一目标 -26 LUFS）；整轨镜像 + cue 必须先解 cue 再扫库。曲库双份同步：`config/bgm.json` + 番剧笔记。
 - **目录分桶（`bgm/<番>/`）**：按 `单曲/`、`专辑/`、`现场/`、`原声带/`、`原曲-<来源>/`、`伴奏/`、`合作-feat/` 分目录（不明归属落 `_未归类/`），完整原始下载（含 BD 附赠 CD）统一放 `bgm/<番>/raw/`，不混入 `raw/<番>/`；每池附 `README.md` 索引，可用 `tools/bgm_albumize.py` 整理。
+- **批量抓取两阶段管线（YouTube 官方母带 / 视频）**：批量抓取 YouTube 源时拆成两阶段——① 单会话 `yt-dlp --cookies-from-browser firefox:data/browser-profile-firefox --skip-download --write-info-json -a <urls.txt>`（同进程复用 player JS 求解缓存，避免每曲重跑 ~60s JS 解密；Premium 登录态对音频优先 `-f "141/140/bestaudio[ext=m4a]/bestaudio"` 可直出 258 kbps 原生 `.m4a`）；② 从 `.info.json` 抽出直链与请求头，交由本机 `aria2c -j 5 -x 16 -s 16 -k 1M` 多连接分段拉取（实测可绕开单连接 ~20 KiB/s 服务端限速，单曲提速约 10 倍），落盘后逐条 `ffprobe` 校验时长与码率再走 `pipeline.bgm register`。单条素材抓取的 `aria2c` 自动化改造见 `docs/dev/issues/README.md` `D179`。
 
 ## 二、换条件重测清单（开新番 / 换引擎 / 换音色时必经）
 标定量换条件必重测，不沿用旧值。测量由 agent 经 `run_pipeline` 跑（`shots calibrate`、`vprobe *`、`tts probe`、`vindex status`），人拍板后由 agent 提议 `calibration set <键路径> <值> --evidence "<实录>"`（弹卡写 config；可写键：`visual.scene_threshold.<番>[/SPxx]`、`visual.ccip_same|ccip_margin|face_expand.<番>`、`script.cpm`、`script.turn_gap`、`scenes.<番>.no_match`、`titles.<歌名>`、`voices.<音色名>.cpm`）。

@@ -1,5 +1,5 @@
 ---
-related-issues: B2, D23, D30
+related-issues: B2, D23, D30, D179
 related-plans: 2026-09-21-pi-scout-handoff-spec, 2026-09-18-ava-agent-harness
 status: accepted
 ---
@@ -16,6 +16,8 @@ status: accepted
 > **修订注（2026-11-14）**：升级链增第四级 `chrome`（`chrome-devtools-mcp --autoConnect` 接主力 Chrome 登录态；公开页仍先走 `web_fetch` / `crawl` / `browser`），规格见 plans/2026-11-14-chrome-devtools-mcp-spec.md。「browser 不接主力 Chrome Default 配置」的边界不变，`chrome` 是经显式授权的通道。
 
 > **修订注（2026-10-15，D96）**：第三级浏览器由 Playwright 启动的 Chromium（`data/browser-profile`）改为 Camoufox（Firefox 内核，`data/browser-profile-firefox`）：Chromium 里 Google 拒绝登录，YouTube 不登录过不了 bot 检查；Camoufox 下 Google 等 8 个站登录、重开保持均实测通过。yt-dlp 改读配置目录下的 `cookies.sqlite`（`--cookies-from-browser firefox:<目录>`，不经钥匙串），仍是「整个目录交给 yt-dlp，AVA 不碰 cookie 本体」。人补登录走 `uv run python -m pipeline.agent.web_browser login [URL ...]`。依据见 `2026-10-15-browser-login-options.md`、`2026-10-15-browser-camoufox-spec.md`（已清理，历史见 git）。
+>
+> **修订注（2026-12-09，D179）**：实测 YouTube 单连接流会被限速至 ~20 KiB/s，且独立启动 `yt-dlp` 每次均需重跑 player JS 求解。批量下载 YouTube 音视频时采用两阶段管线（单会话 `yt-dlp --skip-download --write-info-json` 共用求解缓存 → `aria2c -x 16 -s 16 -k 1M` 分段并发拉取，详见 `docs/runbook/00-phase0-calibration.md` §一）；`pipeline/acquire.py::fetch_argv()` 侧的 `aria2c` 自动接入记为 `D179` 待实施。
 
 ## 背景
 
