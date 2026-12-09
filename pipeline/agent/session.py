@@ -694,45 +694,48 @@ def review_tool_call(
             prov_flag, slot_flag, rest = strip_cloud_flags(raw_rest)
         else:
             prov_flag, slot_flag, rest = None, None, raw_rest
-        if module == "cloud" and rest[:1] and rest[0] in CLOUD_CARD_SUBCOMMANDS:
+        multi_slots = _extract_cloud_slots_for_review(raw_rest) if module == "cloud" else None
+        if module == "cloud" and rest[:1] and rest[0] in CLOUD_CARD_SUBCOMMANDS and multi_slots:
             from pipeline import cloud
 
             sub = rest[0]
             is_help = _has_help_flag(raw_rest)
-            multi_slots = _extract_cloud_slots_for_review(raw_rest)
-            if multi_slots:
-                # D178 P0-3：多槽位 `--slots` 逐槽位绑定真实 (provider, slot)，绝不退化为 default 越权放行
-                slot_pairs = [
-                    (s, cloud.resolve_effective_cloud_provider_for_agent(prov_flag, s, sub, root=root))
-                    for s in multi_slots
-                ]
-                if not is_help:
-                    cloud_scopes = tuple((sub, ep, s) for s, ep in slot_pairs)
-                if sub == "run" and not is_help:
-                    cloud_run_auto_eligible = _is_auto_allowable_cloud_run(raw_rest)
-                if is_help:
-                    allow_key = None
-                else:
-                    norm_pairs = ",".join(f"{ep}:{s}" for ep, s in sorted({(ep, s) for s, ep in slot_pairs}))
-                    allow_key = f"run_pipeline:cloud {sub}:slots:{norm_pairs}"
+            # D178 P0-3：多槽位 `--slots` 逐槽位绑定真实 (provider, slot)，绝不退化为 default 越权放行
+            slot_pairs = [
+                (s, cloud.resolve_effective_cloud_provider_for_agent(prov_flag, s, sub, root=root))
+                for s in multi_slots
+            ]
+            if not is_help:
+                cloud_scopes = tuple((sub, ep, s) for s, ep in slot_pairs)
+            if sub == "run" and not is_help:
+                cloud_run_auto_eligible = _is_auto_allowable_cloud_run(raw_rest)
+            if is_help:
+                allow_key = None
             else:
-                norm_slot = _resolve_cloud_norm_slot(slot_flag, sub=sub)
-                eff_prov = cloud.resolve_effective_cloud_provider_for_agent(
-                    prov_flag, norm_slot, sub, root=root
-                )
-                recreate_or_auto = sub == "up" and (
-                    norm_slot == "auto"
-                    or any(t == "--recreate" or t.startswith("--recreate=") for t in rest[1:])
-                )
-                if not is_help and not (sub == "up" and norm_slot == "auto"):
-                    cloud_scope = (sub, eff_prov, norm_slot)
-                if sub == "run" and not is_help:
-                    cloud_run_auto_eligible = _is_auto_allowable_cloud_run(raw_rest)
-                if recreate_or_auto or is_help:
-                    allow_key = None
-                else:
-                    # 始终绑定实际生效的 (provider, slot)，防止 cloud use 切换后端后跨后端越权放行
-                    allow_key = f"run_pipeline:cloud {sub}:{eff_prov}:{norm_slot}"
+                norm_pairs = ",".join(f"{ep}:{s}" for ep, s in sorted({(ep, s) for s, ep in slot_pairs}))
+                allow_key = f"run_pipeline:cloud {sub}:slots:{norm_pairs}"
+        elif module == "cloud" and rest[:1] and rest[0] in CLOUD_CARD_SUBCOMMANDS:
+            from pipeline import cloud
+
+            sub = rest[0]
+            norm_slot = _resolve_cloud_norm_slot(slot_flag, sub=sub)
+            eff_prov = cloud.resolve_effective_cloud_provider_for_agent(
+                prov_flag, norm_slot, sub, root=root
+            )
+            is_help = _has_help_flag(raw_rest)
+            recreate_or_auto = sub == "up" and (
+                norm_slot == "auto"
+                or any(t == "--recreate" or t.startswith("--recreate=") for t in rest[1:])
+            )
+            if not is_help and not (sub == "up" and norm_slot == "auto"):
+                cloud_scope = (sub, eff_prov, norm_slot)
+            if sub == "run" and not is_help:
+                cloud_run_auto_eligible = _is_auto_allowable_cloud_run(raw_rest)
+            if recreate_or_auto or is_help:
+                allow_key = None
+            else:
+                # 始终绑定实际生效的 (provider, slot)，防止 cloud use 切换后端后跨后端越权放行
+                allow_key = f"run_pipeline:cloud {sub}:{eff_prov}:{norm_slot}"
         elif _human_gated(module, rest):
             # D82 §4.4：逐条人审的模块命令（Code Freeze 四条例外写 config/ + tickets open）：每次弹卡，不开放「本会话都批准」
             pass
