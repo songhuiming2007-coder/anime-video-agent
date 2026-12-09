@@ -13,6 +13,7 @@
 import copy
 import json
 import os
+from pathlib import Path
 import numpy as np
 import re
 import struct
@@ -4519,3 +4520,322 @@ class TestEmotionMultiAnchor:
         monkeypatch.setattr(t.sys, "argv", ["tts", "probe", "吐槽", "--emotion", "轻快吐槽"])
         assert t.main() == 0
         assert cli_calls == [{"text": "吐槽", "voice": None, "emotion": "轻快吐槽"}]
+
+
+class TestTtsShardingD178:
+    """D178：多卡分片 `--shard k/N` 切分、逐段种子/指纹/文件名等价性与无损 `merge-shards` 校验。"""
+
+    def test_parse_shard_spec_合法与非法边界(self):
+        assert t.parse_shard_spec("1/1") == (1, 1)
+        assert t.parse_shard_spec("1/3") == (1, 3)
+        assert t.parse_shard_spec(" 3/3 ") == (3, 3)
+        assert t.parse_shard_spec("2/10") == (2, 10)
+        for bad in ("", "0/2", "3/2", "1/0", "-1/2", "01/2", "1/02", "abc", "1/2/3", "1"):
+            with pytest.raises(ValueError):
+                t.parse_shard_spec(bad)
+
+    def test_shard_segments_均衡切片含N1与N大于段数与200段长卷(self):
+        segs10 = [t.Segment(i, str(i), f"第{i}段。") for i in range(1, 11)]
+        # N=1 全量一致
+        assert t.shard_segments(segs10, 1, 1) == segs10
+        # 10 段分 3 片：4 + 3 + 3，保序不丢不重且保留原 index
+        s1 = t.shard_segments(segs10, 1, 3)
+        s2 = t.shard_segments(segs10, 2, 3)
+        s3 = t.shard_segments(segs10, 3, 3)
+        assert [s.index for s in s1] == [1, 2, 3, 4]
+        assert [s.index for s in s2] == [5, 6, 7]
+        assert [s.index for s in s3] == [8, 9, 10]
+        assert s1 + s2 + s3 == segs10
+
+        # N > 段数：2 段分 4 片 → [1], [2], [], []
+        segs2 = segs10[:2]
+        parts = [t.shard_segments(segs2, k, 4) for k in range(1, 5)]
+        assert [[s.index for s in p] for p in parts] == [[1], [2], [], []]
+
+        # 205 段超长企划卷分 4 张小卡：52 + 51 + 51 + 51，原段号 1..205 零漂移
+        segs205 = [t.Segment(i, str(i), f"长卷第{i}段。") for i in range(1, 206)]
+        long_parts = [t.shard_segments(segs205, k, 4) for k in range(1, 5)]
+        assert [len(p) for p in long_parts] == [52, 51, 51, 51]
+        assert [s.index for p in long_parts for s in p] == list(range(1, 206))
+
+        # 非法 k/N 拒收
+        with pytest.raises(ValueError):
+            t.shard_segments(segs10, 0, 3)
+        with pytest.raises(ValueError):
+            t.shard_segments(segs10, 4, 3)
+
+    @staticmethod
+    def _write_pcm_wav(dest: Path, secs: float = 0.25, sr: int = 24000) -> None:
+        n = max(1, int(sr * secs))
+        with wave.open(str(dest), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(sr)
+            w.writeframes(struct.pack(f"<{n}h", *([2500] * n)))
+
+    def test_分片与不分片全量跑_逐段种子指纹文件名停顿100pct等价(self, tmp_path, monkeypatch):
+        """核心不变量：3 分片分别执行 + merge_shards 产出的 manifest.json 与单次全量跑逐字段一致，
+        含：① 重试派生种子（含原 index）、② 钉种子、③ 跨分片边界的换人 turn_gap 停顿、④ N>段数空分片。"""
+        data = tmp_path / "data"
+        (data / "library").mkdir(parents=True)
+        ep_full = data / "episodes" / "01-full"
+        ep_shard = data / "episodes" / "02-sharded"
+        ep_empty_sh = data / "episodes" / "03-overshard"
+        for ep in (ep_full, ep_shard, ep_empty_sh):
+            ep.mkdir(parents=True)
+        cfg_dir = tmp_path / "config"
+        cfg_dir.mkdir()
+        (cfg_dir / "ref_a.wav").write_bytes(b"a")
+        (cfg_dir / "ref_b.wav").write_bytes(b"b")
+        cfg_path = cfg_dir / "voice.json"
+        cfg_obj = {
+            "engine": "qwen3_tts",
+            "model": "mlx-community/M-test",
+            "ref_audio": str(cfg_dir / "ref_a.wav"),
+            "seed_offset": 7,
+            "segment_seeds": {"4": 999},
+            "voices": {"旁白B": {"ref_audio": str(cfg_dir / "ref_b.wav")}},
+            "emotions": {"平静叙述": {"emo_vector": None, "emo_alpha": 1.0}},
+            "speed": {"慢": 0.92, "中": 1.0, "快": 1.08},
+        }
+        cfg_path.write_text(json.dumps(cfg_obj, ensure_ascii=False), encoding="utf-8")
+
+        # 5 段稿件：第 2 段（分片 1 末段）与第 3 段（分片 2 首段）之间换说话人 → 检验跨分片边界的 turn_gap 等价
+        script_md = (
+            "## 段落 1\n配音：第一段开场说明。\n\n"
+            "## 段落 2\n配音：第二段在第一分片末尾。\n\n"
+            "## 段落 3\n音色：旁白B\n配音：第三段换人开讲了。\n\n"
+            "## 段落 4\n配音：第四段钉了固定种子。\n\n"
+            "## 段落 5\n配音：第五段收尾总结。\n"
+        )
+        (ep_full / "02-script.md").write_text(script_md, encoding="utf-8")
+        (ep_shard / "02-script.md").write_text(script_md, encoding="utf-8")
+        (ep_empty_sh / "02-script.md").write_text(
+            "## 段落 1\n配音：短卷第一段。\n\n## 段落 2\n配音：短卷第二段。\n", encoding="utf-8"
+        )
+
+        monkeypatch.setattr(paths, "DATA", data)
+        monkeypatch.setattr(paths, "CONFIG", cfg_dir)
+        monkeypatch.setattr(t, "_asr_backends", lambda: ("stub", None))
+        # 按文本稳定映射确定性“实测时长”，避免依赖 ffprobe 且保证全量与分片同输入同观测
+        wav_text_map: dict[Path, str] = {}
+        attempt_counter: dict[str, int] = {}
+        engine_inits: list[int] = []
+
+        class StubEngine:
+            def __init__(self, cfg):
+                engine_inits.append(1)
+                self.kind = cfg["engine"]
+                self.cfg = cfg
+                self.seed_offset = int(cfg.get("seed_offset", 0))
+                self.segment_seeds = {str(k): int(v) for k, v in (cfg.get("segment_seeds") or {}).items()}
+
+            def synthesize(self, text, dest, attempt, seed=0, emo_params=None, voice=None):
+                wav_text_map[dest] = text
+                TestTtsShardingD178._write_pcm_wav(dest, secs=0.3)
+
+        def fake_transcribe(p: Path) -> str:
+            txt = wav_text_map[p]
+            # 让「第三段」第 1 次故意回读失败、第 2 次通过 → 验证派生重试种子 2000 + seg.index(3) + 7 = 2010 完全一致
+            if "第三段" in txt and p.name.endswith(".1.wav"):
+                attempt_counter[txt] = attempt_counter.get(txt, 0) + 1
+                return "完全错误的乱码内容甲乙丙丁"
+            return txt
+
+        def fake_probe_duration(p: Path) -> float:
+            with wave.open(str(p), "rb") as w:
+                n_frames = w.getnframes()
+                sr = w.getframerate()
+            # 裸句估算时长 + 段尾真实补零秒数（体现 pause_after 差异）
+            raw_s = n_frames / sr
+            if p in wav_text_map:
+                return round(t.expected_duration(wav_text_map[p]), 3)
+            # _pad_tail 写完后，dest 不在 wav_text_map 里，按帧数增幅反映真实尾静音秒数
+            return round(1.5 + max(0.0, raw_s - 0.3), 3)
+
+        monkeypatch.setattr(t, "Engine", StubEngine)
+        monkeypatch.setattr(t, "transcribe", fake_transcribe)
+        monkeypatch.setattr(t, "probe_duration", fake_probe_duration)
+        monkeypatch.setattr(t, "_trim_silence", lambda _p, check_tail=False: None)
+        monkeypatch.setattr(t, "_longest_gap", lambda _p: 0.0)
+
+        # 1) 不分片全量跑
+        full_mf_path = t.run(ep_full, cfg_path=cfg_path)
+        full_mf = json.loads(full_mf_path.read_text(encoding="utf-8"))
+
+        # 2) 分 3 片依次跑（每片不写主 manifest.json）
+        for k in (1, 2, 3):
+            sh_path = t.run(ep_shard, cfg_path=cfg_path, shard=f"{k}/3")
+            assert sh_path.name == f"manifest.shard-{k}-of-3.json"
+            assert not (ep_shard / "03-audio" / "manifest.json").exists(), "分片跑不得触碰主 manifest.json"
+
+        # 3) 合并分片
+        merged_path = t.merge_shards(ep_shard, expected_total=3)
+        merged_mf = json.loads(merged_path.read_text(encoding="utf-8"))
+
+        assert merged_mf == full_mf
+        # 显式核对关键不变量：第 3 段重试派生种子 2010、第 4 段钉种子 999、第 2 段跨片边界换人停顿 1.08s
+        by_idx = {r["index"]: r for r in merged_mf["segments"]}
+        assert by_idx[3]["seeds_used"] == [2010] and by_idx[3]["file"] == "seg-03.wav"
+        assert by_idx[4]["seeds_used"] == [999] and by_idx[4]["file"] == "seg-04.wav"
+        assert by_idx[2]["pause_after"] == pytest.approx(t._turn_gap(), abs=1e-3)
+        assert by_idx[1]["pause_after"] == pytest.approx(t._para_gap(), abs=1e-3)
+
+        # 4) N > 段数（2 段分 4 片）：第 3/4 片空分片不加载模型且能正常合并
+        for k in (1, 2):
+            t.run(ep_empty_sh, cfg_path=cfg_path, shard=f"{k}/4")
+        before_inits = len(engine_inits)
+        for k in (3, 4):
+            p = t.run(ep_empty_sh, cfg_path=cfg_path, shard=f"{k}/4")
+            doc = json.loads(p.read_text(encoding="utf-8"))
+            assert doc["segments"] == [] and doc["shard"]["index"] == k
+        assert len(engine_inits) == before_inits, "空分片不应加载 TTS 模型"
+        merged_over = json.loads(t.merge_shards(ep_empty_sh, expected_total=4).read_text(encoding="utf-8"))
+        assert [r["index"] for r in merged_over["segments"]] == [1, 2]
+
+    def test_merge_shard_manifests_全类异常诚实拒合(self):
+        segs = [t.Segment(i, str(i), f"第{i}段。") for i in range(1, 5)]
+        fp = {
+            "engine": "qwen3_tts_cuda",
+            "model": "Qwen3-TTS",
+            "ref_audio": "ref.wav",
+            "icl_anchor_audio": None,
+            "readings": "r1",
+            "injections": "i1",
+            "synth_logic": t.SYNTH_LOGIC_VERSION,
+        }
+
+        def row(idx: int, **ov) -> dict:
+            base = {
+                "index": idx,
+                "label": str(idx),
+                "text": f"第{idx}段。",
+                "file": f"seg-{idx:02d}.wav",
+                "duration": 2.0,
+                "cer": 0.0,
+                "attempts": 1,
+                "sentences": [{"text": f"第{idx}段。", "start": 0.0, "duration": 1.3}],
+                "seeds_used": [7],
+                "synth_logic": t.SYNTH_LOGIC_VERSION,
+            }
+            base.update(ov)
+            return base
+
+        def shard_doc(k: int, n: int, rows: list[dict], **ov) -> dict:
+            d = {
+                "script_vo_hash": "hash-ok",
+                **fp,
+                "shard": {"index": k, "total": n, "expected_total_segments": 4},
+                "total_duration": round(sum(r["duration"] for r in rows), 3),
+                "human_review": None,
+                "segments": rows,
+            }
+            d.update(ov)
+            return d
+
+        files = {f"seg-{i:02d}.wav": 1024 for i in range(1, 5)}
+        d1 = shard_doc(1, 2, [row(1), row(2)])
+        d2 = shard_doc(2, 2, [row(3), row(4)])
+
+        # 正常合并 + 保留 human_review
+        ok = t.merge_shard_manifests(
+            [(1, 2, d1), (2, 2, d2)],
+            segs,
+            expected_vo_hash="hash-ok",
+            existing_files=files,
+            existing_review={"voice_stability": 5},
+        )
+        assert [r["index"] for r in ok["segments"]] == [1, 2, 3, 4]
+        assert ok["total_duration"] == 8.0
+        assert ok["human_review"] == {"voice_stability": 5}
+        assert "shard" not in ok
+
+        # 1) 缺分片
+        with pytest.raises(ValueError, match="缺少分片：2/2"):
+            t.merge_shard_manifests([(1, 2, d1)], segs, expected_vo_hash="hash-ok", existing_files=files)
+
+        # 2) 重复分片编号
+        with pytest.raises(ValueError, match="分片编号重复"):
+            t.merge_shard_manifests([(1, 2, d1), (1, 2, d1)], segs, expected_vo_hash="hash-ok", existing_files=files)
+
+        # 3) 混入不同 N 的残留分片
+        with pytest.raises(ValueError, match="多种分片总数"):
+            t.merge_shard_manifests([(1, 2, d1), (2, 3, shard_doc(2, 3, [row(3)]))], segs,
+                                    expected_vo_hash="hash-ok", existing_files=files)
+
+        # 4) 段号重复冲突（片 2 塞进了 index=2）
+        d2_dup = shard_doc(2, 2, [row(2), row(3), row(4)])
+        with pytest.raises(ValueError, match="段号重复冲突"):
+            t.merge_shard_manifests([(1, 2, d1), (2, 2, d2_dup)], segs,
+                                    expected_vo_hash="hash-ok", existing_files=files)
+
+        # 5) 片内缺段
+        d2_miss = shard_doc(2, 2, [row(3)])
+        with pytest.raises(ValueError, match="缺少 1 段"):
+            t.merge_shard_manifests([(1, 2, d1), (2, 2, d2_miss)], segs,
+                                    expected_vo_hash="hash-ok", existing_files=files)
+
+        # 6) 指纹漂移（model / readings / synth_logic 任一不符）
+        for key, bad_val in (("model", "OtherModel"), ("readings", "r2"), ("synth_logic", 8)):
+            d2_drift = shard_doc(2, 2, [row(3), row(4)], **{key: bad_val})
+            with pytest.raises(ValueError, match="指纹不一致"):
+                t.merge_shard_manifests([(1, 2, d1), (2, 2, d2_drift)], segs,
+                                        expected_vo_hash="hash-ok", existing_files=files)
+
+        # 7) 稿件指纹漂移
+        d2_vo = shard_doc(2, 2, [row(3), row(4)], script_vo_hash="hash-old")
+        with pytest.raises(ValueError, match="script_vo_hash 漂移"):
+            t.merge_shard_manifests([(1, 2, d1), (2, 2, d2_vo)], segs,
+                                    expected_vo_hash="hash-ok", existing_files=files)
+
+        # 8) 缺少音频文件或空文件
+        with pytest.raises(ValueError, match="缺少有效音频文件"):
+            t.merge_shard_manifests([(1, 2, d1), (2, 2, d2)], segs,
+                                    expected_vo_hash="hash-ok",
+                                    existing_files={**files, "seg-03.wav": 0})
+
+        # 9) 元数据残缺（缺少 sentences / seeds_used）
+        d2_bad_meta = shard_doc(2, 2, [row(3, sentences=[]), row(4)])
+        with pytest.raises(ValueError, match="sentences"):
+            t.merge_shard_manifests([(1, 2, d1), (2, 2, d2_bad_meta)], segs,
+                                    expected_vo_hash="hash-ok", existing_files=files)
+
+    def test_merge_shards_损坏wav拒合且不落盘残缺manifest_互斥参数拒收(self, tmp_path, monkeypatch):
+        data = tmp_path / "data"
+        (data / "library").mkdir(parents=True)
+        ep = data / "episodes" / "01-badwav"
+        audio = ep / "03-audio"
+        audio.mkdir(parents=True)
+        (ep / "02-script.md").write_text(
+            "## 段落 1\n配音：一段。\n\n## 段落 2\n配音：二段。\n", encoding="utf-8"
+        )
+        monkeypatch.setattr(paths, "DATA", data)
+        vo_hash = t.compute_script_vo_hash(ep / "02-script.md")
+        fp = {
+            "engine": "qwen3_tts", "model": "m", "ref_audio": "r.wav", "icl_anchor_audio": None,
+            "readings": "r1", "injections": "i1", "synth_logic": t.SYNTH_LOGIC_VERSION,
+        }
+        for k in (1, 2):
+            row = {
+                "index": k, "label": str(k), "text": f"{'一' if k == 1 else '二'}段。",
+                "file": f"seg-{k:02d}.wav", "duration": 1.0, "cer": 0.0, "attempts": 1,
+                "sentences": [{"text": f"{'一' if k == 1 else '二'}段。", "start": 0.0, "duration": 0.6}],
+                "seeds_used": [7], "synth_logic": t.SYNTH_LOGIC_VERSION,
+            }
+            (audio / f"manifest.shard-{k}-of-2.json").write_text(json.dumps({
+                "script_vo_hash": vo_hash, **fp,
+                "shard": {"index": k, "total": 2, "expected_total_segments": 2},
+                "total_duration": 1.0, "human_review": None, "segments": [row],
+            }, ensure_ascii=False), encoding="utf-8")
+        self._write_pcm_wav(audio / "seg-01.wav")
+        (audio / "seg-02.wav").write_bytes(b"NOT_A_WAV_HEADER")
+
+        with pytest.raises(SystemExit, match="缺少有效音频文件 seg-02.wav"):
+            t.merge_shards(ep, expected_total=2)
+        assert not (audio / "manifest.json").exists(), "校验失败绝不能写出残缺 manifest.json"
+
+        # --shard 与互斥参数
+        for kw in ({"redo": ["1"]}, {"apply_patch": True}, {"review": {"voice_stability": 4}}, {"allow_engine_mix": True}):
+            with pytest.raises(SystemExit, match="互斥"):
+                t.run(ep, shard="1/2", **kw)
+

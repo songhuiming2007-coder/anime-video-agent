@@ -4013,4 +4013,194 @@ def test_r2_cmd_up_transient_usage_zero_still_stops_vm_and_drive_status_task(mon
     assert "OK   段落 2" in out_drv
 
 
+class TestMultiSlotShardedTtsD178:
+    """D178：多槽位分片 TTS 分发命令构造、参数校验与拉回自动合并（纯函数 + I/O 边界桩）。"""
+
+    def test_parse_slots_arg_与_plan_sharded_slots(self):
+        assert cloud.parse_slots_arg("s1, s2, s3") == ["s1", "s2", "s3"]
+        assert cloud.plan_sharded_slots("gpu1,gpu2,gpu3") == [
+            ("gpu1", "1/3"),
+            ("gpu2", "2/3"),
+            ("gpu3", "3/3"),
+        ]
+        assert cloud.plan_sharded_slots(["only1"]) == [("only1", "1/1")]
+        for bad in ("", "  ", "s1,,s2", "s1,s1", "auto", "s1,auto", "bad slot"):
+            with pytest.raises(ValueError):
+                cloud.parse_slots_arg(bad)
+
+    def test_validate_extra_args_shard白名单边界与任务隔离(self):
+        assert cloud.validate_extra_args("--shard 1/3") == "--shard 1/3"
+        assert cloud.validate_extra_args("--shard=2/3") == "--shard 2/3"
+        for bad in ("--shard 0/3", "--shard 4/3", "--shard 1/0", "--shard 01/3", "--shard 1/3;rm", "--force-all"):
+            with pytest.raises(ValueError):
+                cloud.validate_extra_args(bad)
+        # captions 拒收 --shard
+        with pytest.raises(ValueError, match="仅支持 tts"):
+            cloud.build_remote_run_command("captions", "data/episodes/ep1", "/r", extra_args="Pool SP01 --shard 1/2")
+
+    def test_build_sharded_run_plans_多槽位分发命令构造与非法组合拦截(self):
+        plans = cloud.build_sharded_run_plans(
+            "tts",
+            "data/episodes/ep1",
+            "t1,t2,t3",
+            remote_root="/content/ava",
+            python="/content/venv/bin/python",
+            provider="colab",
+            models_root="/content/models",
+        )
+        assert [p["slot"] for p in plans] == ["t1", "t2", "t3"]
+        assert [p["shard"] for p in plans] == ["1/3", "2/3", "3/3"]
+        assert all(p["session"] == "ava-tts" for p in plans)
+        for k, p in enumerate(plans, 1):
+            assert f"python -m pipeline.tts data/episodes/ep1 --config config/voice.cloud.json --shard {k}/3" in p["remote_cmd"]
+            assert "AVA_CLOUD_PROVIDER=colab" in p["remote_cmd"]
+
+        # 非 tts 任务或互斥参数必须拒收
+        with pytest.raises(ValueError, match="仅支持 tts"):
+            cloud.build_sharded_run_plans("probe", "data/episodes/ep1", "t1,t2")
+        for bad_extra in ("--shard 1/2", "--redo 1,2", "--apply-patch", "--allow-engine-mix"):
+            with pytest.raises(ValueError, match="不得与"):
+                cloud.build_sharded_run_plans("tts", "data/episodes/ep1", "t1,t2", extra_args=bad_extra)
+
+    def test_validate_cloud_cli_args_slots预检(self, tmp_path):
+        ep = tmp_path / "data" / "episodes" / "01-test"
+        ep.mkdir(parents=True)
+        ok, msg = cloud.validate_cloud_cli_args(["run", str(ep), "tts", "--slots", "t1,t2"], root=tmp_path)
+        assert ok, msg
+        ok2, msg2 = cloud.validate_cloud_cli_args(["pull", str(ep), "--slots", "t1,t2"], root=tmp_path)
+        assert ok2, msg2
+        ok3, msg3 = cloud.validate_cloud_cli_args(["push", str(ep), "--slots", "t1,t2"], root=tmp_path)
+        assert ok3, msg3
+        # --slot 与 --slots 互斥
+        bad1, m1 = cloud.validate_cloud_cli_args(["run", "--slot", "t1", "--slots", "t1,t2", str(ep), "tts"], root=tmp_path)
+        assert not bad1 and "互斥" in m1
+        # 重复槽位 / 非 tts 任务
+        bad2, m2 = cloud.validate_cloud_cli_args(["run", str(ep), "tts", "--slots", "t1,t1"], root=tmp_path)
+        assert not bad2 and "重复槽位" in m2
+        bad3, m3 = cloud.validate_cloud_cli_args(["run", str(ep), "captions", "--slots", "t1,t2"], root=tmp_path)
+        assert not bad3 and "仅支持 tts" in m3
+
+    def test_cmd_run与cmd_pull多槽位分片分发拉回与自动合并(self, tmp_path, monkeypatch):
+        import struct
+        import subprocess
+        import wave
+        from pipeline import paths
+        from pipeline import tts as tts_mod
+
+        data = tmp_path / "data"
+        (data / "library").mkdir(parents=True)
+        cfg_dir = tmp_path / "config"
+        ep = data / "episodes" / "01-long"
+        (ep / "03-audio").mkdir(parents=True)
+        (data / "cloud" / "sessions").mkdir(parents=True)
+        cfg_dir.mkdir(parents=True)
+        (ep / "02-script.md").write_text(
+            "## 段落 1\n配音：第一段。\n\n## 段落 2\n配音：第二段。\n", encoding="utf-8"
+        )
+        (cfg_dir / "cloud.json").write_text(json.dumps({"provider": "colab"}), encoding="utf-8")
+        (cfg_dir / "cloud.local.json").write_text(json.dumps({
+            "active_provider": "colab",
+            "profiles": {
+                "colab": {
+                    "slots": {
+                        "t1": {"ssh_host": "ava-colab-t1", "server": "127.0.0.1", "port": 22, "user": "root"},
+                        "t2": {"ssh_host": "ava-colab-t2", "server": "127.0.0.1", "port": 22, "user": "root"},
+                    }
+                }
+            },
+        }), encoding="utf-8")
+
+        monkeypatch.setattr(paths, "ROOT", tmp_path)
+        monkeypatch.setattr(paths, "DATA", data)
+        monkeypatch.setattr(paths, "CONFIG", cfg_dir)
+        monkeypatch.setattr(cloud, "_ensure_remote_code_synced", lambda *a, **k: None)
+        monkeypatch.setattr(cloud, "_require_local_cloudflared", lambda *a, **k: None)
+
+        # 为两槽位创建活跃会话，验证 tts_shard 落账
+        for s in ("t1", "t2"):
+            sf = cloud.session_file_for("colab", s, migrate=False)
+            sf.write_text(json.dumps({"provider": "colab", "slot": s, "tasks": []}), encoding="utf-8")
+
+        launched_cmds: list[tuple[str, str]] = []
+
+        def fake_ssh(cmd, host="autodl", **kw):
+            if "tmux new-session" in cmd:
+                launched_cmds.append((host, cmd))
+            return subprocess.CompletedProcess(["ssh"], 0, stdout="", stderr="")
+
+        monkeypatch.setattr(cloud, "_ssh", fake_ssh)
+        monkeypatch.setattr(
+            cloud,
+            "_verify_launched_task_alive",
+            lambda host, sess, log_dir, rroot: {"state": "running", "exit_code": None, "latest_progress": "", "error_tail": [], "filtered_log": ""},
+        )
+
+        # 1) 多槽位分发
+        rc_run = cloud.cmd_run(argparse.Namespace(
+            provider="colab", slot=None, slots="t1,t2", target=ep, task="tts",
+            extra=[], wait=False, no_auto_sync=True, wait_interval=None, wait_timeout=None,
+        ))
+        assert rc_run == 0
+        assert [h for h, _ in launched_cmds] == ["ava-colab-t1", "ava-colab-t2"]
+        assert json.loads(cloud.session_file_for("colab", "t1", migrate=False).read_text())["tts_shard"] == "1/2"
+        assert json.loads(cloud.session_file_for("colab", "t2", migrate=False).read_text())["tts_shard"] == "2/2"
+
+        # 2) 多槽位拉回：校验 rsync 传了 shard_pull_excludes（不覆写 manifest.json），且全齐后自动合并
+        vo_hash = tts_mod.compute_script_vo_hash(ep / "02-script.md")
+        fp = {
+            "engine": "qwen3_tts_cuda", "model": "Qwen3", "ref_audio": "r.wav", "icl_anchor_audio": None,
+            "readings": "r1", "injections": "i1", "synth_logic": tts_mod.SYNTH_LOGIC_VERSION,
+        }
+        rsync_calls: list[tuple[str, str, list[str] | None]] = []
+
+        def write_wav(p: Path):
+            with wave.open(str(p), "wb") as w:
+                w.setnchannels(1); w.setsampwidth(2); w.setframerate(24000)
+                w.writeframes(struct.pack("<1000h", *([1000] * 1000)))
+
+        def fake_rsync(src: str, dst: str, extra_excludes=None):
+            rsync_calls.append((src, dst, list(extra_excludes) if extra_excludes is not None else None))
+            out_dir = Path(dst)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            k = 1 if src.startswith("ava-colab-t1:") else 2
+            write_wav(out_dir / f"seg-{k:02d}.wav")
+            row = {
+                "index": k, "label": str(k), "text": f"第{'一' if k == 1 else '二'}段。",
+                "file": f"seg-{k:02d}.wav", "duration": 1.2, "cer": 0.0, "attempts": 1,
+                "sentences": [{"text": f"第{'一' if k == 1 else '二'}段。", "start": 0.0, "duration": 0.5}],
+                "seeds_used": [7], "synth_logic": tts_mod.SYNTH_LOGIC_VERSION,
+            }
+            (out_dir / f"manifest.shard-{k}-of-2.json").write_text(json.dumps({
+                "script_vo_hash": vo_hash, **fp,
+                "shard": {"index": k, "total": 2, "expected_total_segments": 2},
+                "total_duration": 1.2, "human_review": None, "segments": [row],
+            }, ensure_ascii=False), encoding="utf-8")
+            return subprocess.CompletedProcess(["rsync"], 0, stdout="", stderr="")
+
+        monkeypatch.setattr(cloud, "run_rsync", fake_rsync)
+        rc_pull = cloud.cmd_pull(argparse.Namespace(provider="colab", slot=None, slots="t1,t2", target=ep))
+        assert rc_pull == 0
+        assert len(rsync_calls) == 2
+        for _, _, excl in rsync_calls:
+            assert excl is not None and "manifest.json" in excl and "corrections.json" in excl
+        merged = json.loads((ep / "03-audio" / "manifest.json").read_text(encoding="utf-8"))
+        assert [r["index"] for r in merged["segments"]] == [1, 2]
+
+        # 3) 某槽位拉回失败时不合并（不写残缺 manifest.json），但保留已成功槽位产物
+        (ep / "03-audio" / "manifest.json").unlink()
+        (ep / "03-audio" / "manifest.shard-2-of-2.json").unlink()
+
+        def fake_rsync_partial(src: str, dst: str, extra_excludes=None):
+            if src.startswith("ava-colab-t2:"):
+                return subprocess.CompletedProcess(["rsync"], 23, stdout="", stderr="connection lost")
+            return fake_rsync(src, dst, extra_excludes=extra_excludes)
+
+        monkeypatch.setattr(cloud, "run_rsync", fake_rsync_partial)
+        rc_fail = cloud.cmd_pull(argparse.Namespace(provider="colab", slot=None, slots="t1,t2", target=ep))
+        assert rc_fail == 1
+        assert (ep / "03-audio" / "manifest.shard-1-of-2.json").is_file()
+        assert not (ep / "03-audio" / "manifest.json").exists()
+
+
+
 

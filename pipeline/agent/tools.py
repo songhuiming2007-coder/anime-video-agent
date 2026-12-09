@@ -601,6 +601,7 @@ def _keep_history(ep_dir: Path, target: Path, sub: tuple[str, ...], keep: int | 
 # 位置参数计数误拒。`tests/test_agent_tools.py` 用 ast 扫各模块的 add_argument 守这张表（D53）。
 PIPELINE_VALUED_FLAGS: frozenset[str] = frozenset({
     "--redo", "--config", "--review", "--anime", "--out", "--ref", "--seed", "--voice", "--emotion",
+    "--shard", "--shards",  # D178：tts run --shard k/N、tts merge-shards --shards N
     "--pattern", "--episode", "--note", "--target", "--session", "--floor",
     "--index-dir", "--expect-size", "--expect-mtime-ns", "--pick", "--character",
     "--text", "--word", "--pinyin", "--homophone", "--expect", "--latin", "--script",
@@ -609,13 +610,13 @@ PIPELINE_VALUED_FLAGS: frozenset[str] = frozenset({
     "--call", "--blocked", "--symptom", "--expected", "--repro", "--why", "--status",  # D82：tickets open / list
 })
 
-# 自动补位的模块：argparse 都只有一个位置参数（tts 另有子命令词 run / probe）
+# 自动补位的模块：argparse 都只有一个位置参数（tts 另有子命令词 run / probe / merge-shards）
 _AUTOFILL_MODULES: tuple[str, ...] = ("tts", "clips", "review", "render", "qc", "cover", "status", "corrections",
                                       "adversarial", "scout", "ingest_patch", "tickets", "crosscheck", "assemble",
                                       "fact_review")
 # 带子命令的模块：子命令词不计入位置参数，期目录补在它之后
 _SUBCOMMAND_WORDS: dict[str, tuple[str, ...]] = {
-    "tts": ("run", "probe"),
+    "tts": ("run", "probe", "merge-shards"),
     "corrections": ("add", "global", "check"),
     "tickets": ("open", "list", "show"),
 }

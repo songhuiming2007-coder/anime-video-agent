@@ -3268,7 +3268,7 @@ def _pid_alive(pid: int) -> bool:
 
 
 @contextmanager
-def _synth_lock(out_dir: Path):
+def _synth_lock(out_dir: Path, lock_name: str = SYNTH_LOCK):
     """同一期同时只许一个 tts 在合成（2026-10-13《束胸力学》实测补）。
 
     此前只有 `--apply-patch` 拿锁（`.apply_patch.lock`），普通 `tts` / `--redo` 不拿：面板的 apply-patch
@@ -3279,7 +3279,7 @@ def _synth_lock(out_dir: Path):
     锁里写持锁 pid。pid 已不在（AVA 的作业被停时整组 SIGKILL，锁来不及删）就接管并说一句——
     判据与 `corrections clear-stale-lock` 相同；pid 还活着就拒。
     """
-    lock = out_dir / SYNTH_LOCK
+    lock = out_dir / lock_name
     for _ in range(2):
         try:
             fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
@@ -3367,20 +3367,387 @@ def _now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%S")
 
 
+# ---------- 多卡分片（D178：--shard k/N + merge-shards） ----------
+
+_SHARD_SPEC_RE = re.compile(r"^([1-9]\d*)/([1-9]\d*)$")
+SHARD_MANIFEST_RE = re.compile(r"^manifest\.shard-([1-9]\d*)-of-([1-9]\d*)\.json$")
+_MERGE_FP_KEYS: tuple[str, ...] = (
+    "engine",
+    "model",
+    "ref_audio",
+    "icl_anchor_audio",
+    "readings",
+    "injections",
+    "synth_logic",
+)
+
+
+def parse_shard_spec(raw: str) -> tuple[int, int]:
+    """解析 1-based 分片规格 `k/N`（纯函数）：要求 `1 <= k <= N`，非法输入抛 ValueError。"""
+    s = str(raw or "").strip()
+    m = _SHARD_SPEC_RE.fullmatch(s)
+    if not m:
+        raise ValueError(f"非法分片规格 {raw!r}（须为 1-based 的 k/N，例如 1/3，且 k、N 为正整数）")
+    k, n = int(m.group(1)), int(m.group(2))
+    if k > n:
+        raise ValueError(f"非法分片规格 {raw!r}：分片序号 {k} 大于总片数 {n}（须满足 1 <= k <= N）")
+    return k, n
+
+
+def shard_manifest_name(shard_index: int, shard_total: int) -> str:
+    """分片独立清单文件名（纯函数）：`manifest.shard-k-of-N.json`，绝不与主 `manifest.json` 冲突。"""
+    if (
+        not isinstance(shard_index, int)
+        or not isinstance(shard_total, int)
+        or isinstance(shard_index, bool)
+        or isinstance(shard_total, bool)
+        or shard_index < 1
+        or shard_total < 1
+        or shard_index > shard_total
+    ):
+        raise ValueError(f"非法分片参数 ({shard_index}, {shard_total})，须满足 1 <= k <= N")
+    return f"manifest.shard-{shard_index}-of-{shard_total}.json"
+
+
+def shard_segments(segs: list[Segment] | tuple[Segment, ...], shard_index: int, shard_total: int) -> list[Segment]:
+    """将全量段落按均衡连续块切出第 `shard_index/shard_total` 片（纯函数）。
+
+    保持每段原始 `index` / `label` / `text` / `pause` / `voice` 完整不变：
+    - `N=1` 返回全量段落；
+    - `N > len(segs)` 时前 `len(segs)` 片各 1 段、后续片返回空列表；
+    - `1..N` 顺次拼接严格等于原 `segs`，无缺失、无重复。
+    """
+    shard_manifest_name(shard_index, shard_total)  # 复用边界校验
+    base, rem = divmod(len(segs), shard_total)
+    start = (shard_index - 1) * base + min(shard_index - 1, rem)
+    size = base + (1 if shard_index <= rem else 0)
+    return list(segs[start : start + size])
+
+
+def _validate_merged_segment_row(row: object, seg: Segment, shard_label: str) -> None:
+    """校验单条分片段落元数据完整性（纯函数），缺字段或失配即抛 ValueError。"""
+    if not isinstance(row, dict):
+        raise ValueError(f"分片 {shard_label} 段落 {seg.label} 元数据不是对象")
+    if str(row.get("label")) != str(seg.label):
+        raise ValueError(
+            f"分片 {shard_label} index={seg.index} 标签不匹配（清单 {row.get('label')!r} vs 稿件 {seg.label!r}）"
+        )
+    if row.get("text") != seg.text:
+        raise ValueError(f"分片 {shard_label} 段落 {seg.label} 文本与当前 02-script.md 不一致")
+    expected_file = f"seg-{seg.index:02d}.wav"
+    if row.get("file") != expected_file:
+        raise ValueError(
+            f"分片 {shard_label} 段落 {seg.label} 音频文件名异常（清单 {row.get('file')!r} vs 期望 {expected_file!r}）"
+        )
+    dur = row.get("duration")
+    if isinstance(dur, bool) or not isinstance(dur, (int, float)) or float(dur) <= 0:
+        raise ValueError(f"分片 {shard_label} 段落 {seg.label} 缺少有效 duration（{dur!r}）")
+    cer_val = row.get("cer")
+    if isinstance(cer_val, bool) or not isinstance(cer_val, (int, float)) or float(cer_val) < 0:
+        raise ValueError(f"分片 {shard_label} 段落 {seg.label} 缺少有效 cer（{cer_val!r}）")
+    attempts = row.get("attempts")
+    if isinstance(attempts, bool) or not isinstance(attempts, int) or attempts < 1:
+        raise ValueError(f"分片 {shard_label} 段落 {seg.label} 缺少有效 attempts（{attempts!r}）")
+    sents = row.get("sentences")
+    if not isinstance(sents, list) or not sents:
+        raise ValueError(f"分片 {shard_label} 段落 {seg.label} 缺少非空 sentences 句级元数据")
+    for s_idx, s_item in enumerate(sents, 1):
+        if not isinstance(s_item, dict):
+            raise ValueError(f"分片 {shard_label} 段落 {seg.label} 第 {s_idx} 句元数据不是对象")
+        s_txt = s_item.get("text")
+        s_start = s_item.get("start")
+        s_dur = s_item.get("duration")
+        if not isinstance(s_txt, str) or not s_txt:
+            raise ValueError(f"分片 {shard_label} 段落 {seg.label} 第 {s_idx} 句缺少文本")
+        if isinstance(s_start, bool) or not isinstance(s_start, (int, float)) or float(s_start) < 0:
+            raise ValueError(f"分片 {shard_label} 段落 {seg.label} 第 {s_idx} 句 start 非法（{s_start!r}）")
+        if isinstance(s_dur, bool) or not isinstance(s_dur, (int, float)) or float(s_dur) <= 0:
+            raise ValueError(f"分片 {shard_label} 段落 {seg.label} 第 {s_idx} 句 duration 非法（{s_dur!r}）")
+    seeds_used = row.get("seeds_used")
+    if (
+        not isinstance(seeds_used, list)
+        or not seeds_used
+        or any(isinstance(x, bool) or not isinstance(x, int) for x in seeds_used)
+    ):
+        raise ValueError(f"分片 {shard_label} 段落 {seg.label} 缺少有效 seeds_used（{seeds_used!r}）")
+    sl = row.get("synth_logic")
+    if isinstance(sl, bool) or not isinstance(sl, int):
+        raise ValueError(f"分片 {shard_label} 段落 {seg.label} 缺少有效 synth_logic（{sl!r}）")
+
+
+def merge_shard_manifests(
+    shard_docs: list[tuple[int, int, dict]] | tuple[tuple[int, int, dict], ...],
+    segs: list[Segment] | tuple[Segment, ...],
+    *,
+    expected_vo_hash: str,
+    existing_files: dict[str, int],
+    existing_review: dict | None = None,
+    expected_total_shards: int | None = None,
+) -> dict:
+    """确定性无损合并全部分片清单（纯函数）。
+
+    严守以下校验（任一项不过即抛 ValueError，绝不产出残缺 manifest）：
+    1. 分片覆盖完整 `1..N`、总数一致、无重复分片号；
+    2. 全部分片 `script_vo_hash` 与当前稿件一致，且 7 项音色/配置/逻辑指纹完全一致（零混血）；
+    3. 全部分片段落无重复冲突、无越界段号、完整覆盖 `segs` 无缺失；
+    4. 每段元数据完整且对应 `seg-XX.wav` 在 `existing_files` 中真实存在且非空。
+    """
+    if not shard_docs:
+        raise ValueError("未找到任何分片清单 manifest.shard-*-of-*.json")
+
+    totals: set[int] = set()
+    by_shard: dict[int, dict] = {}
+    for k, n, doc in shard_docs:
+        shard_manifest_name(k, n)
+        totals.add(n)
+        if k in by_shard:
+            raise ValueError(f"分片编号重复：{k}/{n}")
+        if not isinstance(doc, dict):
+            raise ValueError(f"分片 {k}/{n} 清单顶层不是 JSON 对象")
+        by_shard[k] = doc
+
+    if len(totals) != 1:
+        raise ValueError(
+            f"检测到多种分片总数（{sorted(totals)}），目录中混有不同拆法残留分片；请清理旧分片清单后重试"
+        )
+    total = next(iter(totals))
+    if expected_total_shards is not None and total != expected_total_shards:
+        raise ValueError(f"期望合并 {expected_total_shards} 份分片，实际目录中为 {total} 份分片")
+
+    missing_shards = [k for k in range(1, total + 1) if k not in by_shard]
+    if missing_shards:
+        miss_str = "、".join(f"{k}/{total}" for k in missing_shards)
+        raise ValueError(f"缺少分片：{miss_str}（共需 {total} 份），拒绝产出残缺 manifest.json")
+
+    seg_by_index = {s.index: s for s in segs}
+    base_doc = by_shard[1]
+    base_fp: dict = {}
+    for fp_k in _MERGE_FP_KEYS:
+        if fp_k != "icl_anchor_audio" and base_doc.get(fp_k) is None:
+            raise ValueError(f"分片 1/{total} 缺少必要指纹字段 {fp_k}")
+        base_fp[fp_k] = base_doc.get(fp_k)
+
+    merged_by_index: dict[int, dict] = {}
+    seen_from: dict[int, int] = {}
+
+    for k in range(1, total + 1):
+        doc = by_shard[k]
+        s_lbl = f"{k}/{total}"
+        if doc.get("script_vo_hash") != expected_vo_hash:
+            raise ValueError(
+                f"分片 {s_lbl} 的稿件指纹 script_vo_hash 漂移"
+                f"（分片 {doc.get('script_vo_hash')!r} vs 当前稿件 {expected_vo_hash!r}），拒绝合并"
+            )
+        if doc.get("_mixed_engine"):
+            raise ValueError(f"分片 {s_lbl} 包含混引擎标记 _mixed_engine，拒绝合并")
+        for fp_k in _MERGE_FP_KEYS:
+            if doc.get(fp_k) != base_fp[fp_k]:
+                raise ValueError(
+                    f"分片 {s_lbl} 与 1/{total} 指纹不一致"
+                    f"（{fp_k}: {doc.get(fp_k)!r} vs {base_fp[fp_k]!r}），拒绝混血合并"
+                )
+        shard_meta = doc.get("shard")
+        if shard_meta is not None:
+            if not isinstance(shard_meta, dict):
+                raise ValueError(f"分片 {s_lbl} 的 shard 元数据非法")
+            if shard_meta.get("index") != k or shard_meta.get("total") != total:
+                raise ValueError(
+                    f"分片 {s_lbl} 内部 shard 声明不符（{shard_meta.get('index')}/{shard_meta.get('total')}）"
+                )
+            exp_n = shard_meta.get("expected_total_segments")
+            if exp_n is not None and exp_n != len(segs):
+                raise ValueError(
+                    f"分片 {s_lbl} 记录的总段数（{exp_n}）与当前稿件段数（{len(segs)}）不一致"
+                )
+
+        rows = doc.get("segments")
+        if not isinstance(rows, list):
+            raise ValueError(f"分片 {s_lbl} 缺少 segments 列表")
+        expected_shard_indices = {s.index for s in shard_segments(segs, k, total)}
+        for row in rows:
+            if not isinstance(row, dict):
+                raise ValueError(f"分片 {s_lbl} 存在非对象段落记录")
+            raw_idx = row.get("index")
+            if isinstance(raw_idx, bool) or not isinstance(raw_idx, int):
+                raise ValueError(f"分片 {s_lbl} 存在非法段号 index={raw_idx!r}")
+            if raw_idx in seen_from:
+                raise ValueError(
+                    f"段号重复冲突：index={raw_idx} 同时出现在分片 {seen_from[raw_idx]}/{total} 与 {s_lbl}"
+                )
+            if raw_idx not in seg_by_index or raw_idx not in expected_shard_indices:
+                raise ValueError(f"分片 {s_lbl} 包含不属于本片的段号 index={raw_idx}")
+            seg = seg_by_index[raw_idx]
+            _validate_merged_segment_row(row, seg, s_lbl)
+            fname = f"seg-{seg.index:02d}.wav"
+            fsize = existing_files.get(fname)
+            if fsize is None or fsize <= 0:
+                raise ValueError(f"分片 {s_lbl} 段落 {seg.label} 缺少有效音频文件 {fname}")
+            seen_from[raw_idx] = k
+            merged_by_index[raw_idx] = copy.deepcopy(row)
+
+    missing_idxs = sorted(set(seg_by_index) - set(merged_by_index))
+    if missing_idxs:
+        miss_labels = "、".join(seg_by_index[i].label for i in missing_idxs[:10])
+        more = "…" if len(missing_idxs) > 10 else ""
+        raise ValueError(
+            f"分片合并校验失败，缺少 {len(missing_idxs)} 段（段落 {miss_labels}{more}），拒绝产出残缺 manifest.json"
+        )
+
+    ordered_rows = [merged_by_index[s.index] for s in segs]
+    total_dur = round(sum(float(r["duration"]) for r in ordered_rows), 3)
+    return {
+        "script_vo_hash": expected_vo_hash,
+        **base_fp,
+        "total_duration": total_dur,
+        "human_review": existing_review,
+        "segments": ordered_rows,
+    }
+
+
+def _valid_wav_file(path: Path) -> bool:
+    """校验音频文件真实存在、非空且为可读 PCM WAV（不依赖 ffmpeg/ffprobe）。"""
+    import wave
+
+    if not path.is_file() or path.stat().st_size <= 0:
+        return False
+    try:
+        with wave.open(str(path), "rb") as w:
+            return w.getnframes() > 0 and w.getframerate() > 0
+    except (OSError, wave.Error, EOFError):
+        return False
+
+
+def merge_shards(
+    episode: Path,
+    *,
+    expected_total: int | None = None,
+    cleanup: bool = False,
+) -> Path:
+    """将 `03-audio/manifest.shard-*-of-*.json` 无损合并为正式 `03-audio/manifest.json`。
+
+    任一项校验（缺分片、缺段、重复冲突、指纹漂移、音频缺失或损坏）不通过即诚实失败退出，
+    绝不写入或覆写主 `manifest.json`。
+    """
+    paths.require_data()
+    script = episode / "02-script.md"
+    if not script.exists():
+        raise SystemExit(f"FAIL 找不到 {script}")
+    out_dir = episode / "03-audio"
+    if not out_dir.is_dir():
+        raise SystemExit(f"FAIL 找不到音频目录 {out_dir}")
+
+    segs = parse_script(script)
+    vo_hash = compute_script_vo_hash(script)
+    manifest_path = out_dir / "manifest.json"
+
+    with _synth_lock(out_dir):
+        shard_files: list[tuple[int, int, Path]] = []
+        for p in sorted(out_dir.iterdir()):
+            m = SHARD_MANIFEST_RE.fullmatch(p.name)
+            if m and p.is_file():
+                shard_files.append((int(m.group(1)), int(m.group(2)), p))
+        if not shard_files:
+            raise SystemExit(f"FAIL {out_dir} 下未找到任何分片清单 manifest.shard-*-of-*.json")
+
+        shard_docs: list[tuple[int, int, dict]] = []
+        for k, n, p in shard_files:
+            try:
+                doc = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as ex:
+                raise SystemExit(f"FAIL 分片清单 {p.name} 不可读或不是合法 JSON：{ex}") from ex
+            shard_docs.append((k, n, doc))
+
+        existing_files: dict[str, int] = {}
+        for p in out_dir.iterdir():
+            if not p.is_file():
+                continue
+            if p.suffix.lower() == ".wav":
+                if _valid_wav_file(p):
+                    existing_files[p.name] = p.stat().st_size
+            else:
+                existing_files[p.name] = p.stat().st_size
+
+        existing_review = None
+        if manifest_path.exists():
+            try:
+                existing_review = json.loads(manifest_path.read_text(encoding="utf-8")).get("human_review")
+            except Exception as ex:
+                print(f"WARN 旧 manifest.json 不可读，无法继承 human_review: {ex}", file=sys.stderr)
+
+        try:
+            merged = merge_shard_manifests(
+                shard_docs,
+                segs,
+                expected_vo_hash=vo_hash,
+                existing_files=existing_files,
+                existing_review=existing_review,
+                expected_total_shards=expected_total,
+            )
+        except ValueError as ex:
+            raise SystemExit(f"FAIL {ex}") from ex
+
+        paths.atomic_write(manifest_path, json.dumps(merged, ensure_ascii=False, indent=2))
+        if cleanup:
+            for _, _, p in shard_files:
+                p.unlink(missing_ok=True)
+
+        total_shards = shard_files[0][1]
+        total_dur = float(merged["total_duration"])
+        print(
+            f"[OK] 已无损合并 {total_shards} 份分片（共 {len(merged['segments'])} 段，"
+            f"总时长 {total_dur / 60:.1f} 分钟）→ {manifest_path}"
+        )
+        stale = _stale_downstream(episode, merged["segments"])
+        if stale:
+            print(
+                "WARN 本次合并改了段时长，下游排片已脏：\n"
+                + "".join(f"     {s}\n" for s in stale)
+                + f"     渲染前必须清算：跑 `python -m pipeline.clips {episode} --refit`。",
+                file=sys.stderr,
+            )
+        skipped = [r for r in merged["segments"] if r.get("qc_skip")]
+        if skipped:
+            print(
+                f"WARN {len(skipped)} 段 ASR 盲区豁免（回读稳定失真，CER 不可用）："
+                f"{', '.join(str(r.get('label')) for r in skipped)}。成片交人前必须人耳听一遍这些段。",
+                file=sys.stderr,
+            )
+        return manifest_path
+
+
 def run(episode: Path, force: bool = False, cfg_path: Path | None = None,
         review: dict[str, int] | None = None, redo: list[str] | None = None,
         force_all: bool = False, allow_engine_mix: bool = False,
-        apply_patch: bool = False, _overlay: dict | None = None) -> Path:
+        apply_patch: bool = False, _overlay: dict | None = None,
+        shard: tuple[int, int] | str | None = None) -> Path:
     # force_all 归一进 force（2026-09-16 审计 F1：接线修复）。两个形参各自独立时，
     # CLI 的 `--force-all` 只置 force_all、force 仍是 False——下方复用闸
     # `if manifest_path.exists() and not force:` 照常走 _reusable，「全量重配」
     # 静默退化成增量（一段都不重配），而摩擦报错指引的正是这个开关。
     # 归一之后 `--force-all --redo` 也进互斥：全量与点名本就是两个意思。
+    shard_pair: tuple[int, int] | None = None
+    if shard is not None:
+        if isinstance(shard, str):
+            try:
+                shard_pair = parse_shard_spec(shard)
+            except ValueError as ex:
+                raise SystemExit(f"FAIL {ex}") from ex
+        elif isinstance(shard, tuple) and len(shard) == 2:
+            try:
+                shard_manifest_name(shard[0], shard[1])
+            except ValueError as ex:
+                raise SystemExit(f"FAIL {ex}") from ex
+            shard_pair = (shard[0], shard[1])
+        else:
+            raise SystemExit(f"FAIL 非法 shard 参数：{shard!r}")
+
     force = force or force_all
     if force and redo:
         raise SystemExit("FAIL --force/--force-all 与 --redo 互斥：前者全量重做，后者只做点名的段")
     if apply_patch and (force or redo or review is not None):
         raise SystemExit("FAIL --apply-patch 与 --redo/--force/--force-all/--review 互斥")
+    if shard_pair is not None and (review is not None or apply_patch or redo or allow_engine_mix):
+        raise SystemExit("FAIL --shard 与 --review/--apply-patch/--redo/--allow-engine-mix 互斥")
     paths.require_data()
     script = episode / "02-script.md"
     if not script.exists():
@@ -3405,6 +3772,7 @@ def run(episode: Path, force: bool = False, cfg_path: Path | None = None,
             allow_engine_mix=allow_engine_mix,
             apply_patch=apply_patch,
             _overlay=_overlay,
+            shard=shard_pair,
         )
 
 
@@ -3420,11 +3788,24 @@ def _run_loaded(
     allow_engine_mix: bool = False,
     apply_patch: bool = False,
     _overlay: dict | None = None,
+    shard: tuple[int, int] | None = None,
 ) -> Path:
     segs = parse_script(script)
     out_dir = episode / "03-audio"
     out_dir.mkdir(parents=True, exist_ok=True)
-    manifest_path = out_dir / "manifest.json"
+    if shard is not None:
+        shard_k, shard_n = shard
+        target_segs = shard_segments(segs, shard_k, shard_n)
+        shard_idx_set: set[int] | None = {s.index for s in target_segs}
+        manifest_path = out_dir / shard_manifest_name(shard_k, shard_n)
+        lock_name = f".tts.shard-{shard_k}-of-{shard_n}.lock"
+        progress_name = f".tts_progress.shard-{shard_k}-of-{shard_n}.json"
+    else:
+        target_segs = segs
+        shard_idx_set = None
+        manifest_path = out_dir / "manifest.json"
+        lock_name = SYNTH_LOCK
+        progress_name = PROGRESS_FILE
 
     # --apply-patch 流程（Spec §3.5）
     if apply_patch:
@@ -3484,7 +3865,7 @@ def _run_loaded(
     from . import corrections
 
     # 读 manifest → 合成 → 整份重写 manifest 是一次读改写：同一期同时只许一个进程做（_synth_lock）
-    with _synth_lock(out_dir):
+    with _synth_lock(out_dir, lock_name=lock_name):
         if _overlay is not None:
             overlay = _overlay
         else:
@@ -3540,7 +3921,7 @@ def _run_loaded(
                 # P0-3 / R2-P0-3：云端配音期在本地仅调整 `停顿:` / `turn_gap` 时，若按原引擎配置
                 # （优先读取同目录 `voice.cloud.json` 以拿到云端独有音色）判定全段可复用且确实存在
                 # 停顿变更，放行原地无损重垫，写盘时完整保留原 manifest 顶层指纹字段，不引入本地漂移。
-                if not allow_engine_mix and not redo and not force and old_pair[0] and old_pair[1]:
+                if shard is None and not allow_engine_mix and not redo and not force and old_pair[0] and old_pair[1]:
                     probe_cfg = {**cfg, "engine": old_pair[0], "model": old_pair[1]}
                     cloud_cand = cfg_path.with_name("voice.cloud.json")
                     if not cloud_cand.is_file():
@@ -3607,6 +3988,8 @@ def _run_loaded(
             reuse_cfg = ({**cfg, "engine": old.get("engine"), "model": old.get("model")}
                          if mixing else cfg)
             done = _reusable(old, segs, out_dir, reuse_cfg, overlay=overlay)
+            if shard_idx_set is not None:
+                done = {i: t for i, t in done.items() if i in shard_idx_set}
         if redo:
             named = _apply_redo(done, segs, redo, cfg)
             print(f"点名重做 {len(named)} 段：{'、'.join(s.label for s in named)}")
@@ -3642,7 +4025,7 @@ def _run_loaded(
 
         # 这一轮要真合成的段（D87 进度落盘）。一段都不合成就不写——别把上一轮的「已重配」冲掉
         global _ACTIVE_PROGRESS
-        queue = [str(s.label) for s in segs if s.index not in done]
+        queue = [str(s.label) for s in target_segs if s.index not in done]
 
         _FP_KEYS = ("engine", "model", "ref_audio", "icl_anchor_audio", "readings", "injections", "synth_logic")
 
@@ -3693,6 +4076,18 @@ def _run_loaded(
                 if repad_only and old_mf is not None
                 else _voice_fingerprint(cfg)
             )
+            shard_block = (
+                {
+                    "shard": {
+                        "index": shard[0],
+                        "total": shard[1],
+                        "expected_total_segments": len(segs),
+                        "segment_indices": [s.index for s in target_segs],
+                    }
+                }
+                if shard is not None
+                else {}
+            )
             # 原子写（2026-08-16 审计 2-27）：写一半崩溃的 manifest 会让下次重跑在
             # json.loads 上裸抛，比「没有 manifest」更难办
             paths.atomic_write(
@@ -3701,6 +4096,7 @@ def _run_loaded(
                     {
                         "script_vo_hash": vo_hash,
                         **fp_block,
+                        **shard_block,
                         "total_duration": round(total, 3),
                         # 03.5/05 人工打点槽位（架构设计 2.3）：eval 从这里取主观分。
                         # 无打点时为 null——**不是 0 分**，缺失与低分必须可区分（E10）。
@@ -3714,11 +4110,13 @@ def _run_loaded(
                 ),
             )
 
-        prog = _Progress(out_dir / PROGRESS_FILE, queue) if queue else None
+        prog = _Progress(out_dir / progress_name, queue) if queue else None
         _ACTIVE_PROGRESS = prog
         skipped_repad: list[str] = []
         try:
             for idx, seg in enumerate(segs):
+                if shard_idx_set is not None and seg.index not in shard_idx_set:
+                    continue
                 next_seg = segs[idx + 1] if idx + 1 < len(segs) else None
                 target_pause = resolve_tail_pause(seg, next_seg)
                 if seg.index in done:
@@ -3759,7 +4157,8 @@ def _run_loaded(
                 take = render_segment(engine, seg_to_render, dest)
                 takes.append(take)
                 _save_manifest()
-                corrections.mark_segment_done(episode, str(seg.label))
+                if shard is None:
+                    corrections.mark_segment_done(episode, str(seg.label))
                 prog.finish(str(seg.label))
                 vtag = f" [{take.voice}]" if take.voice else ""
                 print(f"OK   段落 {seg.label}{vtag}  {take.duration:5.1f}s  CER {take.cer:4.0%}  "
@@ -3782,9 +4181,10 @@ def _run_loaded(
         total = sum(t.duration for t in takes)
         _save_manifest()
         print("-" * 60)
-        print(f"OK {len(takes)} 段，总时长 {total / 60:.1f} 分钟，"
+        shard_tag = f"（分片 {shard[0]}/{shard[1]}）" if shard is not None else ""
+        print(f"OK {len(takes)} 段{shard_tag}，总时长 {total / 60:.1f} 分钟，"
               f"耗时 {time.perf_counter() - t0:.0f}s → {manifest_path}")
-        stale = _stale_downstream(episode, [asdict(t) for t in takes])
+        stale = [] if shard is not None else _stale_downstream(episode, [asdict(t) for t in takes])
         if stale:
             print("WARN 本次配音改了段时长，下游排片已脏：\n"
                   + "".join(f"     {s}\n" for s in stale)
@@ -3881,8 +4281,16 @@ def main() -> int:
                         "旧引擎复用（接受一期里混两个引擎的成片；否则换引擎只能全量重配）。"
                         "混的段号会写进 manifest 的 _mixed_engine")
 
+    r.add_argument("--shard", type=str, default=None,
+                   help="多卡分片模式（1-based k/N，如 1/3）：按原段号切片，输出独立 manifest.shard-k-of-N.json，"
+                        "与 --review/--apply-patch/--redo/--allow-engine-mix 互斥")
     r.add_argument("--clear-stale-lock", action="store_true",
                    help="只清 03-audio/.apply_patch.lock：锁里的 pid 已不存在才清，还活着就拒（不配音）")
+
+    m = sub.add_parser("merge-shards", help="无损合并多卡分片清单 manifest.shard-*-of-*.json 为主 manifest.json")
+    m.add_argument("episode", type=Path)
+    m.add_argument("--shards", type=int, default=None,
+                   help="期望的分片总数 N（可选额外校验）")
 
     p = sub.add_parser("probe", help="单句试音")
     p.add_argument("text")
@@ -3898,7 +4306,7 @@ def main() -> int:
                         "逐句段传 1000+段号*100+句序+seed_offset（段号、句序与稿件一致）")
 
     argv = sys.argv[1:]
-    if argv and argv[0] not in {"run", "probe", "-h", "--help"}:
+    if argv and argv[0] not in {"run", "probe", "merge-shards", "-h", "--help"}:
         argv = ["run", *argv]
     a = ap.parse_args(argv)
 
@@ -3907,9 +4315,11 @@ def main() -> int:
             probe(a.text, a.config, a.out, a.ref, a.seed, voice=a.voice, emotion=a.emotion)
         else:
             probe(a.text, a.config, a.out, a.ref, a.seed, voice=a.voice)
+    elif a.cmd == "merge-shards":
+        merge_shards(a.episode, expected_total=a.shards)
     elif a.clear_stale_lock:
-        if a.force or a.force_all or a.review or a.redo or a.apply_patch:
-            raise SystemExit("FAIL --clear-stale-lock 只清锁，不与 --redo / --apply-patch / --review 等同用")
+        if a.force or a.force_all or a.review or a.redo or a.apply_patch or a.shard:
+            raise SystemExit("FAIL --clear-stale-lock 只清锁，不与 --redo / --apply-patch / --review / --shard 等同用")
         from . import corrections
 
         return corrections.clear_stale_apply_lock(a.episode)
@@ -3918,7 +4328,8 @@ def main() -> int:
             parse_review_arg(a.review) if a.review else None,
             redo=[t for t in re.split(r"[,\s]+", a.redo) if t] if a.redo else None,
             force_all=a.force_all, allow_engine_mix=a.allow_engine_mix,
-            apply_patch=a.apply_patch)
+            apply_patch=a.apply_patch,
+            shard=a.shard)
     return 0
 
 
