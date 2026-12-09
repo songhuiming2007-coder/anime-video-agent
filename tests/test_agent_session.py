@@ -2596,3 +2596,35 @@ def test_d178_cloud_slots审批绑定多槽位集合_禁止default越权放行(t
     dec3 = sess._review("run_pipeline", {"command": "cloud run tts --slots t1,t2,t3"}, "t3", None, repo, None)
     assert dec3.ok is True and asked["n"] == 2
 
+    # 4) Round-2 P1-4：active_provider=autodl 而槽位 t1,t2 绑定 colab 时，审批卡必须准确展示多槽位与 Colab CU 口径
+    (repo / "config" / "cloud.json").write_text(json.dumps({"provider": "autodl"}), encoding="utf-8")
+    (repo / "config" / "cloud.local.json").write_text(json.dumps({
+        "active_provider": "autodl",
+        "profiles": {
+            "autodl": {"slots": {"a1": {"ssh_host": "ava-a1"}}},
+            "colab": {"slots": {"t1": {"ssh_host": "ava-c1"}, "t2": {"ssh_host": "ava-c2"}}},
+        },
+    }), encoding="utf-8")
+    v_colab = review_tool_call(
+        "run_pipeline",
+        {"command": "cloud run tts --slots t1,t2"},
+        ep_dir=ep, root=repo, scope="pipeline", session_kind="episode",
+    )
+    assert v_colab.request is not None
+    card_text = v_colab.request.card_text
+    card_danger = str(v_colab.request.fields.get("danger", ""))
+    assert "槽位: t1,t2" in card_text
+    assert "Colab" in card_text and "CU" in card_danger
+
+    # 混合后端（t1=colab, a1=autodl）→ 同时明确标注混合云端与两类计费提示
+    v_mix = review_tool_call(
+        "run_pipeline",
+        {"command": "cloud run tts --slots t1,a1"},
+        ep_dir=ep, root=repo, scope="pipeline", session_kind="episode",
+    )
+    assert v_mix.request is not None
+    mix_text = v_mix.request.card_text
+    mix_danger = str(v_mix.request.fields.get("danger", ""))
+    assert "槽位: t1,a1" in mix_text and "混合云端" in mix_text
+    assert "CU" in mix_danger and "AutoDL" in mix_danger
+

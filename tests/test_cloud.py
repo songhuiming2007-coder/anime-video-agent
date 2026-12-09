@@ -4091,21 +4091,22 @@ class TestMultiSlotShardedTtsD178:
             assert not ok_b, f"{bad_args} 应被拦截，实际通过"
             assert "互斥" in msg_b or "重复" in msg_b
 
-        # P2-4：--slots 重复指定报错不静默覆盖；--slots t1,t2 -- --wait 剥离残留 -- 合法通过
-        ok_dup1, msg_dup1 = cloud.validate_cloud_cli_args(
-            ["run", str(ep), "tts", "--slots", "t1,t2", "--slots", "t3,t4"], root=tmp_path
-        )
-        assert not ok_dup1 and "重复" in msg_dup1
-        ok_dup2, msg_dup2 = cloud.validate_cloud_cli_args(
-            ["run", "--slots", "t1,t2", str(ep), "tts", "--slots", "t3,t4"], root=tmp_path
-        )
-        assert not ok_dup2 and "重复" in msg_dup2
+        # P2-4 + Round-2 P1-5：任意位置重复 --slots 均报错不静默覆盖（含 push/pull/run 前置重复）；-- --wait 正常通过
+        for dup_args in (
+            ["run", str(ep), "tts", "--slots", "t1,t2", "--slots", "t3,t4"],
+            ["run", "--slots", "t1,t2", str(ep), "tts", "--slots", "t3,t4"],
+            ["run", "--slots", "t1,t2", "--slots", "t3,t4", str(ep), "tts"],
+            ["push", "--slots", "t1,t2", "--slots", "t3,t4", str(ep)],
+            ["pull", "--slots", "t1,t2", "--slots", "t3,t4", str(ep)],
+        ):
+            ok_dup, msg_dup = cloud.validate_cloud_cli_args(dup_args, root=tmp_path)
+            assert not ok_dup and "重复" in msg_dup, f"{dup_args} -> {(ok_dup, msg_dup)}"
         ok_wait, msg_wait = cloud.validate_cloud_cli_args(
             ["run", str(ep), "tts", "--slots", "t1,t2", "--", "--wait"], root=tmp_path
         )
         assert ok_wait, msg_wait
 
-    def test_run_rsync_only_files精确生成白名单与兜底排除(self, monkeypatch):
+    def test_run_rsync_only_files精确生成白名单与兜底排除与自动补尾斜杠(self, monkeypatch):
         import subprocess
 
         seen: list[list[str]] = []
@@ -4113,8 +4114,9 @@ class TestMultiSlotShardedTtsD178:
             subprocess, "run",
             lambda cmd, **kw: (seen.append(list(cmd)) or subprocess.CompletedProcess(cmd, 0, "", "")),
         )
+        # Round-2 P2-2：src 故意不带尾斜杠，only_files 模式须自动补 `/`，防 openrsync 排除目录本身
         cloud.run_rsync(
-            "host:/r/03-audio/", "/local/03-audio/",
+            "host:/r/03-audio", "/local/03-audio/",
             extra_excludes=cloud.shard_pull_excludes(),
             only_files=["manifest.shard-2-of-2.json", "seg-02.wav"],
         )
@@ -4125,6 +4127,7 @@ class TestMultiSlotShardedTtsD178:
         assert cmd[star_idx - 1] == "--exclude"
         assert cmd.index("manifest.json") < inc_idx < star_idx
         assert "manifest.shard-2-of-2.json" in cmd and "seg-02.wav" in cmd
+        assert cmd[-2] == "host:/r/03-audio/"
 
     def test_cmd_run与cmd_pull多槽位分片分发拉回与白名单防覆写及自动合并(self, tmp_path, monkeypatch):
         import struct
@@ -4416,6 +4419,140 @@ class TestMultiSlotShardedTtsD178:
         rc = orig_push(argparse.Namespace(provider="colab", slot=None, slots="s1,s2,s3", target=ep, with_audio=False))
         assert rc == 1
         assert pushed == ["s1", "s2", "s3"]
+
+    def test_colab_drive多槽位cmd_run同秒不撞车与cmd_wait严禁跨片回落(self, tmp_path, monkeypatch):
+        """Round-2 P0-1：colab-drive 多槽位同秒提交产生独立 job_id（不覆写分片 1/2），且 cmd_wait 缺分片必报错。"""
+        import shutil
+        from pipeline import cloud_drive, paths
+
+        data = tmp_path / "data"
+        (data / "library").mkdir(parents=True)
+        (data / "cloud" / "sessions").mkdir(parents=True)
+        cfg_dir = tmp_path / "config"
+        cfg_dir.mkdir(parents=True)
+        ep = data / "episodes" / "01-drive-run"
+        ep.mkdir(parents=True)
+        (ep / "02-script.md").write_text("## 段落 1\n配音：一。\n\n## 段落 2\n配音：二。\n", encoding="utf-8")
+
+        drive_root = tmp_path / "drive"
+        drive_root.mkdir()
+        (cfg_dir / "cloud.json").write_text(json.dumps({"provider": "colab-drive"}), encoding="utf-8")
+        (cfg_dir / "cloud.local.json").write_text(json.dumps({
+            "active_provider": "colab-drive",
+            "profiles": {
+                "colab-drive": {
+                    "drive_root": str(drive_root),
+                    "slots": {
+                        "d1": {"drive_root": str(drive_root)},
+                        "d2": {"drive_root": str(drive_root)},
+                    },
+                }
+            },
+        }), encoding="utf-8")
+        # 写入完全匹配本地代码哈希的 Drive 代码清单以通过防漂移校验
+        monkeypatch.setattr(paths, "ROOT", tmp_path)
+        monkeypatch.setattr(paths, "DATA", data)
+        monkeypatch.setattr(paths, "CONFIG", cfg_dir)
+        monkeypatch.setattr(cloud, "code_manifest", lambda _r: {"pipeline/tts.py": "sha1"})
+        cloud_drive.ensure_drive_layout(drive_root)
+        (drive_root / cloud_drive.CODE_MANIFEST_REL).write_text(
+            json.dumps({"pipeline/tts.py": "sha1"}), encoding="utf-8"
+        )
+
+        # 1) 同秒循环提交 2 槽位 → 必须生成 2 条独立任务，分片 1/2 与 2/2 完整共存
+        rc = cloud.cmd_run(argparse.Namespace(
+            provider="colab-drive", slot=None, slots="d1,d2", target=ep, task="tts",
+            extra=[], wait=False, no_auto_sync=True, wait_interval=None, wait_timeout=None,
+        ))
+        assert rc == 0
+        jobs = cloud_drive.list_drive_jobs(drive_root)
+        assert len(jobs) == 2
+        by_shard = {j["request"]["extra_args"]: j for j in jobs}
+        assert "--shard 1/2" in by_shard and "--shard 2/2" in by_shard
+        assert "_s1of2" in by_shard["--shard 1/2"]["job_id"]
+        assert "_s2of2" in by_shard["--shard 2/2"]["job_id"]
+
+        # 2) submit_drive_job 底层拒绝同 job_id 静默覆盖
+        with pytest.raises(FileExistsError):
+            cloud_drive.submit_drive_job(
+                drive_root,
+                job_id=by_shard["--shard 1/2"]["job_id"],
+                task="tts",
+                ep_rel_path="data/episodes/01-drive-run",
+                extra_args="--shard 1/2",
+            )
+
+        # 3) cmd_wait 显式等分片 1/2 时，若删掉分片 1/2 只留已完成的分片 2/2，必须诚实报错返回 1，严禁回落 2/2 报 OK
+        shutil.rmtree(by_shard["--shard 1/2"]["dir"])
+        (by_shard["--shard 2/2"]["dir"] / "status.json").write_text(
+            json.dumps({"job_id": by_shard["--shard 2/2"]["job_id"], "state": "succeeded"}), encoding="utf-8"
+        )
+        wrc_miss = cloud.cmd_wait(argparse.Namespace(
+            provider="colab-drive", slot="d1", session="ava-tts", session_opt=None,
+            interval=1.0, timeout=1.0, raw=False,
+            _expected_shard="1/2", _expected_ep_rel_path="data/episodes/01-drive-run",
+        ))
+        assert wrc_miss == 1
+        wrc_ok = cloud.cmd_wait(argparse.Namespace(
+            provider="colab-drive", slot="d2", session="ava-tts", session_opt=None,
+            interval=1.0, timeout=1.0, raw=False,
+            _expected_shard="2/2", _expected_ep_rel_path="data/episodes/01-drive-run",
+        ))
+        assert wrc_ok == 0
+
+    def test_单槽位会话含probe与tts_shard时pull自动并入probe_log不自相矛盾(self, tmp_path, monkeypatch):
+        """Round-2 P1-3：单槽位先后跑 probe + tts --shard 1/2，pull --slot t1 白名单并入 probe.log。"""
+        import subprocess
+        from pipeline import paths
+        from pipeline import tts as tts_mod
+
+        data = tmp_path / "data"
+        (data / "library").mkdir(parents=True)
+        (data / "cloud" / "sessions").mkdir(parents=True)
+        cfg_dir = tmp_path / "config"
+        cfg_dir.mkdir(parents=True)
+        ep = data / "episodes" / "01-probe-sh"
+        (ep / "03-audio").mkdir(parents=True)
+        (ep / "02-script.md").write_text("## 段落 1\n配音：一。\n\n## 段落 2\n配音：二。\n", encoding="utf-8")
+        (cfg_dir / "cloud.json").write_text(json.dumps({"provider": "colab"}), encoding="utf-8")
+        (cfg_dir / "cloud.local.json").write_text(json.dumps({
+            "active_provider": "colab",
+            "profiles": {"colab": {"slots": {"t1": {"ssh_host": "ava-colab-t1", "server": "127.0.0.1", "port": 22, "user": "root"}}}},
+        }), encoding="utf-8")
+
+        monkeypatch.setattr(paths, "ROOT", tmp_path)
+        monkeypatch.setattr(paths, "DATA", data)
+        monkeypatch.setattr(paths, "CONFIG", cfg_dir)
+        monkeypatch.setattr(cloud, "_require_local_cloudflared", lambda *a, **k: None)
+
+        sf = cloud.session_file_for("colab", "t1", migrate=False)
+        sf.write_text(
+            json.dumps({"provider": "colab", "slot": "t1", "tasks": ["probe", "tts"], "tts_shard": "1/2"}),
+            encoding="utf-8",
+        )
+
+        seen_only: list[list[str] | None] = []
+
+        def fake_rsync(src: str, dst: str, extra_excludes=None, *, only_files=None):
+            if src.rstrip("/").endswith("/03-audio"):
+                seen_only.append(list(only_files) if only_files is not None else None)
+                out_dir = Path(dst)
+                out_dir.mkdir(parents=True, exist_ok=True)
+                if only_files and "probe.log" in only_files:
+                    (out_dir / "probe.log").write_text("GPU Probe: OK\n", encoding="utf-8")
+                if only_files and "manifest.shard-1-of-2.json" in only_files:
+                    (out_dir / "manifest.shard-1-of-2.json").write_text(
+                        json.dumps({"segments": [], "script_vo_hash": tts_mod.compute_script_vo_hash(ep / "02-script.md")}),
+                        encoding="utf-8",
+                    )
+            return subprocess.CompletedProcess(["rsync"], 0, "", "")
+
+        monkeypatch.setattr(cloud, "run_rsync", fake_rsync)
+        rc = cloud.cmd_pull(argparse.Namespace(provider="colab", slot="t1", slots=None, target=ep))
+        assert rc == 0
+        assert seen_only and seen_only[0] is not None
+        assert set(seen_only[0]) == {"manifest.shard-1-of-2.json", "seg-01.wav", "probe.log"}
+
 
 
 

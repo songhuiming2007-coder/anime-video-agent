@@ -301,6 +301,8 @@ def submit_drive_job(
         raise ValueError(f"非法 job_id: {job_id!r}")
     ensure_drive_layout(drive_root)
     job_dir = drive_root / "jobs" / job_id
+    if (job_dir / "request.json").exists():
+        raise FileExistsError(f"Drive 任务 {job_id!r} 已存在，拒绝静默覆盖")
     (job_dir / "output").mkdir(parents=True, exist_ok=True)
     now_iso = datetime.now().isoformat(timespec="seconds")
     req: dict[str, Any] = {

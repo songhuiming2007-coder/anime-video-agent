@@ -1141,13 +1141,17 @@ def render_approval_card(
     cloud_sub = None
     cloud_provider = None
     cloud_slot = None
+    cloud_slots: list[str] = []
+    cloud_slot_providers: list[str] = []
+    cloud_raw_tokens: list[str] = []
     is_cloud = False
     is_render = False
 
     if "pipeline.cloud" in argv_list or "cloud" in argv_list:
         is_cloud = True
         idx = argv_list.index("pipeline.cloud") if "pipeline.cloud" in argv_list else argv_list.index("cloud")
-        cloud_provider, cloud_slot, cloud_tokens = strip_cloud_flags(argv_list[idx + 1:])
+        cloud_raw_tokens = list(argv_list[idx + 1:])
+        cloud_provider, cloud_slot, cloud_tokens = strip_cloud_flags(cloud_raw_tokens)
         if cloud_tokens:
             cloud_sub = cloud_tokens[0]
     elif "pipeline.render" in argv_list or "render" in argv_list:
@@ -1159,7 +1163,8 @@ def render_approval_card(
         if tokens:
             if tokens[0] == "cloud":
                 is_cloud = True
-                cloud_provider, cloud_slot, cloud_tokens = strip_cloud_flags(tokens[1:])
+                cloud_raw_tokens = list(tokens[1:])
+                cloud_provider, cloud_slot, cloud_tokens = strip_cloud_flags(cloud_raw_tokens)
                 if cloud_tokens:
                     cloud_sub = cloud_tokens[0]
             elif tokens[0] == "render":
@@ -1169,16 +1174,45 @@ def render_approval_card(
         try:
             from pipeline import cloud
 
-            try:
-                cloud_slot, _ = cloud.resolve_slot(
-                    cloud_slot, allow_auto=(cloud_sub in ("up", "connect", None))
-                )
-            except ValueError:
-                cloud_slot = (cloud_slot or "").strip() or cloud.DEFAULT_SLOT
-            if not cloud_provider:
-                cloud_provider = cloud.resolve_effective_cloud_provider_for_agent(
-                    None, cloud_slot, cloud_sub, root=root
-                )
+            # Round-2 P1-4：解析多槽位 --slots 并按各槽位实际绑定后端判定计费口径（与 session.py 同口径）
+            raw_slots_val: str | None = None
+            ti = 0
+            while ti < len(cloud_raw_tokens):
+                tk = cloud_raw_tokens[ti]
+                if tk == "--slots" and ti + 1 < len(cloud_raw_tokens):
+                    raw_slots_val = cloud_raw_tokens[ti + 1]
+                    ti += 2
+                elif tk.startswith("--slots="):
+                    raw_slots_val = tk.split("=", 1)[1]
+                    ti += 1
+                else:
+                    ti += 1
+            if raw_slots_val is not None:
+                try:
+                    cloud_slots = cloud.parse_slots_arg(raw_slots_val)
+                except ValueError:
+                    cloud_slots = []
+            if cloud_slots:
+                cloud_slot_providers = [
+                    cloud.resolve_effective_cloud_provider_for_agent(cloud_provider, s, cloud_sub, root=root)
+                    for s in cloud_slots
+                ]
+                uniq_provs = list(dict.fromkeys(cloud_slot_providers))
+                if len(uniq_provs) == 1:
+                    cloud_provider = uniq_provs[0]
+                else:
+                    cloud_provider = "+".join(uniq_provs)
+            else:
+                try:
+                    cloud_slot, _ = cloud.resolve_slot(
+                        cloud_slot, allow_auto=(cloud_sub in ("up", "connect", None))
+                    )
+                except ValueError:
+                    cloud_slot = (cloud_slot or "").strip() or cloud.DEFAULT_SLOT
+                if not cloud_provider:
+                    cloud_provider = cloud.resolve_effective_cloud_provider_for_agent(
+                        None, cloud_slot, cloud_sub, root=root
+                    )
         except Exception:
             cloud_slot = (cloud_slot or "").strip() or "default"
             if not cloud_provider:
@@ -1191,9 +1225,17 @@ def render_approval_card(
     is_cloud_destructive = is_cloud and (cloud_sub in {"clean-frames", "relocate-data"})
     is_cloud_local_cfg = is_cloud and (cloud_sub in {"connect", "use"})
 
+    eff_providers = set(cloud_slot_providers) if cloud_slot_providers else ({cloud_provider} if cloud_provider else set())
+    has_colab_prov = bool(eff_providers & {"colab", "colab-drive"})
+    has_non_colab_prov = bool(eff_providers - {"colab", "colab-drive"})
+
     danger_tags: list[str] = []
     if is_billing:
-        if cloud_provider in ("colab", "colab-drive"):
+        if has_colab_prov and has_non_colab_prov:
+            danger_tags.append(
+                "[计费] 混合云端多槽位：Colab 槽位将消耗 Compute Units（CU），AutoDL 槽位将按时计费，关机才停止"
+            )
+        elif has_colab_prov:
             danger_tags.append("[计费] ☁Colab 运行时将消耗 Compute Units（CU），down 或空闲超时自动释放")
         else:
             danger_tags.append("[计费] 实例开机将产生费用，关机才停止")
@@ -1251,9 +1293,14 @@ def render_approval_card(
         danger_str = " ".join(danger_tags)
 
     if is_cloud:
-        slot_desc = f"槽位: {cloud_slot}，" if cloud_slot and cloud_slot != "default" else ""
+        if cloud_slots:
+            slot_desc = f"槽位: {','.join(cloud_slots)}，"
+        elif cloud_slot and cloud_slot != "default":
+            slot_desc = f"槽位: {cloud_slot}，"
+        else:
+            slot_desc = ""
         if cloud_sub == "down":
-            if cloud_provider in ("colab", "colab-drive"):
+            if has_colab_prov and not has_non_colab_prov:
                 nature = f"☁ Colab ({cloud_provider}) {slot_desc}云端关机（释放运行时并停止消耗 CU）"
             else:
                 nature = f"☁ {slot_desc}云端关机（停止计费）"
@@ -1261,7 +1308,9 @@ def render_approval_card(
             nature = f"☁ {slot_desc}云端数据清理/迁移（不可逆）"
         elif is_cloud_local_cfg:
             nature = f"写本地云端连接配置（{slot_desc}config/cloud.local.json）"
-        elif cloud_provider in ("colab", "colab-drive"):
+        elif has_colab_prov and has_non_colab_prov:
+            nature = f"☁ 混合云端 ({cloud_provider}) {slot_desc}多槽位动作（CU / 计费审批）"
+        elif has_colab_prov:
             nature = f"☁ Colab ({cloud_provider}) {slot_desc}云端动作（CU 审批）"
         else:
             nature = f"☁ {slot_desc}云端计费动作（计费审批）"

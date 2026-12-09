@@ -1851,6 +1851,28 @@ def shard_pull_allowed_files(ep_dir: Path, shard_spec: str) -> list[str]:
     return shard_pull_whitelist_for_segments(segs, shard_spec)
 
 
+def build_drive_job_id(
+    task: str,
+    *,
+    shard_spec: str | None = None,
+    slot: str | None = None,
+    now: datetime | None = None,
+) -> str:
+    """构造唯一 Drive 队列任务 ID（纯函数，Round-2 P0-1）：
+    分片/多槽位在同一秒内依次提交时附带 `_s{k}of{n}` 与槽位后缀，避免 1 秒级时间戳撞车覆写前片。
+    """
+    ts = (now or datetime.now()).strftime("%Y%m%d_%H%M%S")
+    parts = [f"ep_{task}_{ts}"]
+    if shard_spec:
+        k, n = parse_shard_spec(shard_spec)
+        parts.append(f"s{k}of{n}")
+    if slot and slot != DEFAULT_SLOT:
+        safe_slot = re.sub(r"[^A-Za-z0-9_-]+", "-", str(slot).strip()).strip("-")
+        if safe_slot:
+            parts.append(safe_slot[:24])
+    return "_".join(parts)[:80]
+
+
 def extract_shard_from_extra(extra_args: str | Sequence[str]) -> str | None:
     """从透传参数中提取并校验 `--shard k/N`（纯函数）；未指定返回 None。"""
     if not extra_args:
@@ -2858,6 +2880,9 @@ def run_rsync(
             filter_args.extend(["--include", fname])
         filter_args.extend(["--exclude", "*"])
 
+    # Round-2 P2-2：only_files 模式要求 src 目录以 `/` 结尾，否则 macOS openrsync 会把目录本身排除导致静默拉回 0 文件
+    eff_src = src if (only_files is None or src.endswith("/")) else f"{src}/"
+
     cmd = [
         "rsync",
         "-avz",
@@ -2866,7 +2891,7 @@ def run_rsync(
         "-e",
         " ".join(shlex.quote(a) for a in ssh_base()),
         *filter_args,
-        src,
+        eff_src,
         dst,
     ]
     return subprocess.run(cmd, capture_output=True, text=True)
@@ -3358,14 +3383,27 @@ def cmd_wait(args: argparse.Namespace) -> int:
         if not any(j["job_id"] == job_id for j in jobs):
             task_hint = session_name.removeprefix("ava-")
             expected_shard = getattr(args, "_expected_shard", None)
-            match = (
-                cloud_drive.latest_job_for(drive_root, task=task_hint, shard_spec=expected_shard)
-                or cloud_drive.latest_job_for(drive_root, task=task_hint)
-                or (jobs[0] if jobs else None)
-            )
-            if not match:
-                print("FAIL Drive 队列中没有任何任务可等待", file=sys.stderr)
-                return 1
+            expected_ep = getattr(args, "_expected_ep_rel_path", None)
+            if expected_shard:
+                # Round-2 P0-1：显式等待指定分片时严禁回落到其他分片/其他期的历史任务，找不到必须诚实报错
+                match = cloud_drive.latest_job_for(
+                    drive_root,
+                    task=task_hint,
+                    ep_rel_path=expected_ep,
+                    shard_spec=expected_shard,
+                )
+                if not match:
+                    print(
+                        f"FAIL Drive 队列中未找到分片 {expected_shard} 对应任务"
+                        + (f"（{expected_ep}）" if expected_ep else ""),
+                        file=sys.stderr,
+                    )
+                    return 1
+            else:
+                match = cloud_drive.latest_job_for(drive_root, task=task_hint) or (jobs[0] if jobs else None)
+                if not match:
+                    print("FAIL Drive 队列中没有任何任务可等待", file=sys.stderr)
+                    return 1
             job_id = match["job_id"]
         start = time.monotonic()
         last_line = ""
@@ -6562,6 +6600,18 @@ def _session_tts_shard(provider: str, slot: str) -> str | None:
     return None
 
 
+def _session_tasks(provider: str, slot: str) -> list[str]:
+    """读取槽位活跃会话记录的 `tasks` 列表；无或损坏返回空列表。"""
+    sfile = session_file_for(provider, slot, migrate=False)
+    if not sfile.exists():
+        return []
+    try:
+        tasks = json.loads(sfile.read_text(encoding="utf-8")).get("tasks", [])
+        return [str(x) for x in tasks] if isinstance(tasks, list) else []
+    except Exception:
+        return []
+
+
 def _verify_pulled_outputs(
     ep_dir: Path,
     *,
@@ -6794,6 +6844,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                         timeout=wait_timeout if wait_timeout is not None else 1800.0,
                         raw=False,
                         _expected_shard=p["shard"],
+                        _expected_ep_rel_path=rel_path,
                     ))
                 except SystemExit as ex:
                     print(f"FAIL 槽位 {p['slot']}（分片 {p['shard']}）等待异常退出：{ex.code}", file=sys.stderr)
@@ -6845,7 +6896,12 @@ def cmd_run(args: argparse.Namespace) -> int:
             raise SystemExit(f"FAIL 远端命令参数非法: {exc}") from exc
         tts_shard_spec = extract_shard_from_extra(clean_extra) if task == "tts" else None
         _note_session_task(task, ep_dir.name, provider=provider, slot=slot, tts_shard=tts_shard_spec)
-        job_id = f"ep_{task}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        base_job_id = build_drive_job_id(task, shard_spec=tts_shard_spec, slot=slot)
+        job_id = base_job_id
+        suffix_n = 2
+        while (drive_root / "jobs" / job_id / "request.json").exists():
+            job_id = f"{base_job_id[:74]}_{suffix_n}"
+            suffix_n += 1
         cloud_drive.submit_drive_job(
             drive_root,
             job_id=job_id,
@@ -7039,6 +7095,9 @@ def cmd_pull(args: argparse.Namespace) -> int:
             shard_allowed_files = shard_pull_allowed_files(ep_dir, eff_shard)
         except ValueError as exc:
             raise SystemExit(f"FAIL {exc}") from exc
+        # Round-2 P1-3：单槽位曾先跑 probe 再跑 tts --shard 时，并入 probe.log 防白名单挡掉 probe 产物导致自相矛盾失败
+        if not expected_shard and "probe" in _session_tasks(provider, slot) and "probe.log" not in shard_allowed_files:
+            shard_allowed_files = [*shard_allowed_files, "probe.log"]
 
     if provider == "colab-drive":
         drive_root = _require_drive_root(ctx)
@@ -7176,6 +7235,15 @@ class _SilentArgumentParser(argparse.ArgumentParser):
         raise _ParserHelpExit()
 
 
+class _UniqueSlotsAction(argparse.Action):
+    """防重复 `--slots` 的 argparse Action（Round-2 P1-5）：二次出现立即报错，绝不静默覆盖前一份。"""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest, None) is not None:
+            parser.error("--slots 不能重复指定")
+        setattr(namespace, self.dest, values)
+
+
 def build_parser(parser_cls: type[argparse.ArgumentParser] = argparse.ArgumentParser) -> argparse.ArgumentParser:
     provider_parent = parser_cls(add_help=False, allow_abbrev=False)
     provider_parent.add_argument(
@@ -7294,7 +7362,7 @@ def build_parser(parser_cls: type[argparse.ArgumentParser] = argparse.ArgumentPa
     # push
     p_push = sub.add_parser("push", parents=[provider_parent], allow_abbrev=False, help="同步本地稿件与配置至云端")
     p_push.add_argument("target", type=Path, help="本期目录路径")
-    p_push.add_argument("--slots", type=str, default=None,
+    p_push.add_argument("--slots", type=str, default=None, action=_UniqueSlotsAction,
                         help="逗号分隔的多槽位名（如 s1,s2,s3），依次推送到各分片槽位（与 --slot 互斥）")
     p_push.add_argument("--with-audio", action="store_true",
                         help="连同本地 03-audio/（已配好的 wav 与 manifest，不含 attic）上行；"
@@ -7302,7 +7370,7 @@ def build_parser(parser_cls: type[argparse.ArgumentParser] = argparse.ArgumentPa
 
     # run
     p_run = sub.add_parser("run", parents=[provider_parent], allow_abbrev=False, help="在云端执行指定任务（白名单控制：tts, captions, probe）")
-    p_run.add_argument("--slots", type=str, default=None,
+    p_run.add_argument("--slots", type=str, default=None, action=_UniqueSlotsAction,
                        help="逗号分隔的多槽位名（如 s1,s2,s3），将 tts 按 1/N..N/N 分片并行分发（与 --slot 互斥）")
     p_run.add_argument("--wait", action="store_true", help="启动后阻塞等待直至任务完成（等价于连续调用 cloud wait）")
     p_run.add_argument("--no-auto-sync", action="store_true", help="禁用检测到代码漂移时的自动 sync-code")
@@ -7314,7 +7382,7 @@ def build_parser(parser_cls: type[argparse.ArgumentParser] = argparse.ArgumentPa
 
     # pull
     p_pull = sub.add_parser("pull", parents=[provider_parent], allow_abbrev=False, help="拉取云端产物回本地")
-    p_pull.add_argument("--slots", type=str, default=None,
+    p_pull.add_argument("--slots", type=str, default=None, action=_UniqueSlotsAction,
                         help="逗号分隔的多槽位名（如 s1,s2,s3），逐槽位拉回分片音频并自动校验合并 manifest.json（与 --slot 互斥）")
     p_pull.add_argument("target", type=Path, help="本期目录路径")
 
