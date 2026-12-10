@@ -17,9 +17,9 @@ import re
 import sys
 from pathlib import Path
 
-from . import bgm, ingest_patch, paths, shots as _shots_mod, vindex
+from . import bgm, ingest_patch, paths, shots as _shots_mod, subindex as _subindex_mod, vindex
 from .ingest import load_sources, load_sources_multi, sources_get
-from .keys import SP_NUM_LOOSE, sp_key
+from .keys import EP_NUM_LOOSE, SP_NUM_LOOSE, format_key, normalize_key, parse_key, sp_key
 from .subindex import INDEX_DIR, load_all, search
 
 # 单个片段的下限。比这更短会闪，观众来不及看清画面。
@@ -68,7 +68,7 @@ PRESENCE_BAND = 0.06
 # 组号全部具名：anime/season/episode/sp/m0/s0/m1/s1——sp 与 season/episode 互斥。
 _ANCHOR = re.compile(
     rf"^(?:(?P<anime>.+?)\s+)?"
-    rf"(?:S(?P<season>\d{{1,2}})E(?P<episode>\d{{1,2}})|SP(?P<sp>{SP_NUM_LOOSE})(?:[-_][^\s:]+)?)\s+"
+    rf"(?:S(?P<season>\d{{1,2}})E(?P<episode>{EP_NUM_LOOSE})|SP(?P<sp>{SP_NUM_LOOSE})(?:[-_][^\s:]+)?)\s+"
     rf"(?P<m0>\d{{1,3}}):(?P<s0>\d{{2}}(?:\.\d+)?)"
     rf"(?:\s*[-–~～]\s*(?P<m1>\d{{1,3}}):(?P<s1>\d{{2}}(?:\.\d+)?))?$", re.I)
 
@@ -87,7 +87,7 @@ def _ep_key(season: int | None, episode: int) -> str:
     （东京喰种、伪恋），0 被占了。None 与 0 在 `_overlaps` / by_ep 的元组比较里
     自然分开，键格式化全部走这里一处，别处不许自己拼。
     """
-    return f"SP{episode:02d}" if season is None else f"S{season:02d}E{episode:02d}"
+    return format_key(season, episode)
 
 
 def _anchor_items(raw_field: str) -> list[str]:
@@ -218,15 +218,12 @@ def parse_shots(path: Path, animes: list[str] | None = None,
         ep_norm = None
         if ep:
             raw = ep.group(1).strip()
-            m = re.fullmatch(r"S(\d{1,2})E(\d{1,2})", raw, re.I)
-            sp = re.fullmatch(rf"SP({SP_NUM_LOOSE})(?:[-_][^\s:]+)?", raw, re.I)
-            if not m and not sp:
+            ep_norm = normalize_key(raw)
+            if ep_norm is None:
                 raise SystemExit(
                     f"FAIL 段落 {i} 的 `集` 写的是「{raw}」，机器认不了。\n"
-                    f"     写规范形 `S01E07`（季两位、集两位都补齐）或特典 `SP01`（可带语义后缀），"
+                    f"     写规范形 `S01E07` / `S01E100` 或特典 `SP01`（可带语义后缀），"
                     f"别写中文「第一季第七集」——集号是检索约束，写错 = 检索范围错了")
-            ep_norm = (f"S{int(m.group(1)):02d}E{int(m.group(2)):02d}" if m
-                       else sp_key(int(sp.group(1))))
         anchor = None
         anchors = None
         anchor_none = False
@@ -622,12 +619,12 @@ def _parse_ep_scope(episode: str | None) -> tuple[list, int]:
     """
     if not episode:
         return [(None, None)], 2
-    m = re.fullmatch(r"S(\d+)E(\d+)", episode)
-    if m:
-        s, e = int(m.group(1)), int(m.group(2))
+    parsed = parse_key(episode, loose=True)
+    if parsed is not None:
+        s, e = parsed
+        if s is None:
+            return [(None, None)], 2
         return [(s, e), (s, None), (None, None)], 0
-    if re.fullmatch(r"SP\d+(?:[-_][^\s:]+)?", episode, re.I):
-        return [(None, None)], 2
     raise SystemExit(
         f"FAIL 段落的 `集: {episode}` 不是 SxxEyy 或 SPxx（ADR-0010）。\n"
         f"     集号是检索约束，写错等于检索范围错——02 的「集号格式」本该拦住它")
@@ -646,7 +643,10 @@ def _ladder_steps(shot: dict) -> list[tuple[int, int | None, int | None, int, st
             if q]
 
 
-def _ladder(shot: dict, vecs, units, step0: int = 0) -> tuple[list, str, int, int, int]:
+def _ladder(
+    shot: dict, vecs, units, step0: int = 0,
+    *, floor: float = NO_MATCH, model_name: str | None = None,
+) -> tuple[list, str, int, int, int]:
     """查询阶梯：`查询` → `备选` → `配音` 原文，逐级重试直到 top-1 够格。
 
     返回（命中列表, 实际用的查询, 用到第几级, 最终 scope）。
@@ -681,8 +681,11 @@ def _ladder(shot: dict, vecs, units, step0: int = 0) -> tuple[list, str, int, in
     best_scope = 2
     for i in range(step0, len(steps)):
         scope, s, e, rung, q = steps[i]
-        hits = search(q, vecs, units, TOPK, season=s, episode=e)
-        if hits and hits[0][0] >= NO_MATCH:
+        if model_name is None:
+            hits = search(q, vecs, units, TOPK, season=s, episode=e)
+        else:
+            hits = search(q, vecs, units, TOPK, season=s, episode=e, model_name=model_name)
+        if hits and hits[0][0] >= floor:
             return hits, q, rung, scope, i + 1
         # 全级都不够格时报最高分那次：它最能说明「差多少」，
         # 而报最后一次只是碰巧的顺序。
@@ -746,7 +749,7 @@ def _ladder_scene(shot: dict, svecs, sunits, thr: float) -> tuple[list, str, int
     return best[0], best[1], best[2], best_scope
 
 
-def _by_character(hits: list, pres, name: str) -> tuple[list, bool]:
+def _by_character(hits: list, pres, name: str, *, floor: float = NO_MATCH) -> tuple[list, bool]:
     """角色在场参与排序：**带内次级排序**（ADR-0004）。
 
     `pres` 单番期是单个 Presence；跨番期是 `{番名: Presence}` 字典
@@ -779,7 +782,7 @@ def _by_character(hits: list, pres, name: str) -> tuple[list, bool]:
     absent = [h for h in tagged if h[2] == 0.0]     # 漏检者垫底，保留不枪毙
     # 全漏检，或检出者里的最高台词分仍不及格 → 退回原顺序（软过滤底线，ADR-0003）。
     # 顺序判定用检出者而非 tagged 全体：漏检的 0.8 不该替它本家 0.30 的及格背书。
-    if not present_hits or present_hits[0][0] < NO_MATCH:
+    if not present_hits or present_hits[0][0] < floor:
         return tagged, True
     present_hits.sort(key=lambda h: h[0], reverse=True)   # 检出者内台词分降序
     # **相邻对修正**：相邻两个检出候选台词分差 ≤ PRESENCE_BAND 且后者在场分
@@ -800,7 +803,9 @@ def _by_character(hits: list, pres, name: str) -> tuple[list, bool]:
     return present_hits + absent, False
 
 
-def _rescue_starved(live: list[dict], vecs, units, pres) -> bool:
+def _rescue_starved(
+    live: list[dict], vecs, units, pres, *, model_name: str | None = None
+) -> bool:
     """给「检索及格却一个片段都没分到」的台词段续爬一级阶梯。有段被加深返回 True。
 
     **检索及格 ≠ 可分派。** 2026-09-02 须贺期段 4：查询 top-1 0.5713 及格，
@@ -821,12 +826,20 @@ def _rescue_starved(live: list[dict], vecs, units, pres) -> bool:
         step = p["ladder_step"]
         if step >= len(_ladder_steps(p)):
             continue                        # 阶梯已爬完，不再发搜索
-        hits, q, rung, scope, step = _ladder(p, vecs, units, step0=step)
+        if model_name is None and p["threshold"] == NO_MATCH:
+            hits, q, rung, scope, step = _ladder(p, vecs, units, step0=step)
+        else:
+            hits, q, rung, scope, step = _ladder(
+                p, vecs, units, step0=step, floor=p["threshold"], model_name=model_name
+            )
         p["ladder_step"] = step
         if not hits or hits[0][0] < p["threshold"]:
             continue                        # 续爬也没及格——阶梯已尽
         if p["person"]:
-            hits, fell_back = _by_character(hits, pres, p["person"])
+            if p["threshold"] == NO_MATCH:
+                hits, fell_back = _by_character(hits, pres, p["person"])
+            else:
+                hits, fell_back = _by_character(hits, pres, p["person"], floor=p["threshold"])
             p["filter_fell_back"] = p["filter_fell_back"] or fell_back
         p["hits"] += hits
         # rung/used_query 保持首爬语义（检索在哪一级及格）；救回信息单列，
@@ -892,10 +905,18 @@ def run(episode: Path, index_dir: Path = INDEX_DIR,
         allow = set(animes)
     # 全锚点期不检索台词（ADR-0008），字幕索引用不上；企划池期（supercell 全是 SP）
     # 本来就没有字幕索引，硬加载只会起步就失败（D112）。有一段要检索就照旧加载、照旧报缺。
+    has_line_shots = any(s["anchor"] is None and not s["scene"] for s in shots)
+    line_model: str | None = None
+    line_floor = NO_MATCH
     if all(s["anchor"] is not None for s in shots):
         vecs, units = None, None
         print("[*] 全部段落都是锚点，不加载字幕索引", file=sys.stderr)
     else:
+        if has_line_shots:
+            resolved_model, _ = _subindex_mod.resolve_model(anime)
+            line_floor = _subindex_mod.no_match_threshold(anime, model_name=resolved_model)
+            if resolved_model != _subindex_mod.MODEL_NAME:
+                line_model = resolved_model
         vecs, units = load_all(index_dir, animes)
 
     # 两个视觉通道**按需加载**：没有段落声明 `人物` / `场景` 时，
@@ -966,10 +987,18 @@ def run(episode: Path, index_dir: Path = INDEX_DIR,
             hits, used_query, rung, scope = _ladder_scene(shot, svecs, sunits, floor)
             channel = "scene"
         else:                                   # 台词通道（现状）
-            hits, used_query, rung, scope, ladder_step = _ladder(shot, vecs, units)
-            channel, floor = "line", NO_MATCH
+            if line_model is None and line_floor == NO_MATCH:
+                hits, used_query, rung, scope, ladder_step = _ladder(shot, vecs, units)
+            else:
+                hits, used_query, rung, scope, ladder_step = _ladder(
+                    shot, vecs, units, floor=line_floor, model_name=line_model
+                )
+            channel, floor = "line", line_floor
             if shot["person"]:
-                hits, fell_back = _by_character(hits, pres, shot["person"])
+                if line_floor == NO_MATCH:
+                    hits, fell_back = _by_character(hits, pres, shot["person"])
+                else:
+                    hits, fell_back = _by_character(hits, pres, shot["person"], floor=line_floor)
         prep.append({**shot, "duration": a["duration"], "hits": hits,
                      "used_query": used_query, "fallback": rung > 1, "rung": rung,
                      "ladder_step": ladder_step,
@@ -1095,7 +1124,11 @@ def run(episode: Path, index_dir: Path = INDEX_DIR,
             _, status = size([dict(c) for c in p["clips"]], p["duration"])
             if status == "short":
                 short.append(p["index"])
-        deepened = _rescue_starved(live, vecs, units, pres)
+        deepened = (
+            _rescue_starved(live, vecs, units, pres)
+            if line_model is None
+            else _rescue_starved(live, vecs, units, pres, model_name=line_model)
+        )
         if not short and not deepened:
             break
         for idx in short:              # 下一轮多要一点，好多分到一个片段

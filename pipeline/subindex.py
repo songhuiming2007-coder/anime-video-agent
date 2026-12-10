@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from . import paths  # 必须在 sentence_transformers 之前：把模型缓存钉到 SSD
+from .keys import ep_key
 
 import numpy as np
 import pysubs2
@@ -30,8 +31,26 @@ if TYPE_CHECKING:
 # 2026-07-28 矩阵评测结论：small→base 是命中率的主要变量，切分方式次要。
 # bge-small 窗口2 = 75% / bge-base 窗口2 = 100%（Top-1，8 条查询）。不要为省 300MB 退回 small。
 MODEL_NAME = "BAAI/bge-base-zh-v1.5"
+# 多语种真人电影/剧集/外语纪录片可选模型（与 vindex 复用同一权重，零新增下载）。
+MULTILINGUAL_MODEL = "BAAI/bge-m3"
 # bge 中文模型的检索约定：查询侧加指令前缀，被检索文本不加
 QUERY_PREFIX = "为这个句子生成表示以用于检索相关文章："
+
+# 已知字幕向量模型规格：维度、查询前缀与默认 NO_MATCH 门槛。
+# bge-m3 的 NO_MATCH 为 None：跨模型余弦不可比，必须按零假设组实测标定后写入配置，
+# 严禁静默沿用 bge-base-zh-v1.5 的 0.45。
+MODEL_SPECS: dict[str, dict[str, object]] = {
+    MODEL_NAME: {
+        "dim": 768,
+        "query_prefix": QUERY_PREFIX,
+        "no_match_default": 0.45,
+    },
+    MULTILINGUAL_MODEL: {
+        "dim": 1024,
+        "query_prefix": "",
+        "no_match_default": None,
+    },
+}
 
 INDEX_DIR = paths.DATA / "library" / "index"
 
@@ -195,12 +214,60 @@ class Unit:
         return self.end - self.start
 
 
+# SRT 听障（SDH/CC）标签与 HTML 样式标签：清洗音效/音乐旁注，避免污染语义向量
+SDH_MUSIC = re.compile(r"[♪♫][^♪♫\n]*[♪♫]|[♪♫]+")
+SDH_BRACKET = re.compile(r"\[[^\]\n]{1,80}\]")
+SDH_PAREN = re.compile(r"\([^)\n]{1,80}\)")
+HTML_TAG = re.compile(r"</?(?:i|b|u|font)[^>]*>", re.I)
+_SPLIT_EVENT_LINES = re.compile(r"(?:\\N|\\n|\r?\n)")
+_LATIN_WORD = re.compile(r"[A-Za-z]{2,}")
+_ASS_DRAW_COORD = re.compile(
+    r"^\s*m\s+-?\d+(?:\.\d+)?\s+-?\d+(?:\.\d+)?(?:\s+[lbcsp]\s+.*)?$", re.I
+)
+
+
 def _clean(raw: str) -> str:
-    """去掉 ASS 覆盖标签、换行符与首尾空白。"""
+    """去掉 ASS 覆盖标签、HTML 样式标签、SRT 听障标签（[...]/(...)/♪...♪）、换行符与首尾空白。"""
     s = re.sub(r"\{[^}]*\}", "", raw)  # {\an8} 之类
+    s = HTML_TAG.sub("", s)
     s = s.replace(r"\N", " ").replace(r"\n", " ").replace("\\h", " ")
+    s = SDH_MUSIC.sub(" ", s)
+    s = SDH_BRACKET.sub(" ", s)
+    s = SDH_PAREN.sub(" ", s)
     s = re.sub(r"\s+", " ", s)
     return s.strip()
+
+
+def _extract_dialogue_text(raw: str) -> tuple[str | None, bool]:
+    """从单条字幕事件原文清洗并拆解双语合并行，返回 `(文本或 None, 是否含汉字)`（纯函数）。
+
+    - 多行双语事件（如中英 SRT 的 `中文行\\NEnglish line`）：优先保留中文子行（含汉字且无假名），
+      避免英译混进中文检索单元；若多行里没有中文子行，则去掉日文假名行后保留外语行。
+    - 单行事件：含假名（中日双语日文轨）直接丢弃，其余原样标记是否含汉字交 `parse()` 裁决。
+    """
+    raw_parts = _SPLIT_EVENT_LINES.split(raw)
+    cleaned_parts = []
+    for part in raw_parts:
+        c = _clean(part)
+        if c and not NOISE.search(c):
+            cleaned_parts.append(c)
+    if not cleaned_parts:
+        return None, False
+
+    if len(cleaned_parts) > 1:
+        zh_parts = [p for p in cleaned_parts if CJK.search(p) and not KANA.search(p)]
+        if zh_parts:
+            return " ".join(zh_parts), True
+        non_ja = [p for p in cleaned_parts if not KANA.search(p)]
+        if not non_ja:
+            return None, False
+        joined = " ".join(non_ja)
+        return joined, bool(CJK.search(joined))
+
+    only = cleaned_parts[0]
+    if KANA.search(only):
+        return None, False
+    return only, bool(CJK.search(only))
 
 
 def sniff_encoding(path: Path) -> str:
@@ -222,7 +289,7 @@ def parse(path: Path, anime: str, season: int, episode: int) -> list[Unit]:
     """字幕文件 → 检索单元列表（滑窗合并，步长 1，窗口间重叠）。"""
     subs = pysubs2.load(str(path), encoding=sniff_encoding(path))
 
-    lines: list[tuple[float, float, str]] = []
+    raw_lines: list[tuple[float, float, str, bool]] = []
     for ev in subs:
         if ev.is_comment:
             continue
@@ -230,16 +297,25 @@ def parse(path: Path, anime: str, season: int, episode: int) -> list[Unit]:
             continue
         if DRAW.search(ev.text):  # 绘图事件，必须在 _clean 剥掉标签之前判
             continue
-        text = _clean(ev.text)
-        if not text or NOISE.search(text):
+        text, is_cjk = _extract_dialogue_text(ev.text)
+        if not text:
             continue
-        if not CJK.search(text):  # 绘图坐标 / 罗马音 / 纯符号，见上方注释
-            continue
-        if KANA.search(text):  # 双语字幕的日文轨，见上方注释
-            continue
-        if len(text) < 2:  # 纯语气词对检索无价值
-            continue
-        lines.append((ev.start / 1000.0, ev.end / 1000.0, text))
+        raw_lines.append((ev.start / 1000.0, ev.end / 1000.0, text, is_cjk))
+
+    # 若整份字幕包含汉字（中文/中日/中英双语），继续用 CJK 规则兜底挡掉绘图坐标/罗马音/纯符号；
+    # 若整份字幕完全不含汉字（纯英文/外语 SRT），放行有效拉丁外语台词供多语种模型索引。
+    has_any_cjk = any(is_cjk for _, _, _, is_cjk in raw_lines)
+    lines: list[tuple[float, float, str]] = []
+    for t0, t1, text, is_cjk in raw_lines:
+        if has_any_cjk:
+            if not is_cjk:
+                continue
+            if len(text) < 2:  # 纯语气词对检索无价值
+                continue
+        else:
+            if len(text) < 2 or _ASS_DRAW_COORD.match(text) or not _LATIN_WORD.search(text):
+                continue
+        lines.append((t0, t1, text))
 
     lines.sort(key=lambda x: x[0])
 
@@ -262,6 +338,69 @@ def parse(path: Path, anime: str, season: int, episode: int) -> list[Unit]:
 
 
 _model: SentenceTransformer | None = None
+_models: dict[str, SentenceTransformer] = {}
+
+
+def model_query_prefix(model_id: str) -> str:
+    """给定模型 ID 对应的查询侧指令前缀（bge-m3 为空串，bge-base-zh-v1.5 带检索前缀）。"""
+    spec = MODEL_SPECS.get(model_id)
+    if spec is not None:
+        return str(spec["query_prefix"])
+    return QUERY_PREFIX if model_id == MODEL_NAME else ""
+
+
+def model_expected_dim(model_id: str) -> int | None:
+    """已知模型的标准向量维度；未知自定义模型返回 None。"""
+    spec = MODEL_SPECS.get(model_id)
+    if spec is None or spec.get("dim") is None:
+        return None
+    return int(spec["dim"])
+
+
+def resolve_model(
+    anime: str | None = None, model_name: str | None = None
+) -> tuple[str, str]:
+    """解析生效的 `(model_id, query_prefix)`（纯函数）。
+
+    优先级：显式 `model_name` > `subtitle.embed_model_by_pool.<anime>` >
+    `subtitle.embed_model` > 默认 `MODEL_NAME`（保持存量动漫索引零破坏）。
+    """
+    mid = model_name
+    if not mid and anime:
+        by_pool = paths.conf("subtitle.embed_model_by_pool", {})
+        if isinstance(by_pool, dict) and anime in by_pool:
+            mid = str(by_pool[anime]).strip()
+    if not mid:
+        mid = str(paths.conf("subtitle.embed_model", MODEL_NAME)).strip() or MODEL_NAME
+    return mid, model_query_prefix(mid)
+
+
+def no_match_threshold(
+    anime: str | None = None, model_name: str | None = None
+) -> float:
+    """按模型与素材池解析字幕检索 `NO_MATCH` 门槛（纯函数）。
+
+    - `BAAI/bge-base-zh-v1.5` 默认 0.45（2026-07-29 零假设组实测标定）；
+    - `BAAI/bge-m3` 等未标定模型没有代码默认值，必须先按零假设组实测标定并写入
+      `config/project.json`（`subtitle.no_match_by_pool.<池>` 或 `subtitle.no_match_by_model.<模型>`），
+      绝不静默沿用 0.45 混用不同向量空间的门槛。
+    """
+    mid, _ = resolve_model(anime, model_name)
+    by_pool = paths.conf("subtitle.no_match_by_pool", {})
+    if anime and isinstance(by_pool, dict) and anime in by_pool:
+        return float(by_pool[anime])
+    by_model = paths.conf("subtitle.no_match_by_model", {})
+    if isinstance(by_model, dict) and mid in by_model:
+        return float(by_model[mid])
+    spec = MODEL_SPECS.get(mid)
+    if spec is not None and spec.get("no_match_default") is not None:
+        return float(spec["no_match_default"])
+    target = f"subtitle.no_match_by_pool.{anime}" if anime else f"subtitle.no_match_by_model.{mid}"
+    raise SystemExit(
+        f"FAIL 字幕向量模型 {mid} 尚未标定 NO_MATCH 门槛（严禁静默复用 bge-base-zh-v1.5 的 0.45）。\n"
+        f"     请用 10 条本片绝不可能出现的零假设查询跑 `python -m pipeline.subindex search` 测出噪声地板与真实查询下界，\n"
+        f"     再将标定值写入 config/project.json 的 `{target}`"
+    )
 
 
 def _load_sentence_transformer(model_name: str) -> SentenceTransformer:
@@ -290,21 +429,30 @@ def _load_sentence_transformer(model_name: str) -> SentenceTransformer:
     return SentenceTransformer(model_name)
 
 
-def model() -> SentenceTransformer:
+def model(model_name: str | None = None) -> SentenceTransformer:
     global _model
-    if _model is None:
-        _model = _load_sentence_transformer(MODEL_NAME)
-    return _model
+    mid = model_name or MODEL_NAME
+    if mid == MODEL_NAME and _model is not None:
+        return _model
+    if mid not in _models:
+        _models[mid] = _load_sentence_transformer(mid)
+        if mid == MODEL_NAME:
+            _model = _models[mid]
+    return _models[mid]
 
 
-def embed(texts: list[str], is_query: bool = False) -> np.ndarray:
-    payload = [QUERY_PREFIX + t for t in texts] if is_query else texts
-    return model().encode(
+def embed(
+    texts: list[str], is_query: bool = False, model_name: str | None = None
+) -> np.ndarray:
+    mid = model_name or MODEL_NAME
+    prefix = model_query_prefix(mid)
+    payload = [prefix + t for t in texts] if (is_query and prefix) else texts
+    return model(mid).encode(
         payload, normalize_embeddings=True, show_progress_bar=False
     ).astype(np.float32)
 
 
-def meta(dim: int) -> dict:
+def meta(dim: int, model_name: str | None = None) -> dict:
     """索引的自描述元信息。**换模型必须能被发现。**
 
     2026-08-03 补（ADR-0003 要求「两个索引一起补」）。在此之前这个文件里只有台词和
@@ -314,13 +462,14 @@ def meta(dim: int) -> dict:
     那算运气好；**同维度换模型不会崩**——余弦照样算得出来，分数照样落在看起来正常的
     区间，照样过阈值、照样返回 Top-K、照样渲染出片。
     """
+    mid = model_name or MODEL_NAME
     return {
         "kind": "subtitle",
-        "model_id": MODEL_NAME,
-        "revision": paths.model_revision(MODEL_NAME),
+        "model_id": mid,
+        "revision": paths.model_revision(mid),
         "dim": dim,
         "window": WINDOW,
-        "query_prefix": QUERY_PREFIX,
+        "query_prefix": model_query_prefix(mid),
         "built_at": date.today().isoformat(),
     }
 
@@ -349,22 +498,35 @@ def has_index(index_dir: Path, anime: str, season: int, episode: int) -> bool:
     照样全绿、检索池缩水，全程不报错（2026-08-16 审计 2-1）。
     phase0 的跳过判据必须走这里，不许直连 `.npy` 存在性。
     """
-    stem = f"{anime}_S{season:02d}E{episode:02d}"
+    stem = f"{anime}_{ep_key(season, episode)}"
     return (index_dir / f"{stem}.json").exists() and (index_dir / f"{stem}.npy").exists()
 
 
-def build(sub_path: Path, anime: str, season: int, episode: int, out_dir: Path) -> int:
+def build(
+    sub_path: Path,
+    anime: str,
+    season: int,
+    episode: int,
+    out_dir: Path,
+    model_name: str | None = None,
+) -> int:
     units = parse(sub_path, anime, season, episode)
     if not units:
         raise SystemExit(f"FAIL 未从 {sub_path} 解析出任何台词，检查文件格式")
 
-    vecs = embed([u.text for u in units])
+    mid, _ = resolve_model(anime, model_name)
+    vecs = embed([u.text for u in units], model_name=mid)
     out_dir.mkdir(parents=True, exist_ok=True)
-    stem = f"{anime}_S{season:02d}E{episode:02d}"
+    stem = f"{anime}_{ep_key(season, episode)}"
     _atomic_save(out_dir / f"{stem}.npy", vecs)
-    _atomic_write(out_dir / f"{stem}.json",
-                  json.dumps({"meta": meta(int(vecs.shape[1])),
-                              "units": [asdict(u) for u in units]}, ensure_ascii=False))
+    _atomic_write(
+        out_dir / f"{stem}.json",
+        json.dumps(
+            {"meta": meta(int(vecs.shape[1]), model_name=mid),
+             "units": [asdict(u) for u in units]},
+            ensure_ascii=False,
+        ),
+    )
     return len(units)
 
 
@@ -387,7 +549,31 @@ def _candidate_index_files(index_dir: Path, allow: set[str] | None) -> list[Path
     return sorted(matched)
 
 
-def load_all(index_dir: Path, anime: str | list[str] | None = None) -> tuple[np.ndarray, list[Unit]]:
+def _resolve_load_model(
+    anime: str | list[str] | None, model_name: str | None
+) -> str:
+    if model_name:
+        return model_name
+    if isinstance(anime, str):
+        return resolve_model(anime)[0]
+    if isinstance(anime, list):
+        models = {a: resolve_model(a)[0] for a in anime}
+        uniq = set(models.values())
+        if len(uniq) > 1:
+            detail = "、".join(f"{a}={m}" for a, m in models.items())
+            raise SystemExit(
+                f"FAIL 跨池联合加载混用了不同字幕向量模型（{detail}）。\n"
+                f"     不同模型的向量空间不可比，禁止混检——统一各池模型并重建索引"
+            )
+        return next(iter(uniq)) if uniq else resolve_model(None)[0]
+    return resolve_model(None)[0]
+
+
+def load_all(
+    index_dir: Path,
+    anime: str | list[str] | None = None,
+    model_name: str | None = None,
+) -> tuple[np.ndarray, list[Unit]]:
     """加载分集索引。这个量级（万级）暴力余弦即可，无需向量库。
 
     **给了 `anime` 就只加载那一部（或列表里的那几部）。** 索引目录是全局的，一台机器上做几部番时
@@ -408,8 +594,10 @@ def load_all(index_dir: Path, anime: str | list[str] | None = None) -> tuple[np.
     units[0] 都能看出来，不值得为它跑整套校验。
     """
     allow = None if anime is None else ({anime} if isinstance(anime, str) else set(anime))
-    rev = paths.model_revision(MODEL_NAME)
+    target_model = _resolve_load_model(anime, model_name)
+    rev = paths.model_revision(target_model)
     vecs, units = [], []
+    seen_dim: int | None = None
     for meta_path in _candidate_index_files(index_dir, allow):
         vec_path = meta_path.with_suffix(".npy")
         if not vec_path.exists():
@@ -418,14 +606,25 @@ def load_all(index_dir: Path, anime: str | list[str] | None = None) -> tuple[np.
         rows_peek = d if isinstance(d, list) else d.get("units", [])
         if allow is not None and (not rows_peek or rows_peek[0].get("anime") not in allow):
             continue
-        rows = _check(d, meta_path, rev=rev)
         v = np.load(vec_path)
+        if v.ndim != 2:
+            raise SystemExit(
+                f"FAIL {vec_path.name} 向量形状异常：{v.shape}（应为二维矩阵），重建该集索引"
+            )
+        rows = _check(
+            d, meta_path, rev=rev, expected_model=target_model, actual_dim=int(v.shape[1])
+        )
         if v.shape[0] != len(rows):
             # 多半是重建时在 .npy 与 .json 两步写之间被打断：两份文件都在、成对判据放行，而下标从这一集起整体错位，检索命中会静默指向别的台词 / 镜头
             raise SystemExit(
                 f"FAIL {vec_path.name} 有 {v.shape[0]} 条向量，{meta_path.name} 有 {len(rows)} 条台词，对不上。\n"
                 f"     多半是重建这一集时在两步写之间被打断。重建这一集：\n"
                 f"     python -m pipeline.ingest phase0 <该集 mkv> --anime <番> --season <N> --reindex")
+        if seen_dim is not None and int(v.shape[1]) != seen_dim:
+            raise SystemExit(
+                f"FAIL {vec_path.name} 向量维度为 {v.shape[1]}，与同池前序索引维度 {seen_dim} 不一致，禁止混空间"
+            )
+        seen_dim = int(v.shape[1])
         vecs.append(v)
         units.extend(Unit(**r) for r in rows)
     if not vecs:
@@ -440,7 +639,14 @@ def load_all(index_dir: Path, anime: str | list[str] | None = None) -> tuple[np.
 _UNSET = object()
 
 
-def _check(d, path: Path, rev: str | None | object = _UNSET) -> list[dict]:
+def _check(
+    d,
+    path: Path,
+    rev: str | None | object = _UNSET,
+    *,
+    expected_model: str | None = None,
+    actual_dim: int | None = None,
+) -> list[dict]:
     """校验元信息并取出台词单元。**对不上直接失败，不许继续。**
 
     旧格式（裸列表，没有模型身份）也在这里拦下：它建的时候用的什么模型无从得知，
@@ -453,11 +659,27 @@ def _check(d, path: Path, rev: str | None | object = _UNSET) -> list[dict]:
             f"     重建（已登记的集免跑 verify，只重算向量）：\n"
             f"     python -m pipeline.ingest phase0 <该季所有 mkv> --anime <番> --season <N> --reindex")
     m = d.get("meta", {})
-    if m.get("model_id") != MODEL_NAME:
+    target_model = expected_model or MODEL_NAME
+    if m.get("model_id") != target_model:
         raise SystemExit(
-            f"FAIL {path.name} 建索引时用的是 {m.get('model_id')}，当前是 {MODEL_NAME}。\n"
+            f"FAIL {path.name} 建索引时用的是 {m.get('model_id')}，当前是 {target_model}。\n"
             f"     两个模型的向量空间不可比，重建索引再用")
-    cur_rev = paths.model_revision(MODEL_NAME) if rev is _UNSET else rev
+    meta_dim = m.get("dim")
+    spec_dim = model_expected_dim(target_model)
+    if meta_dim is not None:
+        if spec_dim is not None and int(meta_dim) != spec_dim:
+            raise SystemExit(
+                f"FAIL {path.name} 声明模型 {target_model} 但维度为 {meta_dim}（应为 {spec_dim}），\n"
+                f"     向量维度与模型规格不符，禁止混空间，请重建索引")
+        if actual_dim is not None and int(meta_dim) != int(actual_dim):
+            raise SystemExit(
+                f"FAIL {path.name} 元信息声明维度 {meta_dim}，但 .npy 实际维度为 {actual_dim}，\n"
+                f"     向量与元信息不一致，禁止混空间，请重建索引")
+    if "query_prefix" in m and m.get("query_prefix") != model_query_prefix(target_model):
+        raise SystemExit(
+            f"FAIL {path.name} 的查询前缀 {m.get('query_prefix')!r} 与当前模型 {target_model} "
+            f"约定 {model_query_prefix(target_model)!r} 不一致，禁止混空间，请重建索引")
+    cur_rev = paths.model_revision(target_model) if rev is _UNSET else rev
     if cur_rev and m.get("revision") and m["revision"] != cur_rev:
         raise SystemExit(
             f"FAIL {path.name} 的模型版本是 {m['revision'][:12]}，本机缓存的是 {cur_rev[:12]}。\n"
@@ -488,6 +710,7 @@ def load_units(index_dir: Path, anime: str) -> list[Unit]:
 def search(
     query: str, vecs: np.ndarray, units: list[Unit], k: int = 5,
     season: int | None = None, episode: int | None = None,
+    model_name: str | None = None,
 ) -> list[tuple[float, Unit]]:
     """检索台词单元。`season`/`episode` 给任一就**只在该集内打分**（ADR-0004）。
 
@@ -500,7 +723,10 @@ def search(
     """
     if (season is None) != (episode is None):
         raise SystemExit("FAIL search 的 season/episode 必须成对给（或都不给）")
-    q = embed([query], is_query=True)[0]
+    if model_name is None:
+        q = embed([query], is_query=True)[0]
+    else:
+        q = embed([query], is_query=True, model_name=model_name)[0]
     if season is not None:
         mask = [u.season == season and u.episode == episode for u in units]
         vecs = vecs[mask]
@@ -527,23 +753,26 @@ def main() -> None:
     b.add_argument("--season", type=int, default=1)
     b.add_argument("--episode", type=int, required=True)
     b.add_argument("--index-dir", type=Path, default=INDEX_DIR)
+    b.add_argument("--model", default=None, help="向量模型 ID（如 BAAI/bge-m3；默认按配置或 bge-base-zh-v1.5）")
 
     s = sub.add_parser("search", help="语义检索")
     s.add_argument("query")
     s.add_argument("-k", type=int, default=5)
     s.add_argument("--anime", help="只搜这一部；不给则搜索引目录里的全部")
     s.add_argument("--index-dir", type=Path, default=INDEX_DIR)
+    s.add_argument("--model", default=None, help="向量模型 ID（须与该池建索引时所用模型一致）")
 
     a = ap.parse_args()
     paths.require_data()      # build 会 mkdir 索引目录，缺 data/ 必须当场报错（审计 2-17）
     if a.cmd == "build":
-        n = build(a.subtitle, a.anime, a.season, a.episode, a.index_dir)
+        n = build(a.subtitle, a.anime, a.season, a.episode, a.index_dir, model_name=a.model)
         print(f"OK 索引 {n} 个单元 → {a.index_dir}")
     else:
-        vecs, units = load_all(a.index_dir, a.anime)
-        for score, u in search(a.query, vecs, units, a.k):
+        mid = _resolve_load_model(a.anime, a.model)
+        vecs, units = load_all(a.index_dir, a.anime, model_name=mid)
+        for score, u in search(a.query, vecs, units, a.k, model_name=mid):
             print(
-                f"{score:.3f}  {u.anime} S{u.season:02d}E{u.episode:02d} "
+                f"{score:.3f}  {u.anime} {ep_key(u.season, u.episode)} "
                 f"{_fmt(u.start)}-{_fmt(u.end)}  {u.text}"
             )
 

@@ -591,3 +591,102 @@ class TestSubindexPerfGuards:
             np.save(sub / f"{fname}.npy", np.zeros((1, 4), dtype=np.float32))
         vecs2, units2 = subindex.load_all(sub, ["春物", "旧番"])
         assert vecs2.shape == (2, 4) and {u.anime for u in units2} == {"春物", "旧番"}
+
+
+class TestM1MultilingualAndSRT:
+    """M1：多语种 bge-m3 模型/维度严格校验、NO_MATCH 隔离、SRT 听障清洗、双语拆行与纯外语放行。"""
+
+    def test_srt听障标签清洗(self, tmp_path):
+        srt = tmp_path / "sdh.srt"
+        srt.write_text(
+            "1\n00:00:01,000 --> 00:00:03,000\n[dramatic music] 我们走吧 (sighs)\n\n"
+            "2\n00:00:04,000 --> 00:00:06,000\n♪ Soft violin playing ♪\n\n"
+            "3\n00:00:07,000 --> 00:00:09,000\n<i>别回头看</i> [door slams]\n",
+            encoding="utf-8",
+        )
+        units = subindex.parse(srt, "电影", 1, 1)
+        assert units[0].text == "我们走吧 别回头看"
+        assert all("music" not in u.text and "sighs" not in u.text and "♪" not in u.text for u in units)
+
+    def test_中英双语单事件合并行优先取中文不混英文(self, tmp_path):
+        srt = tmp_path / "bilingual.srt"
+        srt.write_text(
+            "1\n00:00:01,000 --> 00:00:04,000\n理论只能带你走这么远\nTheory will take you only so far.\n\n"
+            "2\n00:00:05,000 --> 00:00:08,000\n我们没有退路了\nWe have no way back.\n",
+            encoding="utf-8",
+        )
+        units = subindex.parse(srt, "奥本海默", 1, 1)
+        assert units[0].text == "理论只能带你走这么远 我们没有退路了"
+        assert all("Theory" not in u.text and "way back" not in u.text for u in units)
+
+    def test_纯英文字幕整份无汉字时放行外语台词供多语种索引(self, tmp_path):
+        srt = tmp_path / "en_only.srt"
+        srt.write_text(
+            "1\n00:00:01,000 --> 00:00:03,000\n[orchestra swells]\n\n"
+            "2\n00:00:04,000 --> 00:00:07,000\nTheory will take you only so far.\n\n"
+            "3\n00:00:08,000 --> 00:00:11,000\n(whispering) Now I am become Death.\n",
+            encoding="utf-8",
+        )
+        units = subindex.parse(srt, "Oppenheimer", 1, 1)
+        assert len(units) == 2
+        assert units[0].text == "Theory will take you only so far. Now I am become Death."
+        assert all("orchestra" not in u.text and "whispering" not in u.text for u in units)
+
+    def test_bge_m3元信息与严格模型维度校验(self, tmp_path, monkeypatch):
+        from pipeline import paths as _paths
+
+        m = subindex.meta(1024, model_name=subindex.MULTILINGUAL_MODEL)
+        assert m["model_id"] == "BAAI/bge-m3"
+        assert m["dim"] == 1024
+        assert m["query_prefix"] == ""
+
+        # 模型声明 bge-m3 但维度写成 768 → 硬失败
+        bad_spec = {"meta": {**m, "dim": 768}, "units": []}
+        with pytest.raises(SystemExit, match="维度"):
+            subindex._check(bad_spec, Path("bad.json"), rev=None, expected_model="BAAI/bge-m3")
+
+        # 元信息写 1024 但 .npy 实际列数 768 → 硬失败
+        with pytest.raises(SystemExit, match="实际维度"):
+            subindex._check({"meta": m, "units": []}, Path("bad.json"), rev=None,
+                            expected_model="BAAI/bge-m3", actual_dim=768)
+
+        # 按池配置切换 bge-m3 正常加载 1024 维；若磁盘 .npy 是 768 维则拦截
+        monkeypatch.setattr(
+            _paths, "_CONF",
+            {"subtitle": {"embed_model_by_pool": {"奥本海默": "BAAI/bge-m3"}}},
+        )
+        doc = {
+            "meta": {"model_id": "BAAI/bge-m3", "revision": None, "dim": 1024, "query_prefix": ""},
+            "units": [{"anime": "奥本海默", "season": 1, "episode": 1, "start": 0.0, "end": 3.0, "text": "台词"}],
+        }
+        (tmp_path / "奥本海默_S01E01.json").write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+        np.save(tmp_path / "奥本海默_S01E01.npy", np.zeros((1, 1024), dtype=np.float32))
+        vecs, units = subindex.load_all(tmp_path, "奥本海默")
+        assert vecs.shape == (1, 1024) and len(units) == 1
+
+        np.save(tmp_path / "奥本海默_S01E01.npy", np.zeros((1, 768), dtype=np.float32))
+        with pytest.raises(SystemExit, match="维度"):
+            subindex.load_all(tmp_path, "奥本海默")
+
+    def test_bge_m3未标定NO_MATCH拒绝静默沿用0_45_标定后放行(self, monkeypatch):
+        from pipeline import paths as _paths
+
+        monkeypatch.setattr(_paths, "_CONF", {})
+        assert subindex.no_match_threshold("春物") == pytest.approx(0.45)
+
+        monkeypatch.setattr(
+            _paths, "_CONF",
+            {"subtitle": {"embed_model_by_pool": {"奥本海默": "BAAI/bge-m3"}}},
+        )
+        with pytest.raises(SystemExit, match="尚未标定 NO_MATCH"):
+            subindex.no_match_threshold("奥本海默")
+
+        monkeypatch.setattr(
+            _paths, "_CONF",
+            {"subtitle": {
+                "embed_model_by_pool": {"奥本海默": "BAAI/bge-m3"},
+                "no_match_by_pool": {"奥本海默": 0.52},
+            }},
+        )
+        assert subindex.no_match_threshold("奥本海默") == pytest.approx(0.52)
+
