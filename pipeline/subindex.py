@@ -214,20 +214,39 @@ class Unit:
         return self.end - self.start
 
 
-# SRT 听障（SDH/CC）标签与 HTML 样式标签：清洗音效/音乐旁注，避免污染语义向量
+# SRT 听障（SDH/CC）标签与 HTML 样式标签：只清洗明确音效/音乐/副语言舞台提示，
+# 绝不通配删除普通圆括号注释或内心独白（如 "(我真的能做到吗)"、"他在1945年(广岛核爆前)辞职了"）。
 SDH_MUSIC = re.compile(r"[♪♫][^♪♫\n]*[♪♫]|[♪♫]+")
-SDH_BRACKET = re.compile(r"\[[^\]\n]{1,80}\]")
-SDH_PAREN = re.compile(r"\([^)\n]{1,80}\)")
+SDH_BRACKET = re.compile(r"\[[^\]\n。！？?!]{1,60}\]")
+SDH_PAREN = re.compile(
+    r"\(\s*(?:"
+    r"(?:[\w'-]+\s+){0,2}"
+    r"(?:music|song|singing|sighs?|sighing|laughs?|laughing|laughter|chuckles?|chuckling|"
+    r"giggles?|giggling|coughs?|coughing|groans?|groaning|gasps?|gasping|whispers?|whispering|"
+    r"shouts?|shouting|screams?|screaming|cries|crying|sobs?|sobbing|sniffs?|sniffing|snorts?|"
+    r"applause|cheering|cheers|clapping|throat|panting|breathing|footsteps|knocking|"
+    r"ringing|beeping|buzzing|clicking|slams?|creaks?|opens?|closes?|gunshots?|explosion|"
+    r"thunder|rain|wind|sirens?|alarms?|inaudible|indistinct|chatter|sfx|v\.o\.|o\.s\.|"
+    r"voiceover|narrator|orchestra\s+\w+|music\s+\w+)"
+    r"|(?:speaking|in)\s+[A-Za-z-]{2,20}"
+    r"|on\s+(?:phone|radio|tv|pa|intercom)"
+    r"|(?:音乐|背景音|笑声|掌声|叹气|哭声|脚步声|敲门声|电话铃声|枪声|雷声|欢呼|低语|咳嗽|尖叫|喘息|画外音)"
+    r")\s*\)",
+    re.I,
+)
 HTML_TAG = re.compile(r"</?(?:i|b|u|font)[^>]*>", re.I)
 _SPLIT_EVENT_LINES = re.compile(r"(?:\\N|\\n|\r?\n)")
 _LATIN_WORD = re.compile(r"[A-Za-z]{2,}")
 _ASS_DRAW_COORD = re.compile(
     r"^\s*m\s+-?\d+(?:\.\d+)?\s+-?\d+(?:\.\d+)?(?:\s+[lbcsp]\s+.*)?$", re.I
 )
+#: 汉字行占全片非空对白行的比例达到此门槛时，判定为中文/双语主轨（用 CJK 规则滤掉罗马音/坐标串等非中文杂行）；
+#: 低于此门槛则判定为外语/多语种主轨（即使夹杂零星汉字牌匾或单句中文，仍放行有效拉丁外语台词，避免全片英文被清空）。
+CJK_DOMINANT_RATIO = 0.30
 
 
 def _clean(raw: str) -> str:
-    """去掉 ASS 覆盖标签、HTML 样式标签、SRT 听障标签（[...]/(...)/♪...♪）、换行符与首尾空白。"""
+    """去掉 ASS 覆盖标签、HTML 样式标签、明确 SDH 听障音效标签、换行符与首尾空白。"""
     s = re.sub(r"\{[^}]*\}", "", raw)  # {\an8} 之类
     s = HTML_TAG.sub("", s)
     s = s.replace(r"\N", " ").replace(r"\n", " ").replace("\\h", " ")
@@ -302,18 +321,21 @@ def parse(path: Path, anime: str, season: int, episode: int) -> list[Unit]:
             continue
         raw_lines.append((ev.start / 1000.0, ev.end / 1000.0, text, is_cjk))
 
-    # 若整份字幕包含汉字（中文/中日/中英双语），继续用 CJK 规则兜底挡掉绘图坐标/罗马音/纯符号；
-    # 若整份字幕完全不含汉字（纯英文/外语 SRT），放行有效拉丁外语台词供多语种模型索引。
-    has_any_cjk = any(is_cjk for _, _, _, is_cjk in raw_lines)
+    # 按汉字行占比区分中文主轨 vs 外语/多语种主轨：
+    # - 中文/双语主轨（汉字行占比 >= CJK_DOMINANT_RATIO）：沿用严格 CJK 规则挡掉绘图坐标/罗马音/纯符号；
+    # - 外语/多语种主轨（即使夹杂少量汉字台词或片头署名）：同时放行有效拉丁外语台词与汉字台词，
+    #   避免 1500 行英文 SRT 因混入 1 个汉字而静默丢光全片台词。
+    cjk_count = sum(1 for _, _, _, is_cjk in raw_lines if is_cjk)
+    cjk_dominant = bool(raw_lines) and (cjk_count / len(raw_lines) >= CJK_DOMINANT_RATIO)
     lines: list[tuple[float, float, str]] = []
     for t0, t1, text, is_cjk in raw_lines:
-        if has_any_cjk:
-            if not is_cjk:
-                continue
-            if len(text) < 2:  # 纯语气词对检索无价值
+        if cjk_dominant:
+            if not is_cjk or len(text) < 2:
                 continue
         else:
-            if len(text) < 2 or _ASS_DRAW_COORD.match(text) or not _LATIN_WORD.search(text):
+            if len(text) < 2 or _ASS_DRAW_COORD.match(text):
+                continue
+            if not is_cjk and not _LATIN_WORD.search(text):
                 continue
         lines.append((t0, t1, text))
 
@@ -675,6 +697,10 @@ def _check(
             raise SystemExit(
                 f"FAIL {path.name} 元信息声明维度 {meta_dim}，但 .npy 实际维度为 {actual_dim}，\n"
                 f"     向量与元信息不一致，禁止混空间，请重建索引")
+    elif actual_dim is not None and spec_dim is not None and int(actual_dim) != spec_dim:
+        raise SystemExit(
+            f"FAIL {path.name} 缺 dim 元信息且 .npy 实际维度为 {actual_dim}"
+            f"（模型 {target_model} 应为 {spec_dim}），禁止混空间，请重建索引")
     if "query_prefix" in m and m.get("query_prefix") != model_query_prefix(target_model):
         raise SystemExit(
             f"FAIL {path.name} 的查询前缀 {m.get('query_prefix')!r} 与当前模型 {target_model} "

@@ -473,14 +473,14 @@ class TestLoadAllFilterBeforeCheck:
                         "start": 0.0, "end": 2.0, "text": "台词"}]}
         (tmp_path / f"{name}.json").write_text(
             json.dumps(d, ensure_ascii=False), encoding="utf-8")
-        np.save(tmp_path / f"{name}.npy", np.zeros((1, 4), dtype=np.float32))
+        np.save(tmp_path / f"{name}.npy", np.zeros((1, 768), dtype=np.float32))
 
     def test_他番的旧格式索引不拦当前番(self, tmp_path):
         import numpy as np
         # 他番：旧格式（裸列表）——_check 会当场 SystemExit 要求重建
         (tmp_path / "他番_S01E01.json").write_text(
             json.dumps([{"anime": "他番"}]), encoding="utf-8")
-        np.save(tmp_path / "他番_S01E01.npy", np.zeros((1, 4), dtype=np.float32))
+        np.save(tmp_path / "他番_S01E01.npy", np.zeros((1, 768), dtype=np.float32))
         # 当前番：正常索引
         self._ep_file(tmp_path, "春物_S01E02", 2, "春物")
         vecs, units = subindex.load_all(tmp_path, "春物")
@@ -492,7 +492,7 @@ class TestLoadAllFilterBeforeCheck:
         变异：去掉 load_all 的条数核对 → 照常加载，本条红。"""
         import numpy as np
         self._ep_file(tmp_path, "春物_S01E01", 1, "春物")
-        np.save(tmp_path / "春物_S01E01.npy", np.zeros((2, 4), dtype=np.float32))   # 新向量 2 条，旧台词 1 条
+        np.save(tmp_path / "春物_S01E01.npy", np.zeros((2, 768), dtype=np.float32))   # 新向量 2 条，旧台词 1 条
         with pytest.raises(SystemExit, match="对不上"):
             subindex.load_all(tmp_path, "春物")
 
@@ -501,7 +501,7 @@ class TestLoadAllFilterBeforeCheck:
         (tmp_path / "春物_S01E01.json").write_text(
             json.dumps([{"anime": "春物"}]), encoding="utf-8")
         import numpy as np
-        np.save(tmp_path / "春物_S01E01.npy", np.zeros((1, 4), dtype=np.float32))
+        np.save(tmp_path / "春物_S01E01.npy", np.zeros((1, 768), dtype=np.float32))
         with pytest.raises(SystemExit, match="reindex"):
             subindex.load_all(tmp_path, "春物")
 
@@ -566,17 +566,17 @@ class TestSubindexPerfGuards:
                    "units": [{"anime": anime_name, "season": 1, "episode": 1,
                               "start": 0.0, "end": 2.0, "text": text}]}
             (tmp_path / f"{fname}.json").write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
-            np.save(tmp_path / f"{fname}.npy", np.zeros((1, 4), dtype=np.float32))
+            np.save(tmp_path / f"{fname}.npy", np.zeros((1, 768), dtype=np.float32))
 
         _write("春物_S01E01", "春物", "春物台词")
         _write("Fate [UBW]_S01E01", "Fate [UBW]", "圣杯台词")
 
         vecs, units = subindex.load_all(tmp_path, "春物")
-        assert vecs.shape == (1, 4) and [u.anime for u in units] == ["春物"]
+        assert vecs.shape == (1, 768) and [u.anime for u in units] == ["春物"]
 
         # H3a：番名含 glob 元字符 [ ] 时必须经 glob.escape 命中，不静默漏载也不触发全目录读坏文件
         vecs_meta, units_meta = subindex.load_all(tmp_path, ["春物", "Fate [UBW]"])
-        assert vecs_meta.shape == (2, 4)
+        assert vecs_meta.shape == (2, 768)
         assert {u.anime for u in units_meta} == {"春物", "Fate [UBW]"}
 
         # H3b：跨番混剪中有一部番为非规范文件名（不含 `<番>_` 前缀）时，必须回退全目录加载两部番，
@@ -588,15 +588,20 @@ class TestSubindexPerfGuards:
                    "units": [{"anime": aname, "season": 1, "episode": 1,
                               "start": 0.0, "end": 2.0, "text": aname}]}
             (sub / f"{fname}.json").write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
-            np.save(sub / f"{fname}.npy", np.zeros((1, 4), dtype=np.float32))
+            np.save(sub / f"{fname}.npy", np.zeros((1, 768), dtype=np.float32))
         vecs2, units2 = subindex.load_all(sub, ["春物", "旧番"])
-        assert vecs2.shape == (2, 4) and {u.anime for u in units2} == {"春物", "旧番"}
+        assert vecs2.shape == (2, 768) and {u.anime for u in units2} == {"春物", "旧番"}
 
 
 class TestM1MultilingualAndSRT:
     """M1：多语种 bge-m3 模型/维度严格校验、NO_MATCH 隔离、SRT 听障清洗、双语拆行与纯外语放行。"""
 
-    def test_srt听障标签清洗(self, tmp_path):
+    def test_srt听障标签清洗且不误伤正常括号台词与内心独白(self, tmp_path):
+        # Blocker 4 回归：正常括号注释/内心独白必须完整保留，不能被 SDH 正则盲删
+        assert subindex._clean("(我真的能做到吗)") == "(我真的能做到吗)"
+        assert subindex._clean("他在1945年(广岛核爆前)辞职了") == "他在1945年(广岛核爆前)辞职了"
+        assert subindex._clean("I told him (and everyone else) to leave.") == "I told him (and everyone else) to leave."
+
         srt = tmp_path / "sdh.srt"
         srt.write_text(
             "1\n00:00:01,000 --> 00:00:03,000\n[dramatic music] 我们走吧 (sighs)\n\n"
@@ -619,7 +624,7 @@ class TestM1MultilingualAndSRT:
         assert units[0].text == "理论只能带你走这么远 我们没有退路了"
         assert all("Theory" not in u.text and "way back" not in u.text for u in units)
 
-    def test_纯英文字幕整份无汉字时放行外语台词供多语种索引(self, tmp_path):
+    def test_纯英文字幕整份无汉字或混入少量汉字时仍保留全部英文台词(self, tmp_path):
         srt = tmp_path / "en_only.srt"
         srt.write_text(
             "1\n00:00:01,000 --> 00:00:03,000\n[orchestra swells]\n\n"
@@ -632,7 +637,22 @@ class TestM1MultilingualAndSRT:
         assert units[0].text == "Theory will take you only so far. Now I am become Death."
         assert all("orchestra" not in u.text and "whispering" not in u.text for u in units)
 
-    def test_bge_m3元信息与严格模型维度校验(self, tmp_path, monkeypatch):
+        # Blocker 3 回归：英语片混入 1 行汉字（如牌匾/一句中文）不得丢光全片英文台词
+        srt_mixed = tmp_path / "en_with_one_zh.srt"
+        srt_mixed.write_text(
+            "1\n00:00:01,000 --> 00:00:03,000\n谢谢你们\n\n"
+            "2\n00:00:04,000 --> 00:00:06,000\nTheory will take you only so far.\n\n"
+            "3\n00:00:07,000 --> 00:00:09,000\nNow I am become Death.\n\n"
+            "4\n00:00:10,000 --> 00:00:12,000\nThe destroyer of worlds.\n\n"
+            "5\n00:00:13,000 --> 00:00:15,000\nCan you hear the music?\n",
+            encoding="utf-8",
+        )
+        units2 = subindex.parse(srt_mixed, "Oppenheimer", 1, 1)
+        assert len(units2) == 5
+        assert any("Theory will take you only so far." in u.text for u in units2)
+        assert any("Can you hear the music?" in u.text for u in units2)
+
+    def test_bge_m3元信息与严格模型维度校验及跨池混载拦截(self, tmp_path, monkeypatch):
         from pipeline import paths as _paths
 
         m = subindex.meta(1024, model_name=subindex.MULTILINGUAL_MODEL)
@@ -650,6 +670,11 @@ class TestM1MultilingualAndSRT:
             subindex._check({"meta": m, "units": []}, Path("bad.json"), rev=None,
                             expected_model="BAAI/bge-m3", actual_dim=768)
 
+        # Minor 1 回归：meta 缺 dim 字段但 .npy 实际维度与模型标准维度不符 → 仍硬失败
+        no_dim = {"meta": {"model_id": "BAAI/bge-m3", "revision": None, "query_prefix": ""}, "units": []}
+        with pytest.raises(SystemExit, match="实际维度"):
+            subindex._check(no_dim, Path("nodim.json"), rev=None, expected_model="BAAI/bge-m3", actual_dim=768)
+
         # 按池配置切换 bge-m3 正常加载 1024 维；若磁盘 .npy 是 768 维则拦截
         monkeypatch.setattr(
             _paths, "_CONF",
@@ -664,12 +689,33 @@ class TestM1MultilingualAndSRT:
         vecs, units = subindex.load_all(tmp_path, "奥本海默")
         assert vecs.shape == (1, 1024) and len(units) == 1
 
+        # 跨池联合加载混用 bge-base-zh-v1.5 与 bge-m3 → 硬失败
+        with pytest.raises(SystemExit, match="混用了不同字幕向量模型"):
+            subindex.load_all(tmp_path, ["春物", "奥本海默"])
+
+        # anime=None 扫描目录同时遇到 bge-m3 文件（当前默认 bge-base）→ 拦截
+        with pytest.raises(SystemExit, match="不可比"):
+            subindex.load_all(tmp_path, None)
+
+        # 同池跨集维度不一致（未知自定义模型走 seen_dim 守卫）→ 拦截
+        custom_dir = tmp_path / "custom"
+        custom_dir.mkdir()
+        for ep_n, dim_n in ((1, 32), (2, 64)):
+            cdoc = {
+                "meta": {"model_id": "custom/embed-v1", "revision": None, "dim": dim_n, "query_prefix": ""},
+                "units": [{"anime": "测试", "season": 1, "episode": ep_n, "start": 0.0, "end": 2.0, "text": "词"}],
+            }
+            (custom_dir / f"测试_S01E{ep_n:02d}.json").write_text(json.dumps(cdoc), encoding="utf-8")
+            np.save(custom_dir / f"测试_S01E{ep_n:02d}.npy", np.zeros((1, dim_n), dtype=np.float32))
+        with pytest.raises(SystemExit, match="前序索引维度"):
+            subindex.load_all(custom_dir, "测试", model_name="custom/embed-v1")
+
         np.save(tmp_path / "奥本海默_S01E01.npy", np.zeros((1, 768), dtype=np.float32))
         with pytest.raises(SystemExit, match="维度"):
             subindex.load_all(tmp_path, "奥本海默")
 
-    def test_bge_m3未标定NO_MATCH拒绝静默沿用0_45_标定后放行(self, monkeypatch):
-        from pipeline import paths as _paths
+    def test_bge_m3未标定NO_MATCH拒绝静默沿用0_45_标定后透传clips与recheck(self, monkeypatch):
+        from pipeline import clips, paths as _paths, recheck
 
         monkeypatch.setattr(_paths, "_CONF", {})
         assert subindex.no_match_threshold("春物") == pytest.approx(0.45)
@@ -689,4 +735,18 @@ class TestM1MultilingualAndSRT:
             }},
         )
         assert subindex.no_match_threshold("奥本海默") == pytest.approx(0.52)
+
+        # Blocker 5 / Major 5 回归：recheck._rerun_candidates 与 clips._ladder 正确透传 bge-m3 model_name 与 floor
+        seen = []
+
+        def fake_search(q, vecs, units, k, season=None, episode=None, model_name=None):
+            seen.append((q, model_name))
+            return [(0.55, subindex.Unit("奥本海默", 1, 1, 10.0, 14.0, "台词"))]
+
+        monkeypatch.setattr(clips, "search", fake_search)
+        shot = {"query": "引爆", "alt": None, "text": "引爆", "episode": None, "person": None}
+        hits, _ = recheck._rerun_candidates(
+            shot, None, None, None, floor=0.52, model_name="BAAI/bge-m3"
+        )
+        assert len(hits) == 1 and seen == [("引爆", "BAAI/bge-m3")]
 

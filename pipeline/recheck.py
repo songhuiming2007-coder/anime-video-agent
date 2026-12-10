@@ -23,9 +23,11 @@ from pathlib import Path
 from . import paths
 
 from . import review
+from . import subindex as _subindex_mod
 from . import vindex
-from .clips import _by_character, _ladder, parse_shots
+from .clips import NO_MATCH, _by_character, _ladder, parse_shots
 from .ingest import load_sources
+from .keys import ep_key
 from .subindex import INDEX_DIR, load_all
 
 # 手工注记扫描：键名匹配这几个词根，大小写不敏感（ADR-0005 先例 `_manual_fix`）。
@@ -238,7 +240,15 @@ def _context(ep_units: list, u) -> tuple[str, str]:
     return prev_t, next_t
 
 
-def _rerun_candidates(shot: dict, vecs, units, pres) -> tuple[list, str]:
+def _rerun_candidates(
+    shot: dict,
+    vecs,
+    units,
+    pres,
+    *,
+    floor: float | None = None,
+    model_name: str | None = None,
+) -> tuple[list, str]:
     """复现机器视角的候选序列：重跑 `_ladder`（有 `人物` 再过 `_by_character`）。
 
     **确定性前提：索引与模型没变。** `_ladder`/`search` 是纯函数式检索
@@ -250,15 +260,24 @@ def _rerun_candidates(shot: dict, vecs, units, pres) -> tuple[list, str]:
     贪心分配，两段抢同一处画面时谁能拿到取决于其它段的状态；探针只重跑单段的
     `_ladder`，判的是「候选本身排得对不对」，不判「多段之间谁该让谁」。
     """
-    hits, used_query, _rung, _scope, _step = _ladder(shot, vecs, units)
+    eff_floor = NO_MATCH if floor is None else floor
+    if model_name is None and eff_floor == NO_MATCH:
+        hits, used_query, _rung, _scope, _step = _ladder(shot, vecs, units)
+    else:
+        hits, used_query, _rung, _scope, _step = _ladder(
+            shot, vecs, units, floor=eff_floor, model_name=model_name
+        )
     if shot.get("person"):
-        hits, _fell_back = _by_character(hits, pres, shot["person"])
+        if eff_floor == NO_MATCH:
+            hits, _fell_back = _by_character(hits, pres, shot["person"])
+        else:
+            hits, _fell_back = _by_character(hits, pres, shot["person"], floor=eff_floor)
     return hits, used_query
 
 
 def _pseudo_clip(u, sources: dict) -> dict | None:
     """候选 unit → 抽帧用的伪 clip。该集片源未登记时返回 None（跳过抽帧，不报错）。"""
-    src = sources.get(f"S{u.season:02d}E{u.episode:02d}")
+    src = sources.get(ep_key(u.season, u.episode))
     if src is None:
         return None
     return {"start": u.start, "dur": u.end - u.start, "source": src["path"]}
@@ -273,7 +292,7 @@ def _format_candidate(rank: int, score: float, u, prev_t: str, next_t: str,
     imgs = " / ".join(str(p.relative_to(ep_dir)) for p in frame_paths) \
         if frame_paths else "（该集片源未登记，无法抽帧）"
     return (
-        f"### 候选 {rank}（台词分 {score:.3f}）S{u.season:02d}E{u.episode:02d} "
+        f"### 候选 {rank}（台词分 {score:.3f}）{ep_key(u.season, u.episode)} "
         f"{_hhmmss(u.start)}-{_hhmmss(u.end)}\n"
         f"- 台词上下文：前一句「{prev_t}」｜ 本句「{u.text}」｜ 后一句「{next_t}」\n"
         f"- 画面三帧：{imgs}\n"
@@ -385,6 +404,9 @@ def probe_episode(ep_dir: Path, index_dir: Path = INDEX_DIR, n: int = 8) -> Path
 
     anime = json.loads(clips_path.read_text(encoding="utf-8"))["anime"]
     sources = load_sources(anime)
+    resolved_model, _ = _subindex_mod.resolve_model(anime)
+    line_floor = _subindex_mod.no_match_threshold(anime, model_name=resolved_model)
+    line_model = resolved_model if resolved_model != _subindex_mod.MODEL_NAME else None
     vecs, units = load_all(index_dir, anime)
     ep_units_index = _episode_units(units)
     pres = vindex.load_presence(anime) if any(
@@ -398,7 +420,12 @@ def probe_episode(ep_dir: Path, index_dir: Path = INDEX_DIR, n: int = 8) -> Path
     for row in eligible:
         idx = row["index"]
         shot = shots[idx]
-        hits, used_query = _rerun_candidates(shot, vecs, units, pres)
+        if line_model is None and line_floor == NO_MATCH:
+            hits, used_query = _rerun_candidates(shot, vecs, units, pres)
+        else:
+            hits, used_query = _rerun_candidates(
+                shot, vecs, units, pres, floor=line_floor, model_name=line_model
+            )
         top = hits[:n]
         cand_blocks, cand_rows = [], []
         for rank, item in enumerate(top, start=1):

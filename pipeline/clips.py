@@ -913,8 +913,12 @@ def run(episode: Path, index_dir: Path = INDEX_DIR,
         print("[*] 全部段落都是锚点，不加载字幕索引", file=sys.stderr)
     else:
         if has_line_shots:
-            resolved_model, _ = _subindex_mod.resolve_model(anime)
-            line_floor = _subindex_mod.no_match_threshold(anime, model_name=resolved_model)
+            resolved_model = _subindex_mod._resolve_load_model(animes, None)
+            floors = {
+                a: _subindex_mod.no_match_threshold(a, model_name=resolved_model)
+                for a in animes
+            }
+            line_floor = max(floors.values())
             if resolved_model != _subindex_mod.MODEL_NAME:
                 line_model = resolved_model
         vecs, units = load_all(index_dir, animes)

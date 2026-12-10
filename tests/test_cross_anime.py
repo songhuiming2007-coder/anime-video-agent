@@ -224,7 +224,7 @@ class TestLoaders:
                             "start": 0.0, "end": 2.0, "text": "台词"}]}
             (tmp_path / f"{name}.json").write_text(
                 json.dumps(d, ensure_ascii=False), encoding="utf-8")
-            np.save(tmp_path / f"{name}.npy", np.zeros((1, 4), dtype=np.float32))
+            np.save(tmp_path / f"{name}.npy", np.zeros((1, 768), dtype=np.float32))
         vecs, units = subindex.load_all(tmp_path, ["番A", "番B"])
         assert sorted(u.anime for u in units) == ["番A", "番B"]
         vecs, units = subindex.load_all(tmp_path, "番A")      # 单番 str 行为不变
