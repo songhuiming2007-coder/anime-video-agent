@@ -750,3 +750,40 @@ class TestM1MultilingualAndSRT:
         )
         assert len(hits) == 1 and seen == [("引爆", "BAAI/bge-m3")]
 
+
+class TestSpCueIndexBuild:
+    """B4 回归：`subindex.build(..., sp=N)` 生成 `<pool>_SPxx.json` 供原声段字幕闭环，不污染主池检索。"""
+
+    def test_建SP字幕索引可被subcues读取且不污染load_all(self, tmp_path: Path, monkeypatch):
+        from pipeline import paths as _paths, subcues
+
+        srt = tmp_path / "interview.srt"
+        srt.write_text(
+            "1\n00:00:10,000 --> 00:00:12,500\n现在我成了死神。\n\n"
+            "2\n00:00:13,000 --> 00:00:15,500\n世界的毁灭者。\n\n"
+            "3\n00:00:16,000 --> 00:00:18,500\n我们都知道世界不一样了。\n",
+            encoding="utf-8",
+        )
+        idx_dir = tmp_path / "library" / "index"
+        n = subindex.build(srt, "奥本海默", None, 1, idx_dir, sp=1)
+        assert n == 3
+        assert subindex.has_index(idx_dir, "奥本海默", None, 1, sp=1) is True
+        assert (idx_dir / "奥本海默_SP01.json").is_file()
+        assert not (idx_dir / "奥本海默_SP01.npy").exists()
+
+        monkeypatch.setattr(_paths, "DATA", tmp_path)
+        cues = subcues.load_cues("奥本海默", "SP01")
+        assert cues == [
+            (10.0, 13.0, "现在我成了死神。"),
+            (13.0, 15.5, "世界的毁灭者。"),
+            (16.0, 18.5, "我们都知道世界不一样了。"),
+        ]
+        # 仅有 SP 字幕索引时 load_all 不会误加载（报无索引而非崩在缺 .npy 或混维）
+        with pytest.raises(SystemExit, match="先跑 build"):
+            subindex.load_all(idx_dir, "奥本海默")
+
+        # 非法 sp<=0 拒绝
+        with pytest.raises(SystemExit, match="--sp"):
+            subindex.build(srt, "奥本海默", None, 0, idx_dir, sp=0)
+
+

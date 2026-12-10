@@ -78,8 +78,9 @@ _HEADING_WITH_TITLE = re.compile(
     r"^##\s*音乐段\s*([^\s·:：]+)(?:[ \t]*(?:[·:：][ \t]*|[ \t]+)(.*?))?[ \t]*$",
     re.M,
 )
+_SOUNDBITE_ANY_HEAD = re.compile(r"^##\s*原声段(.*)$", re.M)
 _SOUNDBITE_HEAD = re.compile(
-    r"^##\s*原声段\s*([^\s·:：]+)(?:[ \t]*(?:[·:：][ \t]*|[ \t]+)(.*?))?[ \t]*$",
+    r"^##\s*原声段[ \t]*([^\s·:：]+)(?:[ \t]*(?:[·:：][ \t]*|[ \t]+)(.*?))?[ \t]*$",
     re.M,
 )
 _SOUNDBITE_SRC = re.compile(
@@ -87,6 +88,7 @@ _SOUNDBITE_SRC = re.compile(
     re.M,
 )
 _SOUNDBITE_SRC_KEY = re.compile(r"^来源[：:]", re.M)
+_SOUNDBITE_VISUAL = re.compile(r"^(画外音画面|画面)[：:][ \t]*(.*?)[ \t]*$", re.M)
 _SOUNDBITE_FADE = re.compile(r"^淡入出[：:][ \t]*(.*?)[ \t]*$", re.M)
 _SOURCE_TAG_RE = re.compile(
     rf"^(?:.+?\s+)?(?:S\d{{1,2}}E{EP_NUM_LOOSE}|SP{SP_NUM_LOOSE}(?:[-_][^\s:]+)?)$",
@@ -166,7 +168,8 @@ def _lets_way(film0: float, film1: float, t0: float,
     """
     out: list[tuple[float, float, float]] = []
     f, pos = film0, t0
-    for a, b in sorted(s for s in slots if film0 < s[0] < film1):
+    # 槽位只要与 [film0, film1) 有交集（含紧接 film0 起点）就必须让路，禁止严格 < 漏切导致 BGM 压原声播
+    for a, b in sorted(s for s in slots if s[1] > film0 + 1e-6 and s[0] < film1 - 1e-6):
         a, b = max(a, film0), min(b, film1)
         if a - f > 1e-6:
             out.append((f, pos, a - f))
@@ -330,6 +333,11 @@ def _parse_soundbite_fade(raw: str, label: str, dur: float) -> float:
 def parse_script_soundbites(path: Path) -> list[SoundbiteBlock]:
     """解析 02-script.md 里全部 `## 原声段 <编号>` 块（同期声 / 采访片段一等公民）。"""
     text = path.read_text(encoding="utf-8")
+    for raw_m in _SOUNDBITE_ANY_HEAD.finditer(text):
+        line = raw_m.group(0).strip()
+        if not _SOUNDBITE_HEAD.fullmatch(line):
+            raise SystemExit(f"FAIL 原声段缺少编号（应为 `## 原声段 C1`）：{line!r}")
+
     blocks: list[SoundbiteBlock] = []
     seen_labels: set[str] = set()
     for m in _SOUNDBITE_HEAD.finditer(text):
@@ -377,15 +385,21 @@ def parse_script_soundbites(path: Path) -> list[SoundbiteBlock]:
             src_subs_explicit = val == "开"
 
         visual: str | None = None
-        if vis_m := _VISUAL.search(body):
-            raw_vis = vis_m.group(1).strip()
+        vis_matches = list(_SOUNDBITE_VISUAL.finditer(body))
+        if len(vis_matches) > 1:
+            raise SystemExit(
+                f"FAIL 原声段 {label} 重复声明了 `画面:`/`画外音画面:`（每块至多一条）"
+            )
+        if vis_matches:
+            vis_field = vis_matches[0].group(1)
+            raw_vis = vis_matches[0].group(2).strip()
             if not raw_vis:
-                raise SystemExit(f"FAIL 原声段 {label} 的 `画面:` 不能为空（不写即默认音画同源）")
+                raise SystemExit(f"FAIL 原声段 {label} 的 `{vis_field}:` 不能为空（不写即默认音画同源）")
             if raw_vis != "同源":
                 cleaned_vis = re.sub(r"`([^`]+)`", r"\1", raw_vis).strip()
                 if not _VISUAL_TC_RE.fullmatch(cleaned_vis):
                     raise SystemExit(
-                        f"FAIL 原声段 {label} 的 `画面:` 格式不对（{raw_vis!r}），"
+                        f"FAIL 原声段 {label} 的 `{vis_field}:` 格式不对（{raw_vis!r}），"
                         "应为 `[池名] SxxEyy|SPxx MM:SS.xx` 或 `同源`"
                     )
                 visual = cleaned_vis

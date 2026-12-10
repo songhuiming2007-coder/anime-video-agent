@@ -811,3 +811,24 @@ class TestDocumentaryHud:
         # 安全区隔离带（y=854..874, x=64..500）保持黑底无碰撞
         assert arr[854:874, 64:500, :].max() < 20
 
+    def test_M3_check_script_doc_overlays结合顶部HUD判据_且非目标块角标头衔报FAIL(self, tmp_path: Path):
+        # 1. 含章节 + 子节 + margin_v=740 时头衔条撞上 sub_chapter，check_script 与 render 同判 FAIL
+        sc = _write_script(
+            tmp_path,
+            "## 章节 · 01\n### 子节 · A\n## 段落 1\n配音：甲。\n角标: 资料\n头衔: 甲 | 乙\n\n"
+            "## 章节 · 02\n## 段落 2\n配音：乙。\n",
+        )
+        res = ch.check_script_doc_overlays(sc, margin_v=740, font_size=54, bg_box=False)
+        assert res is not None and res[0] is False and "sub_chapter" in res[1]
+
+        # 2. 落在 `## 音乐段` 或段外的 `角标:`/`头衔:` 显式报 FAIL，不静默丢弃
+        sc_bad = _write_script(
+            tmp_path,
+            "## 音乐段 M1\n音乐: `曲` 00:00-00:10\n过渡: 淡出\n角标: 错放的角标\n\n## 段落 1\n配音：甲。\n",
+        )
+        with pytest.raises(SystemExit, match="只能写在"):
+            ch.parse_script_doc_overlays(sc_bad)
+        res_bad = ch.check_script_doc_overlays(sc_bad)
+        assert res_bad is not None and res_bad[0] is False and "只能写在" in res_bad[1]
+
+

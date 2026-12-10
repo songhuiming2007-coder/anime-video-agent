@@ -1288,16 +1288,26 @@ def _parse_lower_third_value(raw: str, owner: str) -> tuple[str, str]:
 
 
 def parse_script_doc_overlays(script_path: Path) -> tuple[DocOverlaySpecItem, ...]:
-    """解析稿件中 `## 段落` 与 `## 原声段` 块的可选 `角标:` / `头衔:` 字段；均未写返回空元组。"""
+    """解析稿件中 `## 段落` 与 `## 原声段` 块的可选 `角标:` / `头衔:` 字段；均未写返回空元组。
+
+    落在 `## 段落` / `## 原声段` 之外（如 `## 音乐段` 或段外）的 `角标:`/`头衔:` 显式报 FAIL，不静默丢弃。
+    """
     text = script_path.read_text(encoding="utf-8").replace("\r\n", "\n")
     lines = text.split("\n")
     items: list[DocOverlaySpecItem] = []
+    ctx = "段外"
     i = 0
     while i < len(lines):
         line = lines[i]
         m_seg = _HEADING_SEG.match(line)
         m_sb = None if m_seg else _HEADING_SOUNDBITE.match(line)
         if not (m_seg or m_sb):
+            if _BLOCK_BOUNDARY.match(line):
+                ctx = line.strip()
+            elif _CORNER_TAG_LINE.match(line) or _LOWER_THIRD_LINE.match(line):
+                raise SystemExit(
+                    f"FAIL `角标:`/`头衔:` 只能写在 `## 段落` 或 `## 原声段` 块内（当前位于「{ctx}」）"
+                )
             i += 1
             continue
         j = i + 1
@@ -1494,24 +1504,66 @@ def build_doc_hud_ass(
     return styles, events
 
 
+def _infer_top_hud_flags(script_path: Path) -> tuple[bool, bool, bool]:
+    """根据稿件与同目录 `01-topic.md` 推断 `(has_top_bar, has_music_hud, has_sub_chapters)`。"""
+    text = script_path.read_text(encoding="utf-8")
+    has_top_bar = False
+    has_sub_chapters = False
+    try:
+        cspec = parse_script_chapters(script_path)
+        if cspec is not None:
+            has_top_bar = True
+            has_sub_chapters = any(bool(c.subs) for c in cspec.chapters)
+    except SystemExit:
+        has_top_bar = bool(re.search(r"^##\s*章节\s*[·:：]", text, re.M))
+        has_sub_chapters = bool(re.search(r"^###\s*子节\s*[·:：]", text, re.M))
+
+    has_music_hud = bool(re.search(r"^##\s*音乐段\b", text, re.M))
+    if not has_music_hud:
+        topic = script_path.parent / "01-topic.md"
+        if topic.is_file():
+            ttext = topic.read_text(encoding="utf-8")
+            has_music_hud = bool(re.search(r"^\s*(?:BGM\s*[:：]|BGM正文\s*[:：])", ttext, re.M))
+    return has_top_bar, has_music_hud, has_sub_chapters
+
+
 def check_script_doc_overlays(
     script_path: Path,
     *,
+    has_top_bar: bool | None = None,
+    has_music_hud: bool | None = None,
+    has_sub_chapters: bool | None = None,
     margin_v: int = 90,
     font_size: int = 54,
     bg_box: bool = False,
 ) -> tuple[bool, str] | None:
-    """供 `check_script` 调用的纪实叠字 HUD 检查；未声明 `角标:`/`头衔:` 返回 None。"""
+    """供 `check_script` 调用的纪实叠字 HUD 检查；未声明 `角标:`/`头衔:` 返回 None。
+
+    默认自动结合稿件章节/子节与 BGM 配置计算顶部 HUD 占位，与 `render.run` 保持同一判据。
+    """
     try:
         specs = parse_script_doc_overlays(script_path)
     except SystemExit as exc:
         return (False, str(exc).removeprefix("FAIL ").strip())
     if not specs:
         return None
+    inf_bar, inf_mus, inf_sub = _infer_top_hud_flags(script_path)
+    eff_bar = inf_bar if has_top_bar is None else has_top_bar
+    eff_mus = inf_mus if has_music_hud is None else has_music_hud
+    eff_sub = inf_sub if has_sub_chapters is None else has_sub_chapters
+
     n_corner = sum(1 for s in specs if s.corner)
     n_lt = sum(1 for s in specs if s.lower_third)
     for sp in specs:
-        c_box = compute_corner_box(sp.corner)[0] if sp.corner else None
+        c_box = (
+            compute_corner_box(
+                sp.corner,
+                has_top_bar=eff_bar,
+                has_music_hud=eff_mus,
+                has_sub_chapters=eff_sub,
+            )[0]
+            if sp.corner else None
+        )
         lt_box = (
             compute_lower_third_box(
                 sp.lower_third[0], sp.lower_third[1], margin_v=margin_v, font_size=font_size, bg_box=bg_box,
@@ -1519,7 +1571,13 @@ def check_script_doc_overlays(
             if sp.lower_third else None
         )
         errs = validate_doc_hud_geometry(
-            c_box, lt_box, margin_v=margin_v, font_size=font_size, bg_box=bg_box,
+            c_box, lt_box,
+            has_top_bar=eff_bar,
+            has_music_hud=eff_mus,
+            has_sub_chapters=eff_sub,
+            margin_v=margin_v,
+            font_size=font_size,
+            bg_box=bg_box,
         )
         if errs:
             return (False, f"{sp.label}：" + "；".join(errs))
@@ -1529,6 +1587,36 @@ def check_script_doc_overlays(
     if n_lt:
         parts.append(f"{n_lt} 处头衔条")
     return (True, "、".join(parts) + "，格式与安全区合法")
+
+
+def project_doc_overlays_to_kept(
+    overlays: tuple[ResolvedDocOverlay, ...],
+    kept: list[tuple[float, float]],
+    *,
+    seam: float = 0.5,
+    tail_fade: float = 0.0,
+) -> tuple[ResolvedDocOverlay, ...]:
+    """将卷成片的纪实叠字（通常用于顶部 `角标:` 重烧）映射到合集保留窗口输出时间轴。"""
+    if not overlays or not kept:
+        return ()
+    n_win = len(kept)
+    out: list[ResolvedDocOverlay] = []
+    for ov in overlays:
+        acc = 0.0
+        for idx, (a, c) in enumerate(kept):
+            rf = seam if idx + 1 < n_win else tail_fade
+            eff_hi = max(a, c - rf)
+            ov_st = max(ov.start, a)
+            ov_ed = min(ov.end, eff_hi)
+            if ov_ed - ov_st >= 0.2:
+                out.append(ResolvedDocOverlay(
+                    start=acc + (ov_st - a),
+                    end=acc + (ov_ed - a),
+                    corner=ov.corner,
+                    lower_third=ov.lower_third,
+                ))
+            acc += c - a
+    return tuple(out)
 
 
 def merge_hud_parts(*parts: tuple[str, list[str]] | None) -> tuple[str, list[str]] | None:
@@ -1559,11 +1647,22 @@ def write_standalone_hud_ass(
     dest: Path,
     *,
     music_spans: tuple[MusicHudSpan, ...] = (),
+    doc_overlays: tuple[ResolvedDocOverlay, ...] = (),
 ) -> Path:
-    """写出仅含方案 C 顶栏（及/或右上角歌名浮标）的独立 ASS 文件。"""
+    """写出仅含方案 C 顶栏（及/或右上角歌名浮标、顶部 `角标:`）的独立 ASS 文件。"""
     chap_part = build_hud_ass(resolved, 1920) if resolved is not None else None
     music_part = build_music_hud_ass(music_spans, 1920, has_top_bar=resolved is not None) if music_spans else None
-    merged = merge_hud_parts(chap_part, music_part)
+    has_sub_chaps = bool(resolved and any(c.subs for c in resolved.chapters))
+    doc_part = (
+        build_doc_hud_ass(
+            doc_overlays, 1920, 1080,
+            has_top_bar=resolved is not None,
+            has_music_hud=bool(music_spans),
+            has_sub_chapters=has_sub_chaps,
+        )
+        if doc_overlays else None
+    )
+    merged = merge_hud_parts(chap_part, music_part, doc_part)
     styles, events = merged if merged is not None else ("", [])
     content = (
         "[Script Info]\n"

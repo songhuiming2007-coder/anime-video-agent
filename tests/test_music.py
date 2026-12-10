@@ -796,5 +796,51 @@ class TestSoundbiteProtocol:
         # 原声段计入覆盖，全轴无音乐空档
         assert m.music_gaps(plan) == []
 
+    def test_B3_铺底或降为BGM紧接原声段起点_BGM必须让路不叠播(self, tmp_path: Path):
+        """B3 回归：film0 == s[0]（铺底/降为 BGM 紧接原声段）时 `_lets_way` 不得用严格 `<` 漏切。"""
+        assert m._lets_way(0.0, 25.0, 0.0, [(0.0, 15.0)]) == [(15.0, 0.0, 10.0)]
+        sc = tmp_path / "02-script.md"
+        sc.write_text(
+            "## 音乐段 B1 · 片头铺底\n\n音乐: `测试曲甲` 完整版 00:00\n状态: 背景铺底\n\n"
+            "## 原声段 C1 · 冷开场采访\n\n来源: `奥本海默 SP01` 00:10.00-00:25.00\n\n"
+            "## 段落 1\n\n配音：开场旁白。\n",
+            encoding="utf-8",
+        )
+        manifest = {"segments": [{"index": 1, "duration": 10.0}]}
+        plan = m.build_timeline(tmp_path, manifest, _bgm())
+        evs_a = {tr["name"]: tr["events"] for tr in plan["tracks"]}["测试曲甲"]
+        # C1 占 [0, 15)，曲甲必须从 15.0s 才开始铺段 1（10s），绝不在 [0, 15) 叠播
+        assert evs_a == [{"t0": 0.0, "t1": 10.0, "vol": "bgm", "at": 15.0, "underlay": True}]
+
+    def test_B5和m2_画外音画面别名与缺编号原声段拦截(self, tmp_path: Path):
+        sc = tmp_path / "02-script.md"
+        sc.write_text(
+            "## 原声段 C1\n\n"
+            "来源: `奥本海默 SP01` 00:10.00-00:20.00\n"
+            "画外音画面: 奥本海默 SP02   00:05.00\n",
+            encoding="utf-8",
+        )
+        (blk,) = m.parse_script_soundbites(sc)
+        assert blk.visual == "奥本海默 SP02   00:05.00"
+
+        # 重复写 画面: 与 画外音画面: 报 FAIL
+        sc.write_text(
+            "## 原声段 C1\n\n来源: `奥本海默 SP01` 00:10-00:20\n"
+            "画面: 奥本海默 SP02 00:05\n画外音画面: 奥本海默 SP03 00:05\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(SystemExit, match="重复声明"):
+            m.parse_script_soundbites(sc)
+
+        # m2：已有合法 C1 时若另有一处缺编号 `## 原声段 · 采访`，必须显式报错不静默丢弃
+        sc.write_text(
+            "## 原声段 C1\n\n来源: `奥本海默 SP01` 00:10-00:20\n\n"
+            "## 原声段 · 缺编号\n\n来源: `奥本海默 SP02` 00:10-00:20\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(SystemExit, match="缺少编号"):
+            m.parse_script_soundbites(sc)
+
+
 
 

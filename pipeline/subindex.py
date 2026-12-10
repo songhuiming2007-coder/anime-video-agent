@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from . import paths  # 必须在 sentence_transformers 之前：把模型缓存钉到 SSD
-from .keys import ep_key
+from .keys import ep_key, sp_key
 
 import numpy as np
 import pysubs2
@@ -203,7 +203,7 @@ class Unit:
     """一个可检索单元：连续几句台词 + 它们在源片中的时间区间。"""
 
     anime: str
-    season: int
+    season: int | None
     episode: int
     start: float  # 秒
     end: float
@@ -304,7 +304,7 @@ def sniff_encoding(path: Path) -> str:
     return "utf-16" if head in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
 
 
-def parse(path: Path, anime: str, season: int, episode: int) -> list[Unit]:
+def parse(path: Path, anime: str, season: int | None, episode: int) -> list[Unit]:
     """字幕文件 → 检索单元列表（滑窗合并，步长 1，窗口间重叠）。"""
     subs = pysubs2.load(str(path), encoding=sniff_encoding(path))
 
@@ -512,14 +512,24 @@ def _atomic_save(dest: Path, vecs: np.ndarray) -> None:
     os.replace(tmp, dest)
 
 
-def has_index(index_dir: Path, anime: str, season: int, episode: int) -> bool:
-    """一集的索引是否**完整在盘**：.json 与 .npy 成对存在才算。
+def has_index(
+    index_dir: Path,
+    anime: str,
+    season: int | None,
+    episode: int,
+    *,
+    sp: int | None = None,
+) -> bool:
+    """一集的索引是否**完整在盘**：普通集需 .json 与 .npy 成对存在；SP 原声字幕索引只需 .json。
 
     崩溃可能把两段写拆开（npy 在、json 缺）。只看 npy 会把半份索引当
     「已索引」跳过重建，而加载层按 .json glob 会静默少这一集——六条数字
     照样全绿、检索池缩水，全程不报错（2026-08-16 审计 2-1）。
     phase0 的跳过判据必须走这里，不许直连 `.npy` 存在性。
     """
+    if sp is not None:
+        return (index_dir / f"{anime}_{sp_key(sp)}.json").exists()
+    assert season is not None
     stem = f"{anime}_{ep_key(season, episode)}"
     return (index_dir / f"{stem}.json").exists() and (index_dir / f"{stem}.npy").exists()
 
@@ -527,11 +537,40 @@ def has_index(index_dir: Path, anime: str, season: int, episode: int) -> bool:
 def build(
     sub_path: Path,
     anime: str,
-    season: int,
+    season: int | None,
     episode: int,
     out_dir: Path,
     model_name: str | None = None,
+    *,
+    sp: int | None = None,
 ) -> int:
+    """建字幕索引：普通番剧/电影集生成 `.json` + `.npy`；`sp` 路径生成 `<番>_SPxx.json` 供原声段烧录字幕。"""
+    if sp is not None:
+        if isinstance(sp, bool) or not isinstance(sp, int) or sp < 1:
+            raise SystemExit(f"FAIL --sp 必须是正整数，实得 {sp!r}")
+        units = parse(sub_path, anime, None, sp)
+        if not units:
+            raise SystemExit(f"FAIL 未从 {sub_path} 解析出任何台词，检查文件格式")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        stem = f"{anime}_{sp_key(sp)}"
+        _atomic_write(
+            out_dir / f"{stem}.json",
+            json.dumps(
+                {
+                    "meta": {
+                        "kind": "sp_cues",
+                        "window": WINDOW,
+                        "built_at": date.today().isoformat(),
+                    },
+                    "units": [asdict(u) for u in units],
+                },
+                ensure_ascii=False,
+            ),
+        )
+        return len(units)
+
+    if season is None:
+        raise SystemExit("FAIL 普通集建索引必须提供 season 与 episode")
     units = parse(sub_path, anime, season, episode)
     if not units:
         raise SystemExit(f"FAIL 未从 {sub_path} 解析出任何台词，检查文件格式")
@@ -625,6 +664,8 @@ def load_all(
         if not vec_path.exists():
             continue
         d = json.loads(meta_path.read_text(encoding="utf-8"))
+        if isinstance(d, dict) and d.get("meta", {}).get("kind") == "sp_cues":
+            continue
         rows_peek = d if isinstance(d, list) else d.get("units", [])
         if allow is not None and (not rows_peek or rows_peek[0].get("anime") not in allow):
             continue
@@ -724,6 +765,8 @@ def load_units(index_dir: Path, anime: str) -> list[Unit]:
         if not meta_path.with_suffix(".npy").exists():
             continue
         d = json.loads(meta_path.read_text(encoding="utf-8"))
+        if isinstance(d, dict) and d.get("meta", {}).get("kind") == "sp_cues":
+            continue
         rows = d if isinstance(d, list) else d.get("units", [])
         if not rows or rows[0].get("anime") != anime:
             continue
@@ -773,11 +816,15 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    b = sub.add_parser("build", help="索引一个字幕文件")
+    b = sub.add_parser("build", help="索引一个字幕文件（普通集需 --episode，SP 原声字幕用 --sp）")
     b.add_argument("subtitle", type=Path)
     b.add_argument("--anime", required=True)
     b.add_argument("--season", type=int, default=1)
-    b.add_argument("--episode", type=int, required=True)
+    b.add_argument("--episode", type=int, default=None)
+    b.add_argument(
+        "--sp", type=int, default=None,
+        help="SP 特典/采访编号（落盘 <番>_SPxx.json 供原声段字幕使用，不进入主池向量检索）",
+    )
     b.add_argument("--index-dir", type=Path, default=INDEX_DIR)
     b.add_argument("--model", default=None, help="向量模型 ID（如 BAAI/bge-m3；默认按配置或 bge-base-zh-v1.5）")
 
@@ -791,8 +838,14 @@ def main() -> None:
     a = ap.parse_args()
     paths.require_data()      # build 会 mkdir 索引目录，缺 data/ 必须当场报错（审计 2-17）
     if a.cmd == "build":
-        n = build(a.subtitle, a.anime, a.season, a.episode, a.index_dir, model_name=a.model)
-        print(f"OK 索引 {n} 个单元 → {a.index_dir}")
+        if (a.sp is None) == (a.episode is None):
+            raise SystemExit("FAIL build 必须指定 --episode 或 --sp 之一（二选一互斥）")
+        if a.sp is not None:
+            n = build(a.subtitle, a.anime, None, a.sp, a.index_dir, sp=a.sp)
+            print(f"OK 索引 {n} 个 SP 字幕单元 → {a.index_dir / f'{a.anime}_{sp_key(a.sp)}.json'}")
+        else:
+            n = build(a.subtitle, a.anime, a.season, a.episode, a.index_dir, model_name=a.model)
+            print(f"OK 索引 {n} 个单元 → {a.index_dir}")
     else:
         mid = _resolve_load_model(a.anime, a.model)
         vecs, units = load_all(a.index_dir, a.anime, model_name=mid)

@@ -1375,28 +1375,32 @@ class TestM2SoundbiteStereoAndSpSubs:
         assert "-map" in cmd_51 and cmd_51[cmd_51.index("-map") + 1] == "0:a:1"
         assert "-af" in cmd_51 and cmd_51[cmd_51.index("-af") + 1] == render.SURROUND_DOWNMIX_FILTER
         assert cmd_51[cmd_51.index("-ac") + 1] == "2"
+        assert cmd_51[cmd_51.index("-c:a") + 1] == "pcm_f32le"
 
         cmd_20 = render.build_source_audio_extract_cmd(
             Path("/tmp/film.mkv"), Path("/tmp/out.wav"), 12.5, 8.0,
             audio_stream="a:0", channels=2,
         )
         assert "-af" not in cmd_20 and cmd_20[cmd_20.index("-ac") + 1] == "2"
+        assert cmd_20[cmd_20.index("-c:a") + 1] == "pcm_f32le"
 
     def test_build_bgm_mute_expr与build_stereo_mix_filter纯函数(self):
         assert render.build_bgm_mute_expr([]) is None
         expr = render.build_bgm_mute_expr([(10.0, 20.0), (30.0, 35.0)], ramp_s=0.3)
         assert expr is not None
-        assert "if(lt(t,9.700),1," in expr
-        assert "if(lt(t,20.000),0," in expr
-        assert "if(lt(t,35.000),0," in expr
+        assert "/0.000" not in expr
+        assert "lt(t,9.700)" in expr and "lt(t,20.000)" in expr and "lt(t,35.000)" in expr
 
-        # 槽位 0s 起始时不产生负时间区间
-        expr0 = render.build_bgm_mute_expr([(0.0, 5.0)], ramp_s=0.3)
-        assert expr0 is not None and expr0.startswith("if(lt(t,5.000),0,")
+        # B1：极小起点 / 极小斜坡不得产生 /0.000 除零
+        expr_tiny = render.build_bgm_mute_expr([(0.0002, 5.0)], ramp_s=0.3)
+        assert expr_tiny is not None and "/0.000" not in expr_tiny
+        expr_tiny_r = render.build_bgm_mute_expr([(10.0, 15.0)], ramp_s=0.0001)
+        assert expr_tiny_r is not None and "/0.000" not in expr_tiny_r
 
+        # M1：立体声侧链必须带 level_sc=1.4142 补偿单声道恒功率上混 -3.01 dB
         fg_bgm_sb = render.build_stereo_mix_filter(40.0, has_bgm=True, has_soundbite=True)
         assert "aformat=channel_layouts=stereo[bed]" in fg_bgm_sb
-        assert "sidechaincompress" in fg_bgm_sb
+        assert "sidechaincompress" in fg_bgm_sb and "level_sc=1.4142" in fg_bgm_sb
         assert "[duck][vo][sb]amix=inputs=3" in fg_bgm_sb
 
         fg_sb_only = render.build_stereo_mix_filter(40.0, has_bgm=False, has_soundbite=True)
@@ -1573,6 +1577,211 @@ class TestM2SoundbiteStereoAndSpSubs:
         assert _window_mean_db(0.8, 0.7) > -45.0, "槽前 BGM 应正常发声"
         assert _window_mean_db(2.2, 1.6) < -80.0, "原声段槽内 BGM 必须静音让路"
         assert _window_mean_db(4.5, 0.8) > -45.0, "槽后 BGM 必须恢复"
+
+    @needs_ffmpeg
+    def test_B1_M1_M2_M4_真实ffmpeg_30原声段不炸_立体声侧链深度_7_1无削波_prepare_audio端到端(
+        self, tmp_path: Path, monkeypatch
+    ):
+        import re as _re
+
+        # 1. B1：30 个原声段槽位（平衡二叉树深度 ≤8）在真实 ffmpeg 中 0 报错
+        expr_30 = render.build_bgm_mute_expr([(i * 4.0 + 1.0, i * 4.0 + 2.5) for i in range(30)])
+        assert expr_30 is not None
+        r30 = subprocess.run([
+            "ffmpeg", "-nostdin", "-v", "error",
+            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=1",
+            "-af", f"volume='{expr_30}':eval=frame", "-f", "null", "-",
+        ], capture_output=True, text=True)
+        assert r30.returncode == 0, r30.stderr
+
+        # 2. M1：单声道人声（2000Hz）触发真实未改写的立体声 build_stereo_mix_filter 侧链闪避，实测 300Hz BGM 闪避深度 ≥ 3.5 dB
+        bgm_st = tmp_path / "bgm_st.wav"
+        vo_mono = tmp_path / "vo_mono.wav"
+        subprocess.run([
+            "ffmpeg", "-nostdin", "-y", "-v", "error",
+            "-f", "lavfi", "-i", "sine=f=300:r=48000:d=2.0",
+            "-f", "lavfi", "-i", "sine=f=500:r=48000:d=2.0",
+            "-filter_complex", "[0:a][1:a]join=inputs=2:channel_layout=stereo,volume=-10dB[a]",
+            "-map", "[a]", "-c:a", "pcm_s16le", str(bgm_st),
+        ], check=True, capture_output=True)
+        # 单声道人声代理信号（前 1s 静音，后 1s 2000Hz 发声）
+        subprocess.run([
+            "ffmpeg", "-nostdin", "-y", "-v", "error",
+            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=1.0",
+            "-f", "lavfi", "-i", "sine=f=2000:r=48000:d=1.0",
+            "-filter_complex", "[1:a]volume=6dB[s];[0:a][s]concat=n=2:v=0:a=1[a]",
+            "-map", "[a]", "-c:a", "pcm_s16le", str(vo_mono),
+        ], check=True, capture_output=True)
+        sc_mixed = tmp_path / "ducked_mixed.wav"
+        fg = render.build_stereo_mix_filter(2.0, has_bgm=True, has_soundbite=False)
+        subprocess.run([
+            "ffmpeg", "-nostdin", "-y", "-v", "error",
+            "-i", str(bgm_st), "-i", str(vo_mono),
+            "-filter_complex", fg, "-map", "[out]", "-ac", "2", "-ar", "48000",
+            "-c:a", "pcm_s16le", str(sc_mixed),
+        ], check=True, capture_output=True)
+
+        def _bgm_300_db(path: Path, st: float, d: float) -> float:
+            r = subprocess.run([
+                "ffmpeg", "-nostdin", "-loglevel", "info",
+                "-ss", f"{st:.2f}", "-t", f"{d:.2f}", "-i", str(path),
+                "-af", "bandpass=f=300:width_type=h:w=80,volumedetect", "-f", "null", "-",
+            ], capture_output=True, text=True, check=True)
+            return float(_re.search(r"mean_volume:\s*([-\d.]+)\s*dB", r.stderr).group(1))
+
+        db_unducked = _bgm_300_db(sc_mixed, 0.2, 0.5)
+        db_ducked = _bgm_300_db(sc_mixed, 1.3, 0.5)
+        assert db_unducked - db_ducked >= 3.5, f"闪避深度不足：{db_unducked} → {db_ducked}"
+
+        # 3. M2：7.1 大动态满幅源片经 pcm_f32le 下混不硬削波（峰值保留 > 0 dBFS 无整型截断），且 5.1(side) 正常通过
+        src_71 = tmp_path / "film_71.mkv"
+        subprocess.run([
+            "ffmpeg", "-nostdin", "-y", "-v", "error",
+            "-f", "lavfi", "-i", "sine=f=440:r=48000:d=1.0",
+            "-f", "lavfi", "-i", "sine=f=440:r=48000:d=1.0",
+            "-f", "lavfi", "-i", "sine=f=440:r=48000:d=1.0",
+            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=1.0",
+            "-f", "lavfi", "-i", "sine=f=440:r=48000:d=1.0",
+            "-f", "lavfi", "-i", "sine=f=440:r=48000:d=1.0",
+            "-f", "lavfi", "-i", "sine=f=440:r=48000:d=1.0",
+            "-f", "lavfi", "-i", "sine=f=440:r=48000:d=1.0",
+            "-filter_complex",
+            "[0:a]volume=15dB[c0];[1:a]volume=15dB[c1];[2:a]volume=15dB[c2];"
+            "[4:a]volume=15dB[c4];[5:a]volume=15dB[c5];[6:a]volume=15dB[c6];[7:a]volume=15dB[c7];"
+            "[c0][c1][c2][3:a][c4][c5][c6][c7]join=inputs=8:channel_layout=7.1"
+            ":map=0.0-FL|1.0-FR|2.0-FC|3.0-LFE|4.0-BL|5.0-BR|6.0-SL|7.0-SR[a]",
+            "-map", "[a]", "-c:a", "flac", str(src_71),
+        ], check=True, capture_output=True)
+        out_71 = tmp_path / "out_71.wav"
+        subprocess.run(
+            render.build_source_audio_extract_cmd(src_71, out_71, 0.0, 1.0, channels=8),
+            check=True, capture_output=True,
+        )
+        assert render._ffprobe(out_71, "stream=codec_name", "a:0") == "pcm_f32le"
+        assert render._ffprobe(out_71, "stream=channels", "a:0") == "2"
+
+        # 4. M4：端到端实跑 _prepare_audio（有 BGM + 原声段 与 无 BGM + 原声段），覆盖 _soundbite_bed / _extract_source_audio_slices / _probe_audio_stream
+        ep = tmp_path / "ep_real"
+        aud_dir = ep / "03-audio"
+        aud_dir.mkdir(parents=True)
+        seg1_wav = aud_dir / "01.wav"
+        seg2_wav = aud_dir / "02.wav"
+        for p in (seg1_wav, seg2_wav):
+            subprocess.run([
+                "ffmpeg", "-nostdin", "-y", "-v", "error",
+                "-f", "lavfi", "-i", "sine=f=600:r=48000:d=2.0",
+                "-c:a", "pcm_s16le", str(p),
+            ], check=True, capture_output=True)
+        sb_src = tmp_path / "sb_51side.mkv"
+        subprocess.run([
+            "ffmpeg", "-nostdin", "-y", "-v", "error",
+            "-f", "lavfi", "-i", "color=c=black:s=64x64:r=24:d=4.0",
+            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=4.0",
+            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=4.0",
+            "-f", "lavfi", "-i", "sine=f=880:r=48000:d=4.0",
+            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=4.0",
+            "-f", "lavfi", "-i", "sine=f=220:r=48000:d=4.0",
+            "-f", "lavfi", "-i", "sine=f=220:r=48000:d=4.0",
+            "-filter_complex",
+            "[1:a][2:a][3:a][4:a][5:a][6:a]join=inputs=6:channel_layout=5.1(side)"
+            ":map=0.0-FL|1.0-FR|2.0-FC|3.0-LFE|4.0-SL|5.0-SR[a]",
+            "-map", "0:v", "-map", "[a]",
+            "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "flac", str(sb_src),
+        ], check=True, capture_output=True)
+        bgm_6s = tmp_path / "bgm_6s.wav"
+        subprocess.run([
+            "ffmpeg", "-nostdin", "-y", "-v", "error",
+            "-f", "lavfi", "-i", "sine=f=330:r=48000:d=6.0",
+            "-f", "lavfi", "-i", "sine=f=440:r=48000:d=6.0",
+            "-filter_complex", "[0:a][1:a]join=inputs=2:channel_layout=stereo[a]",
+            "-map", "[a]", "-c:a", "pcm_s16le", str(bgm_6s),
+        ], check=True, capture_output=True)
+
+        mf = {"segments": [
+            {"index": 1, "file": "01.wav", "duration": 2.0},
+            {"index": 2, "file": "02.wav", "duration": 2.0},
+        ]}
+        mplan = {
+            "has_music_blocks": False,
+            "total_duration": 6.0,
+            "segments": [{"index": 1, "start": 0.0, "dur": 2.0}, {"index": 2, "start": 4.0, "dur": 2.0}],
+            "blocks": [{"kind": "soundbite", "label": "C1", "start": 2.0, "dur": 2.0,
+                        "avsync": "奥本海默 SP01", "t0": 0.5, "fade_s": 0.06}],
+            "tracks": [],
+        }
+        monkeypatch.setattr(render, "_source_path", lambda e, tag: sb_src)
+        bplan = [({"name": "主题曲", "path": str(bgm_6s), "dur": 6.0, "lufs": -16.0}, 0.0, 0.0)]
+
+        # 4a. 有 BGM + 原声段
+        w1 = tmp_path / "w_bgm"
+        w1.mkdir()
+        voice1, loud1 = render._prepare_audio(ep, aud_dir, mf, mplan, bplan, w1)
+        assert render._ffprobe(voice1, "stream=channels", "a:0") == "2"
+        assert abs(render.duration(voice1) - 6.0) < 0.05
+        assert "input_i" in loud1
+
+        # 4b. 无 BGM + 原声段
+        w2 = tmp_path / "w_nobgm"
+        w2.mkdir()
+        voice2, loud2 = render._prepare_audio(ep, aud_dir, mf, mplan, None, w2)
+        assert render._ffprobe(voice2, "stream=channels", "a:0") == "2"
+        assert abs(render.duration(voice2) - 6.0) < 0.05
+        assert "input_i" in loud2
+
+        # 5. M2：纯静音原声段切片（bgm.measure 返回 -inf）必须被响度守卫拦截
+        silent_src = tmp_path / "silent.mkv"
+        subprocess.run([
+            "ffmpeg", "-nostdin", "-y", "-v", "error",
+            "-f", "lavfi", "-i", "color=c=black:s=64x64:r=24:d=3.0",
+            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=3.0",
+            "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "flac", str(silent_src),
+        ], check=True, capture_output=True)
+        monkeypatch.setattr(render, "_source_path", lambda e, tag: silent_src)
+        w3 = tmp_path / "w_sil"
+        w3.mkdir()
+        with pytest.raises(SystemExit, match="响度测量无效"):
+            render._soundbite_bed(mplan, w3, ep)
+
+    def test_M3_render入口在切片前即fail_fast拦截纪实HUD安全区冲突(self, tmp_path: Path, monkeypatch):
+        """M3 回归：HUD 碰撞必须在切片（cut）之前 0 秒拦截，绝不跑完切片与混音才在第 5 步炸。"""
+        from pipeline.align import compute_script_vo_hash
+        from pipeline import chapters as chapters_mod
+
+        ep = tmp_path / "ep_hud_fail"
+        (ep / "03-audio").mkdir(parents=True)
+        (ep / "01-topic.md").write_text("番: 奥本海默\n字幕下边距: 740\n", encoding="utf-8")
+        (ep / "02-script.md").write_text(
+            "## 章节 · 第一章\n### 子节 · 小节A\n## 段落 1\n配音：甲。\n头衔: 甲 | 乙\n\n"
+            "## 章节 · 第二章\n## 段落 2\n配音：乙。\n",
+            encoding="utf-8",
+        )
+        (ep / "03-audio" / "manifest.json").write_text(
+            json.dumps({
+                "script_vo_hash": compute_script_vo_hash(ep / "02-script.md"),
+                "segments": [
+                    {"index": 1, "file": "01.wav", "duration": 3.0, "text": "甲。", "sentences": None},
+                    {"index": 2, "file": "02.wav", "duration": 3.0, "text": "乙。", "sentences": None},
+                ],
+            }),
+            encoding="utf-8",
+        )
+        (ep / "04-clips.approved.json").write_text(
+            json.dumps({
+                "total_duration": 6.0,
+                "segments": [
+                    {"index": 1, "status": "ok", "duration": 3.0, "text": "甲。",
+                     "clips": [{"source": "x.mp4", "start": 0.0, "dur": 3.0}]},
+                    {"index": 2, "status": "ok", "duration": 3.0, "text": "乙。",
+                     "clips": [{"source": "x.mp4", "start": 0.0, "dur": 3.0}]},
+                ],
+            }),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(chapters_mod, "verify_hud_fonts", lambda: tmp_path)
+        monkeypatch.setattr(render, "cut", lambda *a, **kw: pytest.fail("HUD 冲突应在切片前 0 秒拦截"))
+        with pytest.raises(SystemExit, match="安全区校验失败"):
+            render.run(ep)
+
 
 
 

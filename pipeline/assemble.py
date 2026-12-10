@@ -212,8 +212,11 @@ def _apply_cuts(part: Part, spec: dict | None, warns: list[str]) -> None:
     from . import music
 
     manifest = json.loads(part.member.joinpath(*MANIFEST).read_text(encoding="utf-8"))
+    sp = part.member / SCRIPT
     try:
-        tl = music.build_timeline(part.member, manifest, music.load_tracks_multi(part.member))
+        has_music = sp.is_file() and bool(music.parse_script_music(sp))
+        tracks = music.load_tracks_multi(part.member) if has_music else {"tracks": {}}
+        tl = music.build_timeline(part.member, manifest, tracks)
     except SystemExit as exc:
         raise AssembleError(2, f"{part.name} 的成片时间轴算不出来：{exc}") from None
     total = tl["total_duration"]
@@ -829,23 +832,31 @@ def _ff_filter_escape(s: str) -> str:
     )
 
 
-def _resolve_member_hud_info(member: Path):
+def _resolve_member_hud_full(member: Path):
     from . import chapters, music, render
 
     sp = member / SCRIPT
     if not sp.is_file():
-        return None, ()
+        return None, (), ()
     mf_path = member.joinpath(*MANIFEST)
     if not mf_path.is_file():
-        return None, ()
+        return None, (), ()
     manifest = json.loads(mf_path.read_text(encoding="utf-8"))
     chap_spec = chapters.parse_script_chapters(sp)
+    doc_specs = chapters.parse_script_doc_overlays(sp)
     mplan = None
     bplan = None
     if music.parse_script_music(sp):
         mplan = music.build_timeline(member, manifest, music.load_tracks_multi(member))
         seg_span = {s["index"]: (s["start"], s["start"] + s["dur"]) for s in mplan["segments"]}
         vol_total = float(mplan["total_duration"])
+    elif music.has_timeline_blocks(sp):
+        mplan = music.build_timeline(member, manifest, {"tracks": {}})
+        seg_span = {s["index"]: (s["start"], s["start"] + s["dur"]) for s in mplan["segments"]}
+        vol_total = float(mplan["total_duration"])
+        bplan = render._bgm_plan(
+            member, vol_total, [float(s["start"]) for s in mplan["segments"]],
+        )
     else:
         seg_span = {}
         starts = []
@@ -862,8 +873,19 @@ def _resolve_member_hud_info(member: Path):
         if chap_spec is not None else None
     )
     music_spans = chapters.collect_music_hud_spans(mplan, bplan, vol_total)
-    if resolved is None and not music_spans:
-        return None, ()
+    # 净顶条重烧只覆盖顶部 128px：仅保留顶部 `角标:` 参与重烧，底部 Lower-third 保留在主画面不重复烧录
+    corner_overlays = tuple(
+        chapters.ResolvedDocOverlay(start=o.start, end=o.end, corner=o.corner)
+        for o in (chapters.resolve_doc_overlays(doc_specs, seg_span, mplan) if doc_specs else ())
+        if o.corner
+    )
+    if resolved is None and not music_spans and not corner_overlays:
+        return None, (), ()
+    return resolved, music_spans, corner_overlays
+
+
+def _resolve_member_hud_info(member: Path):
+    resolved, music_spans, _corners = _resolve_member_hud_full(member)
     return resolved, music_spans
 
 
@@ -882,16 +904,17 @@ def _prepare_hud_reburn(
     base: Base | None = None,
     runner: Runner = default_runner,
 ) -> tuple[Path, Path | None, Path | None] | None:
-    """若刀口切入章节顶栏或右上角歌名浮标区间，按保留窗口重算 ASS 并返回重烧物料。"""
+    """若刀口切入章节顶栏、右上角歌名浮标或顶部角标区间，按保留窗口重算 ASS 并返回重烧物料。"""
     from . import chapters
 
     try:
-        resolved, music_spans = _resolve_member_hud_info(p.member)
-        if resolved is None and not music_spans:
+        resolved, music_spans, corner_overlays = _resolve_member_hud_full(p.member)
+        if resolved is None and not music_spans and not corner_overlays:
             return None
         hud_end = max(
             resolved.bar_end if resolved is not None else 0.0,
             max((sp.end for sp in music_spans), default=0.0),
+            max((o.end for o in corner_overlays), default=0.0),
         )
         tail_fade = TRIM_FADE_S if tail_cut else 0.0
         first_rf = p.seam if len(windows) > 1 else tail_fade
@@ -933,11 +956,16 @@ def _prepare_hud_reburn(
         proj_music = chapters.project_music_spans_to_kept(
             music_spans, windows, seam=p.seam, tail_fade=tail_fade,
         )
-        if projected is None and not proj_music:
+        proj_corners = chapters.project_doc_overlays_to_kept(
+            corner_overlays, windows, seam=p.seam, tail_fade=tail_fade,
+        )
+        if projected is None and not proj_music and not proj_corners:
             return real_top, None, None
         fonts_dir = chapters.verify_hud_fonts()
         hud_ass = work / f"part{idx}_hud.ass"
-        chapters.write_standalone_hud_ass(projected, hud_ass, music_spans=proj_music)
+        chapters.write_standalone_hud_ass(
+            projected, hud_ass, music_spans=proj_music, doc_overlays=proj_corners,
+        )
         return real_top, hud_ass, fonts_dir
     except (SystemExit, Exception) as exc:
         log(f"  ⚠ {p.name} 顶栏重算跳过：{exc}")

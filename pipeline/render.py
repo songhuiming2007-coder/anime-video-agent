@@ -464,7 +464,11 @@ def build_source_audio_extract_cmd(
     audio_stream: str = "a:0",
     channels: int | None = None,
 ) -> list[str]:
-    """构造抽取源片原声切片的 ffmpeg 命令（纯函数）：选轨 + 5.1/7.1 对白保护下混 + 立体声 48kHz PCM。"""
+    """构造抽取源片原声切片的 ffmpeg 命令（纯函数）：选轨 + 5.1/7.1 对白保护下混 + 32-bit 浮点立体声 48kHz PCM。
+
+    临时切片用 `pcm_f32le` 而非 `pcm_s16le`：5.1/7.1 对白保护 pan 系数和超过 1.0，大动态多声道源片
+    写入 16-bit 整型会产生永久硬削波；32-bit 浮点无损保留峰值，交下游 `bgm.measure` + 线性增益归一。
+    """
     cmd = [
         "ffmpeg", "-nostdin", "-y", "-loglevel", "error",
         "-ss", f"{t0:.3f}", "-t", f"{dur:.3f}", "-i", str(src),
@@ -473,8 +477,28 @@ def build_source_audio_extract_cmd(
     downmix = surround_downmix_filter(channels)
     if downmix is not None:
         cmd += ["-af", downmix]
-    cmd += ["-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le", str(dest)]
+    cmd += ["-ac", "2", "-ar", "48000", "-c:a", "pcm_f32le", str(dest)]
     return cmd
+
+
+def _balanced_piecewise_expr(segs: list[tuple[float, str]], default_expr: str = "1") -> str:
+    """将严格递增的分段区间 `[(t_end, expr), ...]` + 尾段 `default_expr` 编译为平衡二叉树 if() 表达式。
+
+    线性右嵌套在 ≥25 个槽位（~100 层）会撞上 FFmpeg `av_expr_parse` 的 `MAX_RECURSION_DEPTH=100` 崩溃（rc=234）；
+    平衡二叉树将 25–1000 个槽位的递归深度压到 7–12 层。
+    """
+    if not segs:
+        return default_expr
+    splits = [t_end for t_end, _ in segs]
+    leaves = [expr for _, expr in segs] + [default_expr]
+
+    def _build(lo: int, hi: int) -> str:
+        if lo == hi:
+            return leaves[lo]
+        mid = (lo + hi) // 2
+        return f"if(lt(t,{splits[mid]:.3f}),{_build(lo, mid)},{_build(mid + 1, hi)})"
+
+    return _build(0, len(leaves) - 1)
 
 
 def build_bgm_mute_expr(
@@ -482,10 +506,10 @@ def build_bgm_mute_expr(
     *,
     ramp_s: float = BGM_MUTE_RAMP_S,
 ) -> str | None:
-    """将原声段静音槽位列表编译为 ffmpeg `volume` 分段线性表达式（纯函数）。
+    """将原声段静音槽位列表编译为 ffmpeg `volume` 平衡二叉树分段线性表达式（纯函数）。
 
     槽前 `ramp_s` 秒平滑淡出至 0，槽内 `[a, b]` 严格静音为 0，槽后 `ramp_s` 秒平滑恢复至 1。
-    无槽位返回 None。
+    斜坡触发门槛收紧为 `>= 0.001s` 防止格式化为 `/0.000` 触发除零；无槽位返回 None。
     """
     clean = sorted((max(0.0, float(a)), max(0.0, float(b))) for a, b in slots if float(b) > float(a) + 1e-6)
     if not clean:
@@ -499,7 +523,6 @@ def build_bgm_mute_expr(
             merged.append([a, b])
 
     r = max(0.0, float(ramp_s))
-    # 构造严格递增的分段区间 (t_end, expr_str)
     segs: list[tuple[float, str]] = []
     n = len(merged)
     for idx, (a, b) in enumerate(merged):
@@ -510,19 +533,16 @@ def build_bgm_mute_expr(
         r_in = min(r, gap_before / 2.0) if idx > 0 else min(r, a)
         r_out = min(r, gap_after / 2.0) if idx + 1 < n else r
 
-        fade_out_st = a - r_in
+        fade_out_st = a - r_in if r_in >= 0.001 else a
         if fade_out_st > (segs[-1][0] if segs else 0.0) + 1e-6:
             segs.append((fade_out_st, "1"))
-        if r_in > 1e-6:
+        if r_in >= 0.001:
             segs.append((a, f"(1-(t-{fade_out_st:.3f})/{r_in:.3f})"))
         segs.append((b, "0"))
-        if r_out > 1e-6:
+        if r_out >= 0.001:
             segs.append((b + r_out, f"((t-{b:.3f})/{r_out:.3f})"))
 
-    parts: list[str] = []
-    for t_end, expr in segs:
-        parts.append(f"if(lt(t,{t_end:.3f}),{expr},")
-    return "".join(parts) + "1" + ")" * len(segs)
+    return _balanced_piecewise_expr(segs, "1")
 
 
 def build_stereo_mix_filter(
@@ -533,17 +553,20 @@ def build_stereo_mix_filter(
 ) -> str:
     """构造立体声混音 filtergraph（纯函数）：单声道 TTS 自动置中上混至立体声，BGM/原声保持立体声。
 
-    - 仅 BGM + 人声（普通期 / 试听音乐床）：`[0:a]=bed, [1:a]=voice`，人声触发侧链压缩闪避 BGM 后混音；
-    - BGM + 人声 + 独立原声段（仅有 `## 原声段` 且有 `01-topic.md` BGM）：`[0:a]=bgm_bed, [1:a]=voice, [2:a]=sb_bed`，
-      原声段旁路侧链压缩，杜绝人声尾音 200ms 释放期误压原声首字；
-    - 无 BGM + 人声 + 独立原声段：`[0:a]=voice, [1:a]=sb_bed`，双路立体声直混。
+    单声道人声经 `aformat=channel_layouts=stereo` 恒功率上混后每声道幅度降 -3.01 dB（1/√2），
+    `sidechaincompress` 默认 `link=average` 按 `(|L|+|R|)/2` 触发，需传 `level_sc=1.4142`
+    补回 +3.01 dB 以对齐单声道标定的 `BGM_THRESHOLD=0.10` 闪避深度。
+    独立原声段（`sb_bed`）始终旁路侧链压缩，杜绝前一段尾音 200ms 释放期误压原声首字。
     """
+    sc_filter = (
+        f"sidechaincompress=threshold={BGM_THRESHOLD}:ratio={BGM_RATIO}:"
+        f"attack={BGM_ATTACK}:release={BGM_RELEASE}:makeup=1:level_sc=1.4142"
+    )
     if has_bgm and has_soundbite:
         return (
             f"[0:a]aresample=48000,aformat=channel_layouts=stereo[bed];"
             f"[1:a]aresample=48000,aformat=channel_layouts=stereo,apad=whole_dur={want:.3f},asplit=2[sc][vo];"
-            f"[bed][sc]sidechaincompress=threshold={BGM_THRESHOLD}:ratio={BGM_RATIO}:"
-            f"attack={BGM_ATTACK}:release={BGM_RELEASE}:makeup=1[duck];"
+            f"[bed][sc]{sc_filter}[duck];"
             f"[2:a]aresample=48000,aformat=channel_layouts=stereo[sb];"
             f"[duck][vo][sb]amix=inputs=3:duration=longest:normalize=0[out]"
         )
@@ -551,8 +574,7 @@ def build_stereo_mix_filter(
         return (
             f"[0:a]aresample=48000,aformat=channel_layouts=stereo[bed];"
             f"[1:a]aresample=48000,aformat=channel_layouts=stereo,apad=whole_dur={want:.3f},asplit=2[sc][vo];"
-            f"[bed][sc]sidechaincompress=threshold={BGM_THRESHOLD}:ratio={BGM_RATIO}:"
-            f"attack={BGM_ATTACK}:release={BGM_RELEASE}:makeup=1[duck];"
+            f"[bed][sc]{sc_filter}[duck];"
             f"[duck][vo]amix=inputs=2:duration=longest:normalize=0[out]"
         )
     if has_soundbite:
@@ -1756,7 +1778,8 @@ def _bgm_bed(
     fades = (f"afade=t=in:st={plan[0][1]:.3f}:d={BGM_FADE},"
              f"afade=t=out:st={max(0.0, total - BGM_FADE):.3f}:d={BGM_FADE}")
     mute_expr = build_bgm_mute_expr(mute_slots or [])
-    tail_fx = f"{fades},volume='{mute_expr}':eval=frame" if mute_expr else fades
+    # asetnsamples=n=512 将 frame 粒度收紧到 ~10.7ms（48kHz），消除槽口前 ~50ms 帧级残留
+    tail_fx = f"{fades},asetnsamples=n=512,volume='{mute_expr}':eval=frame" if mute_expr else fades
 
     inputs, fg = [], []
     for i, (rec, s, o) in enumerate(plan):
@@ -1943,10 +1966,18 @@ def _extract_source_audio_slices(
             ),
             check=True, capture_output=True,
         )
-        measured = bgm.measure(slice_path)["lufs"]
-        if measured is None:
+        # 切后时长守卫：捕获源片音轨比容器早结束导致的静默截短
+        got_dur = duration(slice_path)
+        if abs(got_dur - dur) > 0.1:
             raise SystemExit(
-                f"FAIL {kind_name} {b['label']} 源片原声切片响度测量失败（{slice_path}）")
+                f"FAIL {kind_name} {b['label']} 源片原声切片时长不符："
+                f"要 {dur:.2f}s，实得 {got_dur:.2f}s（疑似源片音轨提前结束）"
+            )
+        measured = bgm.measure(slice_path)["lufs"]
+        if measured is None or not math.isfinite(measured):
+            raise SystemExit(
+                f"FAIL {kind_name} {b['label']} 源片原声切片响度测量无效（{measured!r}，疑似纯静音或过短）"
+            )
         target_lufs, fade_s = audio_slice_params(b)
         gain = target_lufs - measured
         out_s = f"s{n}"
@@ -2028,8 +2059,10 @@ def _music_bed(plan: dict, work: Path, episode: Path | None = None) -> Path | No
                       f"adelay={int(round(at * 1000))}:all=1[{out_s}];")
             labels.append(f"[{out_s}]")
             n += 1
+    # 音乐床仅承接曲库事件与 `## 音乐段` 音画同源块；`## 原声段` 由 `_soundbite_bed` 独立抽取并旁路侧链压缩
+    music_av_blocks = [b for b in plan["blocks"] if b.get("kind") != "soundbite"]
     av_in, av_fg, av_lbls, n = _extract_source_audio_slices(
-        plan["blocks"], episode, work, start_idx=n,
+        music_av_blocks, episode, work, start_idx=n,
     )
     inputs.extend(av_in)
     fg.extend(av_fg)
@@ -2095,7 +2128,7 @@ def music_visual_slots(plan: dict) -> list[tuple[float, float, str | None]]:
                 if vis is None:
                     fgs = [b for b in plan["blocks"] if b["title"] == tr["name"]]
                     if fgs and fgs[-1].get("visual"):
-                        ep_tag, start_s = fgs[-1]["visual"].rsplit(" ", 1)
+                        ep_tag, start_s = fgs[-1]["visual"].rsplit(None, 1)
                         # 统一走 _hhmmss_to_sec（审查 B3'：float() 只认纯秒数，
                         # 换期写 `1:33.75` 冒号格式会 ValueError 崩溃）
                         vis = f"{ep_tag} {_hhmmss_to_sec(start_s) + fgs[-1]['dur']:.2f}"
@@ -2141,7 +2174,7 @@ def _still_frames(
         # 声明了 `画面:` 的段先在主线程做全量解析与 MAX_SLOW 前置校验，再多线程并行切片；
         # 没声明的回退为上一段最后一帧定格。
         if vis:
-            ep_tag, start_s = vis.rsplit(" ", 1)
+            ep_tag, start_s = vis.rsplit(None, 1)
             src = _source_path(episode, ep_tag)
             clip_start = _hhmmss_to_sec(start_s)
             # 素材比槽位短 → 按比例放慢铺满（试听型短片源，三期 6s 封面微动铺 17/32/11s）。
@@ -2467,6 +2500,7 @@ def _prepare_audio(
     sb_bed: Path | None = None
     if music_plan is not None and has_music_blocks:
         bed = _music_bed(music_plan, work, episode)
+        sb_bed = _soundbite_bed(music_plan, work, episode)
     elif music_plan is not None:
         want = float(music_plan["total_duration"])
         sb_slots = [
@@ -2516,7 +2550,27 @@ def _prepare_audio(
                         for s in music_plan["segments"])
         checks = [("人声轨", voice_raw, voice_end, 0.05)]
         if bed:
-            checks.append(("音乐床" if has_music_blocks else "BGM轨", bed, want, 0.05))
+            if has_music_blocks and sb_bed is not None:
+                bed_ends = [
+                    float(e["at"]) + (float(e["t1"]) - float(e["t0"]))
+                    for tr in music_plan.get("tracks", [])
+                    for e in tr.get("events", [])
+                ] + [
+                    float(b["start"]) + float(b["dur"])
+                    for b in music_plan.get("blocks", [])
+                    if b.get("avsync") and b.get("kind") != "soundbite"
+                ]
+                bed_want = max(bed_ends, default=want)
+            else:
+                bed_want = want
+            checks.append(("音乐床" if has_music_blocks else "BGM轨", bed, bed_want, 0.05))
+        if sb_bed:
+            sb_end = max(
+                float(b["start"]) + float(b["dur"])
+                for b in music_plan.get("blocks", [])
+                if b.get("kind") == "soundbite"
+            )
+            checks.append(("原声段轨", sb_bed, sb_end, 0.05))
         checks.append(("混音轨", voice, want, 0.05))
         for name, p, want_len, tol in checks:
             got = duration(p)
@@ -2659,7 +2713,22 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
     pillarbox_mode = resolve_pillarbox_mode(episode, pool_name)
     sub_style = resolve_subtitle_style(episode, pool_name)
 
-    # D171：所有纯 JSON/字体前置校验已过，切片与编码前做 0 秒字幕版式拦截，
+    # M3 fail-fast：切片前即构建并校验纪实 HUD 安全区，避免跑完高负载切片与混音才在第 5 步报冲突
+    has_sub_chaps = bool(resolved_chaps and any(c.subs for c in resolved_chaps.chapters))
+    doc_hud = (
+        chapters_mod.build_doc_hud_ass(
+            resolved_doc, W, H,
+            has_top_bar=resolved_chaps is not None,
+            has_music_hud=bool(music_spans),
+            has_sub_chapters=has_sub_chaps,
+            margin_v=int(sub_style["margin_v"]),
+            font_size=int(FONT_SIZE),
+            bg_box=bool(sub_style["bg_box"]),
+        )
+        if resolved_doc else None
+    )
+
+    # D171：所有纯 JSON/字体/HUD 安全区前置校验已过，切片与编码前做 0 秒字幕版式拦截，
     # 绝不跑完高负载全片编码才在 07 qc 因折行/超宽报错（同步生效的 margin_v）。
     verify_subtitles(segments, sub_audio, margin_v=int(sub_style["margin_v"]))
 
@@ -2804,19 +2873,6 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
             )
             if music_spans else None
         )
-        has_sub_chaps = bool(resolved_chaps and any(c.subs for c in resolved_chaps.chapters))
-        doc_hud = (
-            chapters_mod.build_doc_hud_ass(
-                resolved_doc, W, H,
-                has_top_bar=resolved_chaps is not None,
-                has_music_hud=bool(music_spans),
-                has_sub_chapters=has_sub_chaps,
-                margin_v=int(sub_style["margin_v"]),
-                font_size=int(FONT_SIZE),
-                bg_box=bool(sub_style["bg_box"]),
-            )
-            if resolved_doc else None
-        )
         ass = build_ass(segments, sub_audio, work / "vo.ass",
                         starts=seg_starts,
                         # D86 + M2：音画同源音乐段与独立原声段窗口内的原片中文台词一并上屏
@@ -2849,7 +2905,11 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
             f":measured_thresh={loud['input_thresh']}"
             f":offset={loud['target_offset']}"
         )
-        need_clean_top = resolved_chaps is not None or bool(music_spans)
+        need_clean_top = (
+            resolved_chaps is not None
+            or bool(music_spans)
+            or any(o.corner for o in resolved_doc)
+        )
         clean_top_tmp: Path | None = None
         if need_clean_top:
             clean_top_tmp = work / "hud_clean_top.mp4"

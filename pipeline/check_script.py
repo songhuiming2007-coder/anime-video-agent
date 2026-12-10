@@ -192,7 +192,7 @@ ANCHOR_TC = re.compile(
 # 与 clips._ANCHOR_FIELD 同口径（2026-09-07 单段多锚点）：`锚点:` 行后续的
 # 缩进行都是锚点列表的一部分，直到下一个已知字段、空行或段落块尾。
 _ANCHOR_FIELD = re.compile(
-    r"^\s*锚点[：:][ \t]*([^\n]+(?:\n[ \t]+(?!\s*(?:查询|备选|人物|场景|集|画面|锚点|复用|角标|头衔|来源|原声字幕|淡入出)[：:])[^\n]*)*)",
+    r"^\s*锚点[：:][ \t]*([^\n]+(?:\n[ \t]+(?!\s*(?:查询|备选|人物|场景|集|画面|画外音画面|锚点|复用|角标|头衔|来源|原声字幕|淡入出)[：:])[^\n]*)*)",
     re.M)
 
 
@@ -1259,7 +1259,8 @@ def _check_subtitle_layout(path: Path, text: str, add) -> None:
 def _check_soundbites(path: Path, add) -> None:
     """M2 独立 `## 原声段` 机检：语法与时间区间、源片存在与越界、原声字幕索引存在性。"""
     text = path.read_text(encoding="utf-8")
-    if not re.search(r"^##\s*原声段\b", text, re.M):
+    # 不用 \b：Python 3 中汉字与英文字母同属 \w，`## 原声段C1` 无空格时 \b 不匹配会静默漏检
+    if not re.search(r"^##\s*原声段", text, re.M):
         return
     from . import music, subcues
     from .render import MAX_SLOW, _hhmmss_to_sec, _resolve_tag
@@ -1276,7 +1277,6 @@ def _check_soundbites(path: Path, add) -> None:
 
     ep = path.parent
     animes = bgm.animes_of(ep)
-    patch_name = _patch_pool_name(ep)
     if not animes and not bgm.anime_of(ep):
         add("原声段源片存在", False,
             "跳过不可判定：01-topic.md 没写「番:」字段，读不到池名（S9 跳过不是通过）")
@@ -1289,10 +1289,7 @@ def _check_soundbites(path: Path, add) -> None:
         def _get_pool_sources(pool: str) -> dict | None:
             if pool not in cache:
                 try:
-                    cache[pool] = (
-                        _patch_sources(ep) if patch_name and pool == patch_name
-                        else ingest.load_sources(pool)
-                    )
+                    cache[pool] = ingest.load_sources(pool)
                 except SystemExit as e:
                     unavailable.append(str(e))
                     return None
@@ -1314,7 +1311,7 @@ def _check_soundbites(path: Path, add) -> None:
                         f"超出片长（{float(sources[key]['duration']):.1f}s）"
                     )
             if sb.visual:
-                ep_tag, start_s = sb.visual.rsplit(" ", 1)
+                ep_tag, start_s = sb.visual.rsplit(None, 1)
                 try:
                     vpool, vkey = _resolve_tag(ep, ep_tag)
                     vstart = _hhmmss_to_sec(start_s)
@@ -1361,7 +1358,8 @@ def _check_soundbites(path: Path, add) -> None:
                 rows.append(f"{sb.label}：SP 无字幕索引，不烧字幕")
             else:
                 bad_sub.append(
-                    f"{sb.label}：《{anime}》{key} 没有字幕索引——先建该片源索引，或写 `原声字幕: 关`"
+                    f"{sb.label}：《{anime}》{key} 没有字幕索引——先建该片源索引"
+                    f"（`python -m pipeline.subindex build <字幕> --anime {anime} --sp <编号>`），或写 `原声字幕: 关`"
                 )
             continue
         n = len(subcues.window(all_cues, sb.t0, sb.t1))
@@ -1388,9 +1386,16 @@ def _check_avsync_subs(path: Path, add) -> None:
         try:
             anime, key = _resolve_tag(path.parent, b.avsync)
         except SystemExit as e:
-            if re.search(r"(?:^|\s)SP\d", b.avsync, re.I) and not b.src_subs_explicit:
+            msg = str(e).removeprefix("FAIL ").strip()
+            # 仅在未建 01-topic.md 的 `番:` 字段且为未显式开字幕的老 SP 夹具时跳过；
+            # 绝不吞掉「池名拼错 / 不在番表」错误
+            if (
+                re.search(r"(?:^|\s)SP\d", b.avsync, re.I)
+                and not b.src_subs_explicit
+                and "需要 01-topic.md 的" in msg
+            ):
                 continue
-            bad.append(f"{b.label}：{str(e).removeprefix('FAIL ')}")
+            bad.append(f"{b.label}：{msg}")
             continue
         if not b.src_subs:
             if not key.startswith("SP"):
@@ -1404,6 +1409,9 @@ def _check_avsync_subs(path: Path, add) -> None:
             continue
         n = len(subcues.window(all_cues, b.t0, b.t1))
         if n == 0:
+            # 未显式写 `原声字幕: 开` 的老 SP Live/MV 若将来另段建了索引，歌唱纯乐窗口 0 句不误杀老期
+            if key.startswith("SP") and not b.src_subs_explicit:
+                continue
             bad.append(f"{b.label}：窗口 {b.t0:.1f}-{b.t1:.1f}s 里一句台词都没有——"
                        f"纯画面就写 `原声字幕: 关`，否则多半是窗口写错了")
         else:

@@ -1363,7 +1363,7 @@ class TestAvsyncSubsCheck:
         assert c.ok and "已关" in c.detail
 
     def test_SP素材不出这一项(self, tmp_path, monkeypatch):
-        assert self._run(tmp_path, monkeypatch, tag="EGOIST SP04") == []
+        assert self._run(tmp_path, monkeypatch, tag="伪恋 SP04") == []
 
 
 def test_bgm出处_真实解析_铺底块与01列表并存给警告不拦(tmp_path):
@@ -1864,4 +1864,50 @@ class TestM2SoundbiteAndDocHudChecks:
         checks = cs.run(sc)
         by_name = {c.name: c for c in checks}
         assert by_name["纪实叠字 HUD"].ok is False
+
+    def test_B5_M4_m1_无空格原声段不漏检_SP池名拼错不吞错_多空格画面正常解析(self, tmp_path: Path, monkeypatch):
+        from pipeline import ingest, subcues
+
+        # B5：无空格 `## 原声段C1` 不能因 \b 被跳过
+        sc_nospace = tmp_path / "no_space.md"
+        sc_nospace.write_text(
+            "## 段落 1\n配音：甲。\n画面：\n  查询: 场景\n\n"
+            "## 原声段C1\n来源: `BAD` 00:20-00:10\n",
+            encoding="utf-8",
+        )
+        names = [c.name for c in cs.run(sc_nospace)]
+        assert "原声段语法" in names
+
+        # M4：音乐段同源 SP 池名拼错不得被 _check_avsync_subs 静默吞掉
+        (tmp_path / "01-topic.md").write_text("番: EGOIST\n", encoding="utf-8")
+        sc_typo = tmp_path / "typo.md"
+        sc_typo.write_text(
+            "## 音乐段 M1\n源片原声: `拼错池 SP04` 00:10-00:20\n"
+            "音画同源: 是\n过渡: 淡出\n画面: 同源\n",
+            encoding="utf-8",
+        )
+        out: list[tuple[str, bool, str]] = []
+        cs._check_avsync_subs(sc_typo, lambda n, ok, d: out.append((n, ok, d)))
+        assert any(not ok and "拼错池" in d for _, ok, d in out), out
+
+        # m1：`画外音画面:` 时间码前含多空格/Tab 时正常解析，不破坏 _resolve_tag
+        (tmp_path / "01-topic.md").write_text("番: 奥本海默\n", encoding="utf-8")
+        sc_sp = tmp_path / "multi_space.md"
+        sc_sp.write_text(
+            "## 段落 1\n配音：甲。\n画面：\n  锚点: S01E01 01:00\n\n"
+            "## 原声段 C1\n来源: `奥本海默 SP01` 00:10.00-00:20.00\n"
+            "画外音画面: 奥本海默 SP02   \t00:05.00\n原声字幕: 关\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(ingest, "load_sources", lambda pool: {
+            "S01E01": {"duration": 300.0},
+            "SP01": {"duration": 100.0},
+            "SP02": {"duration": 100.0},
+        })
+        monkeypatch.setattr(subcues, "load_cues", lambda a, k: None)
+        checks = cs.run(sc_sp)
+        by_name = {c.name: c for c in checks}
+        assert by_name["原声段语法"].ok is True
+        assert by_name["原声段源片存在"].ok is True
+
 

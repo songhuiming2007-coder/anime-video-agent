@@ -1072,3 +1072,47 @@ class TestSmartSplice:
         assert reburn2 is not None and reburn2[1] is not None
         ass_txt2 = reburn2[1].read_text(encoding="utf-8")
         assert "pos(1878.0,98.0)" in ass_txt2 and "六等星の夜" in ass_txt2
+
+
+class TestAssembleSoundbiteOnlyVolume:
+    """B2 + M3 回归：仅有 `## 原声段`（无 `## 音乐段`、无曲库）的卷在 assemble 中时间轴与角标重烧正确。"""
+
+    def test_纯原声段卷_hud时间轴与apply_cuts及顶部角标重烧(self, tmp_path: Path):
+        from pipeline import chapters
+
+        vol = tmp_path / "01-doc"
+        (vol / "03-audio").mkdir(parents=True)
+        (vol / "01-topic.md").write_text("番: 测试纪录片\n", encoding="utf-8")
+        (vol / "02-script.md").write_text(
+            "## 章节 · A 背景\n"
+            "## 段落 1\n配音：甲。\n角标: 资料画面：BBC 1969\n\n"
+            "## 章节 · B 采访\n"
+            "## 原声段 C1 · 证言\n来源: `测试纪录片 SP01` 00:00.00-00:10.00\n"
+            "头衔: 受访人 | 物理学家\n",
+            encoding="utf-8",
+        )
+        (vol / "03-audio" / "manifest.json").write_text(
+            json.dumps({"segments": [{"index": 1, "duration": 5.0}]}), encoding="utf-8",
+        )
+
+        # 1. _resolve_member_hud_info 正确计入原声段时长（5 + 10 = 15s）与章节锚点
+        res, _ = asm._resolve_member_hud_info(vol)
+        assert res is not None
+        assert res.total_duration == pytest.approx(15.0)
+        assert res.chapters[1].start == pytest.approx(5.0) and res.chapters[1].end == pytest.approx(15.0)
+
+        # 2. _apply_cuts 无 config/bgm.json 曲库时不报 AssembleError，且总长含原声段
+        part = asm.Part(1, "01-doc", vol, vol / "05-final.mp4", vol / "08-cover.jpg", None)
+        warns: list[str] = []
+        asm._apply_cuts(part, {"remove": [(6.0, 9.0)], "tail_at": None}, warns)
+        assert part.kept == [(0.0, 6.0), (9.0, 15.0)]
+
+        # 3. 净顶条重烧保留顶部 `角标:` 但不重复烧录底部 `头衔:`
+        _, _, corners = asm._resolve_member_hud_full(vol)
+        assert len(corners) == 1 and corners[0].corner == "资料画面：BBC 1969" and corners[0].lower_third is None
+        proj_c = chapters.project_doc_overlays_to_kept(corners, [(0.0, 6.0), (9.0, 15.0)], seam=0.5)
+        ass_p = chapters.write_standalone_hud_ass(res, tmp_path / "hud.ass", doc_overlays=proj_c)
+        ass_txt = ass_p.read_text(encoding="utf-8")
+        assert "资料画面：BBC 1969" in ass_txt and ",HUD_DOC_CORNER," in ass_txt
+        assert ",HUD_DOC_NAME," not in ass_txt and "受访人" not in ass_txt
+
