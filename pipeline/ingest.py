@@ -37,13 +37,21 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .keys import ep_key, format_key
+from .shots import VFR_TOL, is_vfr_rates
 from .subindex import CJK, INDEX_DIR, build, _clean, has_index, sniff_encoding
 
-# 字幕轨优先级：简体 > 未标注中文 > 繁体。日文、位图图形字幕与"注释/staff"轨永不选中。
+# 字幕轨优先级：简体 > 未标注中文 > 繁体。日文、位图图形字幕、非中文外语轨与"注释/staff"轨永不选中。
 LANG_ZH = {"chi", "zho", "zh", "chs", "cht", "zh-cn", "zh-hans", "zh-hant"}
+_UNSPECIFIED_LANG = {"", "und", "unk", "unknown"}
 SIMPLIFIED = re.compile(r"(简|簡体|chs|hans|gb)", re.I)
 TRADITIONAL = re.compile(r"(繁|正體|cht|hant|big5)", re.I)
 JAPANESE = re.compile(r"(日本語|日文|jpn|jp)", re.I)
+NON_ZH_TITLE = re.compile(
+    r"(?:\b(?:english|eng|french|fre|fra|german|ger|deu|spanish|spa|korean|kor|"
+    r"russian|rus|italian|ita|portuguese|por|arabic|ara|thai|tha|vietnamese|vie)\b|"
+    r"英文|英语|法语|德语|韩语|俄语|西班牙语)",
+    re.I,
+)
 NON_DIALOGUE = re.compile(r"(注释|註釋|comment|staff|songs?|op|ed|karaoke)", re.I)
 # FFmpeg 无法通过 `-c:s text` 将位图字幕转纯文本，显式列举蓝光/DVD/广播常见位图编码，
 # 在 probe/extract 阶段提前拒收并引导走外挂 SRT 或 ASR。
@@ -80,8 +88,18 @@ class SubTrack:
             return -100
         if NON_DIALOGUE.search(self.title):
             return -50
+        lang_low = self.language.strip().lower()
+        has_zh_hint = (
+            lang_low in LANG_ZH
+            or bool(SIMPLIFIED.search(blob))
+            or bool(TRADITIONAL.search(blob))
+        )
+        # 显式非中文语言码（如 eng/fre/kor）或未标注语言但标题标明外语的文本轨，绝不当作中文内封轨选中
+        if not has_zh_hint:
+            if lang_low not in _UNSPECIFIED_LANG or NON_ZH_TITLE.search(self.title):
+                return -100
         s = 0
-        if self.language.lower() in LANG_ZH:
+        if lang_low in LANG_ZH:
             s += 10
         if SIMPLIFIED.search(blob):
             s += 5
@@ -297,12 +315,17 @@ def extract_window_line(raw_text: str, lang: str = "ja") -> str | None:
     if lang == "zh":
         kept = [p for p in parts if CJK.search(p) and not KANA.search(p)]
         return "".join(kept) if kept else None
-    # lang == "en"
+    # lang == "en"：双语多行事件中优先只取「含拉丁字母且不含汉字/假名」的纯外语子行，
+    # 防止中文行里的英文缩写/专名（如 FBI/MIT）混入英文对照文本虚高 CER。
+    pure_en = [p for p in parts if LATIN.search(p) and not CJK.search(p) and not KANA.search(p)]
+    if pure_en:
+        return " ".join(pure_en)
     kept = []
     for p in parts:
         if not LATIN.search(p) or KANA.search(p):
             continue
-        stripped = re.sub(r"\s+", " ", CJK.sub(" ", p)).strip()
+        stripped = re.sub(r"[\u3000-\u303F\uFF00-\uFFEF]+", " ", CJK.sub(" ", p))
+        stripped = re.sub(r"\s+", " ", stripped).strip()
         if LATIN.search(stripped):
             kept.append(stripped)
     return " ".join(kept) if kept else None
@@ -393,6 +416,17 @@ def resolve_verify_target(
         eff_audio = int(meta_stream) if isinstance(meta_stream, int) and meta_stream >= 0 else 0
 
     if lang == "auto":
+        meta_stream = (video_meta or {}).get("audio_stream")
+        if (
+            audio_stream is not None
+            and isinstance(meta_stream, int)
+            and not isinstance(meta_stream, bool)
+            and meta_stream != audio_stream
+        ):
+            raise SystemExit(
+                f"FAIL --lang auto 传入了 --audio-stream {audio_stream}，"
+                f"但提供的片源元数据来自音轨 0:a:{meta_stream}，禁止错配另一条音轨的语言"
+            )
         raw_lang = (video_meta or {}).get("audio_lang")
         eff_lang = normalize_lang(raw_lang)
         if eff_lang is None:
@@ -436,7 +470,7 @@ def verify(
     video_meta: dict | None = None
     if lang == "auto" or (audio_stream is None and video.is_file()):
         prefer = None if lang == "auto" else lang
-        video_meta = probe_video(video, prefer_lang=prefer)
+        video_meta = probe_video(video, prefer_lang=prefer, audio_stream=audio_stream)
     eff_lang, eff_audio = resolve_verify_target(lang, video_meta, audio_stream)
 
     from .asr import REPO  # noqa: F401
@@ -489,42 +523,6 @@ def verify(
 SOURCES = paths.DATA / "library" / "sources.json"
 
 
-def _parse_rate(raw: str | None) -> float | None:
-    if not raw:
-        return None
-    s = str(raw).strip()
-    if "/" in s:
-        parts = s.split("/")
-        if len(parts) != 2:
-            return None
-        try:
-            num, den = int(parts[0]), int(parts[1])
-        except ValueError:
-            return None
-        if num <= 0 or den <= 0:
-            return None
-        return num / den
-    try:
-        v = float(s)
-    except ValueError:
-        return None
-    return v if v > 0 else None
-
-
-#: 判定 VFR 的帧率偏离门槛：1% 足以吸收 24000/1001 容器舍入噪声，
-#: 同时可靠捕获真实 VFR（如 29.97/23.976 混合或手机录屏漂移）。
-VFR_TOL = 0.01
-
-
-def is_vfr_rates(r_fps: str | None, avg_fps: str | None, tol: float = VFR_TOL) -> bool:
-    """比较 `r_frame_rate` 与 `avg_frame_rate` 判断是否为可变帧率（VFR）。纯函数。"""
-    r = _parse_rate(r_fps)
-    avg = _parse_rate(avg_fps)
-    if r is None or avg is None:
-        return False
-    return abs(avg - r) / r > tol
-
-
 def pick_audio_stream(
     audio_streams: list[dict], prefer_lang: str | None = None
 ) -> dict | None:
@@ -561,14 +559,23 @@ def pick_audio_stream(
     }
 
 
-def parse_video_probe(data: dict, prefer_lang: str | None = None) -> dict:
-    """从 ffprobe JSON 解析片源规格：时长/帧率/分辨率 + 色彩/扫描/VFR/首选音轨（纯函数）。"""
+def parse_video_probe(
+    data: dict,
+    prefer_lang: str | None = None,
+    audio_stream: int | None = None,
+) -> dict:
+    """从 ffprobe JSON 解析片源规格：时长/帧率/分辨率 + 色彩/扫描/VFR/首选音轨（纯函数）。
+
+    若显式传 `audio_stream`，按该 0-based 相对音轨序号读取对应音轨的语言与声道，避免
+    `verify --lang auto --audio-stream N` 或 `phase0 --audio-stream N` 误用默认轨元数据。
+    """
     streams = data.get("streams") or []
     v_streams = [s for s in streams if s.get("codec_type", "video") == "video"]
     if not v_streams:
         raise ValueError("ffprobe 输出缺少视频流")
     s = v_streams[0]
     num, den = (int(x) for x in str(s["r_frame_rate"]).split("/"))
+    field_order = str(s.get("field_order") or "progressive")
     out = {
         "duration": float(data["format"]["duration"]),
         "fps": s["r_frame_rate"],
@@ -577,31 +584,35 @@ def parse_video_probe(data: dict, prefer_lang: str | None = None) -> dict:
         "height": int(s["height"]),
         "color_transfer": str(s.get("color_transfer") or "unknown"),
         "color_primaries": str(s.get("color_primaries") or "unknown"),
-        "field_order": str(s.get("field_order") or "progressive"),
-        "is_vfr": is_vfr_rates(s.get("r_frame_rate"), s.get("avg_frame_rate")),
+        "color_space": str(s.get("color_space") or "unknown"),
+        "field_order": field_order,
+        "is_vfr": is_vfr_rates(s.get("r_frame_rate"), s.get("avg_frame_rate"), field_order=field_order),
     }
     a_streams = [st for st in streams if st.get("codec_type") == "audio"]
-    picked = pick_audio_stream(a_streams, prefer_lang=prefer_lang)
-    if picked is not None:
-        out.update(picked)
+    if audio_stream is not None:
+        if isinstance(audio_stream, bool) or not (0 <= audio_stream < len(a_streams)):
+            raise SystemExit(
+                f"FAIL 指定的音轨序号 0:a:{audio_stream} 超出片源音轨范围（共 {len(a_streams)} 条音轨）"
+            )
+        chosen = a_streams[audio_stream]
+        tags = chosen.get("tags") or {}
+        out.update({
+            "audio_stream": audio_stream,
+            "audio_lang": str(tags.get("language", "")),
+            "audio_channels": int(chosen.get("channels") or 0),
+        })
+    else:
+        picked = pick_audio_stream(a_streams, prefer_lang=prefer_lang)
+        if picked is not None:
+            out.update(picked)
     return out
 
 
-def source_defaults(entry: dict | None) -> dict:
-    """读取 sources.json 条目的扩展规格，老记录缺字段时按 SDR/逐行/CFR/a:0 向后兼容。"""
-    rec = entry or {}
-    return {
-        "color_transfer": str(rec.get("color_transfer") or "bt709"),
-        "color_primaries": str(rec.get("color_primaries") or "bt709"),
-        "field_order": str(rec.get("field_order") or "progressive"),
-        "is_vfr": bool(rec.get("is_vfr", False)),
-        "audio_stream": int(rec["audio_stream"]) if isinstance(rec.get("audio_stream"), int) else 0,
-        "audio_lang": str(rec.get("audio_lang") or ""),
-        "audio_channels": int(rec["audio_channels"]) if isinstance(rec.get("audio_channels"), int) else 2,
-    }
-
-
-def probe_video(video: Path, prefer_lang: str | None = None) -> dict:
+def probe_video(
+    video: Path,
+    prefer_lang: str | None = None,
+    audio_stream: int | None = None,
+) -> dict:
     """渲染与入库需要的片源规格：时长、帧率、分辨率、色彩/扫描、VFR 与首选音轨。
 
     帧率取 `r_frame_rate` 的分数原样（如 `24000/1001`），不要先转成 23.976 再用——
@@ -611,13 +622,13 @@ def probe_video(video: Path, prefer_lang: str | None = None) -> dict:
         ["ffprobe", "-v", "error",
          "-show_entries",
          "stream=index,codec_type,r_frame_rate,avg_frame_rate,width,height,"
-         "color_transfer,color_primaries,field_order,channels:"
+         "color_transfer,color_primaries,color_space,field_order,channels:"
          "stream_tags=language,title:stream_disposition=default",
          "-show_entries", "format=duration",
          "-of", "json", str(video)],
         capture_output=True, text=True, check=True,
     ).stdout
-    return parse_video_probe(json.loads(out), prefer_lang=prefer_lang)
+    return parse_video_probe(json.loads(out), prefer_lang=prefer_lang, audio_stream=audio_stream)
 
 
 def _sha256(path: Path) -> str:
@@ -628,7 +639,9 @@ def register(video: Path, anime: str, season: int, episode: int,
              path: Path | None = None, sp: int | None = None,
              title: str | None = None,
              sub_path: Path | None = None, still: bool = False,
-             bucket: str | None = None) -> dict:
+             bucket: str | None = None,
+             prefer_lang: str | None = None,
+             audio_stream: int | None = None) -> dict:
     """把一集片源登记进 sources.json，登记前强制过完整性校验。
 
     渲染阶段要从 (season, episode) 找到 mkv，而索引里只有集号没有路径——
@@ -654,10 +667,15 @@ def register(video: Path, anime: str, season: int, episode: int,
         raise SystemExit(f"FAIL 片源不完整，不予登记：{detail}\n     {video}")
     db = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     key = format_key(None if sp is not None else season, sp if sp is not None else episode)
+    meta_info = (
+        probe_video(video)
+        if prefer_lang is None and audio_stream is None
+        else probe_video(video, prefer_lang=prefer_lang, audio_stream=audio_stream)
+    )
     entry = {
         "path": str(video),
         "size": video.stat().st_size if video.exists() else 0,
-        **probe_video(video),
+        **meta_info,
     }
     if sub_path is not None and sub_path.exists():
         entry["sub_sha256"] = _sha256(sub_path)
@@ -719,8 +737,8 @@ def sources_get(sources: dict, anime: str | None, key: str) -> dict | None:
 # OVA 也收，编号为该季的 E00。它是正片内容不是花絮（春物三季的 OVA 都是正传后日谈），
 # 漏掉等于凭「文件名里没有数字」把三集素材扔了。一季只有一个 OVA，不会撞号。
 EP_PATTERN = r"\[(?P<episode>\d{2}|OVA)\]"
-# 美剧/国产剧/纪录片分集常用命名（如 Show.S01E01.mkv / Show.S01E105.mkv）
-EP_PATTERN_SERIES = r"S\d{1,2}E(?P<episode>\d{1,3})"
+# 美剧/国产剧/纪录片分集常用命名（如 Show.S01E01.mkv / Show.S01E105.mkv，尾边界防截断 4 位集号）
+EP_PATTERN_SERIES = r"S\d{1,2}E(?P<episode>\d{1,3})(?!\d)"
 # 双语字幕：verify 要日文行去对 ASR，subindex 要中文行进索引，同一个文件两用。
 SUB_GLOB = "*.Chs&Jap.ass"
 SUB_GLOB_SRT = "*.srt"
@@ -865,7 +883,14 @@ def phase0(videos: list[Path], anime: str, season: int, pattern: str = EP_PATTER
         # 批量命令里单点失败停下整批，等于逼人一次次重跑前端。
         try:
             n = build(sub_path, anime, season, ep, index_dir)
-            register(video, anime, season, ep, sub_path=sub_path)
+            if lang == "ja" and audio_stream is None:
+                register(video, anime, season, ep, sub_path=sub_path)
+            else:
+                reg_lang = None if lang == "auto" else lang
+                register(
+                    video, anime, season, ep, sub_path=sub_path,
+                    prefer_lang=reg_lang, audio_stream=audio_stream,
+                )
         except (SystemExit, subprocess.CalledProcessError) as e:
             say("FAIL", tag, str(e).strip() or e.__class__.__name__)
             bad += 1

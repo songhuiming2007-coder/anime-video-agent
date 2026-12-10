@@ -286,6 +286,20 @@ class TestBitmapSubRejection:
         picked = ingest.select_sub_track(tracks)
         assert picked.index == 3 and picked.codec == "subrip"
 
+    def test_中文PGS与英文ASS共存时拒收英文轨并给出PGS指引(self):
+        # Blocker 1 回归：蓝光 MKV 同时含中文 PGS 和英文 ASS/SRT 时绝不能静默选中英文字幕
+        tracks = [
+            ingest.SubTrack(index=2, codec="hdmv_pgs_subtitle", language="chi", title="简中"),
+            ingest.SubTrack(index=3, codec="ass", language="eng", title="English"),
+            ingest.SubTrack(index=4, codec="subrip", language="und", title="English SDH"),
+        ]
+        assert tracks[1].score() < 0
+        assert tracks[2].score() < 0
+        with pytest.raises(LookupError) as exc_info:
+            ingest.select_sub_track(tracks)
+        msg = str(exc_info.value)
+        assert "hdmv_pgs_subtitle" in msg and ".srt" in msg and "ASR" in msg
+
     def test_extract显式传入位图轨直接拒收绝不调用ffmpeg(self, tmp_path, monkeypatch):
         monkeypatch.setattr(
             ingest.subprocess, "run",
@@ -305,6 +319,10 @@ class TestMultilingualVerifyAndProbe:
         assert ingest.extract_window_line(bilingual_en_zh, "en") == "We have to leave right now"
         assert ingest.extract_window_line(bilingual_en_zh, "ja") is None
 
+        # Major 1 回归：中文行里夹带 FBI/MIT 缩写时，en 模式只取纯英文行，不重复拼接
+        bilingual_abbr = "我们在FBI和MIT工作\\NWe work at the FBI and MIT."
+        assert ingest.extract_window_line(bilingual_abbr, "en") == "We work at the FBI and MIT."
+
         bilingual_ja_zh = "青春は嘘で悪だ\\N青春是谎言 亦是罪恶"
         assert ingest.extract_window_line(bilingual_ja_zh, "ja") == "青春は嘘で悪だ"
         assert ingest.extract_window_line(bilingual_ja_zh, "zh") == "青春是谎言 亦是罪恶"
@@ -321,15 +339,17 @@ class TestMultilingualVerifyAndProbe:
         assert ingest._subs_in_window(srt, 0.0, 60.0, lang="en") == "Hello world We are running out of time"
         assert ingest._subs_in_window(srt, 0.0, 60.0, lang="ja") == ""
 
-    def test_resolve_verify_target支持默认ja与auto探测与显式覆盖(self):
+    def test_resolve_verify_target支持默认ja与auto探测与显式音轨校验(self):
         assert ingest.resolve_verify_target("ja") == ("ja", 0)
         assert ingest.resolve_verify_target("en", {"audio_stream": 1, "audio_lang": "eng"}) == ("en", 1)
-        assert ingest.resolve_verify_target("auto", {"audio_stream": 2, "audio_lang": "chi"}) == ("zh", 2)
-        assert ingest.resolve_verify_target("auto", {"audio_stream": 0, "audio_lang": "eng"}, audio_stream=3) == ("en", 3)
+        assert ingest.resolve_verify_target("auto", {"audio_stream": 2, "audio_lang": "chi"}, audio_stream=2) == ("zh", 2)
+        # Major 2 回归：--lang auto 传入 --audio-stream 2 时，绝不能错配第 0 轨的 eng 语言
+        with pytest.raises(SystemExit, match="错配"):
+            ingest.resolve_verify_target("auto", {"audio_stream": 0, "audio_lang": "eng"}, audio_stream=2)
         with pytest.raises(SystemExit, match="显式传"):
             ingest.resolve_verify_target("auto", {"audio_stream": 0, "audio_lang": "und"})
 
-    def test_parse_video_probe真实ffprobe_JSON提取HDR隔行VFR与首选音轨(self):
+    def test_parse_video_probe真实ffprobe_JSON提取HDR隔行VFR与显式音轨(self):
         hdr_json = {
             "format": {"duration": "7200.5"},
             "streams": [
@@ -338,6 +358,7 @@ class TestMultilingualVerifyAndProbe:
                     "r_frame_rate": "24000/1001", "avg_frame_rate": "24000/1001",
                     "width": 3840, "height": 2160,
                     "color_transfer": "smpte2084", "color_primaries": "bt2020",
+                    "color_space": "bt2020nc",
                     "field_order": "progressive",
                 },
                 {
@@ -350,44 +371,62 @@ class TestMultilingualVerifyAndProbe:
                     "tags": {"language": "eng", "title": "Main 5.1"},
                     "disposition": {"default": 1},
                 },
+                {
+                    "index": 3, "codec_type": "audio", "channels": 2,
+                    "tags": {"language": "chi", "title": "国语配音"},
+                    "disposition": {"default": 0},
+                },
             ],
         }
         spec = ingest.parse_video_probe(hdr_json)
         assert spec["color_transfer"] == "smpte2084"
         assert spec["color_primaries"] == "bt2020"
+        assert spec["color_space"] == "bt2020nc"
         assert spec["field_order"] == "progressive"
         assert spec["is_vfr"] is False
         assert spec["audio_stream"] == 1        # 跳过第 0 条导演评论轨，选中第 1 条主 5.1 轨
         assert spec["audio_lang"] == "eng"
         assert spec["audio_channels"] == 6
 
+        # Major 2：显式指定 audio_stream=2 时按该轨读取 chi / 2ch，并供 --lang auto 正确识别 zh
+        spec_track2 = ingest.parse_video_probe(hdr_json, audio_stream=2)
+        assert spec_track2["audio_stream"] == 2 and spec_track2["audio_lang"] == "chi"
+        assert ingest.resolve_verify_target("auto", spec_track2, audio_stream=2) == ("zh", 2)
+
+        # Major 4：1080i 场率 r=60000/1001 vs 帧率 avg=30000/1001 不误判 VFR；非 2x 偏离才判 VFR
+        interlaced_cfr = {
+            "format": {"duration": "3000.0"},
+            "streams": [{
+                "index": 0, "codec_type": "video",
+                "r_frame_rate": "60000/1001", "avg_frame_rate": "30000/1001",
+                "width": 1920, "height": 1080, "field_order": "tt",
+            }],
+        }
+        assert ingest.parse_video_probe(interlaced_cfr)["is_vfr"] is False
+
         vfr_interlaced_json = {
             "format": {"duration": "3000.0"},
-            "streams": [
-                {
-                    "index": 0, "codec_type": "video",
-                    "r_frame_rate": "30000/1001", "avg_frame_rate": "27400/1001",
-                    "width": 1920, "height": 1080,
-                    "field_order": "tt",
-                },
-            ],
+            "streams": [{
+                "index": 0, "codec_type": "video",
+                "r_frame_rate": "30000/1001", "avg_frame_rate": "27400/1001",
+                "width": 1920, "height": 1080, "field_order": "tt",
+            }],
         }
         spec2 = ingest.parse_video_probe(vfr_interlaced_json)
         assert spec2["field_order"] == "tt"
         assert spec2["is_vfr"] is True
         assert "audio_stream" not in spec2
 
-    def test_source_defaults对老记录缺字段向后兼容(self):
-        old = {"path": "x.mkv", "duration": 1440.0, "fps": "24000/1001", "frame": 1001 / 24000, "width": 1920, "height": 1080}
-        d = ingest.source_defaults(old)
-        assert d["color_transfer"] == "bt709"
-        assert d["field_order"] == "progressive"
-        assert d["is_vfr"] is False
-        assert d["audio_stream"] == 0
-
-    def test_series与movie命名预设与多后缀字幕查找(self, tmp_path, monkeypatch):
+    def test_series与movie命名预设与多后缀字幕查找与音轨透传(self, tmp_path, monkeypatch):
         pat, sglob, ep = ingest.resolve_phase0_preset("series", None, None, None)
         assert pat == ingest.EP_PATTERN_SERIES and sglob == ingest.SUB_GLOB_TEXT and ep is None
+        # Minor 2：4 位集号 S01E1000 不得被截断为 S01E100
+        assert __import__("re").search(pat, "Show.S01E1000.mkv", __import__("re").I) is None
+
+        # Major 5：实测 movie 预设（单文件默认 episode=1 + *.srt,*.ass）
+        mpat, msglob, mep = ingest.resolve_phase0_preset("movie", None, None, None)
+        assert mpat == ingest.EP_PATTERN and msglob == ingest.SUB_GLOB_TEXT and mep == 1
+        assert ingest.resolve_phase0_preset("movie", None, None, 2)[2] == 2
 
         v = tmp_path / "Show.S01E105.mkv"
         v.write_bytes(b"mkv")
@@ -397,10 +436,14 @@ class TestMultilingualVerifyAndProbe:
         calls = []
         monkeypatch.setattr(ingest, "verify", lambda _v, _s, **kw: (calls.append(("verify", kw)) or True, []))
         monkeypatch.setattr(ingest, "build", lambda sub, a, s, e, idx: calls.append(("build", e)) or 5)
-        monkeypatch.setattr(ingest, "register", lambda v_, a, s, e, **kw: calls.append(("reg", e)) or {})
-        bad = ingest.phase0([v], "长篇剧", 1, pattern=pat, glob=sglob, index_dir=tmp_path / "idx", lang="zh")
+        monkeypatch.setattr(ingest, "register", lambda v_, a, s, e, **kw: calls.append(("reg", e, kw.get("prefer_lang"), kw.get("audio_stream"))) or {})
+        bad = ingest.phase0(
+            [v], "长篇剧", 1, pattern=pat, glob=sglob, index_dir=tmp_path / "idx",
+            lang="en", audio_stream=1,
+        )
         assert bad == 0
-        assert ("build", 105) in calls and ("reg", 105) in calls
-        assert ("verify", {"lang": "zh", "audio_stream": None}) in calls
+        assert ("build", 105) in calls
+        assert ("verify", {"lang": "en", "audio_stream": 1}) in calls
+        assert ("reg", 105, "en", 1) in calls
 
 
