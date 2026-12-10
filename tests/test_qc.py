@@ -664,3 +664,55 @@ class TestPoolBlackMax:
         assert seen_cmds and "blackdetect=d=0.5:" in seen_cmds[0][seen_cmds[0].index("-vf") + 1]
 
 
+class TestM2StereoAndSoundbiteQc:
+    """M2：立体声输出下 loudnorm / 静音 / AAC-LC 包连续精准通过，且仅含 `## 原声段` 的时间轴被 qc 识别。"""
+
+    def test_仅含原声段的稿件_qc时间轴正确算入原声段时长(self, tmp_path):
+        ep = tmp_path / "ep"
+        (ep / "03-audio").mkdir(parents=True)
+        (ep / "02-script.md").write_text(
+            "## 段落 1\n\n配音：甲。\n\n"
+            "## 原声段 C1\n\n来源: `奥本海默 SP01` 00:10.00-00:22.00\n\n"
+            "## 段落 2\n\n配音：乙。\n",
+            encoding="utf-8",
+        )
+        (ep / "03-audio" / "manifest.json").write_text(
+            json.dumps({"segments": [{"index": 1, "duration": 5.0}, {"index": 2, "duration": 7.0}]}),
+            encoding="utf-8",
+        )
+        mplan = qc._music_plan(ep)
+        assert mplan is not None
+        assert mplan["total_duration"] == pytest.approx(24.0)
+        assert qc._seg_starts(mplan, None) == {1: 0.0, 2: 17.0}
+
+    def test_真实立体声AAC_LC成片通过响度静音与包连续质检(self, tmp_path):
+        import shutil
+        import subprocess as sp
+
+        if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
+            pytest.skip("需要 ffmpeg/ffprobe")
+
+        vid = tmp_path / "stereo_ok.mp4"
+        sp.run([
+            "ffmpeg", "-nostdin", "-y", "-v", "error",
+            "-f", "lavfi", "-i", "color=c=blue:s=64x64:r=24:d=3.0",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3.0",
+            "-f", "lavfi", "-i", "sine=frequency=554:sample_rate=48000:duration=3.0",
+            "-filter_complex", "[1:a][2:a]join=inputs=2:channel_layout=stereo,loudnorm=I=-16:TP=-1.5:LRA=11[a]",
+            "-map", "0:v", "-map", "[a]",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+            str(vid),
+        ], check=True, capture_output=True)
+
+        assert qc._probe(vid, "stream=channels", "a:0") == "2"
+        checks = qc.check(vid)
+        by_name = {c.name: c for c in checks}
+        assert by_name["音画时长对齐"].ok is True
+        assert by_name["音频轨包连续"].ok is True
+        assert next(c for c in checks if "响度" in c.name).ok is True
+        assert next(c for c in checks if "真峰值" in c.name).ok is True
+        assert next(c for c in checks if "静音" in c.name).ok is True
+
+
+

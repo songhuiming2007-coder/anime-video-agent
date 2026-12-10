@@ -653,3 +653,161 @@ class TestMusicHud:
             arr = np.asarray(Image.open(png).convert("RGB"))
             assert arr[72:124, 1898:, :].max() < 15, f"t={ts} 文字冲出了浮标右沿 x=1896"
             assert arr[76:120, 1850:1895, :].max() > 160, f"t={ts} 浮标右内侧未渲染出文字"
+
+
+class TestDocumentaryHud:
+    """M2：纪实叠字 HUD（`角标:` 与 `头衔:` Lower-third）、安全区防重叠校验与零漂移兼容。"""
+
+    def test_解析角标与头衔_无声明返回空_非法报错(self, tmp_path: Path):
+        plain = _write_script(tmp_path, "## 段落 1\n\n配音：普通句。\n")
+        assert ch.parse_script_doc_overlays(plain) == ()
+        assert ch.check_script_doc_overlays(plain) is None
+
+        ok_sc = _write_script(
+            tmp_path,
+            "## 段落 1\n\n配音：介绍背景。\n角标: 资料画面：BBC 1969\n\n"
+            "## 原声段 C1 · 采访\n\n来源: `奥本海默 SP01` 00:10.00-00:25.00\n"
+            "角标: 《奥本海默》(2023)\n"
+            "头衔: 罗伯特·奥本海默 | 理论物理学家\n",
+        )
+        specs = ch.parse_script_doc_overlays(ok_sc)
+        assert len(specs) == 2
+        assert specs[0].anchor == ch.AnchorRef("seg", 1)
+        assert specs[0].corner == "资料画面：BBC 1969" and specs[0].lower_third is None
+        assert specs[1].anchor == ch.AnchorRef("soundbite", "C1")
+        assert specs[1].corner == "《奥本海默》(2023)"
+        assert specs[1].lower_third == ("罗伯特·奥本海默", "理论物理学家")
+
+        # 非法头衔（缺少 | / 空姓名 / 空角标）
+        for bad_line, match in (
+            ("头衔: 只有姓名没身份\n", "分隔符"),
+            ("头衔: 姓名 | \n", "格式不对"),
+            ("角标:   \n", "不能为空"),
+        ):
+            p_bad = _write_script(tmp_path, "## 段落 1\n\n配音：甲。\n" + bad_line)
+            with pytest.raises(SystemExit, match=match):
+                ch.parse_script_doc_overlays(p_bad)
+
+    def test_角标四种HUD组合自动避让_且全部通过几何不相交校验(self):
+        combos = [
+            (False, False, False, "right"),
+            (True, False, False, "right"),
+            (False, True, False, "left"),
+            (True, True, False, "left"),
+            (True, True, True, "right"),
+        ]
+        for has_bar, has_mus, has_sub, want_side in combos:
+            c_box, side = ch.compute_corner_box(
+                "资料画面：BBC 1969",
+                has_top_bar=has_bar,
+                has_music_hud=has_mus,
+                has_sub_chapters=has_sub,
+            )
+            assert side == want_side
+            lt_box = ch.compute_lower_third_box("罗伯特·奥本海默", "理论物理学家")
+            errs = ch.validate_doc_hud_geometry(
+                c_box, lt_box,
+                has_top_bar=has_bar,
+                has_music_hud=has_mus,
+                has_sub_chapters=has_sub,
+            )
+            assert errs == [], (combos, errs)
+            if has_bar:
+                assert c_box.y0 >= ch.BAR_HEIGHT
+
+    def test_头衔条位于底部字幕安全区上方_侵入安全区被硬拦截(self):
+        # 正常 margin_v=90 与避让硬字幕的 margin_v=160 均严格位于安全区上方
+        for mv, bg in ((90, False), (160, True)):
+            sub_zone = ch.subtitle_safe_zone(margin_v=mv, bg_box=bg)
+            lt_box = ch.compute_lower_third_box("受访人", "纪录片导演", margin_v=mv, bg_box=bg)
+            assert lt_box.y1 < sub_zone.y0
+            assert ch.validate_doc_hud_geometry(None, lt_box, margin_v=mv, bg_box=bg) == []
+
+        # 刻意构造侵入底部字幕安全区的盒 → validate_doc_hud_geometry 必报违例
+        bad_lt = ch.HudBox(64.0, 820.0, 460.0, 912.0)
+        errs = ch.validate_doc_hud_geometry(None, bad_lt, margin_v=90, font_size=54)
+        assert any("底部字幕安全区" in e for e in errs)
+
+        # 极端 margin_v 把头衔条顶出画面或撞顶栏 → build_doc_hud_ass 当场拦截
+        ov = (ch.ResolvedDocOverlay(start=0.0, end=6.0, lower_third=("甲", "乙")),)
+        with pytest.raises(SystemExit, match="安全区校验失败"):
+            ch.build_doc_hud_ass(ov, has_top_bar=True, margin_v=880)
+
+    def test_头衔条默认4_5秒并夹紧至段长_无叠字稿件vo_ass逐字节一致(self, tmp_path: Path):
+        # 1. 段长 10s → 头衔条显示 4.5s（0:00:02.00 → 0:00:06.50）；段长 2.2s → 夹紧至 2.2s（0:00:12.00 → 0:00:14.20）
+        ovs = (
+            ch.ResolvedDocOverlay(start=2.0, end=12.0, lower_third=("甲", "物理学家")),
+            ch.ResolvedDocOverlay(start=12.0, end=14.2, lower_third=("乙", "历史学家")),
+        )
+        res = ch.build_doc_hud_ass(ovs)
+        assert res is not None
+        styles, events = res
+        assert "Style: HUD_DOC_NAME," in styles
+        name_evts = [e for e in events if ",HUD_DOC_NAME," in e]
+        assert len(name_evts) == 2
+        assert "0:00:02.00,0:00:06.50" in name_evts[0]
+        assert "0:00:12.00,0:00:14.20" in name_evts[1]
+
+        # 2. 不写角标/头衔时 build_doc_hud_ass 返回 None，merge_hud_parts 结果不变，vo.ass 逐字节一致
+        assert ch.build_doc_hud_ass(()) is None
+        segs = [{"index": 1, "duration": 3.0}]
+        audio = [{"text": "一句旁白。", "sentences": None}]
+        old_ass = render.build_ass(segs, audio, tmp_path / "old.ass").read_text(encoding="utf-8")
+        new_ass = render.build_ass(
+            segs, audio, tmp_path / "new.ass",
+            hud=ch.merge_hud_parts(None, None, ch.build_doc_hud_ass(())),
+        ).read_text(encoding="utf-8")
+        assert old_ass == new_ass
+
+    def test_原声段可作为章节锚点_且普通期BGM曲名浮标在原声段槽位隐去(self, tmp_path: Path):
+        sc = _write_script(
+            tmp_path,
+            "## 章节 · 01 背景\n## 段落 1\n配音：背景介绍。\n\n"
+            "## 章节 · 02 采访\n## 原声段 C1 · 证言\n来源: `奥本海默 SP01` 00:10.00-00:25.00\n",
+        )
+        spec = ch.parse_script_chapters(sc)
+        assert spec is not None
+        assert spec.chapters[1].anchor == ch.AnchorRef("soundbite", "C1")
+
+        mplan = {
+            "has_music_blocks": False,
+            "blocks": [{"kind": "soundbite", "label": "C1", "start": 10.0, "dur": 15.0}],
+            "tracks": [],
+        }
+        bgm_plan = [({"name": "主旋律", "dur": 100.0}, 0.0, 0.0)]
+        res = ch.resolve_chapters(tmp_path, spec, {1: (0.0, 10.0)}, mplan, 25.0)
+        assert res.chapters[1].start == pytest.approx(10.0) and res.chapters[1].end == pytest.approx(25.0)
+
+        spans = ch.collect_music_hud_spans(mplan, bgm_plan, 35.0)
+        assert [(s.title, s.start, s.end) for s in spans] == [
+            ("主旋律", 0.0, 10.0),
+            ("主旋律", 25.0, 35.0),
+        ]
+
+    @needs_ffmpeg
+    def test_libass真实渲染角标与头衔条且与底部字幕分层不相交(self, tmp_path: Path):
+        doc_hud = ch.build_doc_hud_ass(
+            (ch.ResolvedDocOverlay(start=0.0, end=3.0, corner="资料画面：BBC 1969", lower_third=("奥本海默", "物理学家")),),
+            1920, 1080,
+            has_top_bar=False, has_music_hud=False,
+        )
+        ass_path = render.build_ass(
+            [{"index": 1, "duration": 3.0}],
+            [{"text": "底部字幕测试内容。", "sentences": None}],
+            tmp_path / "doc.ass",
+            hud=doc_hud,
+        )
+        out_png = tmp_path / "doc_frame.png"
+        subprocess.run([
+            "ffmpeg", "-nostdin", "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=c=black:s=1920x1080:d=3.0",
+            "-ss", "1.0", "-vf", f"ass={ass_path.name}", "-frames:v", "1", str(out_png),
+        ], check=True, cwd=tmp_path)
+        arr = np.asarray(Image.open(out_png).convert("RGB"))
+        # 右上角标区域（y=30..64, x=1500..1890）有渲染像素
+        assert arr[28:68, 1500:1890, :].max() > 120
+        # Lower-third 区域（y=758..850, x=64..420）有暖金竖条与文字像素
+        assert arr[756:852, 62:420, :].max() > 140
+        # 安全区隔离带（y=854..874, x=64..500）保持黑底无碰撞
+        assert arr[854:874, 64:500, :].max() < 20
+

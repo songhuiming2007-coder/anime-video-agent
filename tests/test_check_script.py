@@ -1791,3 +1791,77 @@ class TestPauseCheck:
         (bad_cfg / "voice.cloud.json").write_text("{broken cloud", encoding="utf-8")
         with pytest.raises(json.JSONDecodeError):
             cs.run(md_file)
+
+
+class TestM2SoundbiteAndDocHudChecks:
+    """M2：`check_script` 校验 `## 原声段`（语法/区间/源片/字幕）、与 BGM 解耦、及纪实叠字 HUD。"""
+
+    def test_仅有原声段且配了01_BGM_不报D89和D133_且全检通过(self, tmp_path: Path, monkeypatch):
+        from pipeline import ingest, subcues
+
+        (tmp_path / "01-topic.md").write_text(
+            "番: 奥本海默\n类型: 杂谈\nBGM:\n  - 主题曲\n", encoding="utf-8",
+        )
+        sc = tmp_path / "02-script.md"
+        sc.write_text(
+            "## 段落 1\n\n配音：开场介绍这段采访的背景。\n\n画面：\n  锚点: S01E01 01:00\n"
+            "  角标: 资料画面：NBC 1965\n\n"
+            "## 原声段 C1 · 采访原声\n\n"
+            "来源: `奥本海默 SP01` 00:10.00-00:20.00\n"
+            "原声字幕: 开\n"
+            "画面: 奥本海默 SP02 00:05.00\n"
+            "头衔: 罗伯特·奥本海默 | 理论物理学家\n\n"
+            "## 段落 2\n\n配音：第二段锚点句。\n\n画面：\n  锚点: S01E01 02:00\n\n"
+            "## 段落 3\n\n配音：第三段锚点句。\n\n画面：\n  锚点: S01E01 03:00\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(ingest, "load_sources", lambda pool: {
+            "S01E01": {"duration": 500.0},
+            "SP01": {"duration": 120.0},
+            "SP02": {"duration": 60.0},
+        })
+        monkeypatch.setattr(
+            subcues, "load_cues",
+            lambda anime, key: [(11.0, 14.0, "我成了死神。")] if (anime, key) == ("奥本海默", "SP01") else None,
+        )
+        checks = cs.run(sc)
+        by_name = {c.name: c for c in checks}
+        assert by_name["原声段语法"].ok is True
+        assert by_name["原声段源片存在"].ok is True
+        assert by_name["原声段字幕"].ok is True and "1 句" in by_name["原声段字幕"].detail
+        assert by_name["纪实叠字 HUD"].ok is True
+        # 关键解耦：没有 `## 音乐段`，不出现 BGM 出处（D89）也不出现 无音乐空档（D133）
+        assert "BGM 出处" not in by_name
+        assert not any("无音乐空档" in k for k in by_name)
+
+    def test_原声段源片越界_与显式开字幕SP缺索引均FAIL(self, tmp_path: Path, monkeypatch):
+        from pipeline import ingest, subcues
+
+        (tmp_path / "01-topic.md").write_text("番: 奥本海默\n", encoding="utf-8")
+        sc = tmp_path / "02-script.md"
+        sc.write_text(
+            "## 段落 1\n\n配音：介绍。\n\n画面：\n  锚点: S01E01 01:00\n\n"
+            "## 原声段 C1\n\n来源: `奥本海默 SP01` 00:50.00-01:20.00\n原声字幕: 开\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(ingest, "load_sources", lambda pool: {
+            "S01E01": {"duration": 500.0},
+            "SP01": {"duration": 60.0},  # 80s > 60s 越界
+        })
+        monkeypatch.setattr(subcues, "load_cues", lambda anime, key: None)
+        checks = cs.run(sc)
+        by_name = {c.name: c for c in checks}
+        assert by_name["原声段源片存在"].ok is False and "超出片长" in by_name["原声段源片存在"].detail
+        assert by_name["原声段字幕"].ok is False and "没有字幕索引" in by_name["原声段字幕"].detail
+
+    def test_纪实叠字格式错与安全区冲突在check_script阶段即拦截(self, tmp_path: Path):
+        (tmp_path / "01-topic.md").write_text("番: 奥本海默\n字幕下边距: 880\n", encoding="utf-8")
+        sc = tmp_path / "02-script.md"
+        sc.write_text(
+            "## 段落 1\n\n配音：介绍。\n头衔: 甲 | 物理学家\n\n画面：\n  查询: 画面\n",
+            encoding="utf-8",
+        )
+        checks = cs.run(sc)
+        by_name = {c.name: c for c in checks}
+        assert by_name["纪实叠字 HUD"].ok is False
+

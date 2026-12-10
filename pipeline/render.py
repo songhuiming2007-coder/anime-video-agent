@@ -27,7 +27,7 @@ from pathlib import Path
 
 from . import bgm, paths
 from .keys import EP_NUM_LOOSE, SP_NUM_LOOSE, ep_key, sp_key
-from .music import FOREGROUND_LUFS  # 试听型前景响度，music.py 单源
+from .music import FOREGROUND_LUFS, SOUNDBITE_FADE_S, SOUNDBITE_LUFS  # 前景/同期声响度与淡入出，music.py 单源
 from .align import SEG_TOL, has_clips_approved_diff, verify_alignment, verify_script_vo_hash   # 叶子模块，无环；不挂 clips（否则把检索的 ML 栈拖进渲染）
 
 # 输出规格。片源是 1920x1080 / 23.976fps / yuv420p10le，成片降到 8bit：
@@ -417,21 +417,168 @@ def final_video_encoder_args(
 _DEFAULT_FINAL_VIDEO_ENCODER_ARGS = final_video_encoder_args
 
 
+# ITU-R BS.775 5.1/7.1 → 立体声对白保护下混滤镜：中置 FC 取 -3 dB（0.707）送入左右声道，
+# 环绕声（BL/BR/SL/SR）衰减至 0.35，避免电影对白在裸降混时被环境效压没且不削波。
+SURROUND_DOWNMIX_FILTER = (
+    "pan=stereo|FL=0.5*FL+0.707*FC+0.35*BL+0.35*SL"
+    "|FR=0.5*FR+0.707*FC+0.35*BR+0.35*SR"
+)
+# 普通 BGM 遇到 `## 原声段` 槽位时淡出静音让路、槽后恢复的斜坡秒数（300ms 听感自然且不吃字）。
+BGM_MUTE_RAMP_S = 0.3
+
+
+def surround_downmix_filter(channels: int | None) -> str | None:
+    """5.1/7.1（channels >= 6）片源的对白保护下混滤镜；双声道/单声道返回 None。纯函数。"""
+    if channels is not None and not isinstance(channels, bool) and int(channels) >= 6:
+        return SURROUND_DOWNMIX_FILTER
+    return None
+
+
+def resolve_audio_stream_spec(rec: dict | None) -> str:
+    """从 sources.json 片源记录读取音轨流定位符（`a:<idx>`），缺省回退 `a:0`。纯函数。"""
+    if not rec or rec.get("audio_stream") is None:
+        return "a:0"
+    raw = rec["audio_stream"]
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        raise SystemExit(f"FAIL sources.json 的 audio_stream 必须为非负整数，收到 {raw!r}")
+    return f"a:{raw}"
+
+
+def audio_slice_params(block: dict) -> tuple[float, float]:
+    """返回源片原声切片的 `(目标响度 LUFS, 淡入出秒数)`。纯函数。
+
+    - `## 原声段`（kind == "soundbite"）：语音级响度 `SOUNDBITE_LUFS`（默认 -16.0）+ 短斜坡（默认 0.06s）；
+    - `## 音乐段` 音画同源块：维持音乐前景响度 `FOREGROUND_LUFS`（-19.0）+ `VOL_RAMP`（0.5s）。
+    """
+    if block.get("kind") == "soundbite":
+        return float(SOUNDBITE_LUFS), float(block.get("fade_s", SOUNDBITE_FADE_S))
+    return float(FOREGROUND_LUFS), float(VOL_RAMP)
+
+
+def build_source_audio_extract_cmd(
+    src: Path,
+    dest: Path,
+    t0: float,
+    dur: float,
+    *,
+    audio_stream: str = "a:0",
+    channels: int | None = None,
+) -> list[str]:
+    """构造抽取源片原声切片的 ffmpeg 命令（纯函数）：选轨 + 5.1/7.1 对白保护下混 + 立体声 48kHz PCM。"""
+    cmd = [
+        "ffmpeg", "-nostdin", "-y", "-loglevel", "error",
+        "-ss", f"{t0:.3f}", "-t", f"{dur:.3f}", "-i", str(src),
+        "-map", f"0:{audio_stream}", "-vn",
+    ]
+    downmix = surround_downmix_filter(channels)
+    if downmix is not None:
+        cmd += ["-af", downmix]
+    cmd += ["-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le", str(dest)]
+    return cmd
+
+
+def build_bgm_mute_expr(
+    slots: list[tuple[float, float]],
+    *,
+    ramp_s: float = BGM_MUTE_RAMP_S,
+) -> str | None:
+    """将原声段静音槽位列表编译为 ffmpeg `volume` 分段线性表达式（纯函数）。
+
+    槽前 `ramp_s` 秒平滑淡出至 0，槽内 `[a, b]` 严格静音为 0，槽后 `ramp_s` 秒平滑恢复至 1。
+    无槽位返回 None。
+    """
+    clean = sorted((max(0.0, float(a)), max(0.0, float(b))) for a, b in slots if float(b) > float(a) + 1e-6)
+    if not clean:
+        return None
+    # 合并重叠或间距极小（<= 0.05s）的相邻槽位，避免槽间闪出短暂底噪
+    merged: list[list[float]] = [[clean[0][0], clean[0][1]]]
+    for a, b in clean[1:]:
+        if a <= merged[-1][1] + 0.05:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+
+    r = max(0.0, float(ramp_s))
+    # 构造严格递增的分段区间 (t_end, expr_str)
+    segs: list[tuple[float, str]] = []
+    n = len(merged)
+    for idx, (a, b) in enumerate(merged):
+        prev_b = merged[idx - 1][1] if idx > 0 else 0.0
+        nxt_a = merged[idx + 1][0] if idx + 1 < n else float("inf")
+        gap_before = a - prev_b
+        gap_after = nxt_a - b
+        r_in = min(r, gap_before / 2.0) if idx > 0 else min(r, a)
+        r_out = min(r, gap_after / 2.0) if idx + 1 < n else r
+
+        fade_out_st = a - r_in
+        if fade_out_st > (segs[-1][0] if segs else 0.0) + 1e-6:
+            segs.append((fade_out_st, "1"))
+        if r_in > 1e-6:
+            segs.append((a, f"(1-(t-{fade_out_st:.3f})/{r_in:.3f})"))
+        segs.append((b, "0"))
+        if r_out > 1e-6:
+            segs.append((b + r_out, f"((t-{b:.3f})/{r_out:.3f})"))
+
+    parts: list[str] = []
+    for t_end, expr in segs:
+        parts.append(f"if(lt(t,{t_end:.3f}),{expr},")
+    return "".join(parts) + "1" + ")" * len(segs)
+
+
+def build_stereo_mix_filter(
+    want: float,
+    *,
+    has_bgm: bool,
+    has_soundbite: bool,
+) -> str:
+    """构造立体声混音 filtergraph（纯函数）：单声道 TTS 自动置中上混至立体声，BGM/原声保持立体声。
+
+    - 仅 BGM + 人声（普通期 / 试听音乐床）：`[0:a]=bed, [1:a]=voice`，人声触发侧链压缩闪避 BGM 后混音；
+    - BGM + 人声 + 独立原声段（仅有 `## 原声段` 且有 `01-topic.md` BGM）：`[0:a]=bgm_bed, [1:a]=voice, [2:a]=sb_bed`，
+      原声段旁路侧链压缩，杜绝人声尾音 200ms 释放期误压原声首字；
+    - 无 BGM + 人声 + 独立原声段：`[0:a]=voice, [1:a]=sb_bed`，双路立体声直混。
+    """
+    if has_bgm and has_soundbite:
+        return (
+            f"[0:a]aresample=48000,aformat=channel_layouts=stereo[bed];"
+            f"[1:a]aresample=48000,aformat=channel_layouts=stereo,apad=whole_dur={want:.3f},asplit=2[sc][vo];"
+            f"[bed][sc]sidechaincompress=threshold={BGM_THRESHOLD}:ratio={BGM_RATIO}:"
+            f"attack={BGM_ATTACK}:release={BGM_RELEASE}:makeup=1[duck];"
+            f"[2:a]aresample=48000,aformat=channel_layouts=stereo[sb];"
+            f"[duck][vo][sb]amix=inputs=3:duration=longest:normalize=0[out]"
+        )
+    if has_bgm:
+        return (
+            f"[0:a]aresample=48000,aformat=channel_layouts=stereo[bed];"
+            f"[1:a]aresample=48000,aformat=channel_layouts=stereo,apad=whole_dur={want:.3f},asplit=2[sc][vo];"
+            f"[bed][sc]sidechaincompress=threshold={BGM_THRESHOLD}:ratio={BGM_RATIO}:"
+            f"attack={BGM_ATTACK}:release={BGM_RELEASE}:makeup=1[duck];"
+            f"[duck][vo]amix=inputs=2:duration=longest:normalize=0[out]"
+        )
+    if has_soundbite:
+        return (
+            f"[0:a]aresample=48000,aformat=channel_layouts=stereo,apad=whole_dur={want:.3f}[vo];"
+            f"[1:a]aresample=48000,aformat=channel_layouts=stereo[sb];"
+            f"[vo][sb]amix=inputs=2:duration=longest:normalize=0[out]"
+        )
+    raise ValueError("build_stereo_mix_filter 至少需要 BGM 或原声段之一")
+
+
 @functools.lru_cache(maxsize=1)
 def _aac_at_available() -> bool:
     """探测本机 ffmpeg 是否可跑通 macOS AudioToolbox 的 aac_at 编码器（进程内缓存）。
 
-    2026-12-01 实测：FFmpeg 内置软件 aac 在 192k 单声道人声瞬态上会出现约 +1.7 dB 的
+    2026-12-01 实测：FFmpeg 内置软件 aac 在 192k 人声瞬态上会出现约 +1.7 dB 的
     量化过冲（把 loudnorm 压在 -1.50 dBTP 的平滑波形打到 +0.16 dBTP，与 supercell 卷一
     1.89 dBTP 同源）；macOS 原生 aac_at 在同源输入上仅 +0.12 dB（-1.38 dBTP），且产出的
-    mp4a / AAC-LC / 48000 / mono 流签名与内置 aac 完全一致，不影响 assemble 拼接与 qc 包校验。
+    mp4a / AAC-LC / 48000 / stereo 流签名与内置 aac 完全一致，不影响 assemble 拼接与 qc 包校验。
     """
     if sys.platform != "darwin":
         return False
     try:
         r = subprocess.run(
             ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
-             "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono",
+             "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
              "-t", "0.1", "-c:a", "aac_at", "-b:a", "192k", "-ar", "48000",
              "-f", "null", "-"],
             capture_output=True, text=True, timeout=10,
@@ -1561,8 +1708,14 @@ def _bgm_layout(plan: list[tuple[dict, float, float]], total: float) -> tuple[li
     return lens, run_starts
 
 
-def _bgm_bed(plan: list[tuple[dict, float, float]] | None, total: float, work: Path) -> Path | None:
-    """铺 BGM 垫底轨：`01-topic.md` 的 BGM 序列逐首拼接，全长 `total` 秒。
+def _bgm_bed(
+    plan: list[tuple[dict, float, float]] | None,
+    total: float,
+    work: Path,
+    *,
+    mute_slots: list[tuple[float, float]] | None = None,
+) -> Path | None:
+    """铺 BGM 垫底轨：`01-topic.md` 的 BGM 序列逐首拼接，全长 `total` 秒（立体声 48kHz）。
 
     `plan` 由 run() 入口的 `_bgm_plan` 解析（配置前置校验，切片前就把曲名/
     文件/响度的错报掉）；这里只执行。每首从自己的起点播放：
@@ -1570,6 +1723,7 @@ def _bgm_bed(plan: list[tuple[dict, float, float]] | None, total: float, work: P
       前一首多播 XFADE 秒供重叠。
     - 后一首起点 > 前一首自然结尾 → 停顿（前一首放完即止，间隙留白）。
     最后一首循环/裁剪铺到片尾。
+    `mute_slots`：独立 `## 原声段` 槽位列表，槽前淡出、槽内严格静音让路、槽后恢复。
 
     没配曲目表（plan 为 None）就返回 None，渲染出无 BGM 版——这是允许的状态，不报错。
     曲内偏移 o > 0 时输入加 `-ss o` 从曲内第 o 秒放起（跳片头引子）。
@@ -1601,6 +1755,8 @@ def _bgm_bed(plan: list[tuple[dict, float, float]] | None, total: float, work: P
     bed = work / "bgm.wav"
     fades = (f"afade=t=in:st={plan[0][1]:.3f}:d={BGM_FADE},"
              f"afade=t=out:st={max(0.0, total - BGM_FADE):.3f}:d={BGM_FADE}")
+    mute_expr = build_bgm_mute_expr(mute_slots or [])
+    tail_fx = f"{fades},volume='{mute_expr}':eval=frame" if mute_expr else fades
 
     inputs, fg = [], []
     for i, (rec, s, o) in enumerate(plan):
@@ -1611,7 +1767,7 @@ def _bgm_bed(plan: list[tuple[dict, float, float]] | None, total: float, work: P
             # （压过口播才是事故），不单独重测。
             inputs += ["-ss", f"{o:.3f}"]
         inputs += ["-t", f"{lens[i]:.3f}", "-i", str(rec["path"])]
-        v = f"volume={gain(rec)}"
+        v = f"aresample=48000,aformat=channel_layouts=stereo,volume={gain(rec)}"
         if i in start_run and s > 0:
             v += f",adelay={int(round(s * 1000))}:all=1"
         fg.append(f"[{i}:a]{v}[s{i}];")
@@ -1640,15 +1796,15 @@ def _bgm_bed(plan: list[tuple[dict, float, float]] | None, total: float, work: P
         i = j + 1
 
     if len(labels) == 1:
-        fg.append(f"{labels[0]}{fades}[out]")
+        fg.append(f"{labels[0]}{tail_fx}[out]")
     else:
         fg.append("".join(labels)
                   + f"amix=inputs={len(labels)}:duration=longest:normalize=0,"
-                  + f"{fades}[out]")
+                  + f"{tail_fx}[out]")
 
     cmd = ["ffmpeg", "-nostdin", "-y", "-loglevel", "error",
            *inputs, "-filter_complex", "".join(fg),
-           "-map", "[out]", "-ac", "1", "-ar", "48000",
+           "-map", "[out]", "-ac", "2", "-ar", "48000",
            "-c:a", "pcm_s16le", str(bed)]
     subprocess.run(cmd, check=True, capture_output=True)
 
@@ -1722,18 +1878,135 @@ def _vol_expr(events: list[dict], lufs: float) -> str:
     return "".join(parts) + f"{targets[-1][1]:.4f}" + ")" * closes
 
 
+def _probe_audio_stream(src: Path, audio_stream: str) -> tuple[bool, int | None]:
+    """探测源片指定音轨是否存在并返回实际声道数。"""
+    p = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", audio_stream,
+         "-show_entries", "stream=codec_type,channels", "-of", "json", str(src)],
+        capture_output=True, text=True, check=True,
+    )
+    try:
+        streams = json.loads(p.stdout).get("streams") or []
+    except ValueError:
+        return False, None
+    if not streams:
+        return False, None
+    ch_raw = streams[0].get("channels")
+    try:
+        ch = int(ch_raw) if ch_raw is not None else None
+    except (TypeError, ValueError):
+        ch = None
+    return True, ch
+
+
+def _extract_source_audio_slices(
+    blocks: list[dict],
+    episode: Path | None,
+    work: Path,
+    *,
+    start_idx: int = 0,
+) -> tuple[list[str], list[str], list[str], int]:
+    """抽取 `## 原声段` 与 `## 音乐段` 音画同源块的源片原声切片并构造立体声滤镜段。"""
+    inputs: list[str] = []
+    fg: list[str] = []
+    labels: list[str] = []
+    n = start_idx
+    for b in blocks:
+        av = b.get("avsync")
+        if not av:
+            continue
+        is_sb = b.get("kind") == "soundbite"
+        kind_name = "原声段" if is_sb else "音乐段"
+        if episode is None:
+            raise SystemExit(f"FAIL {kind_name}需要 episode 解析源片路径（内部调用错误）")
+        if _source_path is _DEFAULT_SOURCE_PATH:
+            src, rec = _source_record(episode, av)
+        else:
+            src, rec = _source_path(episode, av), {}
+        t0, dur, at = b["t0"], b["dur"], b["start"]
+        # 切前守卫（E11 同口径）：ffmpeg 对超界区间静默截短，当场失败不静默。
+        if t0 + dur > duration(src) + frame_time(src):
+            raise SystemExit(
+                f"FAIL {kind_name} {b['label']} 源片原声区间越界："
+                f"{t0:.2f}+{dur:.2f}s > 源片 {duration(src):.2f}s（{src.name}）")
+        stream_spec = resolve_audio_stream_spec(rec)
+        has_audio, probed_ch = _probe_audio_stream(src, stream_spec)
+        if not has_audio:
+            raise SystemExit(
+                f"FAIL {kind_name} {b['label']} 的源片 {src.name} 没有音频流（0:{stream_spec}），"
+                f"无法抽取源片原声——检查 sources.json 的 audio_stream 或更换有声源片")
+        channels = probed_ch if probed_ch is not None else rec.get("audio_channels")
+        slice_path = work / f"{'soundbite' if is_sb else 'avsync'}-{n:02d}.wav"
+        subprocess.run(
+            build_source_audio_extract_cmd(
+                src, slice_path, t0, dur, audio_stream=stream_spec, channels=channels,
+            ),
+            check=True, capture_output=True,
+        )
+        measured = bgm.measure(slice_path)["lufs"]
+        if measured is None:
+            raise SystemExit(
+                f"FAIL {kind_name} {b['label']} 源片原声切片响度测量失败（{slice_path}）")
+        target_lufs, fade_s = audio_slice_params(b)
+        gain = target_lufs - measured
+        out_s = f"s{n}"
+        fade_chain = ""
+        if fade_s > 0.0:
+            fade_chain = (
+                f",afade=t=in:st=0:d={fade_s:.3f}"
+                f",afade=t=out:st={max(0.0, dur - fade_s):.3f}:d={fade_s:.3f}"
+            )
+        fg.append(
+            f"[{n}:a]volume={gain:.2f}dB,aresample=48000,aformat=channel_layouts=stereo"
+            f"{fade_chain},adelay={int(round(at * 1000))}:all=1[{out_s}];"
+        )
+        labels.append(f"[{out_s}]")
+        inputs += ["-i", str(slice_path)]
+        n += 1
+        ch_note = f"，{channels}ch→2.0对白保护" if surround_downmix_filter(channels) else ""
+        print(
+            f"  {'原声段' if is_sb else '音画同源'} {b['label']}：{src.name} {t0:.1f}-{t0 + dur:.1f}s"
+            f"（实测 {measured:.1f} → 目标 {target_lufs:.1f} LUFS，增益 {gain:+.1f} dB，"
+            f"淡入出 {fade_s:g}s{ch_note}）",
+            file=sys.stderr,
+        )
+    return inputs, fg, labels, n
+
+
+def _soundbite_bed(plan: dict, work: Path, episode: Path | None = None) -> Path | None:
+    """独立原声段音轨（立体声 48kHz）：用于无 `## 音乐段`、仅有 `## 原声段` 的普通期。"""
+    sb_blocks = [b for b in plan.get("blocks", []) if b.get("kind") == "soundbite"]
+    if not sb_blocks:
+        return None
+    inputs, fg, labels, n = _extract_source_audio_slices(sb_blocks, episode, work, start_idx=0)
+    if not labels:
+        return None
+    if len(labels) == 1:
+        fg.append(f"{labels[0]}anull[out]")
+    else:
+        fg.append("".join(labels) + f"amix=inputs={n}:duration=longest:normalize=0[out]")
+    bed = work / "soundbites.wav"
+    subprocess.run(
+        ["ffmpeg", "-nostdin", "-y", "-loglevel", "error",
+         *inputs, "-filter_complex", "".join(fg),
+         "-map", "[out]", "-ac", "2", "-ar", "48000",
+         "-c:a", "pcm_s16le", str(bed)],
+        check=True, capture_output=True,
+    )
+    return bed
+
+
 def _music_bed(plan: dict, work: Path, episode: Path | None = None) -> Path | None:
-    """试听型音乐床：按 `music.build_timeline` 的事件序列生成整条音乐轨。
+    """试听型音乐床（立体声 48kHz）：按 `music.build_timeline` 的事件序列生成整条音乐轨。
 
     每个 run（曲目内位置连续的事件链）切成一个输入段，音量用表达式自动化
-    （前景 -14 / BGM -26，切换处 0.5s 斜坡）；淡入淡出只加在真正跳点的两端
+    （前景 -19 / BGM -26，切换处 0.5s 斜坡）；淡入淡出只加在真正跳点的两端
     （run 开头淡入、run 末尾淡出）。natural（自然收尾）不淡出——
     cue 原则「让歌曲自然结束」。事件按成片起点 adelay 后 amix 合并。
     侧链闪避在混音阶段统一做（前景段无口播触发，自然不被压）。
 
-    形态 2（音画同源，ADR-0013）：同源块的声音是源片原声切片——不切 CD，
-    实测 LUFS 归一到前景响度后 adelay 到同源槽位。该槽位音乐床无事件、
-    人声轨无旁白，原声物理独占（BGM 完全静音让路）。
+    形态 2（音画同源，ADR-0013）与独立 `## 原声段` 统一通过 `_extract_source_audio_slices`
+    抽轨：音乐同源块走 `FOREGROUND_LUFS` / `VOL_RAMP`，原声段走 `SOUNDBITE_LUFS` / `fade_s`。
     """
     inputs, fg, labels = [], [], []
     n = 0
@@ -1746,7 +2019,8 @@ def _music_bed(plan: dict, work: Path, episode: Path | None = None) -> Path | No
                        "-i", str(tr["path"])]
             out_s = f"s{n}"
             chain = (f"volume='{_vol_expr(run, tr['lufs'])}':eval=frame,"
-                     f"aresample=48000,afade=t=in:st=0:d={VOL_RAMP:.2f}")
+                     f"aresample=48000,aformat=channel_layouts=stereo,"
+                     f"afade=t=in:st=0:d={VOL_RAMP:.2f}")
             if run[-1]["vol"] != "natural":
                 chain += (f",afade=t=out:st={max(0.0, dur - VOL_RAMP):.3f}"
                           f":d={VOL_RAMP:.2f}")
@@ -1754,53 +2028,12 @@ def _music_bed(plan: dict, work: Path, episode: Path | None = None) -> Path | No
                       f"adelay={int(round(at * 1000))}:all=1[{out_s}];")
             labels.append(f"[{out_s}]")
             n += 1
-    for b in plan["blocks"]:
-        av = b.get("avsync")
-        if not av:
-            continue
-        if episode is None:
-            raise SystemExit("FAIL 音画同源块需要 episode 解析源片路径（内部调用错误）")
-        src = _source_path(episode, av)
-        t0, dur, at = b["t0"], b["dur"], b["start"]
-        # 切前守卫（E11 同口径）：ffmpeg 对超界区间静默截短，
-        # 20s 的万人海啸变 17s 还不报错——当场失败，不静默。
-        if t0 + dur > duration(src) + frame_time(src):
-            raise SystemExit(
-                f"FAIL 音乐段 {b['label']} 源片原声区间越界："
-                f"{t0:.2f}+{dur:.2f}s > 源片 {duration(src):.2f}s（{src.name}）")
-        # 音轨存在性：没有音轨的源片做同源 = 无声车祸，切片前当场报。
-        has_audio = subprocess.run(
-            ["ffprobe", "-v", "error", "-select_streams", "a:0",
-             "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(src)],
-            capture_output=True, text=True, check=True).stdout.strip()
-        if not has_audio:
-            raise SystemExit(
-                f"FAIL 音乐段 {b['label']} 的源片 {src.name} 没有音频流，"
-                f"无法音画同源——换有声源片或改回形态 1（`音乐: ` CD 试听）")
-        slice_path = work / f"avsync-{n:02d}.wav"
-        subprocess.run(
-            ["ffmpeg", "-nostdin", "-y", "-loglevel", "error",
-             "-ss", f"{t0:.3f}", "-t", f"{dur:.3f}", "-i", str(src),
-             "-vn", "-ac", "1", "-ar", "48000", "-c:a", "pcm_s16le",
-             str(slice_path)],
-            check=True, capture_output=True)
-        # 实测 LUFS 归一到前景响度（与 CD 前景同一把尺子）——现场原声响度
-        # 不可预知（Live 录像与碟片极差可达 10dB+），不量就混会炸或闷。
-        measured = bgm.measure(slice_path)["lufs"]
-        if measured is None:
-            raise SystemExit(
-                f"FAIL 音乐段 {b['label']} 源片原声切片响度测量失败（{slice_path}）")
-        gain = FOREGROUND_LUFS - measured
-        out_s = f"s{n}"
-        fg.append(f"[{n}:a]volume={gain:.2f}dB,aresample=48000,"
-                  f"afade=t=in:st=0:d={VOL_RAMP:.2f},"
-                  f"afade=t=out:st={max(0.0, dur - VOL_RAMP):.3f}:d={VOL_RAMP:.2f},"
-                  f"adelay={int(round(at * 1000))}:all=1[{out_s}];")
-        labels.append(f"[{out_s}]")
-        inputs += ["-i", str(slice_path)]
-        n += 1
-        print(f"  音画同源 {b['label']}：{src.name} {t0:.1f}-{t0 + dur:.1f}s"
-              f"（实测 {measured:.1f} LUFS，增益 {gain:+.1f} dB）", file=sys.stderr)
+    av_in, av_fg, av_lbls, n = _extract_source_audio_slices(
+        plan["blocks"], episode, work, start_idx=n,
+    )
+    inputs.extend(av_in)
+    fg.extend(av_fg)
+    labels.extend(av_lbls)
     if not labels:
         return None
     fg.append("".join(labels)
@@ -1809,7 +2042,7 @@ def _music_bed(plan: dict, work: Path, episode: Path | None = None) -> Path | No
     print(f"  音乐床 {n} 个 run…", file=sys.stderr)
     cmd = ["ffmpeg", "-nostdin", "-y", "-loglevel", "error",
            *inputs, "-filter_complex", "".join(fg),
-           "-map", "[out]", "-ac", "1", "-ar", "48000",
+           "-map", "[out]", "-ac", "2", "-ar", "48000",
            "-c:a", "pcm_s16le", str(bed)]
     subprocess.run(cmd, check=True, capture_output=True)
     print("  音乐床 " + " + ".join(
@@ -1818,26 +2051,36 @@ def _music_bed(plan: dict, work: Path, episode: Path | None = None) -> Path | No
 
 
 def _maybe_music_plan(episode: Path, manifest: dict) -> dict | None:
-    """试听型判定：稿子有 `音乐段` 块就构建音乐时间轴，否则返回 None（普通 BGM 路径）。
+    """时间轴判定：稿子有 `音乐段` 或 `原声段` 块就构建统一时间轴，否则返回 None（普通连续路径）。
 
-    换期通用：只依赖稿子的标准格式（`音乐段`/`音乐:`/`过渡:`）与 bgm.json 的
-    曲库结构，不绑任何一部番。普通期的行为与旧版完全一致。
+    - 含 `## 音乐段`（无论是否同时含 `## 原声段`）：加载曲库，`has_music_blocks=True`；
+    - 仅含 `## 原声段`（不含 `## 音乐段`）：不强依赖曲库，`has_music_blocks=False`，
+      仍沿用 `01-topic.md` 的 `BGM:` 配置并在原声段槽位自动让路。
     """
     from . import music as music_mod
     script = episode / "02-script.md"
-    if not script.exists() or not music_mod.parse_script_music(script):
+    if not script.exists():
         return None
-    block = music_mod.load_tracks_multi(episode)
-    return music_mod.build_timeline(episode, manifest, block)
+    if music_mod.parse_script_music(script):
+        block = music_mod.load_tracks_multi(episode)
+        return music_mod.build_timeline(episode, manifest, block)
+    if music_mod.parse_script_soundbites(script):
+        return music_mod.build_timeline(episode, manifest, {"tracks": {}})
+    return None
 
 
 def music_visual_slots(plan: dict) -> list[tuple[float, float, str | None]]:
-    """试听型时间轴上要画面的音乐段：[(成片起点, 时长, `画面:` 声明或 None)]，按起点排序。"""
-    # 画面占位段 = 前景块 + natural 事件（at 在最后一个段落之后）。
+    """时间轴上要画面的非口播块（音乐段 + 原声段 + 自然收尾）：[(成片起点, 时长, 画面声明或 None)]，按起点排序。"""
+    # 画面占位段 = 前景块 + 原声段 + natural 事件（at 在最后一个段落之后）。
     # natural 段继承同曲目最后一个前景块的画面源并**连续接续**（起点 += 前景时长），
     # 保证同一曲目的画面与音乐一样不重切。
     visual: list[tuple[float, float, str | None]] = []
     for b in plan["blocks"]:
+        if b.get("kind") == "soundbite":
+            # 独立原声段：不写 `画面:` 为音画同源，写了 `画面:` 则压画面切 B-roll
+            vis = b.get("visual") or f"{b['avsync']} {b['t0']:.2f}"
+            visual.append((b["start"], b["dur"], vis))
+            continue
         if b.get("avsync"):
             # 形态 2（ADR-0013）：画面与声音切自同一源片同一时间码，
             # 不走 `画面:` 声明（解析期已强制为「同源」）。
@@ -2033,8 +2276,8 @@ def _resolve_tag(episode: Path, ep_tag: str) -> tuple[str, str]:
     return anime, ep_tag
 
 
-def _source_path(episode: Path, ep_tag: str) -> Path:
-    """`S01E01` / `罪恶王冠 S01E01` → 该集片源路径（data/library/sources.json）。归属规则见 `_resolve_tag`。"""
+def _source_record(episode: Path, ep_tag: str) -> tuple[Path, dict]:
+    """`S01E01` / `罪恶王冠 S01E01` → `(片源路径, sources.json 记录)`。归属规则见 `_resolve_tag`。"""
     anime, ep_tag = _resolve_tag(episode, ep_tag)
     # 不走 ingest.load_sources：它会连带 subindex 的 ML 栈，渲染刻意不背；
     # 表的结构就是 {番: {集键: 记录}}，这里只做查 key 这一件事
@@ -2043,15 +2286,24 @@ def _source_path(episode: Path, ep_tag: str) -> Path:
     rec = sources.get(anime, {}).get(ep_tag)
     if not rec:
         raise SystemExit(f"FAIL sources.json 里没有 {anime}/{ep_tag} 的片源")
-    return paths.ROOT / rec["path"]
+    return paths.ROOT / rec["path"], rec
+
+
+def _source_path(episode: Path, ep_tag: str) -> Path:
+    """`S01E01` / `罪恶王冠 S01E01` → 该集片源路径（data/library/sources.json）。归属规则见 `_resolve_tag`。"""
+    return _source_record(episode, ep_tag)[0]
+
+
+_DEFAULT_SOURCE_PATH = _source_path
 
 
 def _avsync_cues(episode: Path, plan: dict) -> list[tuple[float, float, str]]:
-    """试看块（音画同源）窗口内的原片台词 → [(成片起, 成片止, 台词)]（D86）。
+    """音画同源音乐段与独立原声段窗口内的原片台词 → [(成片起, 成片止, 台词)]（D86 + M2）。
 
-    只管切自番剧集（SxxEyy）的块：SP 素材（Live / MV）没有字幕索引，本来就不配；
-    写了 `原声字幕: 关` 的块跳过。番剧集却没有该集字幕索引 → 当场报错（判据 9：
-    跳过不是通过——静默出一段没字幕的日语对白，正是 D86 要堵的事）。
+    - 写了 `原声字幕: 关` 的块跳过；
+    - 解除对 `SPxx` 的硬跳过：只要对应 `SPxx` 存在字幕索引且未设 `关`，同样烧录同步中文字幕；
+    - 无字幕索引时：`SxxEyy` 硬报错，显式写 `原声字幕: 开` 的 `SPxx` 同样硬报错；未显式声明
+      `原声字幕: 开` 的无索引 `SPxx`（如演唱会 Live / 纯音乐 MV）继续静默跳过，兼容既有期数。
     """
     from . import subcues
 
@@ -2061,12 +2313,13 @@ def _avsync_cues(episode: Path, plan: dict) -> list[tuple[float, float, str]]:
         if not tag or b.get("src_subs") is False:
             continue
         anime, key = _resolve_tag(episode, tag)
-        if key.startswith("SP"):
-            continue
         all_cues = subcues.load_cues(anime, key)
         if all_cues is None:
+            if key.startswith("SP") and not b.get("src_subs_explicit"):
+                continue
+            kind_name = "原声段" if b.get("kind") == "soundbite" else "音乐段"
             raise SystemExit(
-                f"FAIL 音乐段 {b['label']} 试看切自《{anime}》{key}，但没有这一集的字幕索引"
+                f"FAIL {kind_name} {b['label']} 切自《{anime}》{key}，但没有这一集的字幕索引"
                 f"（{subcues.index_path(anime, key).name}），渲出来是没有中文字幕的原声对白。\n"
                 f"     要么先给这一集建字幕索引，要么在块里写 `原声字幕: 关`")
         for a, z, text in subcues.window(all_cues, b["t0"], b["t0"] + b["dur"]):
@@ -2158,6 +2411,7 @@ def _prepare_audio(
             vfg.append(
                 f"[{i}:a]afade=t=in:st=0:d={FADE_IN},"
                 f"afade=t=out:st={max(0.0, s['duration'] - FADE_OUT):.4f}:d={FADE_OUT},"
+                f"aresample=48000,aformat=channel_layouts=stereo,"
                 f"adelay={int(round(seg_start[s['index']] * 1000))}:all=1[v{i}];"
             )
         vfg.append(
@@ -2167,7 +2421,7 @@ def _prepare_audio(
         subprocess.run(
             ["ffmpeg", "-nostdin", "-y", "-loglevel", "error",
              *vin, "-filter_complex", "".join(vfg),
-             "-map", "[outv]", "-ac", "1", "-ar", "48000",
+             "-map", "[outv]", "-ac", "2", "-ar", "48000",
              "-c:a", "pcm_s16le", str(voice)],
             check=True, capture_output=True, cwd=work,
         )
@@ -2178,8 +2432,9 @@ def _prepare_audio(
             subprocess.run(
                 ["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", str(src),
                  "-af", f"afade=t=in:st=0:d={FADE_IN},"
-                        f"afade=t=out:st={max(0.0, s['duration'] - FADE_OUT):.4f}:d={FADE_OUT}",
-                 "-c:a", "pcm_s16le", str(dst)],
+                        f"afade=t=out:st={max(0.0, s['duration'] - FADE_OUT):.4f}:d={FADE_OUT},"
+                        f"aresample=48000,aformat=channel_layouts=stereo",
+                 "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le", str(dst)],
                 check=True, capture_output=True,
             )
             return dst
@@ -2199,56 +2454,69 @@ def _prepare_audio(
             check=True, capture_output=True, cwd=work,
         )
 
-    # 4. 音乐（可选）。试听型走音乐床（前景/BGM/自然播放事件序列）；
-    # 普通期走全片 BGM 铺底（旧路径，行为不变）。
+    # 4. 音乐与原声段混音（立体声 48kHz）：
+    # - 含 `## 音乐段`（无论是否兼含 `## 原声段`）：走统一音乐床 `_music_bed`；
+    # - 仅含 `## 原声段`（无 `## 音乐段`）：沿用 `01-topic.md` 的 BGM（在原声段槽位自动静音让路）
+    #   + 独立 `_soundbite_bed` 旁路侧链直混；
+    # - 普通期：走全片 BGM 铺底 `_bgm_bed`。
     _check_cancel()
     total = duration(voice)
-    if music_plan is not None:
+    has_music_blocks = bool(music_plan is not None and music_plan.get("has_music_blocks", True))
+    voice_raw = voice  # 4.5 要查混音前的人声轨（B1'：混音总长测不出人声位置错）
+    bed: Path | None = None
+    sb_bed: Path | None = None
+    if music_plan is not None and has_music_blocks:
         bed = _music_bed(music_plan, work, episode)
+    elif music_plan is not None:
+        want = float(music_plan["total_duration"])
+        sb_slots = [
+            (float(b["start"]), float(b["start"]) + float(b["dur"]))
+            for b in music_plan.get("blocks", [])
+            if b.get("kind") == "soundbite"
+        ]
+        bed = _bgm_bed(bgm_plan, want, work, mute_slots=sb_slots)
+        sb_bed = _soundbite_bed(music_plan, work, episode)
     else:
         bed = _bgm_bed(bgm_plan, total, work)
     _check_cancel()
-    voice_raw = voice  # 4.5 要查混音前的人声轨（B1'：混音总长测不出人声位置错）
-    if bed:
+
+    if bed or sb_bed:
         # sidechaincompress 的输出时长 = **先 EOF 的输入**（ffmpeg 8 实测，
         # 不是主输入时长）——试听型音乐床 796s、人声 510s，侧链先 EOF 会把
         # 音乐床尾部整段截掉（三审 S1'：natural 收尾 510-796s 静音消失）。
         # 侧链分支先 pad 到全轴：普通期 bed==voice 恒等长不踩，统一 pad 无害；
         # pad 出来的静音不触发压缩，旁白结束后的音乐段自然不被压。
-        want = (music_plan["total_duration"] if music_plan is not None
-                else total)
+        want = float(music_plan["total_duration"]) if music_plan is not None else total
         mixed = work / "mixed.wav"
-        # sidechaincompress：以人声为触发，口播一出声就把 BGM 压下去。
-        # 前景段旁白停、无触发信号，自然不被压——同一床两个状态，机制复用。
+        mix_inputs: list[str] = []
+        if bed and sb_bed:
+            mix_inputs = ["-i", str(bed), "-i", str(voice), "-i", str(sb_bed)]
+        elif bed:
+            mix_inputs = ["-i", str(bed), "-i", str(voice)]
+        else:
+            mix_inputs = ["-i", str(voice), "-i", str(sb_bed)]
+        mix_fg = build_stereo_mix_filter(
+            want, has_bgm=bed is not None, has_soundbite=sb_bed is not None,
+        )
         subprocess.run(
             ["ffmpeg", "-nostdin", "-y", "-loglevel", "error",
-             "-i", str(bed), "-i", str(voice),
-             "-filter_complex",
-             f"[1:a]apad=whole_dur={want:.3f},asplit=2[sc][vo];"
-             f"[0:a][sc]sidechaincompress=threshold={BGM_THRESHOLD}:ratio={BGM_RATIO}:"
-             f"attack={BGM_ATTACK}:release={BGM_RELEASE}:makeup=1[duck];"
-             f"[duck][vo]amix=inputs=2:duration=longest:normalize=0[out]",
-             "-map", "[out]", "-ac", "1", "-ar", "48000",
+             *mix_inputs,
+             "-filter_complex", mix_fg,
+             "-map", "[out]", "-ac", "2", "-ar", "48000",
              "-c:a", "pcm_s16le", str(mixed)],
             check=True, capture_output=True,
         )
         voice = mixed
 
-    # 4.5 试听型不变量：三条音视频轨分别校验时长，防「有轨没接时间轴」。
-    # 分开查（二轮审查 B1'）：混音后总长 = amix longest = max(bed, voice)，
-    # 人声位置错（挤在 0-222s）不改总长，查混音结果是测不出 F1 类回归的。
-    # 普通期不适用（没有时间轴）。
+    # 4.5 时间轴不变量：各音轨分别校验时长，防「有轨没接时间轴」。
     _check_cancel()
     if music_plan is not None:
         want = music_plan["total_duration"]
-        # 人声轨（混音前）必须铺到最后一段落结束；音乐床必须铺满全轴。
-        # 视频轨拼完就按帧核过（check_video_track，D145）：此前这里的容差是
-        # 「每段 1 帧」，191 段放过 6 s，3.6 s 的累积漂移正好在容差里。
         voice_end = max(s["start"] + s["dur"]
                         for s in music_plan["segments"])
         checks = [("人声轨", voice_raw, voice_end, 0.05)]
         if bed:
-            checks.append(("音乐床", bed, want, 0.05))
+            checks.append(("音乐床" if has_music_blocks else "BGM轨", bed, want, 0.05))
         checks.append(("混音轨", voice, want, 0.05))
         for name, p, want_len, tol in checks:
             got = duration(p)
@@ -2311,7 +2579,8 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
         starts.append(acc)
         acc += s["duration"]
     music_plan = _maybe_music_plan(episode, manifest)
-    if music_plan is not None:
+    has_music_blocks = bool(music_plan is not None and music_plan.get("has_music_blocks", True))
+    if music_plan is not None and has_music_blocks:
         # D89：BGM 出处在入口就核——01 的 `BGM:` 列表在试听型时间轴里不生效，此前要等到最后一步
         # 才以「音乐床时长不对——有轨没接时间轴」报出来（判据与 check_script「BGM 出处」同一份）
         from . import music as music_mod
@@ -2329,9 +2598,20 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
                 f"{music_mod.describe_gaps(gaps)}\n"
                 "     在空档前加背景铺底块，或把前一个前景块的 `过渡:` 改成 `降为 BGM`"
                 "（check_script「无音乐空档」同一判据）")
-    bgm_plan = None if music_plan is not None else _bgm_plan(episode, acc, starts)
+    if music_plan is None:
+        bgm_plan = _bgm_plan(episode, acc, starts)
+    elif not has_music_blocks:
+        # 仅含 `## 原声段` 而无 `## 音乐段`：沿用普通期 `01-topic.md` 的 `BGM:` 配置，
+        # 在原声段槽位自动淡出静音让路、槽后恢复，不强制 `状态: 背景铺底` 也不触发 D133。
+        bgm_plan = _bgm_plan(
+            episode,
+            float(music_plan["total_duration"]),
+            [float(s["start"]) for s in music_plan["segments"]],
+        )
+    else:
+        bgm_plan = None
 
-    # D145：画面轨按成片时间轴分帧。段落在成片里的区间——试听型取音乐时间轴，
+    # D145：画面轨按成片时间轴分帧。段落在成片里的区间——试听型/原声段取时间轴，
     # 普通期段落按配音实测时长首尾相接（与人声轨 concat 同一口径）。
     if music_plan is not None:
         seg_span = {s["index"]: (s["start"], s["start"] + s["dur"])
@@ -2352,6 +2632,7 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
 
     from . import chapters as chapters_mod
     resolved_chaps = None
+    resolved_doc = ()
     fonts_dir: Path | None = None
     if script_path.exists():
         chap_spec = chapters_mod.parse_script_chapters(script_path)
@@ -2360,6 +2641,11 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
                 episode, chap_spec, seg_span, music_plan, video_total
             )
             fonts_dir = chapters_mod.verify_hud_fonts()
+        doc_specs = chapters_mod.parse_script_doc_overlays(script_path)
+        if doc_specs:
+            resolved_doc = chapters_mod.resolve_doc_overlays(doc_specs, seg_span, music_plan)
+            if fonts_dir is None:
+                fonts_dir = chapters_mod.verify_hud_fonts()
     music_spans = chapters_mod.collect_music_hud_spans(music_plan, bgm_plan, video_total)
     music_font: str | None = None
     if music_spans and fonts_dir is None:
@@ -2518,15 +2804,28 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
             )
             if music_spans else None
         )
+        has_sub_chaps = bool(resolved_chaps and any(c.subs for c in resolved_chaps.chapters))
+        doc_hud = (
+            chapters_mod.build_doc_hud_ass(
+                resolved_doc, W, H,
+                has_top_bar=resolved_chaps is not None,
+                has_music_hud=bool(music_spans),
+                has_sub_chapters=has_sub_chaps,
+                margin_v=int(sub_style["margin_v"]),
+                font_size=int(FONT_SIZE),
+                bg_box=bool(sub_style["bg_box"]),
+            )
+            if resolved_doc else None
+        )
         ass = build_ass(segments, sub_audio, work / "vo.ass",
                         starts=seg_starts,
-                        # D86：试看块（音画同源）切自番剧集时，窗口内的原片中文台词一并上屏
+                        # D86 + M2：音画同源音乐段与独立原声段窗口内的原片中文台词一并上屏
                         extra=_avsync_cues(episode, music_plan) if music_plan is not None else None,
-                        hud=chapters_mod.merge_hud_parts(chap_hud, music_hud),
+                        hud=chapters_mod.merge_hud_parts(chap_hud, music_hud, doc_hud),
                         bg_box=bool(sub_style["bg_box"]),
                         margin_v=int(sub_style["margin_v"]))
         vf_ass = f"ass={ass.name}"
-        if fonts_dir is not None and (resolved_chaps is not None or music_spans):
+        if fonts_dir is not None and (resolved_chaps is not None or music_spans or resolved_doc):
             fonts_link = work / "_fonts"
             if not fonts_link.exists():
                 try:
@@ -2572,6 +2871,7 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
                 "-af", loudnorm_af,
                 *enc_args,
                 *audio_enc_args,
+                "-ac", "2",
                 "-shortest", "-movflags", "+faststart",
             ]
             # 净顶条是小画幅（如 1920x128）辅助资产，用 CPU libx264 veryfast crf 16 并发编码，
@@ -2593,6 +2893,7 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
                 "-af", loudnorm_af,
                 *enc_args,
                 *audio_enc_args,
+                "-ac", "2",
                 "-map", "0:v:0", "-map", "1:a:0", "-shortest",
                 "-movflags", "+faststart"])
         if resolved_chaps is not None:

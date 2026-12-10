@@ -1334,3 +1334,245 @@ class TestM1LiveActionRender:
         assert render._ffprobe(out_blur, "stream=width,height", "v:0") == "160,90"
 
 
+class TestM2SoundbiteStereoAndSpSubs:
+    """M2：原声段响度与短淡入、audio_stream 选轨、5.1 对白保护下混、立体声混音链与 SPxx 字幕放开。"""
+
+    def test_audio_slice_params区分原声段与音乐前景(self):
+        # 原声段：语音级 -16.0 LUFS + 默认 0.06s 短斜坡（可自定义）
+        sb_lufs, sb_fade = render.audio_slice_params({"kind": "soundbite", "label": "C1"})
+        assert sb_lufs == pytest.approx(render.SOUNDBITE_LUFS)
+        assert sb_fade == pytest.approx(0.06)
+        assert sb_lufs != pytest.approx(render.FOREGROUND_LUFS)
+        assert sb_fade < render.VOL_RAMP
+
+        sb_custom = render.audio_slice_params({"kind": "soundbite", "label": "C2", "fade_s": 0.12})
+        assert sb_custom == (pytest.approx(render.SOUNDBITE_LUFS), pytest.approx(0.12))
+
+        # 既有音乐段音画同源块行为保持不变（-19.0 LUFS + 0.5s）
+        mus_lufs, mus_fade = render.audio_slice_params({"label": "M1", "avsync": "EGOIST SP04"})
+        assert mus_lufs == pytest.approx(render.FOREGROUND_LUFS)
+        assert mus_fade == pytest.approx(render.VOL_RAMP)
+
+    def test_resolve_audio_stream_spec与5_1下混滤镜生成(self):
+        assert render.resolve_audio_stream_spec(None) == "a:0"
+        assert render.resolve_audio_stream_spec({}) == "a:0"
+        assert render.resolve_audio_stream_spec({"audio_stream": 2}) == "a:2"
+        with pytest.raises(SystemExit, match="audio_stream"):
+            render.resolve_audio_stream_spec({"audio_stream": -1})
+
+        assert render.surround_downmix_filter(None) is None
+        assert render.surround_downmix_filter(1) is None
+        assert render.surround_downmix_filter(2) is None
+        pan6 = render.surround_downmix_filter(6)
+        pan8 = render.surround_downmix_filter(8)
+        assert pan6 == render.SURROUND_DOWNMIX_FILTER == pan8
+        assert "0.707*FC" in pan6 and "0.35*BL" in pan6 and "0.35*SL" in pan6
+
+        cmd_51 = render.build_source_audio_extract_cmd(
+            Path("/tmp/film.mkv"), Path("/tmp/out.wav"), 12.5, 8.0,
+            audio_stream="a:1", channels=6,
+        )
+        assert "-map" in cmd_51 and cmd_51[cmd_51.index("-map") + 1] == "0:a:1"
+        assert "-af" in cmd_51 and cmd_51[cmd_51.index("-af") + 1] == render.SURROUND_DOWNMIX_FILTER
+        assert cmd_51[cmd_51.index("-ac") + 1] == "2"
+
+        cmd_20 = render.build_source_audio_extract_cmd(
+            Path("/tmp/film.mkv"), Path("/tmp/out.wav"), 12.5, 8.0,
+            audio_stream="a:0", channels=2,
+        )
+        assert "-af" not in cmd_20 and cmd_20[cmd_20.index("-ac") + 1] == "2"
+
+    def test_build_bgm_mute_expr与build_stereo_mix_filter纯函数(self):
+        assert render.build_bgm_mute_expr([]) is None
+        expr = render.build_bgm_mute_expr([(10.0, 20.0), (30.0, 35.0)], ramp_s=0.3)
+        assert expr is not None
+        assert "if(lt(t,9.700),1," in expr
+        assert "if(lt(t,20.000),0," in expr
+        assert "if(lt(t,35.000),0," in expr
+
+        # 槽位 0s 起始时不产生负时间区间
+        expr0 = render.build_bgm_mute_expr([(0.0, 5.0)], ramp_s=0.3)
+        assert expr0 is not None and expr0.startswith("if(lt(t,5.000),0,")
+
+        fg_bgm_sb = render.build_stereo_mix_filter(40.0, has_bgm=True, has_soundbite=True)
+        assert "aformat=channel_layouts=stereo[bed]" in fg_bgm_sb
+        assert "sidechaincompress" in fg_bgm_sb
+        assert "[duck][vo][sb]amix=inputs=3" in fg_bgm_sb
+
+        fg_sb_only = render.build_stereo_mix_filter(40.0, has_bgm=False, has_soundbite=True)
+        assert "sidechaincompress" not in fg_sb_only
+        assert "[vo][sb]amix=inputs=2" in fg_sb_only
+
+    def test_music_visual_slots支持原声段音画同源与压画面Broll(self):
+        plan = {
+            "segments": [{"index": 1, "start": 0.0, "dur": 10.0}],
+            "blocks": [
+                {"kind": "soundbite", "label": "C1", "start": 10.0, "dur": 8.0,
+                 "avsync": "奥本海默 SP01", "t0": 12.5, "visual": None},
+                {"kind": "soundbite", "label": "C2", "start": 18.0, "dur": 6.0,
+                 "avsync": "奥本海默 SP01", "t0": 30.0, "visual": "奥本海默 SP02 01:05.00"},
+            ],
+            "tracks": [],
+        }
+        assert render.music_visual_slots(plan) == [
+            (10.0, 8.0, "奥本海默 SP01 12.50"),
+            (18.0, 6.0, "奥本海默 SP02 01:05.00"),
+        ]
+
+    def test_SPxx原声字幕放开_有索引烧录_显式开无索引报错_未显式开无索引兼容跳过(self, tmp_path, monkeypatch):
+        from pipeline import subcues
+
+        monkeypatch.setattr(render.bgm, "anime_of", lambda ep: "奥本海默")
+        monkeypatch.setattr(render.bgm, "animes_of", lambda ep: ["奥本海默"])
+        cues_db = {
+            ("奥本海默", "SP01"): [(10.0, 13.0, "我成了死神。"), (14.0, 17.0, "世界的毁灭者。")],
+        }
+        monkeypatch.setattr(subcues, "load_cues", lambda anime, key: cues_db.get((anime, key)))
+
+        # 1. SP01 有索引且未设关 → 正常烧录同步中文字幕
+        sb_ok = {"kind": "soundbite", "label": "C1", "avsync": "奥本海默 SP01", "t0": 9.0, "dur": 10.0, "start": 20.0}
+        assert render._avsync_cues(tmp_path, {"blocks": [sb_ok]}) == [
+            (21.0, 24.0, "我成了死神。"),
+            (25.0, 28.0, "世界的毁灭者。"),
+        ]
+
+        # 2. SP01 设原声字幕: 关 → 跳过
+        sb_off = {**sb_ok, "src_subs": False}
+        assert render._avsync_cues(tmp_path, {"blocks": [sb_off]}) == []
+
+        # 3. SP02 无索引、未显式写开 → 静默跳过（兼容老 SP Live/MV）
+        sb_sp_default = {"kind": "soundbite", "label": "C2", "avsync": "奥本海默 SP02", "t0": 0.0, "dur": 5.0, "start": 0.0}
+        assert render._avsync_cues(tmp_path, {"blocks": [sb_sp_default]}) == []
+
+        # 4. SP02 无索引、显式写原声字幕: 开 → 硬报错
+        sb_sp_explicit = {**sb_sp_default, "src_subs_explicit": True}
+        with pytest.raises(SystemExit, match="原声字幕: 关"):
+            render._avsync_cues(tmp_path, {"blocks": [sb_sp_explicit]})
+
+    def test_仅有原声段时run不触发D89和D133并沿用01_BGM配置(self, tmp_path: Path, monkeypatch):
+        """解耦验证：只有 `## 原声段` 没有 `## 音乐段` 时，render.run 沿用 _bgm_plan 且不报 D89/D133。"""
+        ep = tmp_path / "ep"
+        (ep / "03-audio").mkdir(parents=True)
+        (ep / "01-topic.md").write_text("番: 奥本海默\nBGM:\n  - 主题曲\n", encoding="utf-8")
+        (ep / "02-script.md").write_text(
+            "## 段落 1\n\n配音：第一段。\n\n"
+            "## 原声段 C1\n\n来源: `奥本海默 SP01` 00:00.00-00:03.00\n原声字幕: 关\n",
+            encoding="utf-8",
+        )
+        from pipeline.align import compute_script_vo_hash
+        (ep / "03-audio" / "01.wav").write_bytes(b"")
+        (ep / "03-audio" / "manifest.json").write_text(
+            json.dumps({
+                "script_vo_hash": compute_script_vo_hash(ep / "02-script.md"),
+                "segments": [{"index": 1, "file": "01.wav", "duration": 2.0, "text": "第一段。", "sentences": None}],
+            }),
+            encoding="utf-8",
+        )
+        (ep / "04-clips.approved.json").write_text(
+            json.dumps({
+                "total_duration": 2.0,
+                "segments": [{"index": 1, "status": "ok", "duration": 2.0, "text": "第一段。",
+                              "clips": [{"source": str(tmp_path / "src.mp4"), "start": 0.0, "dur": 2.0}]}],
+            }),
+            encoding="utf-8",
+        )
+
+        seen_bgm_args: list[tuple] = []
+        fake_bgm_plan = [({"name": "主题曲", "path": "x.wav", "dur": 100.0, "lufs": -14.0}, 0.0, 0.0)]
+        monkeypatch.setattr(render, "_bgm_plan", lambda e, tot, sts: (seen_bgm_args.append((tot, sts)), fake_bgm_plan)[1])
+        monkeypatch.setattr(render, "verify_subtitles", lambda *a, **kw: None)
+        monkeypatch.setattr(render, "cut", lambda *a, **kw: None)
+        monkeypatch.setattr(render, "_still_frames", lambda *a, **kw: [(tmp_path / "sb.mp4", 3.0, 2.0, 72)])
+        monkeypatch.setattr(render, "check_video_track", lambda *a, **kw: None)
+        seen_prepare: list[tuple] = []
+        monkeypatch.setattr(
+            render, "_prepare_audio",
+            lambda e, ad, mf, mp, bp, w, **kw: (
+                seen_prepare.append((mp["has_music_blocks"], bp)),
+                (tmp_path / "voice.wav", {"input_i": "-16", "input_tp": "-2", "input_lra": "3", "input_thresh": "-26", "target_offset": "0"}),
+            )[1],
+        )
+        monkeypatch.setattr(render, "final_video_encoder_args", lambda: ["-c:v", "libx264"])
+        monkeypatch.setattr(render, "final_audio_encoder_args", lambda: ["-c:a", "aac", "-b:a", "256k", "-ar", "48000"])
+        monkeypatch.setattr(render.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", ""))
+
+        captured_cmds: list[list[str]] = []
+        monkeypatch.setattr(
+            render, "_write_final",
+            lambda e, w, cmd, *, extra_args=None: (captured_cmds.append(cmd), (e / render.FINAL).write_bytes(b"ok"), e / render.FINAL)[2],
+        )
+        render.run(ep)
+        assert seen_bgm_args == [(5.0, [0.0])]
+        assert seen_prepare == [(False, fake_bgm_plan)]
+        assert captured_cmds and "-ac" in captured_cmds[0]
+        assert captured_cmds[0][captured_cmds[0].index("-ac") + 1] == "2"
+
+    @needs_ffmpeg
+    def test_真实ffmpeg_5_1对白保护下混与BGM原声段静音让路(self, tmp_path: Path):
+        """实跑 ffmpeg 验证：5.1 中置 FC 对白被保住且输出 2ch；BGM 在原声段槽位实测能量静默、槽后恢复。"""
+        # 1. 构造 5.1 源片：中置 FC = 1000Hz（对白），环绕 BL/BR = 250Hz（环境声），其余静音
+        src_51 = tmp_path / "film_51.mkv"
+        subprocess.run([
+            "ffmpeg", "-nostdin", "-y", "-v", "error",
+            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=1.0",
+            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=1.0",
+            "-f", "lavfi", "-i", "sine=f=1000:r=48000:d=1.0",
+            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=1.0",
+            "-f", "lavfi", "-i", "sine=f=250:r=48000:d=1.0",
+            "-f", "lavfi", "-i", "sine=f=250:r=48000:d=1.0",
+            "-filter_complex",
+            "[0:a][1:a][2:a][3:a][4:a][5:a]join=inputs=6:channel_layout=5.1"
+            ":map=0.0-FL|1.0-FR|2.0-FC|3.0-LFE|4.0-BL|5.0-BR[a]",
+            "-map", "[a]", "-c:a", "flac", str(src_51),
+        ], check=True, capture_output=True)
+
+        out_wav = tmp_path / "downmix.wav"
+        cmd = render.build_source_audio_extract_cmd(src_51, out_wav, 0.0, 1.0, audio_stream="a:0", channels=6)
+        subprocess.run(cmd, check=True, capture_output=True)
+        assert render._ffprobe(out_wav, "stream=channels", "a:0") == "2"
+        # 5.1 对白保护下混：FC (0.707) 比环绕 BL/BR (0.35) 实测高 ~6 dB（20*log10(0.707/0.35)=6.1 dB）
+        import re as _re
+
+        def _band_db(freq: int) -> float:
+            r = subprocess.run([
+                "ffmpeg", "-nostdin", "-loglevel", "info", "-i", str(out_wav),
+                "-af", f"bandpass=f={freq}:width_type=h:w=80,volumedetect", "-f", "null", "-",
+            ], capture_output=True, text=True, check=True)
+            m = _re.search(r"mean_volume:\s*([-\d.]+)\s*dB", r.stderr)
+            assert m is not None
+            return float(m.group(1))
+
+        fc_db = _band_db(1000)
+        sur_db = _band_db(250)
+        assert fc_db - sur_db >= 5.0, f"中置对白({fc_db}dB)应明显高于环绕声({sur_db}dB)"
+
+        # 2. 真实立体声 BGM 经过 build_bgm_mute_expr 在 [2.0, 4.0] 槽位完全静音、槽前与槽后正常发声
+        bgm_src = tmp_path / "bgm_stereo.wav"
+        subprocess.run([
+            "ffmpeg", "-nostdin", "-y", "-v", "error",
+            "-f", "lavfi", "-i", "sine=f=440:r=48000:d=6.0",
+            "-f", "lavfi", "-i", "sine=f=660:r=48000:d=6.0",
+            "-filter_complex", "[0:a][1:a]join=inputs=2:channel_layout=stereo[a]",
+            "-map", "[a]", "-c:a", "pcm_s16le", str(bgm_src),
+        ], check=True, capture_output=True)
+        plan = [({"name": "测试BGM", "path": str(bgm_src), "dur": 6.0, "lufs": -16.0}, 0.0, 0.0)]
+        bed = render._bgm_bed(plan, 6.0, tmp_path, mute_slots=[(2.0, 4.0)])
+        assert bed is not None
+        assert render._ffprobe(bed, "stream=channels", "a:0") == "2"
+
+        def _window_mean_db(st: float, dur: float) -> float:
+            r = subprocess.run([
+                "ffmpeg", "-nostdin", "-loglevel", "info",
+                "-ss", f"{st:.2f}", "-t", f"{dur:.2f}", "-i", str(bed),
+                "-af", "volumedetect", "-f", "null", "-",
+            ], capture_output=True, text=True, check=True)
+            mm = _re.search(r"mean_volume:\s*([-\d.]+)\s*dB", r.stderr)
+            assert mm is not None
+            return float(mm.group(1))
+
+        assert _window_mean_db(0.8, 0.7) > -45.0, "槽前 BGM 应正常发声"
+        assert _window_mean_db(2.2, 1.6) < -80.0, "原声段槽内 BGM 必须静音让路"
+        assert _window_mean_db(4.5, 0.8) > -45.0, "槽后 BGM 必须恢复"
+
+
+

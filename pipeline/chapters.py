@@ -42,14 +42,31 @@ _HEADING_SUB_BAD = re.compile(r"^(?:##|#{4,})\s*子节")
 _HEADING_TITLE_BODY = re.compile(r"^\s*[·:：]\s*(.+?)\s*$")
 _HEADING_SEG = re.compile(r"^##\s*段落\s*(\S+)\s*$")
 _HEADING_MUSIC = re.compile(r"^##\s*音乐段\s*([^\s·:：]+)")
+_HEADING_SOUNDBITE = re.compile(r"^##\s*原声段\s*([^\s·:：]+)")
 _ANY_CHAPTER_HINT = re.compile(r"^#{2,}\s*(?:章节结束|章节|子节)", re.M)
 _BLOCK_BOUNDARY = re.compile(r"^(?:##\s+|#{2,}\s*(?:章节结束|章节|子节))")
 _STATUS_BGM = re.compile(r"^状态[：:]\s*背景铺底", re.M)
 _VO_LINE = re.compile(r"^配音[：:]\s*(.+)$", re.M)
 _AVSYNC = re.compile(r"^源片原声[：:]\s*`.+?`\s*(\d+):(\d{2}(?:\.\d+)?)-(\d+):(\d{2}(?:\.\d+)?)", re.M)
+_SOUNDBITE_RANGE = re.compile(r"^来源[：:]\s*`.+?`\s*(\d{1,3}):(\d{2}(?:\.\d+)?)-(\d{1,3}):(\d{2}(?:\.\d+)?)", re.M)
 _TIME_RANGE = re.compile(r"`.+?`\s*.*?(\d+):(\d{2})-(?:(\d+):(\d{2})|结束)")
 _BADGE_LINE = re.compile(r"^\s*进度条铭牌\s*[:：]\s*(.*?)\s*$")
 _BADGE_HINT = re.compile(r"^\s*进度条铭牌\b")
+_CORNER_TAG_LINE = re.compile(r"^[ \t]*角标[：:][ \t]*([^\r\n]*)$", re.M)
+_LOWER_THIRD_LINE = re.compile(r"^[ \t]*头衔[：:][ \t]*([^\r\n]*)$", re.M)
+
+# 纪实叠字 HUD 常量（方案 §4：Lower-third 默认 4.5s 按两行 10–18 字 3–4 字/秒阅读速度 + 淡入出留白，
+# 超过段长时自动夹紧至段长）
+LOWER_THIRD_DUR_S = 4.5
+CORNER_FONT_SIZE = 22
+CORNER_HEIGHT = 34.0
+CORNER_MAX_PX = 680.0
+LOWER_THIRD_NAME_SIZE = 32
+LOWER_THIRD_ROLE_SIZE = 22
+LOWER_THIRD_HEIGHT = 92.0
+LOWER_THIRD_MAX_PX = 760.0
+LOWER_THIRD_SUB_GAP = 24.0
+LOWER_THIRD_X = 64.0
 
 _ASS_NEWLINE = re.compile(r"[\r\n]+")
 
@@ -113,6 +130,36 @@ class MusicHudSpan:
     title: str
     start: float
     end: float
+
+
+@dataclass(frozen=True)
+class HudBox:
+    """1920x1080 坐标系下的轴对齐矩形盒（用于防重叠几何计算与安全区断言）。"""
+
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+
+
+@dataclass(frozen=True)
+class DocOverlaySpecItem:
+    """单个段落或原声段声明的纪实叠字规格（解析期，尚未映射成片时间）。"""
+
+    anchor: AnchorRef
+    label: str
+    corner: str | None = None
+    lower_third: tuple[str, str] | None = None
+
+
+@dataclass(frozen=True)
+class ResolvedDocOverlay:
+    """已映射到成片时间轴的纪实叠字事件。"""
+
+    start: float
+    end: float
+    corner: str | None = None
+    lower_third: tuple[str, str] | None = None
 
 
 def ass_escape(text: str) -> str:
@@ -236,6 +283,23 @@ def _parse_heading_events(
                 est_sec = _estimate_music_dur(body)
                 entities.append((ref, est_sec))
                 events.append(("entity", (ref, est_sec)))
+            i = j
+            continue
+
+        if m_sb := _HEADING_SOUNDBITE.match(line):
+            j = i + 1
+            while j < len(lines) and not _BLOCK_BOUNDARY.match(lines[j]):
+                j += 1
+            body = "\n".join(lines[i + 1:j])
+            ref = AnchorRef("soundbite", m_sb.group(1))
+            if sr := _SOUNDBITE_RANGE.search(body):
+                t0 = int(sr.group(1)) * 60 + float(sr.group(2))
+                t1 = int(sr.group(3)) * 60 + float(sr.group(4))
+                est_sec = max(1.0, t1 - t0)
+            else:
+                est_sec = 15.0
+            entities.append((ref, est_sec))
+            events.append(("entity", (ref, est_sec)))
             i = j
             continue
 
@@ -523,10 +587,11 @@ def _anchor_time(
         if idx not in seg_starts:
             raise SystemExit(f"FAIL 章节锚定的段落 {idx} 不在成片时间轴内")
         return seg_starts[idx]
-    if ref.kind == "music":
+    if ref.kind in ("music", "soundbite"):
         lbl = str(ref.key)
         if lbl not in music_starts:
-            raise SystemExit(f"FAIL 章节锚定的音乐段 {lbl} 不在成片时间轴内")
+            kind_name = "原声段" if ref.kind == "soundbite" else "音乐段"
+            raise SystemExit(f"FAIL 章节锚定的{kind_name} {lbl} 不在成片时间轴内")
         return music_starts[lbl]
     if ref.kind == "vo_fg_end":
         return vo_fg_end
@@ -855,6 +920,30 @@ def _normalize_music_spans(raw_spans: list[tuple[float, float, str]]) -> tuple[M
     return tuple(MusicHudSpan(t, st, ed) for st, ed, t in out if ed - st >= 0.2)
 
 
+def _subtract_slots(
+    raw_spans: list[tuple[float, float, str]],
+    mute_slots: list[tuple[float, float]],
+) -> list[tuple[float, float, str]]:
+    """从音乐区间中扣掉原声段静音让路槽位，使右上角歌名浮标在同期声期间隐去、槽后恢复。"""
+    if not mute_slots:
+        return raw_spans
+    slots = sorted((a, b) for a, b in mute_slots if b > a + 1e-6)
+    out: list[tuple[float, float, str]] = []
+    for st, ed, title in raw_spans:
+        cur = st
+        for a, b in slots:
+            if b <= cur:
+                continue
+            if a >= ed:
+                break
+            if a > cur + 1e-6:
+                out.append((cur, min(a, ed), title))
+            cur = max(cur, b)
+        if ed > cur + 1e-6:
+            out.append((cur, ed, title))
+    return out
+
+
 def collect_music_hud_spans(
     music_plan: dict | None,
     bgm_plan: list[tuple[dict, float, float]] | None,
@@ -862,7 +951,8 @@ def collect_music_hud_spans(
 ) -> tuple[MusicHudSpan, ...]:
     """从试听时间轴或普通期 BGM 计划收集全片所有音乐播放区间的展示歌名。"""
     raw: list[tuple[float, float, str]] = []
-    if music_plan is not None:
+    has_music_blocks = bool(music_plan is not None and music_plan.get("has_music_blocks", True))
+    if music_plan is not None and has_music_blocks:
         for tr in music_plan.get("tracks") or []:
             track_name = str(tr.get("name") or "")
             for ev in tr.get("events") or []:
@@ -896,6 +986,13 @@ def collect_music_hud_spans(
                 end_s = nxt_start if nxt_start <= start_s + eff_dur else start_s + eff_dur
             if end_s > start_s + 0.05:
                 raw.append((start_s, min(total_duration, end_s), title))
+        if music_plan is not None:
+            sb_slots = [
+                (float(b["start"]), float(b["start"]) + float(b["dur"]))
+                for b in (music_plan.get("blocks") or [])
+                if b.get("kind") == "soundbite"
+            ]
+            raw = _subtract_slots(raw, sb_slots)
     return _normalize_music_spans(raw)
 
 
@@ -1022,6 +1119,416 @@ def build_music_hud_ass(
             bold=0, extra_tags=fad_tag,
         ))
     return styles, events
+
+
+def boxes_intersect(a: HudBox, b: HudBox, *, eps: float = 1e-6) -> bool:
+    """两矩形盒是否严格相交（纯函数）。"""
+    return (
+        a.x0 < b.x1 - eps
+        and b.x0 < a.x1 - eps
+        and a.y0 < b.y1 - eps
+        and b.y0 < a.y1 - eps
+    )
+
+
+def subtitle_safe_zone(
+    width: int = 1920,
+    height: int = 1080,
+    *,
+    margin_v: int = 90,
+    font_size: int = 54,
+    bg_box: bool = False,
+) -> HudBox:
+    """底部字幕安全区（VO / SRC 占位带），Lower-third 必须严格位于其上方且不相交。纯函数。"""
+    band_h = float(margin_v) + float(font_size) * 2.0 + (16.0 if bg_box else 8.0)
+    return HudBox(0.0, max(0.0, float(height) - band_h), float(width), float(height))
+
+
+def top_hud_occupied_boxes(
+    width: int = 1920,
+    *,
+    has_top_bar: bool = False,
+    has_music_hud: bool = False,
+    has_sub_chapters: bool = False,
+) -> dict[str, HudBox]:
+    """返回当前启用的顶部既有 HUD 占位盒集合（章节顶栏、曲名浮标、子节左浮标）。纯函数。"""
+    boxes: dict[str, HudBox] = {}
+    if has_top_bar:
+        boxes["top_bar"] = HudBox(0.0, 0.0, float(width), BAR_HEIGHT)
+    if has_music_hud:
+        x_right = float(width) - (SIDE_PAD if has_top_bar else 36.0)
+        y0 = BAR_HEIGHT + 12.0 if has_top_bar else 30.0
+        max_pill_w = min(760.0, float(width) * 0.40)
+        boxes["music_hud"] = HudBox(x_right - max_pill_w, y0, x_right, y0 + 44.0)
+    if has_top_bar and has_sub_chapters:
+        boxes["sub_chapter"] = HudBox(32.0, BAR_HEIGHT + 18.0, 32.0 + MAX_SUB_TITLE_PX, BAR_HEIGHT + 54.0)
+    return boxes
+
+
+def compute_corner_box(
+    text: str,
+    *,
+    width: int = 1920,
+    has_top_bar: bool = False,
+    has_music_hud: bool = False,
+    has_sub_chapters: bool = False,
+) -> tuple[HudBox, str]:
+    """计算 `角标:` 出处标注的矩形盒与停靠侧（`right` / `left`），自动避开章节顶栏、曲名浮标与子节浮标。"""
+    pad_x = 14.0
+    text_w = estimate_text_px(text, CORNER_FONT_SIZE, fsp=0.6, bold=False)
+    pill_w = min(CORNER_MAX_PX + pad_x * 2.0, max(72.0, text_w + pad_x * 2.0))
+    margin_x = SIDE_PAD if has_top_bar else 36.0
+    y_base = BAR_HEIGHT + 12.0 if has_top_bar else 30.0
+
+    if not has_music_hud:
+        x1 = float(width) - margin_x
+        return HudBox(x1 - pill_w, y_base, x1, y_base + CORNER_HEIGHT), "right"
+    if not (has_top_bar and has_sub_chapters):
+        x0 = margin_x
+        return HudBox(x0, y_base, x0 + pill_w, y_base + CORNER_HEIGHT), "left"
+    # 顶栏 + 子节左浮标 + 曲名右浮标三者同时在位时，落在右上角曲名浮标正下方
+    x1 = float(width) - margin_x
+    y0 = y_base + 44.0 + 10.0
+    return HudBox(x1 - pill_w, y0, x1, y0 + CORNER_HEIGHT), "right"
+
+
+def compute_lower_third_box(
+    name: str,
+    role: str,
+    *,
+    width: int = 1920,
+    height: int = 1080,
+    margin_v: int = 90,
+    font_size: int = 54,
+    bg_box: bool = False,
+) -> HudBox:
+    """计算 `头衔:` Lower-third 两行受访人名条矩形盒，严格置于底部字幕安全区上方。"""
+    name_w = estimate_text_px(name, LOWER_THIRD_NAME_SIZE, fsp=0.8, bold=True)
+    role_w = estimate_text_px(role, LOWER_THIRD_ROLE_SIZE, fsp=0.5, bold=False)
+    pad_l, pad_r = 22.0, 26.0
+    card_w = min(
+        LOWER_THIRD_MAX_PX + pad_l + pad_r,
+        max(220.0, max(name_w, role_w) + pad_l + pad_r),
+    )
+    sub_zone = subtitle_safe_zone(width, height, margin_v=margin_v, font_size=font_size, bg_box=bg_box)
+    y1 = sub_zone.y0 - LOWER_THIRD_SUB_GAP
+    y0 = y1 - LOWER_THIRD_HEIGHT
+    return HudBox(LOWER_THIRD_X, y0, LOWER_THIRD_X + card_w, y1)
+
+
+def validate_doc_hud_geometry(
+    corner_box: HudBox | None,
+    lower_third_box: HudBox | None,
+    *,
+    width: int = 1920,
+    height: int = 1080,
+    has_top_bar: bool = False,
+    has_music_hud: bool = False,
+    has_sub_chapters: bool = False,
+    margin_v: int = 90,
+    font_size: int = 54,
+    bg_box: bool = False,
+) -> list[str]:
+    """校验纪实 HUD 与顶部既定 HUD、底部字幕安全区及画面边界两两不相交。返回违例列表。"""
+    errs: list[str] = []
+    sub_zone = subtitle_safe_zone(width, height, margin_v=margin_v, font_size=font_size, bg_box=bg_box)
+    top_boxes = top_hud_occupied_boxes(
+        width,
+        has_top_bar=has_top_bar,
+        has_music_hud=has_music_hud,
+        has_sub_chapters=has_sub_chapters,
+    )
+
+    if corner_box is not None:
+        if corner_box.x0 < 0 or corner_box.x1 > width or corner_box.y0 < 0 or corner_box.y1 > height:
+            errs.append(f"角标超出画面边界（{corner_box}）")
+        for name, tb in top_boxes.items():
+            if boxes_intersect(corner_box, tb):
+                errs.append(f"角标与顶部 HUD({name}) 相交")
+        if boxes_intersect(corner_box, sub_zone):
+            errs.append("角标与底部字幕安全区相交")
+
+    if lower_third_box is not None:
+        if (
+            lower_third_box.x0 < 0
+            or lower_third_box.x1 > width
+            or lower_third_box.y0 < 0
+            or lower_third_box.y1 > height
+        ):
+            errs.append(f"头衔条超出画面边界（{lower_third_box}）")
+        if boxes_intersect(lower_third_box, sub_zone):
+            errs.append(
+                f"头衔条底边 y={lower_third_box.y1:.1f} 侵入底部字幕安全区 y≥{sub_zone.y0:.1f}"
+            )
+        for name, tb in top_boxes.items():
+            if boxes_intersect(lower_third_box, tb):
+                errs.append(f"头衔条与顶部 HUD({name}) 相交")
+
+    if corner_box is not None and lower_third_box is not None and boxes_intersect(corner_box, lower_third_box):
+        errs.append("角标与头衔条相交")
+    return errs
+
+
+def _parse_lower_third_value(raw: str, owner: str) -> tuple[str, str]:
+    cleaned = raw.strip()
+    if not cleaned:
+        raise SystemExit(f"FAIL {owner} 的 `头衔:` 不能为空（应为 `头衔: <姓名> | <身份>`）")
+    sep = "|" if "|" in cleaned else ("｜" if "｜" in cleaned else None)
+    if sep is None:
+        raise SystemExit(f"FAIL {owner} 的 `头衔:` 缺少 `|` 分隔符（当前：{cleaned!r}，应为 `头衔: <姓名> | <身份>`）")
+    parts = [p.strip() for p in cleaned.split(sep)]
+    if len(parts) != 2 or not parts[0] or not parts[1]:
+        raise SystemExit(f"FAIL {owner} 的 `头衔:` 格式不对（当前：{cleaned!r}，应为 `头衔: <姓名> | <身份>`）")
+    name, role = parts
+    if estimate_text_px(name, LOWER_THIRD_NAME_SIZE, fsp=0.8, bold=True) > LOWER_THIRD_MAX_PX:
+        raise SystemExit(f"FAIL {owner} 的 `头衔:` 姓名过宽（>{LOWER_THIRD_MAX_PX:.0f}px）：{name!r}")
+    if estimate_text_px(role, LOWER_THIRD_ROLE_SIZE, fsp=0.5, bold=False) > LOWER_THIRD_MAX_PX:
+        raise SystemExit(f"FAIL {owner} 的 `头衔:` 身份过宽（>{LOWER_THIRD_MAX_PX:.0f}px）：{role!r}")
+    return name, role
+
+
+def parse_script_doc_overlays(script_path: Path) -> tuple[DocOverlaySpecItem, ...]:
+    """解析稿件中 `## 段落` 与 `## 原声段` 块的可选 `角标:` / `头衔:` 字段；均未写返回空元组。"""
+    text = script_path.read_text(encoding="utf-8").replace("\r\n", "\n")
+    lines = text.split("\n")
+    items: list[DocOverlaySpecItem] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        m_seg = _HEADING_SEG.match(line)
+        m_sb = None if m_seg else _HEADING_SOUNDBITE.match(line)
+        if not (m_seg or m_sb):
+            i += 1
+            continue
+        j = i + 1
+        while j < len(lines) and not _BLOCK_BOUNDARY.match(lines[j]):
+            j += 1
+        body = "\n".join(lines[i + 1:j])
+        if m_seg:
+            raw_lbl = m_seg.group(1)
+            try:
+                seg_key: int | str = int(raw_lbl)
+            except ValueError:
+                seg_key = raw_lbl
+            anchor = AnchorRef("seg", seg_key)
+            owner = f"段落 {raw_lbl}"
+        else:
+            assert m_sb is not None
+            raw_lbl = m_sb.group(1)
+            anchor = AnchorRef("soundbite", raw_lbl)
+            owner = f"原声段 {raw_lbl}"
+
+        corners = [m.group(1).strip() for m in _CORNER_TAG_LINE.finditer(body)]
+        lts = [m.group(1).strip() for m in _LOWER_THIRD_LINE.finditer(body)]
+        if len(corners) > 1:
+            raise SystemExit(f"FAIL {owner} 重复声明了 {len(corners)} 条 `角标:`（每块至多一条）")
+        if len(lts) > 1:
+            raise SystemExit(f"FAIL {owner} 重复声明了 {len(lts)} 条 `头衔:`（每块至多一条）")
+
+        corner_val: str | None = None
+        if corners:
+            if not corners[0]:
+                raise SystemExit(f"FAIL {owner} 的 `角标:` 不能为空")
+            if estimate_text_px(corners[0], CORNER_FONT_SIZE, fsp=0.6, bold=False) > CORNER_MAX_PX:
+                raise SystemExit(f"FAIL {owner} 的 `角标:` 文字过宽（>{CORNER_MAX_PX:.0f}px）：{corners[0]!r}")
+            corner_val = corners[0]
+
+        lt_val: tuple[str, str] | None = None
+        if lts:
+            lt_val = _parse_lower_third_value(lts[0], owner)
+
+        if corner_val is not None or lt_val is not None:
+            items.append(DocOverlaySpecItem(anchor=anchor, label=owner, corner=corner_val, lower_third=lt_val))
+        i = j
+    return tuple(items)
+
+
+def resolve_doc_overlays(
+    specs: tuple[DocOverlaySpecItem, ...],
+    seg_span: dict[int, tuple[float, float]],
+    music_plan: dict | None,
+) -> tuple[ResolvedDocOverlay, ...]:
+    """将纪实叠字规格映射到真实成片时间轴。"""
+    sb_spans = {
+        str(b["label"]): (float(b["start"]), float(b["start"]) + float(b["dur"]))
+        for b in (music_plan or {}).get("blocks", [])
+        if b.get("kind") == "soundbite"
+    }
+    out: list[ResolvedDocOverlay] = []
+    for sp in specs:
+        if sp.anchor.kind == "seg":
+            try:
+                idx = int(sp.anchor.key)
+            except (TypeError, ValueError):
+                raise SystemExit(f"FAIL {sp.label} 的段落号不是整数：{sp.anchor.key!r}") from None
+            if idx not in seg_span:
+                raise SystemExit(f"FAIL {sp.label} 不在成片时间轴内，无法放置纪实 HUD")
+            st, ed = seg_span[idx]
+        else:
+            lbl = str(sp.anchor.key)
+            if lbl not in sb_spans:
+                raise SystemExit(f"FAIL {sp.label} 不在成片时间轴内，无法放置纪实 HUD")
+            st, ed = sb_spans[lbl]
+        if ed > st + 1e-3:
+            out.append(ResolvedDocOverlay(start=st, end=ed, corner=sp.corner, lower_third=sp.lower_third))
+    return tuple(out)
+
+
+def build_doc_hud_ass(
+    overlays: tuple[ResolvedDocOverlay, ...],
+    width: int = 1920,
+    height: int = 1080,
+    *,
+    has_top_bar: bool = False,
+    has_music_hud: bool = False,
+    has_sub_chapters: bool = False,
+    margin_v: int = 90,
+    font_size: int = 54,
+    bg_box: bool = False,
+) -> tuple[str, list[str]] | None:
+    """生成纪实叠字（`角标:` 与 `头衔:` Lower-third）的 ASS 样式与事件列表；空输入返回 None。"""
+    if not overlays:
+        return None
+    sans_font = str(paths.conf("hud.sans_font", "Source Han Sans SC"))
+    serif_font = str(paths.conf("hud.serif_font", "Songti SC"))
+    styles = (
+        f"Style: HUD_DOC_CORNER,{sans_font},{CORNER_FONT_SIZE},&H00EEF4F7,&H60120E0B,&H80120E0B,0,0,0,0,100,100,0,0,1,0.6,0.8,4,0,0,0,1\n"
+        f"Style: HUD_DOC_NAME,{serif_font},{LOWER_THIRD_NAME_SIZE},&H00EEF4F7,&H55120E0B,&H85120E0B,-1,0,0,0,100,100,0,0,1,0.9,0.9,7,0,0,0,1\n"
+        f"Style: HUD_DOC_ROLE,{sans_font},{LOWER_THIRD_ROLE_SIZE},&H00D8DEE4,&H55120E0B,&H85120E0B,0,0,0,0,100,100,0,0,1,0.7,0.8,7,0,0,0,1\n"
+        f"Style: HUD_DRAW,{sans_font},20,&H00EEF4F7,&H00120E0B,&H00120E0B,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1\n"
+    )
+    events: list[str] = []
+    for ov in overlays:
+        seg_dur = max(0.0, ov.end - ov.start)
+        if seg_dur <= 1e-3:
+            continue
+        c_box: HudBox | None = None
+        c_side = "right"
+        if ov.corner:
+            c_box, c_side = compute_corner_box(
+                ov.corner,
+                width=width,
+                has_top_bar=has_top_bar,
+                has_music_hud=has_music_hud,
+                has_sub_chapters=has_sub_chapters,
+            )
+        lt_box: HudBox | None = None
+        if ov.lower_third:
+            lt_box = compute_lower_third_box(
+                ov.lower_third[0],
+                ov.lower_third[1],
+                width=width,
+                height=height,
+                margin_v=margin_v,
+                font_size=font_size,
+                bg_box=bg_box,
+            )
+        errs = validate_doc_hud_geometry(
+            c_box,
+            lt_box,
+            width=width,
+            height=height,
+            has_top_bar=has_top_bar,
+            has_music_hud=has_music_hud,
+            has_sub_chapters=has_sub_chapters,
+            margin_v=margin_v,
+            font_size=font_size,
+            bg_box=bg_box,
+        )
+        if errs:
+            raise SystemExit("FAIL 纪实 HUD 布局安全区校验失败：" + "；".join(errs))
+
+        if ov.corner and c_box is not None:
+            c_fad = min(250, max(0, round(seg_dur * 1000) // 5))
+            fad_tag = f"\\fad({c_fad},{c_fad})" if c_fad > 0 else ""
+            mid_y = (c_box.y0 + c_box.y1) / 2.0
+            events.append(_rect_evt(
+                11, ov.start, ov.end, c_box.x0, c_box.y0, c_box.x1, c_box.y1,
+                C_BAR_BG, alpha="5A", extra_tags=fad_tag,
+            ))
+            if c_side == "right":
+                events.append(_rect_evt(
+                    12, ov.start, ov.end, c_box.x1 - 3.0, c_box.y0, c_box.x1, c_box.y1,
+                    C_GOLD, alpha="24", extra_tags=fad_tag,
+                ))
+                events.append(_text_evt(
+                    14, "HUD_DOC_CORNER", ov.start, ov.end, c_box.x1 - 14.0, mid_y, ov.corner,
+                    size=CORNER_FONT_SIZE, color=C_WHITE, alpha="18", fsp=0.6, an=6,
+                    bord=0.5, shad=0.8, bold=0, extra_tags=fad_tag,
+                ))
+            else:
+                events.append(_rect_evt(
+                    12, ov.start, ov.end, c_box.x0, c_box.y0, c_box.x0 + 3.0, c_box.y1,
+                    C_GOLD, alpha="24", extra_tags=fad_tag,
+                ))
+                events.append(_text_evt(
+                    14, "HUD_DOC_CORNER", ov.start, ov.end, c_box.x0 + 14.0, mid_y, ov.corner,
+                    size=CORNER_FONT_SIZE, color=C_WHITE, alpha="18", fsp=0.6, an=4,
+                    bord=0.5, shad=0.8, bold=0, extra_tags=fad_tag,
+                ))
+
+        if ov.lower_third and lt_box is not None:
+            name, role = ov.lower_third
+            lt_dur = min(LOWER_THIRD_DUR_S, seg_dur)
+            lt_end = ov.start + lt_dur
+            lt_fad = min(350, max(0, round(lt_dur * 1000) // 4))
+            fad_tag = f"\\fad({lt_fad},{lt_fad})" if lt_fad > 0 else ""
+            events.append(_rect_evt(
+                11, ov.start, lt_end, lt_box.x0, lt_box.y0, lt_box.x1, lt_box.y1,
+                C_BAR_BG, alpha="38", extra_tags=fad_tag,
+            ))
+            events.append(_rect_evt(
+                12, ov.start, lt_end, lt_box.x0, lt_box.y0, lt_box.x0 + 4.0, lt_box.y1,
+                C_GOLD, alpha="08", extra_tags=fad_tag,
+            ))
+            events.append(_text_evt(
+                14, "HUD_DOC_NAME", ov.start, lt_end, lt_box.x0 + 22.0, lt_box.y0 + 14.0, name,
+                size=LOWER_THIRD_NAME_SIZE, color=C_WHITE, alpha="00", fsp=0.8, an=7,
+                bord=0.9, shad=0.9, bold=900, extra_tags=fad_tag,
+            ))
+            events.append(_text_evt(
+                14, "HUD_DOC_ROLE", ov.start, lt_end, lt_box.x0 + 22.0, lt_box.y0 + 56.0, role,
+                size=LOWER_THIRD_ROLE_SIZE, color=C_SUBTLE, alpha="10", fsp=0.5, an=7,
+                bord=0.7, shad=0.8, bold=0, extra_tags=fad_tag,
+            ))
+    return styles, events
+
+
+def check_script_doc_overlays(
+    script_path: Path,
+    *,
+    margin_v: int = 90,
+    font_size: int = 54,
+    bg_box: bool = False,
+) -> tuple[bool, str] | None:
+    """供 `check_script` 调用的纪实叠字 HUD 检查；未声明 `角标:`/`头衔:` 返回 None。"""
+    try:
+        specs = parse_script_doc_overlays(script_path)
+    except SystemExit as exc:
+        return (False, str(exc).removeprefix("FAIL ").strip())
+    if not specs:
+        return None
+    n_corner = sum(1 for s in specs if s.corner)
+    n_lt = sum(1 for s in specs if s.lower_third)
+    for sp in specs:
+        c_box = compute_corner_box(sp.corner)[0] if sp.corner else None
+        lt_box = (
+            compute_lower_third_box(
+                sp.lower_third[0], sp.lower_third[1], margin_v=margin_v, font_size=font_size, bg_box=bg_box,
+            )
+            if sp.lower_third else None
+        )
+        errs = validate_doc_hud_geometry(
+            c_box, lt_box, margin_v=margin_v, font_size=font_size, bg_box=bg_box,
+        )
+        if errs:
+            return (False, f"{sp.label}：" + "；".join(errs))
+    parts = []
+    if n_corner:
+        parts.append(f"{n_corner} 处角标")
+    if n_lt:
+        parts.append(f"{n_lt} 处头衔条")
+    return (True, "、".join(parts) + "，格式与安全区合法")
 
 
 def merge_hud_parts(*parts: tuple[str, list[str]] | None) -> tuple[str, list[str]] | None:

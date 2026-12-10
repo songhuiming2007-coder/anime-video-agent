@@ -41,7 +41,7 @@ SEGMENT_BLOCK_RE = re.compile(
 # 段落标题与 SEGMENT_BLOCK_RE 同口径（行尾不允许多余后缀），并在任意 `## ` 二级标题或 `### 子节` 截断。
 _STRUCT_HEAD_RE = re.compile(
     r"^(?:##\s*(?P<seg_kw>段落)\s*(?P<seg_label>\S+)[ \t]*$"
-    r"|##\s*(?P<mus_kw>音乐段)\s*(?P<mus_label>[^\s·:：]+)"
+    r"|##\s*(?P<mus_kw>音乐段|原声段)\s*(?P<mus_label>[^\s·:：]+)"
     r"|##\s+|###\s*子节)",
     re.M,
 )
@@ -92,7 +92,7 @@ def iter_segment_blocks_with_music_gap(text: str) -> list[tuple[str, str, bool]]
         if m.group("seg_kw") is not None:
             kind, label = "段落", m.group("seg_label")
         elif m.group("mus_kw") is not None:
-            kind, label = "音乐段", m.group("mus_label")
+            kind, label = m.group("mus_kw"), m.group("mus_label")
         else:
             continue
         line_end = norm.find("\n", m.start())
@@ -111,7 +111,7 @@ def iter_segment_blocks_with_music_gap(text: str) -> list[tuple[str, str, bool]]
         for nxt_kind, _, _ in items[i + 1 :]:
             if nxt_kind == "段落":
                 break
-            if nxt_kind == "音乐段":
+            if nxt_kind in ("音乐段", "原声段"):
                 has_fg_music_before_next_seg = True
         out.append((label, body, has_fg_music_before_next_seg))
     return out

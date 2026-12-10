@@ -693,3 +693,108 @@ def test_空曲名不吞下一行_各种音乐段标题与自然收尾透传曲�
     assert evs_b[-1]["vol"] == "natural" and evs_b[-1]["music_display"] == "无"
 
 
+class TestSoundbiteProtocol:
+    """M2：独立 `## 原声段` 协议、与普通 BGM 解耦、以及与 `## 音乐段` 统一时间轴编排。"""
+
+    def test_解析原声段默认与完整字段(self, tmp_path: Path):
+        sc = tmp_path / "02-script.md"
+        sc.write_text(
+            "## 段落 1\n\n配音：第一段。\n\n"
+            "## 原声段 C1 · 采访原声\n\n"
+            "来源: `奥本海默 SP01` 01:12.50-01:28.00\n\n"
+            "## 原声段 C2 · 压画面同期声\n\n"
+            "来源: `奥本海默 S01E01` 120:05.00-120:15.00\n"
+            "原声字幕: 关\n"
+            "画面: 奥本海默 SP02 00:05.00\n"
+            "淡入出: 0.12\n\n"
+            "## 原声段 C3 · 显式开字幕SP\n\n"
+            "来源: `奥本海默 SP03` 00:10.00-00:20.00\n"
+            "原声字幕: 开\n",
+            encoding="utf-8",
+        )
+        sbs = m.parse_script_soundbites(sc)
+        assert [b.label for b in sbs] == ["C1", "C2", "C3"]
+        assert sbs[0].source == "奥本海默 SP01"
+        assert (sbs[0].t0, sbs[0].t1) == (72.5, 88.0)
+        assert sbs[0].src_subs is True and sbs[0].src_subs_explicit is False
+        assert sbs[0].visual is None and sbs[0].fade_s == pytest.approx(m.SOUNDBITE_FADE_S)
+        assert sbs[1].source == "奥本海默 S01E01"
+        assert (sbs[1].t0, sbs[1].t1) == (7205.0, 7215.0)
+        assert sbs[1].src_subs is False and sbs[1].visual == "奥本海默 SP02 00:05.00"
+        assert sbs[1].fade_s == pytest.approx(0.12)
+        assert sbs[2].src_subs is True and sbs[2].src_subs_explicit is True
+        # parse_script_music 不混入原声段
+        assert m.parse_script_music(sc) == []
+        assert m.has_timeline_blocks(sc) is True
+
+    @pytest.mark.parametrize(
+        "body,match",
+        [
+            ("## 原声段 C1\n\n原声字幕: 开\n", "缺 `来源:`"),
+            ("## 原声段 C1\n\n来源: 奥本海默 SP01 00:10-00:20\n", "格式不对"),
+            ("## 原声段 C1\n\n来源: `奥本海默 BADKEY` 00:10-00:20\n", "源片键格式不对"),
+            ("## 原声段 C1\n\n来源: `奥本海默 SP01` 00:20-00:10\n", "区间为空"),
+            ("## 原声段 C1\n\n来源: `奥本海默 SP01` 00:10-00:20\n原声字幕: 随便\n", "开 / 关"),
+            ("## 原声段 C1\n\n来源: `奥本海默 SP01` 00:10-00:20\n淡入出: -0.1\n", "超出合法范围"),
+            ("## 原声段 C1\n\n来源: `奥本海默 SP01` 00:10-00:12\n淡入出: 1.5\n", "超过片段时长"),
+            ("## 原声段 C1\n\n来源: `奥本海默 SP01` 00:10-00:20\n画面: 无时间码\n", "画面:.*格式不对"),
+        ],
+    )
+    def test_原声段语法错误当场拦截(self, tmp_path: Path, body: str, match: str):
+        sc = tmp_path / "02-script.md"
+        sc.write_text(body, encoding="utf-8")
+        with pytest.raises(SystemExit, match=match):
+            m.parse_script_soundbites(sc)
+
+    def test_仅有原声段_不强绑音乐铺底_不触发D89和D133(self, tmp_path: Path):
+        sc = tmp_path / "02-script.md"
+        sc.write_text(
+            "## 段落 1\n\n配音：第一段。\n\n"
+            "## 原声段 C1\n\n来源: `奥本海默 SP01` 00:10.00-00:25.00\n\n"
+            "## 段落 2\n\n配音：第二段。\n",
+            encoding="utf-8",
+        )
+        manifest = {"segments": [{"index": 1, "duration": 10.0}, {"index": 2, "duration": 12.0}]}
+        plan = m.build_timeline(tmp_path, manifest, {"tracks": {}})
+        assert plan["has_music_blocks"] is False
+        assert plan["tracks"] == []
+        assert plan["total_duration"] == pytest.approx(37.0)
+        assert [(s["index"], s["start"], s["dur"]) for s in plan["segments"]] == [
+            (1, 0.0, 10.0),
+            (2, 25.0, 12.0),
+        ]
+        (blk,) = plan["blocks"]
+        assert blk["kind"] == "soundbite" and blk["label"] == "C1"
+        assert blk["start"] == pytest.approx(10.0) and blk["dur"] == pytest.approx(15.0)
+        assert blk["fade_s"] == pytest.approx(0.06)
+        # D89：没有 `## 音乐段`，01-topic.md 的 BGM 列表继续有效，bgm_source_issue 返回 None
+        assert bgm_source_issue(m.parse_script_music(sc), _TOPIC) is None
+
+    def test_音乐段与原声段共存_铺底跨原声段让路接续且严密铺满全轴(self, tmp_path: Path):
+        sc = tmp_path / "02-script.md"
+        sc.write_text(
+            "## 音乐段 B1 · 铺底\n\n音乐: `测试曲甲` 完整版 00:00\n状态: 背景铺底\n\n"
+            "## 段落 1\n\n配音：第一段。\n\n"
+            "## 原声段 C1 · 对白\n\n来源: `奥本海默 S01E01` 00:10.00-00:20.00\n\n"
+            "## 段落 2\n\n配音：第二段。\n\n"
+            "## 音乐段 M1 · 试听\n\n音乐: `测试曲乙` 完整版 00:00-00:15\n"
+            "状态: 前景试听，旁白停止\n过渡: 淡出\n",
+            encoding="utf-8",
+        )
+        manifest = {"segments": [{"index": 1, "duration": 8.0}, {"index": 2, "duration": 12.0}]}
+        plan = m.build_timeline(tmp_path, manifest, _bgm())
+        assert plan["has_music_blocks"] is True
+        # 段1 [0,8) + C1 [8,18) + 段2 [18,30) + M1 [30,45) = 45s
+        assert plan["total_duration"] == pytest.approx(45.0)
+        assert [(s["index"], s["start"]) for s in plan["segments"]] == [(1, 0.0), (2, 18.0)]
+        evs_a = {tr["name"]: tr["events"] for tr in plan["tracks"]}["测试曲甲"]
+        # 曲甲在 C1 [8, 18) 槽位暂停静音让路，槽后从曲内 8.0s 续播 12s 到 M1 边界 30.0s
+        assert evs_a == [
+            {"t0": 0.0, "t1": 8.0, "vol": "bgm", "at": 0.0, "underlay": True},
+            {"t0": 8.0, "t1": 20.0, "vol": "bgm", "at": 18.0, "underlay": True},
+        ]
+        # 原声段计入覆盖，全轴无音乐空档
+        assert m.music_gaps(plan) == []
+
+
+

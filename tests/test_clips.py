@@ -1818,3 +1818,30 @@ def test_SP100锚点端到端排出_D127(tmp_path, monkeypatch, capsys):
     assert seg["status"] == "ok"
     assert {x["anime"] for x in seg["clips"]} == {"ep-patch"}
     assert {x["episode"] for x in seg["clips"]} == {100}, "指到 SP10 就是前缀被吃了"
+
+
+def test_parse_shots_原声段与缩进角标头衔不串进段落(tmp_path):
+    """M2：段落后的 `## 原声段` 截断在块边界外，且 `锚点:` 下的缩进 `角标:`/`头衔:` 不被续行吞噬。"""
+    sc = tmp_path / "02-script.md"
+    sc.write_text(
+        "## 段落 1\n\n"
+        "配音：第一段。\n\n"
+        "画面：\n"
+        "  锚点: S01E01 01:00\n"
+        "  角标: 资料画面：BBC 1969\n"
+        "  头衔: 罗伯特·奥本海默 | 理论物理学家\n\n"
+        "## 原声段 C1 · 采访\n\n"
+        "来源: `S01E01` 02:00.00-02:12.00\n"
+        "画面: S01E01 03:00.00\n"
+        "角标: 资料画面：NBC 1965\n\n"
+        "## 段落 2\n\n"
+        "配音：第二段。\n\n"
+        "画面：\n"
+        "  查询: 关键对白\n",
+        encoding="utf-8",
+    )
+    shots = c.parse_shots(sc, animes=["奥本海默"])
+    assert len(shots) == 2
+    assert shots[0]["anchor"]["raw"] == "S01E01 01:00"
+    assert shots[1]["query"] == "关键对白"
+

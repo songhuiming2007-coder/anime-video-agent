@@ -192,7 +192,7 @@ ANCHOR_TC = re.compile(
 # 与 clips._ANCHOR_FIELD 同口径（2026-09-07 单段多锚点）：`锚点:` 行后续的
 # 缩进行都是锚点列表的一部分，直到下一个已知字段、空行或段落块尾。
 _ANCHOR_FIELD = re.compile(
-    r"^\s*锚点[：:][ \t]*([^\n]+(?:\n[ \t]+(?!\s*(?:查询|备选|人物|场景|集|画面|锚点|复用)[：:])[^\n]*)*)",
+    r"^\s*锚点[：:][ \t]*([^\n]+(?:\n[ \t]+(?!\s*(?:查询|备选|人物|场景|集|画面|锚点|复用|角标|头衔|来源|原声字幕|淡入出)[：:])[^\n]*)*)",
     re.M)
 
 
@@ -1115,12 +1115,23 @@ def run(path: Path) -> list[Check]:
 
     add("备选覆盖（允许留空）", True, f"{len(alts)}/{len(vo)}")
 
+    _check_soundbites(path, add)
     _check_avsync_subs(path, add)
     _check_bgm_source(path, add)
     _check_music_gaps(path, add)
     from . import chapters
     if (chap_res := chapters.check_script_chapters(path, CPM, voice_cpms=parse_voice_cpm_map(voice_cfg))) is not None:
         add("章节顶栏", chap_res[0], chap_res[1])
+    if re.search(r"^[ \t]*(?:角标|头衔)[：:]", text, re.M):
+        from . import render as render_mod
+        sub_style = render_mod.resolve_subtitle_style(path.parent, main_plan)
+        if (doc_res := chapters.check_script_doc_overlays(
+            path,
+            margin_v=int(sub_style["margin_v"]),
+            font_size=int(render_mod.FONT_SIZE),
+            bg_box=bool(sub_style["bg_box"]),
+        )) is not None:
+            add("纪实叠字 HUD", doc_res[0], doc_res[1])
 
     return checks
 
@@ -1245,30 +1256,150 @@ def _check_subtitle_layout(path: Path, text: str, add) -> None:
         add("字幕每卡一行", True, f"共 {len(rep.cards)} 张卡，均单行放得下{suffix}")
 
 
-def _check_avsync_subs(path: Path, add) -> None:
-    """D86「试看字幕」：切自番剧集的试看块，窗口里有几句原片台词会上屏。
+def _check_soundbites(path: Path, add) -> None:
+    """M2 独立 `## 原声段` 机检：语法与时间区间、源片存在与越界、原声字幕索引存在性。"""
+    text = path.read_text(encoding="utf-8")
+    if not re.search(r"^##\s*原声段\b", text, re.M):
+        return
+    from . import music, subcues
+    from .render import MAX_SLOW, _hhmmss_to_sec, _resolve_tag
 
-    写稿时就让人看到：0 句（多半是纯画面，或窗口写错了）、缺该集字幕索引（渲出来是
-    无字幕的日语对白），不必等到 06 渲染才炸。SP 素材（Live / MV）不配字幕、不计入；
-    全篇没有番剧集试看块时这一项不出现。
-    """
+    try:
+        sbs = music.parse_script_soundbites(path)
+    except SystemExit as e:
+        add("原声段语法", False, str(e).removeprefix("FAIL ").strip())
+        return
+    if not sbs:
+        add("原声段语法", False, "发现了 `## 原声段` 标题但缺少编号（应为 `## 原声段 C1`）")
+        return
+    add("原声段语法", True, f"{len(sbs)} 个原声段，语法与时间区间合法")
+
+    ep = path.parent
+    animes = bgm.animes_of(ep)
+    patch_name = _patch_pool_name(ep)
+    if not animes and not bgm.anime_of(ep):
+        add("原声段源片存在", False,
+            "跳过不可判定：01-topic.md 没写「番:」字段，读不到池名（S9 跳过不是通过）")
+    else:
+        from . import ingest
+        cache: dict[str, dict] = {}
+        bad_src: list[str] = []
+        unavailable: list[str] = []
+
+        def _get_pool_sources(pool: str) -> dict | None:
+            if pool not in cache:
+                try:
+                    cache[pool] = (
+                        _patch_sources(ep) if patch_name and pool == patch_name
+                        else ingest.load_sources(pool)
+                    )
+                except SystemExit as e:
+                    unavailable.append(str(e))
+                    return None
+            return cache[pool]
+
+        for sb in sbs:
+            try:
+                pool, key = _resolve_tag(ep, sb.source)
+            except SystemExit as e:
+                bad_src.append(f"{sb.label}：{str(e).removeprefix('FAIL ')}")
+                continue
+            sources = _get_pool_sources(pool)
+            if sources is not None:
+                if key not in sources:
+                    bad_src.append(f"{sb.label}「{pool} {key}」未入库")
+                elif sb.t1 > float(sources[key]["duration"]) + 0.1:
+                    bad_src.append(
+                        f"{sb.label}「{pool} {key} {sb.t0:.1f}-{sb.t1:.1f}s」"
+                        f"超出片长（{float(sources[key]['duration']):.1f}s）"
+                    )
+            if sb.visual:
+                ep_tag, start_s = sb.visual.rsplit(" ", 1)
+                try:
+                    vpool, vkey = _resolve_tag(ep, ep_tag)
+                    vstart = _hhmmss_to_sec(start_s)
+                except SystemExit as e:
+                    bad_src.append(f"{sb.label} 画面：{str(e).removeprefix('FAIL ')}")
+                    continue
+                vsources = _get_pool_sources(vpool)
+                if vsources is not None:
+                    if vkey not in vsources:
+                        bad_src.append(f"{sb.label} 画面「{vpool} {vkey}」未入库")
+                    else:
+                        vdur = float(vsources[vkey]["duration"])
+                        avail = vdur - vstart
+                        need = sb.t1 - sb.t0
+                        if avail <= 0:
+                            bad_src.append(
+                                f"{sb.label} 画面起点 {vstart:.1f}s 超出片长（{vdur:.1f}s）"
+                            )
+                        elif vstart + need > vdur + 1e-6 and need / avail > MAX_SLOW:
+                            bad_src.append(
+                                f"{sb.label} 画面放慢 {need / avail:.2f}× 超过上限 {MAX_SLOW:g}×"
+                            )
+        if unavailable:
+            add("原声段源片存在", False,
+                f"跳过不可判定：{'；'.join(unavailable[:2])}（S9 跳过不是通过）")
+        else:
+            add("原声段源片存在", not bad_src,
+                "；".join(bad_src[:4]) if bad_src else f"{len(sbs)} 个原声段源片与区间全部在库内")
+
+    rows: list[str] = []
+    bad_sub: list[str] = []
+    for sb in sbs:
+        if not sb.src_subs:
+            rows.append(f"{sb.label}：已关（原声字幕: 关）")
+            continue
+        try:
+            anime, key = _resolve_tag(ep, sb.source)
+        except SystemExit as e:
+            bad_sub.append(f"{sb.label}：{str(e).removeprefix('FAIL ')}")
+            continue
+        all_cues = subcues.load_cues(anime, key)
+        if all_cues is None:
+            if key.startswith("SP") and not sb.src_subs_explicit:
+                rows.append(f"{sb.label}：SP 无字幕索引，不烧字幕")
+            else:
+                bad_sub.append(
+                    f"{sb.label}：《{anime}》{key} 没有字幕索引——先建该片源索引，或写 `原声字幕: 关`"
+                )
+            continue
+        n = len(subcues.window(all_cues, sb.t0, sb.t1))
+        if n == 0:
+            bad_sub.append(
+                f"{sb.label}：窗口 {sb.t0:.1f}-{sb.t1:.1f}s 里一句台词都没有——"
+                "纯画面/纯环境音请写 `原声字幕: 关`，否则多半是窗口写错了"
+            )
+        else:
+            rows.append(f"{sb.label}：{n} 句")
+    if rows or bad_sub:
+        add("原声段字幕", not bad_sub, "；".join(bad_sub + rows))
+
+
+def _check_avsync_subs(path: Path, add) -> None:
+    """D86 + M2「试看字幕」：音画同源音乐段窗口内的原片台词校验（放开有索引或显式开的 SPxx）。"""
     from . import music, subcues
     from .render import _resolve_tag
 
     rows, bad = [], []
     for b in music.parse_script_music(path):
-        if not b.avsync or re.search(r"(?:^|\s)SP\d", b.avsync, re.I):
-            continue                      # SP 素材不配字幕：这一项对它无话可说（归属错由渲染的切片守卫报）
+        if not b.avsync:
+            continue
         try:
             anime, key = _resolve_tag(path.parent, b.avsync)
         except SystemExit as e:
+            if re.search(r"(?:^|\s)SP\d", b.avsync, re.I) and not b.src_subs_explicit:
+                continue
             bad.append(f"{b.label}：{str(e).removeprefix('FAIL ')}")
             continue
         if not b.src_subs:
-            rows.append(f"{b.label}：已关（原声字幕: 关）")
+            if not key.startswith("SP"):
+                rows.append(f"{b.label}：已关（原声字幕: 关）")
             continue
         all_cues = subcues.load_cues(anime, key)
         if all_cues is None:
+            if key.startswith("SP") and not b.src_subs_explicit:
+                continue
             bad.append(f"{b.label}：《{anime}》{key} 没有字幕索引——先建这一集的索引，或写 `原声字幕: 关`")
             continue
         n = len(subcues.window(all_cues, b.t0, b.t1))

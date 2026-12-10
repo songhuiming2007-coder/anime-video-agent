@@ -556,22 +556,26 @@ def _assembly_black_spans(blacks: list[tuple[float, float]], asm: dict
 
 
 def _music_plan(episode: Path) -> dict | None:
-    """试听型（稿子有 `音乐段` 块）的音乐时间轴；普通期返回 None。
+    """含 `## 音乐段` 或 `## 原声段` 时的统一时间轴；纯口播普通期返回 None。
 
     三审 S2'：qc 的「与排片一致」基准是 04-clips 的段落排片（222.6s），
-    试听型成片按音乐时间轴铺（796s），拿旧基准卡必 FAIL——基准要跟着
-    时间轴走。黑帧映射的段落起点、静音豁免的歌尾位置也在这里拿。
+    试听型/原声段成片按统一时间轴铺，拿旧基准卡必 FAIL——基准要跟着
+    时间轴走。黑帧映射的段落起点、静音豁免的块尾位置也在这里拿。
     解析失败/缺前置直接报错，不静默回退（跳过不是通过）。
     """
     from . import music
     script = episode / "02-script.md"
-    if not script.exists() or not music.parse_script_music(script):
+    if not script.exists():
+        return None
+    has_music = bool(music.parse_script_music(script))
+    has_sb = bool(music.parse_script_soundbites(script))
+    if not has_music and not has_sb:
         return None
     mf = episode / "03-audio" / "manifest.json"
     if not mf.exists():
-        raise SystemExit(f"FAIL 试听型质检需要 {mf}")
+        raise SystemExit(f"FAIL 试听型/原声段质检需要 {mf}")
     manifest = json.loads(mf.read_text(encoding="utf-8"))
-    block = music.load_tracks_multi(episode)
+    block = music.load_tracks_multi(episode) if has_music else {"tracks": {}}
     return music.build_timeline(episode, manifest, block)
 
 

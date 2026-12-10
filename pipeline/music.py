@@ -19,11 +19,13 @@
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
 
 from . import paths
+from .keys import EP_NUM_LOOSE, SP_NUM_LOOSE
 
 # 前景目标响度。2026-08-16 两版成片实测：-14 时前景音乐窗口电平（-10~-15
 # dBFS）与说话中的人声（-13~-16）几乎同响，解说被音乐「顶平」——音乐间隙
@@ -32,8 +34,14 @@ from . import paths
 # 但整片音乐能量降 ~3.5dB 后 loudnorm 增益回升，人声回到普通期水平、
 # 音乐低于人声 3-5dB。待 2026-08-16 版试听后按听感微调（-16 温和/-19 当前）。
 FOREGROUND_LUFS = -19.0
+# 同期声 / 原声段目标响度：与旁白口播平齐（取 audio.lufs，默认 -16.0 dB），区别于音乐前景 -19.0，
+# 避免电影对白与纪录片采访声量偏小听不清。
+SOUNDBITE_LUFS = float(paths.conf("audio.lufs", -16.0))
+# 同期声短斜坡淡入淡出（60ms）：远大于抗阶跃爆音下限（12ms），又远短于中英文单音节时长（150-250ms），
+# 避免沿用音乐前景 VOL_RAMP=0.5s 吃掉对白首尾音节。
+SOUNDBITE_FADE_S = 0.06
 
-_HEAD = re.compile(r"^##\s*(段落|音乐段)\s*([^\s·:：]+)", re.M)
+_HEAD = re.compile(r"^##\s*(段落|音乐段|原声段)\s*([^\s·:：]+)", re.M)
 _TITLE_ONLY = re.compile(r"^音乐[：:]\s*`(.+?)`", re.M)
 _TIME_RANGE = re.compile(r"`(.+?)`.+?(\d+):(\d{2})-(?:(\d+):(\d{2})|结束)")
 _TRANSITION = re.compile(r"^过渡[：:]\s*(.+)$", re.M)
@@ -70,6 +78,25 @@ _HEADING_WITH_TITLE = re.compile(
     r"^##\s*音乐段\s*([^\s·:：]+)(?:[ \t]*(?:[·:：][ \t]*|[ \t]+)(.*?))?[ \t]*$",
     re.M,
 )
+_SOUNDBITE_HEAD = re.compile(
+    r"^##\s*原声段\s*([^\s·:：]+)(?:[ \t]*(?:[·:：][ \t]*|[ \t]+)(.*?))?[ \t]*$",
+    re.M,
+)
+_SOUNDBITE_SRC = re.compile(
+    r"^来源[：:]\s*`(.+?)`\s*(\d{1,3}):(\d{2}(?:\.\d+)?)-(\d{1,3}):(\d{2}(?:\.\d+)?)[ \t]*$",
+    re.M,
+)
+_SOUNDBITE_SRC_KEY = re.compile(r"^来源[：:]", re.M)
+_SOUNDBITE_FADE = re.compile(r"^淡入出[：:][ \t]*(.*?)[ \t]*$", re.M)
+_SOURCE_TAG_RE = re.compile(
+    rf"^(?:.+?\s+)?(?:S\d{{1,2}}E{EP_NUM_LOOSE}|SP{SP_NUM_LOOSE}(?:[-_][^\s:]+)?)$",
+    re.I,
+)
+_VISUAL_TC_RE = re.compile(
+    rf"^(?:.+?\s+)?(?:S\d{{1,2}}E{EP_NUM_LOOSE}|SP{SP_NUM_LOOSE}(?:[-_][^\s:]+)?)\s+"
+    rf"(?:\d{{1,3}}:\d{{2}}(?:\.\d+)?|\d+(?:\.\d+)?)$",
+    re.I,
+)
 
 
 @dataclass
@@ -84,9 +111,25 @@ class MusicBlock:
     visual: str | None      # `画面:` 行（如 "S01E01 0:00"）；None = 上一段定格
     avsync: str | None = None  # 形态 2 源片标签（如 "EGOIST SP04"）；None = 形态 1 CD 试听
     bgm_only: bool = False     # True = 背景铺底块（零时长，只产 BGM 事件与边界）
-    src_subs: bool = True      # D86：同源块是否配原片字幕（`原声字幕: 关` → False；SP 源片渲染时本来就不配）
+    src_subs: bool = True      # D86：同源块是否配原片字幕（`原声字幕: 关` → False）
     heading_title: str | None = None   # 标题 `·` 后的副题（供未写 `曲名:` 的同源音乐块兜底）
     music_display: str | None = None   # 显式 `曲名:` 覆盖（「无/关」表示隐藏右上角浮标）
+    src_subs_explicit: bool = False    # 是否显式写了 `原声字幕: 开`（用于 SPxx 缺索引硬报错）
+
+
+@dataclass
+class SoundbiteBlock:
+    """`## 原声段 Cx` 块解析结果（同期声 / 采访片段一等公民）。"""
+
+    label: str
+    source: str                 # 源片标签（如 "奥本海默 SP01" 或 "S01E01"）
+    t0: float
+    t1: float
+    src_subs: bool = True       # 默认开；`原声字幕: 关` → False
+    src_subs_explicit: bool = False  # True = 显式写了 `原声字幕: 开`
+    visual: str | None = None   # 可选压画面 B-roll（如 "奥本海默 SP02 00:05.00"）；None = 音画同源
+    fade_s: float = SOUNDBITE_FADE_S
+    heading_title: str | None = None
 
 
 def _to_sec(m: int, s: str) -> float:
@@ -230,17 +273,20 @@ def parse_script_music(path: Path) -> list[MusicBlock]:
                     f"FAIL 音乐段 {m.group(1)} 源片原声时间区间为空："
                     f"{t0:.2f}-{t1:.2f}s")
             src_subs = True
+            src_subs_explicit = False
             if subs_m:
                 val = subs_m.group(1)
                 if val not in ("开", "关"):
                     raise SystemExit(
                         f"FAIL 音乐段 {m.group(1)} 的 `原声字幕:` 只认「开 / 关」（当前：{val or '空'}）")
                 src_subs = val == "开"
+                src_subs_explicit = val == "开"
             blocks.append(MusicBlock(m.group(1), av.group(1).strip(),
                                      t0, t1, after, None,
                                      avsync=av.group(1).strip(), src_subs=src_subs,
                                      heading_title=heading_title,
-                                     music_display=music_display))
+                                     music_display=music_display,
+                                     src_subs_explicit=src_subs_explicit))
             continue
 
         title_m = _TITLE_ONLY.search(body)
@@ -260,6 +306,111 @@ def parse_script_music(path: Path) -> list[MusicBlock]:
                                  visual, heading_title=heading_title,
                                  music_display=music_display))
     return blocks
+
+
+def _parse_soundbite_fade(raw: str, label: str, dur: float) -> float:
+    cleaned = raw.strip()
+    if cleaned.endswith(("秒", "s", "S")):
+        cleaned = cleaned[:-1].strip()
+    if not cleaned:
+        raise SystemExit(f"FAIL 原声段 {label} 的 `淡入出:` 不能为空（默认 {SOUNDBITE_FADE_S:g}s）")
+    try:
+        val = float(cleaned)
+    except ValueError:
+        raise SystemExit(f"FAIL 原声段 {label} 的 `淡入出:` 必须是秒数（当前：{raw!r}）") from None
+    if not math.isfinite(val) or val < 0.0 or val > 5.0:
+        raise SystemExit(f"FAIL 原声段 {label} 的 `淡入出:` 超出合法范围 [0, 5]s（当前：{val}）")
+    if val * 2.0 > dur + 1e-6:
+        raise SystemExit(
+            f"FAIL 原声段 {label} 的 `淡入出:`（{val:g}s × 2）超过片段时长 {dur:.2f}s"
+        )
+    return round(val, 4)
+
+
+def parse_script_soundbites(path: Path) -> list[SoundbiteBlock]:
+    """解析 02-script.md 里全部 `## 原声段 <编号>` 块（同期声 / 采访片段一等公民）。"""
+    text = path.read_text(encoding="utf-8")
+    blocks: list[SoundbiteBlock] = []
+    seen_labels: set[str] = set()
+    for m in _SOUNDBITE_HEAD.finditer(text):
+        label = m.group(1)
+        if label in seen_labels:
+            raise SystemExit(f"FAIL 原声段编号重复：{label}")
+        seen_labels.add(label)
+        nxt_m = re.search(r"\n(?:##\s+|###\s*子节)", text[m.end():])
+        nxt = m.end() + nxt_m.start() if nxt_m else -1
+        body = text[m.end():nxt] if nxt != -1 else text[m.end():]
+        heading_title = (m.group(2) or "").strip() or None
+
+        src_m = _SOUNDBITE_SRC.search(body)
+        if not src_m:
+            if _SOUNDBITE_SRC_KEY.search(body):
+                raise SystemExit(
+                    f"FAIL 原声段 {label} 的 `来源:` 格式不对"
+                    "（应为 `来源: `[池名] SxxEyy|SPxx` MM:SS.xx-MM:SS.xx`）"
+                )
+            raise SystemExit(
+                f"FAIL 原声段 {label} 缺 `来源:` 行"
+                "（应为 `来源: `[池名] SxxEyy|SPxx` MM:SS.xx-MM:SS.xx`）"
+            )
+        source_tag = src_m.group(1).strip()
+        if not _SOURCE_TAG_RE.fullmatch(source_tag):
+            raise SystemExit(
+                f"FAIL 原声段 {label} 的 `来源:` 源片键格式不对（{source_tag!r}），"
+                "应为 `[池名] SxxEyy` 或 `[池名] SPxx`"
+            )
+        t0 = _to_sec(int(src_m.group(2)), src_m.group(3))
+        t1 = _to_sec(int(src_m.group(4)), src_m.group(5))
+        if t1 <= t0:
+            raise SystemExit(f"FAIL 原声段 {label} 来源时间区间为空：{t0:.2f}-{t1:.2f}s")
+        dur = t1 - t0
+
+        src_subs = True
+        src_subs_explicit = False
+        if subs_m := _SRC_SUBS.search(body):
+            val = subs_m.group(1)
+            if val not in ("开", "关"):
+                raise SystemExit(
+                    f"FAIL 原声段 {label} 的 `原声字幕:` 只认「开 / 关」（当前：{val or '空'}）"
+                )
+            src_subs = val == "开"
+            src_subs_explicit = val == "开"
+
+        visual: str | None = None
+        if vis_m := _VISUAL.search(body):
+            raw_vis = vis_m.group(1).strip()
+            if not raw_vis:
+                raise SystemExit(f"FAIL 原声段 {label} 的 `画面:` 不能为空（不写即默认音画同源）")
+            if raw_vis != "同源":
+                cleaned_vis = re.sub(r"`([^`]+)`", r"\1", raw_vis).strip()
+                if not _VISUAL_TC_RE.fullmatch(cleaned_vis):
+                    raise SystemExit(
+                        f"FAIL 原声段 {label} 的 `画面:` 格式不对（{raw_vis!r}），"
+                        "应为 `[池名] SxxEyy|SPxx MM:SS.xx` 或 `同源`"
+                    )
+                visual = cleaned_vis
+
+        fade_s = SOUNDBITE_FADE_S
+        if fade_m := _SOUNDBITE_FADE.search(body):
+            fade_s = _parse_soundbite_fade(fade_m.group(1), label, dur)
+
+        blocks.append(SoundbiteBlock(
+            label=label,
+            source=source_tag,
+            t0=t0,
+            t1=t1,
+            src_subs=src_subs,
+            src_subs_explicit=src_subs_explicit,
+            visual=visual,
+            fade_s=fade_s,
+            heading_title=heading_title,
+        ))
+    return blocks
+
+
+def has_timeline_blocks(path: Path) -> bool:
+    """稿件是否包含任何独立时间轴块（`## 音乐段` 或 `## 原声段`）。"""
+    return bool(parse_script_music(path) or parse_script_soundbites(path))
 
 
 def _track_for(title: str, bgm: dict) -> dict:
@@ -337,11 +488,17 @@ def build_timeline(episode: Path, manifest: dict, bgm: dict, script: Path | None
     """
     script = script or episode / "02-script.md"   # check_script 也拿草稿来算（D133）
     text = script.read_text(encoding="utf-8")
-    blocks = {b.label: b for b in parse_script_music(script)}
+    music_list = parse_script_music(script)
+    sb_list = parse_script_soundbites(script)
+    blocks = {b.label: b for b in music_list}
+    sb_blocks = {b.label: b for b in sb_list}
+    dup_labels = set(blocks) & set(sb_blocks)
+    if dup_labels:
+        raise SystemExit(f"FAIL 音乐段与原声段编号冲突：{', '.join(sorted(dup_labels))}")
     segs = {int(m.group(2)): m.group(2)
             for m in _HEAD.finditer(text) if m.group(1) == "段落"}
 
-    # 稿子里段落/音乐段的出现顺序 → 成片占位
+    # 稿子里段落/音乐段/原声段的出现顺序 → 成片占位
     timeline: list[dict] = []
     t = 0.0
     for m in _HEAD.finditer(text):
@@ -354,6 +511,25 @@ def build_timeline(episode: Path, manifest: dict, bgm: dict, script: Path | None
             timeline.append({"kind": "seg", "n": n, "start": t,
                              "dur": seg["duration"]})
             t += seg["duration"]
+        elif kind == "原声段":
+            sb = sb_blocks[label]
+            dur = sb.t1 - sb.t0
+            timeline.append({
+                "kind": "soundbite",
+                "label": label,
+                "title": sb.source,
+                "t0": sb.t0,
+                "t1": sb.t1,
+                "dur": dur,
+                "visual": sb.visual,
+                "avsync": sb.source,
+                "src_subs": sb.src_subs,
+                "src_subs_explicit": sb.src_subs_explicit,
+                "fade_s": sb.fade_s,
+                "heading_title": sb.heading_title,
+                "start": t,
+            })
+            t += dur
         else:
             b = blocks[label]
             if b.bgm_only:
@@ -372,6 +548,7 @@ def build_timeline(episode: Path, manifest: dict, bgm: dict, script: Path | None
                                  "dur": b.t1 - b.t0,
                                  "after": b.after, "visual": b.visual,
                                  "avsync": b.avsync, "src_subs": b.src_subs,
+                                 "src_subs_explicit": b.src_subs_explicit,
                                  "heading_title": b.heading_title,
                                  "music_display": b.music_display,
                                  "start": t})
@@ -547,7 +724,27 @@ def build_timeline(episode: Path, manifest: dict, bgm: dict, script: Path | None
         "segments": [{"index": it["n"], "start": it["start"],
                       "dur": it["dur"]}
                      for it in timeline if it["kind"] == "seg"],
-        "blocks": [{"label": it["label"], "title": it["title"],
+        "blocks": [
+            (
+                {
+                    "kind": "soundbite",
+                    "label": it["label"],
+                    "title": it["title"],
+                    "start": it["start"],
+                    "dur": it["dur"],
+                    "vol": "soundbite",
+                    "visual": it["visual"],
+                    "avsync": it["avsync"],
+                    "t0": it["t0"],
+                    "fade_s": it["fade_s"],
+                    **({"src_subs": False} if not it.get("src_subs", True) else {}),
+                    **({"src_subs_explicit": True} if it.get("src_subs_explicit") else {}),
+                    **({"heading_title": it["heading_title"]} if it.get("heading_title") else {}),
+                }
+                if it["kind"] == "soundbite"
+                else {
+                    "label": it["label"],
+                    "title": it["title"],
                     "start": it["start"],
                     "dur": it["dur"],
                     "vol": "foreground",
@@ -557,13 +754,20 @@ def build_timeline(episode: Path, manifest: dict, bgm: dict, script: Path | None
                     # D86：只在关掉时带键——默认开，旧期的计划字典逐键不变
                     **({"src_subs": False}
                        if it.get("avsync") and not it.get("src_subs", True) else {}),
+                    **({"src_subs_explicit": True}
+                       if it.get("avsync") and it.get("src_subs_explicit") else {}),
                     **({"heading_title": it["heading_title"]}
                        if it.get("avsync") and it.get("heading_title") else {}),
                     **({"music_display": it["music_display"]}
-                       if it.get("music_display") else {})}
-                   for it in timeline if it["kind"] == "music"
-                   and not it.get("bgm_only")],
+                       if it.get("music_display") else {}),
+                }
+            )
+            for it in timeline
+            if (it["kind"] == "music" and not it.get("bgm_only"))
+            or it["kind"] == "soundbite"
+        ],
         "tracks": tracks,
+        "has_music_blocks": bool(music_list),
     }
 
 def _segment_bodies(text: str):

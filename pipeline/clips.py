@@ -76,7 +76,7 @@ _ANCHOR = re.compile(
 # 后续的缩进行都是锚点列表的一部分，直到下一个已知字段、空行或段落块尾。
 # 已知字段名用否定前瞻排除，防止把下一行 `查询:` 吞进锚点里。
 _ANCHOR_FIELD = re.compile(
-    r"^\s*锚点[：:][ \t]*([^\n]+(?:\n[ \t]+(?!\s*(?:查询|备选|人物|场景|集|画面|锚点|复用)[：:])[^\n]*)*)",
+    r"^\s*锚点[：:][ \t]*([^\n]+(?:\n[ \t]+(?!\s*(?:查询|备选|人物|场景|集|画面|锚点|复用|角标|头衔|来源|原声字幕|淡入出)[：:])[^\n]*)*)",
     re.M)
 
 
@@ -198,7 +198,10 @@ def parse_shots(path: Path, animes: list[str] | None = None,
     if animes is None:
         animes = bgm.animes_of(path.parent)
     text = path.read_text(encoding="utf-8")
-    blocks = re.split(r"^##\s*段落\s*\S+\s*$", text, flags=re.M)[1:]
+    blocks = [
+        re.split(r"^##\s+|^###\s*子节", raw_b, maxsplit=1, flags=re.M)[0]
+        for raw_b in re.split(r"^##\s*段落\s*\S+\s*$", text, flags=re.M)[1:]
+    ]
     out = []
     for i, b in enumerate(blocks, 1):
         vo = re.search(r"^配音[：:]\s*(.+)$", b, re.M)
