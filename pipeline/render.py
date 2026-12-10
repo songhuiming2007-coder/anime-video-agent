@@ -521,6 +521,17 @@ def check_video_track(video: Path, frames: int, total: float) -> None:
             f"容差 1 帧 {ft * 1000:.1f}ms）")
 
 
+# ffmpeg setparams 滤镜接受的合法色域/色彩矩阵枚举，避免受损 VUI 的 "reserved"/"unspecified" 触发 exit 234。
+_SETPARAMS_PRIMARIES = frozenset({
+    "bt709", "bt470m", "bt470bg", "smpte170m", "smpte240m", "film",
+    "bt2020", "smpte428", "smpte431", "smpte432", "jedec-p22",
+})
+_SETPARAMS_COLORSPACES = frozenset({
+    "rgb", "bt709", "fcc", "bt470bg", "smpte170m", "smpte240m", "ycgco",
+    "bt2020nc", "bt2020c", "smpte2085", "chroma-derived-nc", "chroma-derived-c", "ictcp",
+})
+
+
 def is_hdr_spec(spec: dict | None) -> bool:
     """片源是否为 HDR10 (PQ) / HLG，需要线性化 + Hable 色调映射回 BT.709。"""
     if not spec:
@@ -561,14 +572,14 @@ def build_video_filter(
     if is_interlaced_spec(spec):
         pre.append("bwdif=mode=send_frame:parity=auto:deint=interlaced")
     if is_hdr_spec(spec):
-        # 缺失 colormatrix / colorprim 的重封装 HDR10/HLG 在 zscale 会直接 exit 187
-        # （no path between colorspaces）；按 BT.2100 补齐缺失输入参数再线性化映射回 BT.709。
+        # 缺失或损坏 colormatrix / colorprim（unknown / reserved / unspecified）的重封装 HDR10/HLG
+        # 在 zscale / setparams 会直接崩溃（exit 187 / 234）；按 BT.2100 白名单兜底后再线性化映射回 BT.709。
         trc = str((spec or {}).get("color_transfer") or "smpte2084").strip().lower()
         prim = str((spec or {}).get("color_primaries") or "").strip().lower()
-        if not prim or prim == "unknown":
+        if prim not in _SETPARAMS_PRIMARIES:
             prim = "bt2020"
         space = str((spec or {}).get("color_space") or "").strip().lower()
-        if not space or space == "unknown":
+        if space not in _SETPARAMS_COLORSPACES:
             space = "bt2020nc"
         pre.append(
             f"setparams=color_primaries={prim}:color_trc={trc}:colorspace={space},"

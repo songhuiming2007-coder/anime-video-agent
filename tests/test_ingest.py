@@ -300,6 +300,18 @@ class TestBitmapSubRejection:
         msg = str(exc_info.value)
         assert "hdmv_pgs_subtitle" in msg and ".srt" in msg and "ASR" in msg
 
+        # 复审 Minor 1 回归：zh-tw / cmn / 中英文双语 均应放行，en-GB / English (GB) 不可借 gb 绕过非中文拒收
+        assert ingest.SubTrack(2, "subrip", "zh-tw", "中文").score() > 0
+        assert ingest.SubTrack(2, "subrip", "cmn", "国语").score() > 0
+        assert ingest.SubTrack(2, "ass", "und", "中英文双语").score() > 0
+        assert ingest.SubTrack(2, "ass", "en-GB", "English").score() < 0
+        assert ingest.SubTrack(2, "ass", "eng", "English (GB)").score() < 0
+        with pytest.raises(LookupError, match="hdmv_pgs_subtitle"):
+            ingest.select_sub_track([
+                ingest.SubTrack(2, "hdmv_pgs_subtitle", "chi", "简中"),
+                ingest.SubTrack(3, "ass", "en-GB", "English (GB)"),
+            ])
+
     def test_extract显式传入位图轨直接拒收绝不调用ffmpeg(self, tmp_path, monkeypatch):
         monkeypatch.setattr(
             ingest.subprocess, "run",

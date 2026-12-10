@@ -1303,6 +1303,13 @@ class TestM1LiveActionRender:
             pix = render._ffprobe(out, "stream=pix_fmt", "v:0")
             assert pix == "yuv420p"
 
+        # 复审 Minor 2 回归：受损 VUI（reserved / unspecified）须白名单兜底至 bt2020/bt2020nc，避免 setparams exit 234
+        vf_bad_vui, _ = render.build_video_filter(
+            {"color_transfer": "smpte2084", "color_primaries": "reserved", "color_space": "unspecified"},
+            width=160, height=90,
+        )
+        assert "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc" in vf_bad_vui
+
         # 2. 真实 4:3 样本走 blur + slow + tpad 复合滤镜链
         src_43 = tmp_path / "archive_43.mp4"
         subprocess.run([

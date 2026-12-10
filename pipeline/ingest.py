@@ -41,9 +41,19 @@ from .shots import VFR_TOL, is_vfr_rates
 from .subindex import CJK, INDEX_DIR, build, _clean, has_index, sniff_encoding
 
 # 字幕轨优先级：简体 > 未标注中文 > 繁体。日文、位图图形字幕、非中文外语轨与"注释/staff"轨永不选中。
-LANG_ZH = {"chi", "zho", "zh", "chs", "cht", "zh-cn", "zh-hans", "zh-hant"}
+_LANG_ALIASES = {
+    "zh": {
+        "chi", "zho", "cmn", "zh", "chs", "cht",
+        "zh-cn", "zh-tw", "zh-hk", "zh-hans", "zh-hant", "chinese",
+    },
+    "en": {"eng", "en", "en-us", "en-gb", "english"},
+    "ja": {"jpn", "ja", "jp", "japanese"},
+}
+LANG_ZH = _LANG_ALIASES["zh"]
 _UNSPECIFIED_LANG = {"", "und", "unk", "unknown"}
-SIMPLIFIED = re.compile(r"(简|簡体|chs|hans|gb)", re.I)
+SIMPLIFIED = re.compile(r"(简|簡体|chs|hans|(?<!en-)(?<!en_)\bgb(?:2312|k|18030)?\b)", re.I)
+# 用于区分「借非中文语言码封装的中文双语轨」与「English (GB)」：不含裸 gb，避免英国缩写误判。
+_ZH_EXPLICIT_TITLE = re.compile(r"(简|簡体|繁|正體|chs|cht|hans|hant|big5|中文|中字|国语|國語|双语|雙語|中英|中日|中法)", re.I)
 TRADITIONAL = re.compile(r"(繁|正體|cht|hant|big5)", re.I)
 JAPANESE = re.compile(r"(日本語|日文|jpn|jp)", re.I)
 NON_ZH_TITLE = re.compile(
@@ -61,11 +71,6 @@ COMMENTARY_AUDIO = re.compile(
 )
 LATIN = re.compile(r"[A-Za-z]")
 VERIFY_LANGS = ("ja", "zh", "en", "auto")
-_LANG_ALIASES = {
-    "zh": {"chi", "zho", "cmn", "zh", "chs", "cht", "zh-cn", "zh-tw", "zh-hans", "zh-hant", "chinese"},
-    "en": {"eng", "en", "en-us", "en-gb", "english"},
-    "ja": {"jpn", "ja", "jp", "japanese"},
-}
 
 
 @dataclass
@@ -83,25 +88,26 @@ class SubTrack:
         """越大越优先。负分表示不可用。"""
         if self.is_bitmap:
             return -200
+        lang_low = self.language.strip().lower()
+        is_zh_lang = lang_low in LANG_ZH
         blob = f"{self.language} {self.title}"
-        if JAPANESE.search(blob) and not SIMPLIFIED.search(blob):
+        if JAPANESE.search(blob) and not _ZH_EXPLICIT_TITLE.search(self.title) and not is_zh_lang:
             return -100
         if NON_DIALOGUE.search(self.title):
             return -50
-        lang_low = self.language.strip().lower()
-        has_zh_hint = (
-            lang_low in LANG_ZH
-            or bool(SIMPLIFIED.search(blob))
-            or bool(TRADITIONAL.search(blob))
-        )
-        # 显式非中文语言码（如 eng/fre/kor）或未标注语言但标题标明外语的文本轨，绝不当作中文内封轨选中
-        if not has_zh_hint:
-            if lang_low not in _UNSPECIFIED_LANG or NON_ZH_TITLE.search(self.title):
+        # 显式非中文语言码（如 eng / en-GB / fre / kor）除非标题明确带中文标记，绝不靠标题里的 "(GB)" 翻盘
+        if not is_zh_lang:
+            if lang_low not in _UNSPECIFIED_LANG:
+                if not _ZH_EXPLICIT_TITLE.search(self.title):
+                    return -100
+            elif NON_ZH_TITLE.search(self.title) and not _ZH_EXPLICIT_TITLE.search(self.title):
                 return -100
         s = 0
-        if lang_low in LANG_ZH:
+        if is_zh_lang:
             s += 10
-        if SIMPLIFIED.search(blob):
+        # 仅在中文语种或未标语种下用 SIMPLIFIED（允许裸 gb 如 "GB简体"）；借非中文语种壳时仍只认明确简中标记
+        simp_src = blob if is_zh_lang else self.title
+        if SIMPLIFIED.search(simp_src) and (is_zh_lang or lang_low in _UNSPECIFIED_LANG or _ZH_EXPLICIT_TITLE.search(self.title)):
             s += 5
         if TRADITIONAL.search(blob):
             s -= 2  # 繁体可用但不优先，转简成本另算
