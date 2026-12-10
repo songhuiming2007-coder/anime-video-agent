@@ -36,14 +36,28 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from .subindex import INDEX_DIR, build, _clean, has_index, sniff_encoding
+from .keys import ep_key, format_key
+from .subindex import CJK, INDEX_DIR, build, _clean, has_index, sniff_encoding
 
-# 字幕轨优先级：简体 > 未标注中文 > 繁体。日文与"注释/staff"轨永不选中。
+# 字幕轨优先级：简体 > 未标注中文 > 繁体。日文、位图图形字幕与"注释/staff"轨永不选中。
 LANG_ZH = {"chi", "zho", "zh", "chs", "cht", "zh-cn", "zh-hans", "zh-hant"}
 SIMPLIFIED = re.compile(r"(简|簡体|chs|hans|gb)", re.I)
 TRADITIONAL = re.compile(r"(繁|正體|cht|hant|big5)", re.I)
 JAPANESE = re.compile(r"(日本語|日文|jpn|jp)", re.I)
 NON_DIALOGUE = re.compile(r"(注释|註釋|comment|staff|songs?|op|ed|karaoke)", re.I)
+# FFmpeg 无法通过 `-c:s text` 将位图字幕转纯文本，显式列举蓝光/DVD/广播常见位图编码，
+# 在 probe/extract 阶段提前拒收并引导走外挂 SRT 或 ASR。
+BITMAP_SUB_CODECS = frozenset({"hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub"})
+COMMENTARY_AUDIO = re.compile(
+    r"(commentary|director|audio\s*desc|descriptive|导演评论|评论音轨|口述影像|副音轨)", re.I
+)
+LATIN = re.compile(r"[A-Za-z]")
+VERIFY_LANGS = ("ja", "zh", "en", "auto")
+_LANG_ALIASES = {
+    "zh": {"chi", "zho", "cmn", "zh", "chs", "cht", "zh-cn", "zh-tw", "zh-hans", "zh-hant", "chinese"},
+    "en": {"eng", "en", "en-us", "en-gb", "english"},
+    "ja": {"jpn", "ja", "jp", "japanese"},
+}
 
 
 @dataclass
@@ -53,8 +67,14 @@ class SubTrack:
     language: str
     title: str
 
+    @property
+    def is_bitmap(self) -> bool:
+        return self.codec.lower() in BITMAP_SUB_CODECS
+
     def score(self) -> int:
         """越大越优先。负分表示不可用。"""
+        if self.is_bitmap:
+            return -200
         blob = f"{self.language} {self.title}"
         if JAPANESE.search(blob) and not SIMPLIFIED.search(blob):
             return -100
@@ -70,6 +90,26 @@ class SubTrack:
         if self.codec in ("ass", "ssa"):
             s += 1  # ASS 通常带说话人字段，信息更全
         return s
+
+
+def _bitmap_reject_msg(codecs: list[str]) -> str:
+    found = ", ".join(sorted(set(codecs)))
+    return (
+        f"检测到图形位图字幕（{found}），无法经 ffmpeg -c:s text 提取为纯文本。\n"
+        f"     请改用同发布外挂 .srt/.ass（配合 `python -m pipeline.ingest verify <视频> <字幕> --lang ...`），\n"
+        f"     或对本片走本机 ASR 转录（`python -m pipeline.ingest subs <视频> -o out.srt` 会自动回退 ASR）"
+    )
+
+
+def select_sub_track(tracks: list[SubTrack]) -> SubTrack:
+    """从探测到的字幕轨中选最优文本字幕轨；仅剩位图字幕轨时给明确拒收指引（纯函数）。"""
+    usable = [t for t in tracks if t.score() >= 0]
+    if usable:
+        return max(usable, key=lambda t: t.score())
+    bitmap = [t.codec for t in tracks if t.is_bitmap]
+    if bitmap:
+        raise LookupError(_bitmap_reject_msg(bitmap))
+    raise LookupError("无可用中文内封字幕轨")
 
 
 def probe(video: Path) -> list[SubTrack]:
@@ -92,16 +132,16 @@ def probe(video: Path) -> list[SubTrack]:
 
 
 def extract(video: Path, dest: Path, track: SubTrack | None = None) -> Path:
-    """提取内封字幕。track 为空则自动挑最优轨。"""
+    """提取内封字幕。track 为空则自动挑最优轨；禁止把位图图形字幕传给 ffmpeg -c:s text。"""
+    if track is not None and track.is_bitmap:
+        raise LookupError(_bitmap_reject_msg([track.codec]))
+    all_tracks = probe(video)
     if track is None:
-        tracks = [t for t in probe(video) if t.score() >= 0]
-        if not tracks:
-            raise LookupError("无可用中文内封字幕轨")
-        track = max(tracks, key=lambda t: t.score())
+        track = select_sub_track(all_tracks)
 
     dest.parent.mkdir(parents=True, exist_ok=True)
     # -map 用的是流的绝对 index，需换算成 s:N 序号
-    sub_indices = [t.index for t in probe(video)]
+    sub_indices = [t.index for t in all_tracks]
     rel = sub_indices.index(track.index)
     subprocess.run(
         ["ffmpeg", "-y", "-loglevel", "error", "-i", str(video),
@@ -112,11 +152,16 @@ def extract(video: Path, dest: Path, track: SubTrack | None = None) -> Path:
     return dest
 
 
-def transcribe(video: Path, dest: Path) -> Path:
+def transcribe(
+    video: Path,
+    dest: Path,
+    language: str = "zh",
+    audio_stream: int | None = None,
+) -> Path:
     """无内封字幕时的兜底：对这个文件本身做 ASR。"""
     from .asr import run as asr_run  # 延迟导入，未装 ASR 依赖时不影响提取路径
 
-    return asr_run(video, dest)
+    return asr_run(video, dest, language=language, audio_stream=audio_stream)
 
 
 # ---------- 外挂字幕对轴校验 ----------
@@ -218,14 +263,58 @@ def _video_duration(video: Path) -> float:
 
 
 KANA = re.compile(r"[ぁ-んァ-ヴー]")   # 双语字幕里日文行的判据。汉字两边都有，假名只有日文有
+_SPLIT_LINE_RE = re.compile(r"(?:\\N|\\n|\r?\n)")
 
 
-def _subs_in_window(sub_path: Path, start: float, end: float) -> str:
-    """字幕在 [start, end) 内的**日文**文本，拼成一串。
+def normalize_lang(raw: str | None) -> str | None:
+    """将容器/用户语言码归一为 zh / en / ja；无法识别返回 None。"""
+    if not raw:
+        return None
+    low = raw.strip().lower().replace("_", "-")
+    for canon, aliases in _LANG_ALIASES.items():
+        if low in aliases or low.split("-", 1)[0] in aliases:
+            return canon
+    return None
 
-    这里必须取日文而不是中文：番剧音轨是日语，中文那条是译文。
-    拿译文去跟 ASR 出来的日语比字符错误率，无论轴对不对都会 100% 不过——
-    2026-07-29 第一版 verify 就是这么误判的。
+
+def extract_window_line(raw_text: str, lang: str = "ja") -> str | None:
+    """按目标音轨语言从单条字幕事件原文抽取对照文本（纯函数）。
+
+    - `ja`：保留含假名的日文行（兼容中日双语字幕）。
+    - `zh`：保留含汉字且不含假名的中文行（兼容中英/中日双语单事件合并行）。
+    - `en`：保留含拉丁字母的子行并剥离同行残余汉字（兼容中英双语 SRT 合并行）。
+    """
+    if lang not in ("ja", "zh", "en"):
+        raise ValueError(f"不支持的对照语言：{lang!r}（仅允许 ja / zh / en）")
+    parts = [_clean(p) for p in _SPLIT_LINE_RE.split(raw_text)]
+    parts = [p for p in parts if p]
+    if not parts:
+        return None
+
+    if lang == "ja":
+        kept = [p for p in parts if KANA.search(p)]
+        return "".join(kept) if kept else None
+    if lang == "zh":
+        kept = [p for p in parts if CJK.search(p) and not KANA.search(p)]
+        return "".join(kept) if kept else None
+    # lang == "en"
+    kept = []
+    for p in parts:
+        if not LATIN.search(p) or KANA.search(p):
+            continue
+        stripped = re.sub(r"\s+", " ", CJK.sub(" ", p)).strip()
+        if LATIN.search(stripped):
+            kept.append(stripped)
+    return " ".join(kept) if kept else None
+
+
+def _subs_in_window(
+    sub_path: Path, start: float, end: float, lang: str = "ja"
+) -> str:
+    """字幕在 [start, end) 内对应源音轨语言的文本，拼成一串。
+
+    必须取源片音轨对应的语种而不是译文：番剧日语音轨对日文行、华语电影对中文行、
+    英语电影对英文行——拿译文去跟 ASR 出来的原声比字符错误率，无论轴对不对都会 100% 不过。
     """
     import pysubs2
 
@@ -234,23 +323,30 @@ def _subs_in_window(sub_path: Path, start: float, end: float) -> str:
         if ev.is_comment:
             continue
         t0 = ev.start / 1000.0
-        if start <= t0 < end and KANA.search(_clean(ev.text)):
-            out.append(_clean(ev.text))
-    return "".join(out)
+        if start <= t0 < end:
+            picked = extract_window_line(ev.text, lang)
+            if picked:
+                out.append(picked)
+    return (" " if lang == "en" else "").join(out)
 
 
-def _clip_audio(video: Path, dest: Path, start: float, dur: float) -> Path:
-    """切一段 16k 单声道音频。-ss 放在 -i 前面走快速定位。"""
+def _clip_audio(
+    video: Path, dest: Path, start: float, dur: float, audio_stream: int = 0
+) -> Path:
+    """切一段 16k 单声道音频。-ss 放在 -i 前面走快速定位，显式映射目标音轨。"""
+    if isinstance(audio_stream, bool) or audio_stream < 0:
+        raise ValueError(f"audio_stream 必须为非负整数，实得 {audio_stream!r}")
     subprocess.run(
         ["ffmpeg", "-y", "-loglevel", "error", "-ss", f"{start:.3f}",
          "-i", str(video), "-t", f"{dur:.3f}",
+         "-map", f"0:a:{audio_stream}",
          "-vn", "-ar", "16000", "-ac", "1", str(dest)],
         check=True, capture_output=True,
     )
     return dest
 
 
-def _hear(clip_path: Path, mlx_whisper) -> str:
+def _hear(clip_path: Path, mlx_whisper, language: str = "ja") -> str:
     """把一段音频转成文本，并挡住 Whisper 在尾部静音上的重复幻觉。
 
     2026-07-29 实测：春物 S2E02 的 905s 窗，对话部分与字幕逐字吻合，但 Whisper 在
@@ -267,7 +363,7 @@ def _hear(clip_path: Path, mlx_whisper) -> str:
     from .asr import REPO  # 与 verify() 一样延迟导入：模型库很重，不进 import 时开销
 
     res = mlx_whisper.transcribe(
-        str(clip_path), path_or_hf_repo=REPO, language="ja", verbose=None,
+        str(clip_path), path_or_hf_repo=REPO, language=language, verbose=None,
         condition_on_previous_text=False,
     )
     kept = [s["text"] for s in res.get("segments", [])
@@ -275,13 +371,52 @@ def _hear(clip_path: Path, mlx_whisper) -> str:
     return "".join(kept).strip() if kept else res["text"].strip()
 
 
-def verify(video: Path, sub_path: Path, seed: int = 0) -> tuple[bool, list[str]]:
+def resolve_verify_target(
+    lang: str = "ja",
+    video_meta: dict | None = None,
+    audio_stream: int | None = None,
+) -> tuple[str, int]:
+    """解析 verify 实际使用的 `(language, audio_stream)`（纯函数）。
+
+    - 未传 `--lang` 时默认 `"ja"`，保持既有日漫双语对轴契约；
+    - `--lang auto` 依据 `video_meta["audio_lang"]` 映射到 `zh/en/ja`，识别不出直接报错要求显式声明；
+    - 音轨优先显式 `audio_stream`，否则取 `video_meta["audio_stream"]`，缺失回退 `0`。
+    """
+    if lang not in VERIFY_LANGS:
+        raise SystemExit(f"FAIL --lang 不支持 {lang!r}（仅允许 {' / '.join(VERIFY_LANGS)}）")
+    if audio_stream is not None:
+        if isinstance(audio_stream, bool) or audio_stream < 0:
+            raise SystemExit(f"FAIL --audio-stream 必须为非负整数，实得 {audio_stream!r}")
+        eff_audio = audio_stream
+    else:
+        meta_stream = (video_meta or {}).get("audio_stream")
+        eff_audio = int(meta_stream) if isinstance(meta_stream, int) and meta_stream >= 0 else 0
+
+    if lang == "auto":
+        raw_lang = (video_meta or {}).get("audio_lang")
+        eff_lang = normalize_lang(raw_lang)
+        if eff_lang is None:
+            raise SystemExit(
+                f"FAIL --lang auto 无法从首选音轨（0:a:{eff_audio}，lang={raw_lang!r}）识别语言。\n"
+                f"     请显式传 `--lang zh` / `--lang en` / `--lang ja`"
+            )
+        return eff_lang, eff_audio
+    return lang, eff_audio
+
+
+def verify(
+    video: Path,
+    sub_path: Path,
+    seed: int = 0,
+    lang: str = "ja",
+    audio_stream: int | None = None,
+) -> tuple[bool, list[str]]:
     """拿视频自己的声音去对字幕的轴。
 
-    对若干个时间窗做 ASR，把听到的日语跟字幕比字符错误率。文件名对得上只能说明
+    对若干个时间窗做 ASR，把听到的原声语言跟字幕对应语种比字符错误率。文件名对得上只能说明
     打包时放在一起，证明不了轴——只有拿视频自己的声音去对才能证伪。
 
-    **判据是对照组，不是绝对阈值。** 日语 ASR 在专有名词上噪声极大（实测同一句
+    **判据是对照组，不是绝对阈值。** ASR 在专有名词上噪声极大（实测同一句
     「私は雪ノ下陽乃ね」被听成「私は雪の下春のね」，CER 57% 但轴完全正确），
     绝对阈值要么放到无效，要么把对的也毙掉。所以同一段音频比两次：
     一次跟对齐窗，一次跟偏移 VERIFY_SHIFT 秒的对照窗。轴对 → 对齐窗明显更低；
@@ -298,7 +433,13 @@ def verify(video: Path, sub_path: Path, seed: int = 0) -> tuple[bool, list[str]]
             f"FAIL {video.name} 全长 {dur:.0f}s，verify 采不出不重叠的对齐/对照窗"
             f"（需要 > {VERIFY_WINDOW / 0.6:.0f}s）。OVA/短特典改走 ASR 兜底转录：\n"
             f"     python -m pipeline.ingest subs {video.name} -o <输出.ass>")
-    from .asr import REPO
+    video_meta: dict | None = None
+    if lang == "auto" or (audio_stream is None and video.is_file()):
+        prefer = None if lang == "auto" else lang
+        video_meta = probe_video(video, prefer_lang=prefer)
+    eff_lang, eff_audio = resolve_verify_target(lang, video_meta, audio_stream)
+
+    from .asr import REPO  # noqa: F401
     from .tts import cer, normalize
     import mlx_whisper
 
@@ -309,17 +450,17 @@ def verify(video: Path, sub_path: Path, seed: int = 0) -> tuple[bool, list[str]]
     # 会用同一个 `.verify.wav` 互相覆盖，结果是两边都在听对方的音频。
     work = Path(tempfile.mkdtemp(prefix="verify-"))
     clip_path = work / "clip.wav"
-    lines, ok = [], True
+    lines, ok = [f"  语言={eff_lang}  音轨=0:a:{eff_audio}"], True
     try:
         for st in starts:
-            want = _subs_in_window(sub_path, st, st + VERIFY_WINDOW)
+            want = _subs_in_window(sub_path, st, st + VERIFY_WINDOW, lang=eff_lang)
             ctrl = _subs_in_window(sub_path, st + VERIFY_SHIFT,
-                                   st + VERIFY_SHIFT + VERIFY_WINDOW)
+                                   st + VERIFY_SHIFT + VERIFY_WINDOW, lang=eff_lang)
             if len(normalize(want)) < 20 or len(normalize(ctrl)) < 20:
-                lines.append(f"  {st:6.0f}s  跳过（该窗日文字幕过少）")
+                lines.append(f"  {st:6.0f}s  跳过（该窗 {eff_lang} 字幕过少）")
                 continue
-            _clip_audio(video, clip_path, st, VERIFY_WINDOW)
-            heard = _hear(clip_path, mlx_whisper)
+            _clip_audio(video, clip_path, st, VERIFY_WINDOW, audio_stream=eff_audio)
+            heard = _hear(clip_path, mlx_whisper, language=eff_lang)
             # 复读幻觉：弃用该窗，不参与判定。**不能算「对不上」**——
             # 这一窗没提供任何关于轴的证据，把它记成反证等于凭 ASR 的故障给片源定罪。
             if len(normalize(heard)) > len(normalize(want)) * VERIFY_BABBLE:
@@ -348,28 +489,135 @@ def verify(video: Path, sub_path: Path, seed: int = 0) -> tuple[bool, list[str]]
 SOURCES = paths.DATA / "library" / "sources.json"
 
 
-def probe_video(video: Path) -> dict:
-    """渲染需要的片源规格：时长、帧率、分辨率。
+def _parse_rate(raw: str | None) -> float | None:
+    if not raw:
+        return None
+    s = str(raw).strip()
+    if "/" in s:
+        parts = s.split("/")
+        if len(parts) != 2:
+            return None
+        try:
+            num, den = int(parts[0]), int(parts[1])
+        except ValueError:
+            return None
+        if num <= 0 or den <= 0:
+            return None
+        return num / den
+    try:
+        v = float(s)
+    except ValueError:
+        return None
+    return v if v > 0 else None
+
+
+#: 判定 VFR 的帧率偏离门槛：1% 足以吸收 24000/1001 容器舍入噪声，
+#: 同时可靠捕获真实 VFR（如 29.97/23.976 混合或手机录屏漂移）。
+VFR_TOL = 0.01
+
+
+def is_vfr_rates(r_fps: str | None, avg_fps: str | None, tol: float = VFR_TOL) -> bool:
+    """比较 `r_frame_rate` 与 `avg_frame_rate` 判断是否为可变帧率（VFR）。纯函数。"""
+    r = _parse_rate(r_fps)
+    avg = _parse_rate(avg_fps)
+    if r is None or avg is None:
+        return False
+    return abs(avg - r) / r > tol
+
+
+def pick_audio_stream(
+    audio_streams: list[dict], prefer_lang: str | None = None
+) -> dict | None:
+    """从 ffprobe 音频流列表里选首选主音轨（纯函数），避开导演评论轨与口述影像轨。"""
+    if not audio_streams:
+        return None
+    want_lang = normalize_lang(prefer_lang) if prefer_lang else None
+
+    def _score(rel_idx: int, st: dict) -> tuple[int, int]:
+        tags = st.get("tags") or {}
+        title = str(tags.get("title", ""))
+        lang = str(tags.get("language", ""))
+        disp = st.get("disposition") or {}
+        s = 0
+        if COMMENTARY_AUDIO.search(title):
+            s -= 100
+        if want_lang and normalize_lang(lang) == want_lang:
+            s += 30
+        if disp.get("default") == 1:
+            s += 10
+        channels = int(st.get("channels") or 0)
+        if channels >= 2:
+            s += 2
+        return (s, -rel_idx)
+
+    best_idx, best_st = max(
+        enumerate(audio_streams), key=lambda pair: _score(pair[0], pair[1])
+    )
+    tags = best_st.get("tags") or {}
+    return {
+        "audio_stream": best_idx,
+        "audio_lang": str(tags.get("language", "")),
+        "audio_channels": int(best_st.get("channels") or 0),
+    }
+
+
+def parse_video_probe(data: dict, prefer_lang: str | None = None) -> dict:
+    """从 ffprobe JSON 解析片源规格：时长/帧率/分辨率 + 色彩/扫描/VFR/首选音轨（纯函数）。"""
+    streams = data.get("streams") or []
+    v_streams = [s for s in streams if s.get("codec_type", "video") == "video"]
+    if not v_streams:
+        raise ValueError("ffprobe 输出缺少视频流")
+    s = v_streams[0]
+    num, den = (int(x) for x in str(s["r_frame_rate"]).split("/"))
+    out = {
+        "duration": float(data["format"]["duration"]),
+        "fps": s["r_frame_rate"],
+        "frame": den / num,
+        "width": int(s["width"]),
+        "height": int(s["height"]),
+        "color_transfer": str(s.get("color_transfer") or "unknown"),
+        "color_primaries": str(s.get("color_primaries") or "unknown"),
+        "field_order": str(s.get("field_order") or "progressive"),
+        "is_vfr": is_vfr_rates(s.get("r_frame_rate"), s.get("avg_frame_rate")),
+    }
+    a_streams = [st for st in streams if st.get("codec_type") == "audio"]
+    picked = pick_audio_stream(a_streams, prefer_lang=prefer_lang)
+    if picked is not None:
+        out.update(picked)
+    return out
+
+
+def source_defaults(entry: dict | None) -> dict:
+    """读取 sources.json 条目的扩展规格，老记录缺字段时按 SDR/逐行/CFR/a:0 向后兼容。"""
+    rec = entry or {}
+    return {
+        "color_transfer": str(rec.get("color_transfer") or "bt709"),
+        "color_primaries": str(rec.get("color_primaries") or "bt709"),
+        "field_order": str(rec.get("field_order") or "progressive"),
+        "is_vfr": bool(rec.get("is_vfr", False)),
+        "audio_stream": int(rec["audio_stream"]) if isinstance(rec.get("audio_stream"), int) else 0,
+        "audio_lang": str(rec.get("audio_lang") or ""),
+        "audio_channels": int(rec["audio_channels"]) if isinstance(rec.get("audio_channels"), int) else 2,
+    }
+
+
+def probe_video(video: Path, prefer_lang: str | None = None) -> dict:
+    """渲染与入库需要的片源规格：时长、帧率、分辨率、色彩/扫描、VFR 与首选音轨。
 
     帧率取 `r_frame_rate` 的分数原样（如 `24000/1001`），不要先转成 23.976 再用——
     截取守卫的「1 帧」容差要按精确值算，浮点近似会在长片上攒出误差。
     """
     out = subprocess.run(
-        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
-         "stream=r_frame_rate,width,height", "-show_entries", "format=duration",
+        ["ffprobe", "-v", "error",
+         "-show_entries",
+         "stream=index,codec_type,r_frame_rate,avg_frame_rate,width,height,"
+         "color_transfer,color_primaries,field_order,channels:"
+         "stream_tags=language,title:stream_disposition=default",
+         "-show_entries", "format=duration",
          "-of", "json", str(video)],
         capture_output=True, text=True, check=True,
     ).stdout
-    d = json.loads(out)
-    s = d["streams"][0]
-    num, den = (int(x) for x in s["r_frame_rate"].split("/"))
-    return {
-        "duration": float(d["format"]["duration"]),
-        "fps": s["r_frame_rate"],
-        "frame": den / num,
-        "width": s["width"],
-        "height": s["height"],
-    }
+    return parse_video_probe(json.loads(out), prefer_lang=prefer_lang)
 
 
 def _sha256(path: Path) -> str:
@@ -405,7 +653,7 @@ def register(video: Path, anime: str, season: int, episode: int,
     if not ok:
         raise SystemExit(f"FAIL 片源不完整，不予登记：{detail}\n     {video}")
     db = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    key = f"SP{sp:02d}" if sp is not None else f"S{season:02d}E{episode:02d}"
+    key = format_key(None if sp is not None else season, sp if sp is not None else episode)
     entry = {
         "path": str(video),
         "size": video.stat().st_size if video.exists() else 0,
@@ -471,25 +719,70 @@ def sources_get(sources: dict, anime: str | None, key: str) -> dict | None:
 # OVA 也收，编号为该季的 E00。它是正片内容不是花絮（春物三季的 OVA 都是正传后日谈），
 # 漏掉等于凭「文件名里没有数字」把三集素材扔了。一季只有一个 OVA，不会撞号。
 EP_PATTERN = r"\[(?P<episode>\d{2}|OVA)\]"
+# 美剧/国产剧/纪录片分集常用命名（如 Show.S01E01.mkv / Show.S01E105.mkv）
+EP_PATTERN_SERIES = r"S\d{1,2}E(?P<episode>\d{1,3})"
 # 双语字幕：verify 要日文行去对 ASR，subindex 要中文行进索引，同一个文件两用。
 SUB_GLOB = "*.Chs&Jap.ass"
+SUB_GLOB_SRT = "*.srt"
+SUB_GLOB_TEXT = "*.srt,*.ass"
+
+
+def resolve_phase0_preset(
+    preset: str | None,
+    pattern: str | None,
+    sub_glob: str | None,
+    episode: int | None,
+) -> tuple[str, str, int | None]:
+    """解析 phase0 的媒体命名预设（纯函数）。
+
+    - `None` / `"anime"`：完全保持既有日漫默认（`EP_PATTERN` + `SUB_GLOB`）；
+    - `"series"`：多季剧集（`S01E01`–`S01E999` + `.srt`/`.ass`）；
+    - `"movie"`：单文件电影（缺 `--episode` 时默认 `1` + `.srt`/`.ass`）。
+    显式传入的 `--pattern` / `--sub-glob` / `--episode` 始终优先于预设。
+    """
+    if preset is None or preset == "anime":
+        return (
+            EP_PATTERN if pattern is None else pattern,
+            SUB_GLOB if sub_glob is None else sub_glob,
+            episode,
+        )
+    if preset == "series":
+        return (
+            EP_PATTERN_SERIES if pattern is None else pattern,
+            SUB_GLOB_TEXT if sub_glob is None else sub_glob,
+            episode,
+        )
+    if preset == "movie":
+        return (
+            EP_PATTERN if pattern is None else pattern,
+            SUB_GLOB_TEXT if sub_glob is None else sub_glob,
+            1 if episode is None else episode,
+        )
+    raise SystemExit(f"FAIL --preset 不支持 {preset!r}（仅允许 anime / series / movie）")
 
 
 def _find_sub(video: Path, glob: str) -> Path | None:
-    """只在**同目录、同主文件名**下找字幕。
+    """只在**同目录、同主文件名**下找字幕（支持逗号分隔多通配符，如 `*.srt,*.ass`）。
 
     这是 CLAUDE.md「第 3 种字幕来源」判据的第 1 条。放宽到全目录搜索就等于
     允许拿隔壁集的字幕配这一集——轴会整集错开，而且不报错。
     """
     stem = video.stem
-    hits = [p for p in video.parent.glob(glob) if p.name.startswith(stem)]
+    globs = [g.strip() for g in glob.split(",") if g.strip()]
+    hits_map: dict[Path, None] = {}
+    for g in globs:
+        for p in video.parent.glob(g):
+            if p.name.startswith(stem):
+                hits_map[p] = None
+    hits = list(hits_map)
     return hits[0] if len(hits) == 1 else None
 
 
 def phase0(videos: list[Path], anime: str, season: int, pattern: str = EP_PATTERN,
            glob: str = SUB_GLOB, index_dir: Path = INDEX_DIR,
            force: bool = False, reindex: bool = False,
-           episode: int | None = None) -> int:
+           episode: int | None = None,
+           lang: str = "ja", audio_stream: int | None = None) -> int:
     """一整季入库：验对轴 → 建索引 → 登记片源。返回失败集数。
 
     **这是 Phase 0 动作，一部番跑一次。** 单独跑 verify / subindex build / sources
@@ -515,15 +808,16 @@ def phase0(videos: list[Path], anime: str, season: int, pattern: str = EP_PATTER
             # 剧场版/电影单文件：文件名没有 [NN] 通例可循（N26），集号由人显式给
             ep = episode
         else:
-            m = re.search(pattern, video.name)
+            m = re.search(pattern, video.name, re.I)
             if not m:
                 say("FAIL", video.name,
-                    "文件名里找不到集号（剧场版/电影用 --episode 显式指定）")
+                    "文件名里找不到集号（剧场版/电影用 --episode 或 --preset movie，"
+                    "美剧/国产剧用 --preset series）")
                 bad += 1
                 continue
             raw = m.group("episode")
             ep = int(raw) if raw.isdigit() else 0
-        tag = f"S{season:02d}E{ep:02d}"
+        tag = ep_key(season, ep)
 
         if not (force or reindex) and has_index(index_dir, anime, season, ep):
             say("SKIP", tag, "已索引，--force 可重建")
@@ -551,7 +845,10 @@ def phase0(videos: list[Path], anime: str, season: int, pattern: str = EP_PATTER
         )
         reverified = bool(entry and not registered)
         if not registered:
-            ok, detail = verify(video, sub_path)
+            if lang == "ja" and audio_stream is None:
+                ok, detail = verify(video, sub_path)
+            else:
+                ok, detail = verify(video, sub_path, lang=lang, audio_stream=audio_stream)
             if not ok:
                 # 把 verify 的采样明细一起打出来。**门禁只说「不过」不说为什么，
                 # 等于逼人重跑一遍去猜**，而重跑要花半分钟 ASR；更糟的是猜不出来的人
@@ -590,9 +887,12 @@ def main() -> None:
     p = sub.add_parser("probe", help="列出字幕轨与选择评分")
     p.add_argument("video", type=Path)
 
-    e = sub.add_parser("subs", help="提取字幕（无内封则 ASR）")
+    e = sub.add_parser("subs", help="提取字幕（无内封或位图字幕则转 ASR）")
     e.add_argument("video", type=Path)
     e.add_argument("-o", "--out", type=Path, required=True)
+    e.add_argument("--lang", default="zh", help="ASR 回退语言（默认 zh，如 en / ja）")
+    e.add_argument("--audio-stream", type=int, default=None,
+                   help="ASR 回退时指定音频流序号 0:a:<N>（默认 0）")
 
     i = sub.add_parser("intact", help="片源完整性（重新拷贝后必跑）")
     i.add_argument("videos", type=Path, nargs="+")
@@ -601,6 +901,10 @@ def main() -> None:
     v.add_argument("video", type=Path)
     v.add_argument("subtitle", type=Path)
     v.add_argument("--seed", type=int, default=0)
+    v.add_argument("--lang", choices=VERIFY_LANGS, default="ja",
+                   help="源片音轨语言（ja / zh / en / auto；默认 ja 保兼容）")
+    v.add_argument("--audio-stream", type=int, default=None,
+                   help="指定对轴使用的音轨相对序号 0:a:<N>（默认自动选主音轨）")
 
     r = sub.add_parser("run", help="提取字幕并建索引")
     r.add_argument("video", type=Path)
@@ -608,6 +912,9 @@ def main() -> None:
     r.add_argument("--season", type=int, default=1)
     r.add_argument("--episode", type=int, required=True)
     r.add_argument("--index-dir", type=Path, default=INDEX_DIR)
+    r.add_argument("--lang", default="zh", help="无内封字幕走 ASR 时的语言（默认 zh）")
+    r.add_argument("--audio-stream", type=int, default=None,
+                   help="无内封字幕走 ASR 时的音频流序号 0:a:<N>")
 
     g = sub.add_parser("sources", help="把片源登记进 sources.json（渲染要靠它找文件）")
     g.add_argument("video", type=Path)
@@ -622,23 +929,31 @@ def main() -> None:
     z.add_argument("videos", type=Path, nargs="+")
     z.add_argument("--anime", required=True)
     z.add_argument("--season", type=int, required=True)
-    z.add_argument("--pattern", default=EP_PATTERN, help="从文件名取集号的正则，需含 (?P<episode>…)")
-    z.add_argument("--sub-glob", default=SUB_GLOB, help="同名字幕的通配符")
+    z.add_argument("--preset", choices=("anime", "series", "movie"), default=None,
+                   help="命名预设：anime（默认 [NN]+Chs&Jap.ass）/ series（SxxEyy+.srt,.ass）/ movie（单文件+.srt,.ass）")
+    z.add_argument("--pattern", default=None, help="从文件名取集号的正则，需含 (?P<episode>…)")
+    z.add_argument("--sub-glob", default=None, help="同名字幕的通配符（支持逗号分隔，如 *.srt,*.ass）")
     z.add_argument("--index-dir", type=Path, default=INDEX_DIR)
     z.add_argument("--force", action="store_true", help="已索引的也重建（含重跑 verify）")
     z.add_argument("--reindex", action="store_true",
                    help="重建索引但不重跑 verify，仅对已登记的集生效（解析器改了之后用）")
     z.add_argument("--episode", type=int,
                    help="剧场版/电影单文件用：跳过文件名集号正则，显式指定集号（一次只能给一部）")
+    z.add_argument("--lang", choices=VERIFY_LANGS, default="ja",
+                   help="verify 对轴语言（ja / zh / en / auto；默认 ja 保兼容）")
+    z.add_argument("--audio-stream", type=int, default=None,
+                   help="verify 对轴音轨序号 0:a:<N>（默认自动选主音轨）")
 
     a = ap.parse_args()
     paths.require_data()      # 绝不自动创建 data/：register/build 都会往里写（审计 2-17）
 
     if a.cmd == "phase0":
-        if a.episode is not None and len(a.videos) != 1:
-            raise SystemExit("FAIL --episode 是单文件剧场版/电影的显式集号，一次只能给一部")
-        bad = phase0(a.videos, a.anime, a.season, a.pattern, a.sub_glob,
-                     a.index_dir, a.force, a.reindex, a.episode)
+        pat, sglob, ep_num = resolve_phase0_preset(a.preset, a.pattern, a.sub_glob, a.episode)
+        if ep_num is not None and len(a.videos) != 1:
+            raise SystemExit("FAIL --episode / --preset movie 是单文件剧场版/电影的显式集号，一次只能给一部")
+        bad = phase0(a.videos, a.anime, a.season, pat, sglob,
+                     a.index_dir, a.force, a.reindex, ep_num,
+                     lang=a.lang, audio_stream=a.audio_stream)
         raise SystemExit(1 if bad else 0)
 
     if a.cmd == "sources":
@@ -646,7 +961,7 @@ def main() -> None:
         if (a.sp is None) == (a.episode is None or a.season is None):
             raise SystemExit("FAIL 二选一：普通集给 --season N --episode N，特典给 --sp N")
         e = register(a.video, a.anime, a.season or 0, a.episode or 0, sp=a.sp)
-        tag = f"SP{a.sp:02d}" if a.sp is not None else f"S{a.season:02d}E{a.episode:02d}"
+        tag = format_key(None if a.sp is not None else a.season, a.sp if a.sp is not None else a.episode)
         print(f"OK  {a.anime} {tag}  "
               f"{e['duration']:.1f}s  {e['fps']}  {e['width']}x{e['height']}")
         return
@@ -656,10 +971,11 @@ def main() -> None:
         if not tracks:
             print("无内封字幕轨 → 需走 ASR 兜底")
             return
-        print(f"{'idx':<5}{'codec':<8}{'lang':<7}{'score':<7}title")
+        print(f"{'idx':<5}{'codec':<20}{'lang':<7}{'score':<7}title")
+        best = max(tracks, key=lambda x: x.score())
         for t in sorted(tracks, key=lambda t: -t.score()):
-            mark = " ←选中" if t is max(tracks, key=lambda x: x.score()) and t.score() >= 0 else ""
-            print(f"{t.index:<5}{t.codec:<8}{t.language:<7}{t.score():<7}{t.title}{mark}")
+            mark = " ←选中" if t is best and t.score() >= 0 else (" [位图不可提]" if t.is_bitmap else "")
+            print(f"{t.index:<5}{t.codec:<20}{t.language:<7}{t.score():<7}{t.title}{mark}")
         return
 
     if a.cmd == "intact":
@@ -673,7 +989,7 @@ def main() -> None:
         raise SystemExit(1 if bad else 0)
 
     if a.cmd == "verify":
-        ok, lines = verify(a.video, a.subtitle, a.seed)
+        ok, lines = verify(a.video, a.subtitle, a.seed, lang=a.lang, audio_stream=a.audio_stream)
         print(f"{a.video.name}")
         for ln in lines:
             print(ln)
@@ -685,8 +1001,8 @@ def main() -> None:
             out = extract(a.video, a.out)
             print(f"OK 内封提取 → {out}")
         except LookupError as ex:
-            print(f"无内封字幕（{ex}），转 ASR")
-            out = transcribe(a.video, a.out)
+            print(f"无法内封提取（{ex}），转 ASR")
+            out = transcribe(a.video, a.out, language=a.lang, audio_stream=a.audio_stream)
             print(f"OK ASR 转录 → {out}")
         return
 
@@ -696,7 +1012,7 @@ def main() -> None:
         src = "内封"
     except LookupError:
         subs_path = a.video.with_suffix(".zh.srt")
-        transcribe(a.video, subs_path)
+        transcribe(a.video, subs_path, language=a.lang, audio_stream=a.audio_stream)
         src = "ASR"
     n = build(subs_path, a.anime, a.season, a.episode, a.index_dir)
     print(f"OK [{src}] {a.video.name} → {n} 个检索单元")

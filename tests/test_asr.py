@@ -301,3 +301,20 @@ def test_whisper_cuda_兼容旧版transformers仅含torch_dtype形参(monkeypatc
     assert asr._backend_whisper_cuda(wav) == "兼容旧版"
     assert len(seen) == 1
     assert seen[0]["torch_dtype"] == torch.float16
+
+
+def test_extract_audio_cmd支持可选audio_stream映射并拒绝非法序号(tmp_path: Path):
+    video = tmp_path / "movie.mkv"
+    dest = tmp_path / "16k.wav"
+
+    cmd_default = asr._extract_audio_cmd(video, dest)
+    assert "-map" not in cmd_default
+
+    cmd_mapped = asr._extract_audio_cmd(video, dest, audio_stream=2)
+    idx = cmd_mapped.index("-map")
+    assert cmd_mapped[idx + 1] == "0:a:2"
+
+    for bad in (-1, True):
+        with pytest.raises(ValueError):
+            asr._extract_audio_cmd(video, dest, audio_stream=bad)
+

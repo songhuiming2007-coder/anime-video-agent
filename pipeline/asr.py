@@ -42,18 +42,38 @@ def _srt_time(t: float) -> str:
     return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
 
-def extract_audio(video: Path, dest: Path) -> Path:
+def _extract_audio_cmd(
+    video: Path, dest: Path, audio_stream: int | None = None
+) -> list[str]:
+    """构造抽单声道 16k 音轨的 ffmpeg 命令（纯函数）。
+
+    `audio_stream` 非空时显式 `-map 0:a:<idx>`，避免多音轨电影误抽导演评论轨或次要配音轨。
+    """
+    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(video)]
+    if audio_stream is not None:
+        if isinstance(audio_stream, bool) or audio_stream < 0:
+            raise ValueError(f"audio_stream 必须为非负整数，实得 {audio_stream!r}")
+        cmd += ["-map", f"0:a:{audio_stream}"]
+    cmd += ["-vn", "-ar", "16000", "-ac", "1", str(dest)]
+    return cmd
+
+
+def extract_audio(video: Path, dest: Path, audio_stream: int | None = None) -> Path:
     """抽单声道 16k 音轨——Whisper 的原生采样率，避免内部重采样。"""
     dest.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(
-        ["ffmpeg", "-y", "-loglevel", "error", "-i", str(video),
-         "-vn", "-ar", "16000", "-ac", "1", str(dest)],
+        _extract_audio_cmd(video, dest, audio_stream=audio_stream),
         check=True, capture_output=True,
     )
     return dest
 
 
-def run(video: Path, dest: Path, language: str = "zh") -> Path:
+def run(
+    video: Path,
+    dest: Path,
+    language: str = "zh",
+    audio_stream: int | None = None,
+) -> Path:
     """视频 → SRT。dest 后缀应为 .srt。"""
     import mlx_whisper
 
@@ -65,7 +85,7 @@ def run(video: Path, dest: Path, language: str = "zh") -> Path:
     work = Path(tempfile.mkdtemp(prefix="asr-"))
     audio = work / "16k.wav"
     try:
-        extract_audio(video, audio)
+        extract_audio(video, audio, audio_stream=audio_stream)
         dur = float(subprocess.run(
             ["ffprobe", "-v", "error", "-show_entries", "format=duration",
              "-of", "csv=p=0", str(audio)],

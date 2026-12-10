@@ -257,3 +257,150 @@ class TestPhase0ReindexFingerprint:
         assert bad == 1
         assert calls == [("verify", "[01].mkv")]  # 必须触发 verify 且拦截 build/register
 
+
+class TestBitmapSubRejection:
+    """M1：蓝光 PGS / DVD VobSub / DVB / XSUB 图形字幕提前识别并拒收，严禁传给 ffmpeg -c:s text。"""
+
+    @pytest.mark.parametrize("codec", ["hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub"])
+    def test_位图字幕即使标简体中文也判负分拒收(self, codec):
+        t = ingest.SubTrack(index=2, codec=codec, language="chi", title="简中")
+        assert t.is_bitmap is True
+        assert t.score() < 0
+
+    def test_仅有位图字幕时select_sub_track报明确外挂SRT与ASR指引(self):
+        tracks = [
+            ingest.SubTrack(index=2, codec="hdmv_pgs_subtitle", language="chi", title="简中"),
+            ingest.SubTrack(index=3, codec="dvd_subtitle", language="eng", title="English"),
+        ]
+        with pytest.raises(LookupError) as exc_info:
+            ingest.select_sub_track(tracks)
+        msg = str(exc_info.value)
+        assert "hdmv_pgs_subtitle" in msg
+        assert ".srt" in msg and "ASR" in msg
+
+    def test_文本轨与位图轨共存时自动选文本轨(self):
+        tracks = [
+            ingest.SubTrack(index=2, codec="hdmv_pgs_subtitle", language="chi", title="简中"),
+            ingest.SubTrack(index=3, codec="subrip", language="chi", title="简体"),
+        ]
+        picked = ingest.select_sub_track(tracks)
+        assert picked.index == 3 and picked.codec == "subrip"
+
+    def test_extract显式传入位图轨直接拒收绝不调用ffmpeg(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(
+            ingest.subprocess, "run",
+            lambda *a, **kw: pytest.fail("位图字幕禁止调用 ffmpeg -c:s text"),
+        )
+        pgs = ingest.SubTrack(index=2, codec="hdmv_pgs_subtitle", language="chi", title="PGS")
+        with pytest.raises(LookupError, match="hdmv_pgs_subtitle"):
+            ingest.extract(tmp_path / "movie.mkv", tmp_path / "out.srt", track=pgs)
+
+
+class TestMultilingualVerifyAndProbe:
+    """M1：解除 KANA / language='ja' 硬编码；解析色彩/扫描/VFR/首选音轨；电影剧集命名预设。"""
+
+    def test_extract_window_line按语言拆解双语单事件合并行(self):
+        bilingual_en_zh = "我们必须立刻离开这里\\NWe have to leave right now"
+        assert ingest.extract_window_line(bilingual_en_zh, "zh") == "我们必须立刻离开这里"
+        assert ingest.extract_window_line(bilingual_en_zh, "en") == "We have to leave right now"
+        assert ingest.extract_window_line(bilingual_en_zh, "ja") is None
+
+        bilingual_ja_zh = "青春は嘘で悪だ\\N青春是谎言 亦是罪恶"
+        assert ingest.extract_window_line(bilingual_ja_zh, "ja") == "青春は嘘で悪だ"
+        assert ingest.extract_window_line(bilingual_ja_zh, "zh") == "青春是谎言 亦是罪恶"
+
+    def test_subs_in_window真实读取SRT按lang抽取并清洗听障标签(self, tmp_path):
+        srt = tmp_path / "film.srt"
+        srt.write_text(
+            "1\n00:00:10,000 --> 00:00:13,000\n[music] 你好世界\n(sighs) Hello world\n\n"
+            "2\n00:00:20,000 --> 00:00:23,000\n时间不多了\nWe are running out of time\n\n"
+            "3\n00:02:00,000 --> 00:02:03,000\n窗外台词\nOutside window\n",
+            encoding="utf-8",
+        )
+        assert ingest._subs_in_window(srt, 0.0, 60.0, lang="zh") == "你好世界时间不多了"
+        assert ingest._subs_in_window(srt, 0.0, 60.0, lang="en") == "Hello world We are running out of time"
+        assert ingest._subs_in_window(srt, 0.0, 60.0, lang="ja") == ""
+
+    def test_resolve_verify_target支持默认ja与auto探测与显式覆盖(self):
+        assert ingest.resolve_verify_target("ja") == ("ja", 0)
+        assert ingest.resolve_verify_target("en", {"audio_stream": 1, "audio_lang": "eng"}) == ("en", 1)
+        assert ingest.resolve_verify_target("auto", {"audio_stream": 2, "audio_lang": "chi"}) == ("zh", 2)
+        assert ingest.resolve_verify_target("auto", {"audio_stream": 0, "audio_lang": "eng"}, audio_stream=3) == ("en", 3)
+        with pytest.raises(SystemExit, match="显式传"):
+            ingest.resolve_verify_target("auto", {"audio_stream": 0, "audio_lang": "und"})
+
+    def test_parse_video_probe真实ffprobe_JSON提取HDR隔行VFR与首选音轨(self):
+        hdr_json = {
+            "format": {"duration": "7200.5"},
+            "streams": [
+                {
+                    "index": 0, "codec_type": "video",
+                    "r_frame_rate": "24000/1001", "avg_frame_rate": "24000/1001",
+                    "width": 3840, "height": 2160,
+                    "color_transfer": "smpte2084", "color_primaries": "bt2020",
+                    "field_order": "progressive",
+                },
+                {
+                    "index": 1, "codec_type": "audio", "channels": 2,
+                    "tags": {"language": "eng", "title": "Director's Commentary"},
+                    "disposition": {"default": 0},
+                },
+                {
+                    "index": 2, "codec_type": "audio", "channels": 6,
+                    "tags": {"language": "eng", "title": "Main 5.1"},
+                    "disposition": {"default": 1},
+                },
+            ],
+        }
+        spec = ingest.parse_video_probe(hdr_json)
+        assert spec["color_transfer"] == "smpte2084"
+        assert spec["color_primaries"] == "bt2020"
+        assert spec["field_order"] == "progressive"
+        assert spec["is_vfr"] is False
+        assert spec["audio_stream"] == 1        # 跳过第 0 条导演评论轨，选中第 1 条主 5.1 轨
+        assert spec["audio_lang"] == "eng"
+        assert spec["audio_channels"] == 6
+
+        vfr_interlaced_json = {
+            "format": {"duration": "3000.0"},
+            "streams": [
+                {
+                    "index": 0, "codec_type": "video",
+                    "r_frame_rate": "30000/1001", "avg_frame_rate": "27400/1001",
+                    "width": 1920, "height": 1080,
+                    "field_order": "tt",
+                },
+            ],
+        }
+        spec2 = ingest.parse_video_probe(vfr_interlaced_json)
+        assert spec2["field_order"] == "tt"
+        assert spec2["is_vfr"] is True
+        assert "audio_stream" not in spec2
+
+    def test_source_defaults对老记录缺字段向后兼容(self):
+        old = {"path": "x.mkv", "duration": 1440.0, "fps": "24000/1001", "frame": 1001 / 24000, "width": 1920, "height": 1080}
+        d = ingest.source_defaults(old)
+        assert d["color_transfer"] == "bt709"
+        assert d["field_order"] == "progressive"
+        assert d["is_vfr"] is False
+        assert d["audio_stream"] == 0
+
+    def test_series与movie命名预设与多后缀字幕查找(self, tmp_path, monkeypatch):
+        pat, sglob, ep = ingest.resolve_phase0_preset("series", None, None, None)
+        assert pat == ingest.EP_PATTERN_SERIES and sglob == ingest.SUB_GLOB_TEXT and ep is None
+
+        v = tmp_path / "Show.S01E105.mkv"
+        v.write_bytes(b"mkv")
+        (tmp_path / "Show.S01E105.srt").write_text("1\n00:00:01,000 --> 00:00:02,000\n你好\n", encoding="utf-8")
+        assert ingest._find_sub(v, sglob) == tmp_path / "Show.S01E105.srt"
+
+        calls = []
+        monkeypatch.setattr(ingest, "verify", lambda _v, _s, **kw: (calls.append(("verify", kw)) or True, []))
+        monkeypatch.setattr(ingest, "build", lambda sub, a, s, e, idx: calls.append(("build", e)) or 5)
+        monkeypatch.setattr(ingest, "register", lambda v_, a, s, e, **kw: calls.append(("reg", e)) or {})
+        bad = ingest.phase0([v], "长篇剧", 1, pattern=pat, glob=sglob, index_dir=tmp_path / "idx", lang="zh")
+        assert bad == 0
+        assert ("build", 105) in calls and ("reg", 105) in calls
+        assert ("verify", {"lang": "zh", "audio_stream": None}) in calls
+
+
