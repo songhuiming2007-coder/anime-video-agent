@@ -27,6 +27,7 @@ import urllib.parse
 from pathlib import Path
 
 from . import paths, sheet
+from .keys import format_key
 
 # **`ingest` 不在模块顶层 import。** 它经 `subindex` 拖进 pysubs2 与整条字幕栈，
 # 而 `shots` 里只有 `build()` 真正要片源登记表（`load()`/`frames()`/`caption_frames()`
@@ -157,7 +158,73 @@ def cut(cuts: list[tuple[float, float]], thr: float, duration: float,
 
 def _key(season: int | None, episode: int) -> str:
     # season=None 是 SP 特典集（ADR-0010 决策二）；season=0 已被 OVA（S00E0x）占用，别拿它占 SP
-    return f"SP{episode:02d}" if season is None else f"S{season:02d}E{episode:02d}"
+    return format_key(season, episode)
+
+
+#: VFR 判定门槛：1% 偏离容忍容器舍入，可靠拦截可变帧率片源（与 ingest.VFR_TOL 同源）。
+VFR_TOL = 0.01
+
+
+def _parse_fps_ratio(raw: str | None) -> float | None:
+    if not raw:
+        return None
+    s = str(raw).strip()
+    if "/" in s:
+        parts = s.split("/")
+        if len(parts) != 2:
+            return None
+        try:
+            num, den = int(parts[0]), int(parts[1])
+        except ValueError:
+            return None
+        return num / den if (num > 0 and den > 0) else None
+    try:
+        v = float(s)
+    except ValueError:
+        return None
+    return v if v > 0 else None
+
+
+def is_vfr_rates(r_fps: str | None, avg_fps: str | None, tol: float = VFR_TOL) -> bool:
+    """比较 r_frame_rate 与 avg_frame_rate 判断片源是否为可变帧率（VFR）。纯函数。"""
+    r = _parse_fps_ratio(r_fps)
+    avg = _parse_fps_ratio(avg_fps)
+    if r is None or avg is None:
+        return False
+    return abs(avg - r) / r > tol
+
+
+def check_cfr(
+    video: Path,
+    r_fps: str | None,
+    avg_fps: str | None = None,
+    *,
+    is_vfr: bool | None = None,
+) -> None:
+    """VFR 守卫：检测到可变帧率片源时显式报错并给转 CFR 指引，禁止静默按帧号错位抽帧。"""
+    if is_vfr is True or is_vfr_rates(r_fps, avg_fps):
+        target_fps = r_fps or "24000/1001"
+        rate_note = f"（r_frame_rate={r_fps}, avg_frame_rate={avg_fps}）" if avg_fps else "（片源登记为 VFR）"
+        raise SystemExit(
+            f"FAIL 检测到可变帧率（VFR）片源：{video.name}{rate_note}。\n"
+            f"     `shots frames` 依赖恒定帧率按帧号定位，VFR 会导致代表帧/打标帧静默整体错位。\n"
+            f"     请先将片源转为恒定帧率（CFR）再重新入库与切镜：\n"
+            f"     ffmpeg -i \"{video}\" -c:v libx264 -crf 18 -fps_mode cfr -r {target_fps} -c:a copy \"{video.stem}.cfr.mp4\""
+        )
+
+
+def _probe_vfr(video: Path) -> tuple[str | None, str | None]:
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "stream=r_frame_rate,avg_frame_rate",
+         "-of", "json", str(video)],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    streams = json.loads(out).get("streams") or []
+    if not streams:
+        return None, None
+    s = streams[0]
+    return s.get("r_frame_rate"), s.get("avg_frame_rate")
 
 
 def build(video: Path, anime: str, season: int | None, episode: int,
@@ -173,6 +240,8 @@ def build(video: Path, anime: str, season: int | None, episode: int,
     if src is None:
         raise SystemExit(
             f"FAIL 片源登记表里没有 {anime} {_key(season, episode)}，先跑 `ingest phase0`")
+    if src.get("is_vfr"):
+        check_cfr(video, src.get("fps"), is_vfr=True)
 
     t0 = time.perf_counter()
     cuts = scan(video)
@@ -386,7 +455,14 @@ def frames(anime: str, key: str, out_dir: Path = SHOTS_DIR,
     for stale in out.glob("*.jpg") if out.is_dir() else ():
         stale.unlink()
 
-    _extract(_resolve_source(m["source"]), [_frame_no(s["rep"], m["fps"]) for s in shots],
+    src_path = _resolve_source(m["source"])
+    if m.get("is_vfr"):
+        check_cfr(src_path, m.get("fps"), is_vfr=True)
+    elif _extract is _DEFAULT_EXTRACT:
+        r_fps, avg_fps = _probe_vfr(src_path)
+        check_cfr(src_path, r_fps, avg_fps)
+
+    _extract(src_path, [_frame_no(s["rep"], m["fps"]) for s in shots],
              out, "%05d.jpg")
 
     # 这里用 glob 而不是按预期文件名数，是**故意的**：上一次跑剩下的多余帧同样要报错。
@@ -479,8 +555,15 @@ def caption_frames(anime: str, key: str, out_dir: Path = SHOTS_DIR,
     plan = caption_plan(d["shots"])
     out = caption_frame_dir(anime, key, dest_dir)
 
+    src_path = _resolve_source(d["meta"]["source"])
+    if d["meta"].get("is_vfr"):
+        check_cfr(src_path, d["meta"].get("fps"), is_vfr=True)
+    elif _extract is _DEFAULT_EXTRACT:
+        r_fps, avg_fps = _probe_vfr(src_path)
+        check_cfr(src_path, r_fps, avg_fps)
+
     nos = [_frame_no(t, d["meta"]["fps"]) for _, _, t in plan]
-    _extract(_resolve_source(d["meta"]["source"]), nos, out, "tmp-%05d.jpg",
+    _extract(src_path, nos, out, "tmp-%05d.jpg",
              width=CAPTION_FRAME_W)
 
     got = sorted(out.glob("tmp-*.jpg"))
@@ -721,6 +804,9 @@ def _extract(video: Path, frame_nos: list[int], out: Path, pattern: str,
         capture_output=True, text=True)
     if r.returncode != 0:
         raise SystemExit(f"FAIL 抽帧失败：{video}\n{r.stderr[-800:]}")
+
+
+_DEFAULT_EXTRACT = _extract
 
 
 def cut_sheet(video: Path, thr: float, n: int = 24,

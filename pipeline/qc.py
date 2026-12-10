@@ -258,9 +258,45 @@ def _mapped_covered(span: tuple[str, float, float, float, float, int],
     return _source_black_covers(src_blacks, slo - FRAME_BOUND, shi + FRAME_BOUND)
 
 
+def black_max_for_pool(pool: str | None = None) -> float:
+    """按素材池解析单段纯黑上限（纯函数）：`qc.black_max_by_pool.<池>` 优先，默认保持 `BLACK_MAX`（0.5s）。"""
+    if pool:
+        by_pool = paths.conf("qc.black_max_by_pool", {})
+        if isinstance(by_pool, dict) and pool in by_pool:
+            raw = by_pool[pool]
+            if isinstance(raw, bool):
+                raise SystemExit(f"FAIL qc.black_max_by_pool.{pool} 必须是正数，收到 {raw!r}")
+            try:
+                val = float(raw)
+            except (TypeError, ValueError) as exc:
+                raise SystemExit(
+                    f"FAIL qc.black_max_by_pool.{pool} 必须是正数，收到 {raw!r}"
+                ) from exc
+            if not math.isfinite(val) or val <= 0:
+                raise SystemExit(f"FAIL qc.black_max_by_pool.{pool} 必须是正数，收到 {raw!r}")
+            return val
+    return BLACK_MAX
+
+
+def _pool_of(episode: Path, plan: dict | None = None) -> str | None:
+    """尽最大努力获取本期所属素材池名（用于读取池级门限配置）；取不到返回 None。"""
+    if isinstance(plan, dict):
+        if plan.get("anime"):
+            return str(plan["anime"])
+        for seg in plan.get("segments") or ():
+            for clip in seg.get("clips") or ():
+                if clip.get("anime"):
+                    return str(clip["anime"])
+    from . import bgm
+
+    return bgm.anime_of(episode)
+
+
 def _black_defects(mapped: list[tuple[str, float, float, float, float, int, int]],
                    covered: set[tuple],
-                   sp_srcs: set[str] | frozenset = frozenset()) -> list[tuple[str, float, float, float, float]]:
+                   sp_srcs: set[str] | frozenset = frozenset(),
+                   *,
+                   black_max: float | None = None) -> list[tuple[str, float, float, float, float]]:
     """按「一条黑」聚合，返回未覆盖时长超门限的黑场（的未覆盖映射）。
 
     判据要的是**一段连续黑的未覆盖部分 ≥ 门槛**，不是逐片段看。黑帧跨切片
@@ -270,8 +306,10 @@ def _black_defects(mapped: list[tuple[str, float, float, float, float, int, int]
 
     `sp_srcs`（2026-09-07）：SP 特典素材（MV/Live）的源路径集合。这些源里的
     暗场按 BLACK_MAX_SP 判——演唱会暗灯/艺术 MV 的黑场转场是表达本身；
-    普通番剧片段仍按 BLACK_MAX。同一条黑跨两类源时分类各自汇总各自判。
+    普通番剧片段仍按 BLACK_MAX（或池级 `qc.black_max_by_pool`）。同一条黑跨两类源时分类各自汇总各自判。
     """
+    limit = BLACK_MAX if black_max is None else float(black_max)
+    sp_limit = max(BLACK_MAX_SP, limit)
     by_black: dict[int, list] = {}
     for span in mapped:
         by_black.setdefault(span[6], []).append(span)
@@ -280,10 +318,10 @@ def _black_defects(mapped: list[tuple[str, float, float, float, float, int, int]
         un = [s for s in spans if s not in covered]
         un_norm = [s for s in un if s[0] not in sp_srcs]
         un_sp = [s for s in un if s[0] in sp_srcs]
-        if sum(f1 - f0 for _, _, _, f0, f1, _, _ in un_norm) >= BLACK_MAX:
+        if sum(f1 - f0 for _, _, _, f0, f1, _, _ in un_norm) >= limit:
             defects.extend((src, flo, fhi, slo, shi)
                            for src, slo, shi, flo, fhi, _, _ in un_norm)
-        if sum(f1 - f0 for _, _, _, f0, f1, _, _ in un_sp) >= BLACK_MAX_SP:
+        if sum(f1 - f0 for _, _, _, f0, f1, _, _ in un_sp) >= sp_limit:
             defects.extend((src, flo, fhi, slo, shi)
                            for src, slo, shi, flo, fhi, _, _ in un_sp)
     return defects
@@ -430,8 +468,11 @@ def _cluster_black_windows(
 
 def _probe_source_blacks(
     by_src: dict[str, list[tuple]],
+    *,
+    black_max: float | None = None,
 ) -> tuple[set[tuple], list[str]]:
     """对分组后的源片/部件跑分段黑帧对照，返回 (已覆盖映射集合, 失败源说明列表)。"""
+    limit = BLACK_MAX if black_max is None else float(black_max)
     tasks: list[tuple[str, float, float]] = [
         (src, lo, hi)
         for src, spans in by_src.items()
@@ -445,7 +486,7 @@ def _probe_source_blacks(
         err, rc = _run([
             "ffmpeg", "-nostdin", "-ss", f"{lo:.3f}",
             "-t", f"{hi - lo:.3f}", "-i", src, "-vf",
-            f"blackdetect=d={BLACK_MAX}:pic_th=0.98", "-an",
+            f"blackdetect=d={limit}:pic_th=0.98", "-an",
             "-f", "null", "-",
         ])
         if rc != 0:
@@ -574,9 +615,10 @@ def check(video: Path, plan: dict | None = None,
         f"[a2]silencedetect=n=-45dB:d={SILENCE_MAX}[o2]",
         "-map", "[o1]", "-map", "[o2]", "-f", "null", "-",
     ]
+    black_max = black_max_for_pool(_pool_of(video.parent, plan))
     video_cmd = [
         "ffmpeg", "-nostdin", "-i", str(video), "-vf",
-        f"blackdetect=d={BLACK_MAX}:pic_th=0.98", "-an", "-f", "null", "-",
+        f"blackdetect=d={black_max}:pic_th=0.98", "-an", "-f", "null", "-",
     ]
     with ThreadPoolExecutor(max_workers=2) as pool:
         f_aud = pool.submit(_run, audio_cmd)
@@ -621,11 +663,11 @@ def check(video: Path, plan: dict | None = None,
             by_src: dict[str, list[tuple]] = {}
             for span in mapped:
                 by_src.setdefault(span[0], []).append(span)
-            covered, src_errs = _probe_source_blacks(by_src)
+            covered, src_errs = _probe_source_blacks(by_src, black_max=black_max)
             # SP 特典素材（clip 带 sp 标记）的艺术暗场按 BLACK_MAX_SP 放宽
             sp_srcs = {c["source"] for s in plan["segments"] for c in s["clips"]
                        if c.get("sp")}
-            defects = _black_defects(mapped, covered, sp_srcs)
+            defects = _black_defects(mapped, covered, sp_srcs, black_max=black_max)
         else:
             defects = [(str(video), float(a), float(b), float(a), float(b))
                        for a, b in blacks]
@@ -646,7 +688,7 @@ def check(video: Path, plan: dict | None = None,
                             for s, f0, f1 in inherited[:3])
                 + "），见各期 06-check.log")
         detail = note if detail == "无" else f"{detail}；{note}"
-    out.append(Check(f"无 >{BLACK_MAX}s 纯黑（源片转场除外）",
+    out.append(Check(f"无 >{black_max:g}s 纯黑（源片转场除外）",
                      not defects and not probe_err and not src_errs, detail))
 
     # 静音。试听型的歌曲自然收尾（fade 尾音 < -45dB）不是缺陷——

@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from pipeline import calibration, check_script, clips, cloud, render, vindex
-from pipeline.keys import SP_MAX, key_sort, sp_key
+from pipeline import calibration, check_script, clips, cloud, render, shots, vindex
+from pipeline.keys import EP_MAX, SP_MAX, ep_key, format_key, key_sort, normalize_key, parse_key, sp_key
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -23,8 +23,27 @@ class TestPure:
             sp_key(bad)
 
     def test_key_sort_按数字排(self):
-        keys = ["SP100", "SP11", "S01E02", "SP10", "SP09", "S00E01", "weird", "SP99"]
-        assert sorted(keys, key=key_sort) == ["S00E01", "S01E02", "SP09", "SP10", "SP11", "SP99", "SP100", "weird"]
+        keys = ["SP100", "SP11", "S01E100", "S01E02", "S01E99", "SP10", "SP09", "S00E01", "weird", "SP99"]
+        assert sorted(keys, key=key_sort) == [
+            "S00E01", "S01E02", "S01E99", "S01E100", "SP09", "SP10", "SP11", "SP99", "SP100", "weird"
+        ]
+
+    def test_ep_key与parse_key支持两位兼容与三位集号(self):
+        assert [ep_key(1, n) for n in (0, 1, 9, 99, 100, 999)] == [
+            "S01E00", "S01E01", "S01E09", "S01E99", "S01E100", "S01E999"
+        ]
+        assert format_key(None, 100) == "SP100"
+        assert format_key(1, 100) == "S01E100"
+        assert parse_key("S01E03") == (1, 3)
+        assert parse_key("S01E100") == (1, 100)
+        assert parse_key("S01E999") == (1, 999)
+        for bad in ("S01E001", "S01E1", "S01E1000"):
+            assert parse_key(bad, loose=False) is None
+        assert normalize_key("s1e7") == "S01E07"
+        assert normalize_key("S1E105") == "S01E105"
+        assert normalize_key("S01E1000") is None
+        with pytest.raises(ValueError):
+            ep_key(1, EP_MAX + 1)
 
 
 class TestParseSites:
@@ -69,6 +88,26 @@ class TestParseSites:
         assert render._resolve_tag(tmp_path, "SP100") == ("supercell", "SP100")
         assert render._resolve_tag(tmp_path, "supercell SP100-ryo") == ("supercell", "SP100")
         assert render._resolve_tag(tmp_path, "SP5") == ("supercell", "SP05")
+        assert render._resolve_tag(tmp_path, "S01E105") == ("supercell", "S01E105")
+
+    def test_三位数集号S01E100全调用方收口(self):
+        assert vindex._parse_key("S01E100") == (1, 100)
+        assert vindex._parse_key("S01E999") == (1, 999)
+        with pytest.raises(SystemExit):
+            vindex._parse_key("S01E001")
+        with pytest.raises(SystemExit):
+            vindex._parse_key("S01E1000")
+
+        assert shots._key(1, 100) == "S01E100"
+        assert cloud.validate_lib_target("长篇剧", ["S01E99", "S01E100"]) == ["S01E99", "S01E100"]
+        with pytest.raises(ValueError):
+            cloud.validate_lib_target("长篇剧", ["S01E1000"])
+
+        anc = clips._parse_anchor("长篇剧 S01E105 12:34-12:40", 1, ["长篇剧"])
+        assert anc["season"] == 1 and anc["episode"] == 105
+        assert clips._parse_ep_scope("S01E105") == ([(1, 105), (1, None), (None, None)], 0)
+        assert check_script._norm_ep("S01E105") == "S01E105"
+        assert check_script.ANCHOR_TC.match("长篇剧 S01E105 12:34").group("episode") == "105"
 
 
 def test_vindex_caption_keys按集号排(tmp_path):

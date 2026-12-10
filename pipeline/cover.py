@@ -35,6 +35,7 @@ from PIL import Image
 
 from . import paths
 from .ingest import load_sources
+from .keys import EP_NUM_LOOSE, ep_key
 
 STEP = 0.5             # 抽帧间隔（秒）
 KEEP = 9               # 最终给几张候选
@@ -45,9 +46,59 @@ HASH_DIST = 8          # dHash 汉明距离，小于此视为同一个画面
 MIN_GAP = 6.0          # 同一集里相隔不到这么多秒，算同一个镜头。动画单镜头通常 2–5 秒
 EP_STEP = 12.0         # 锚点集通篇取样的间隔
 SKIP_HEAD, SKIP_TAIL = 100.0, 110.0   # 跳过 OP / ED，它们是固定素材，做封面没信息量
+LONG_FILM_THRESHOLD = 3600.0          # 超过 1 小时视为单文件长片（电影/长纪录片）
+LONG_FILM_MAX_SAMPLES = 150           # 长片自适应通篇取样上限（与 24 分钟番剧 ~100 帧同量级）
 
 # 联系表：给 agent 看的，不是给人看的。人只看最后 9 张。
 SHEET_COLS, SHEET_ROWS, SHEET_W = 6, 5, 300
+
+
+def _episode_sample_params(
+    duration: float, anime: str | None = None
+) -> tuple[float, float, float]:
+    """通篇取样参数 `(skip_head, skip_tail, step)`（纯函数）。
+
+    - 常规剧集/番剧（`<= 3600s`）：默认沿用 `(SKIP_HEAD=100, SKIP_TAIL=110, EP_STEP=12)`；
+    - 单文件长片（`> 3600s`）：片头只跳厂牌 logo（默认 `min(30s, 1%)`，不跳掉开场镜头），
+      片尾按比例跳过演职员表（默认 `min(360s, 6%)`），步长自适应封顶 ~150 帧，避免 2.5 小时电影盲抽 700+ 帧；
+    - 支持配置覆盖：`cover.sample_by_pool.<池>`（`{skip_head, skip_tail, step}`）与
+      `cover.long_film_skip_head` / `cover.long_film_skip_tail` / `cover.long_film_step`。
+    """
+    pool_cfg: dict = {}
+    if anime:
+        by_pool = paths.conf("cover.sample_by_pool", {})
+        if isinstance(by_pool, dict) and isinstance(by_pool.get(anime), dict):
+            pool_cfg = by_pool[anime]
+
+    if duration > LONG_FILM_THRESHOLD:
+        def_head = min(30.0, round(duration * 0.01, 1))
+        def_tail = min(360.0, round(duration * 0.06, 1))
+        head = float(
+            pool_cfg.get(
+                "skip_head",
+                paths.conf("cover.long_film_skip_head", def_head),
+            )
+        )
+        tail = float(
+            pool_cfg.get(
+                "skip_tail",
+                paths.conf("cover.long_film_skip_tail", def_tail),
+            )
+        )
+        usable = max(1.0, duration - head - tail)
+        def_step = max(EP_STEP, round(usable / LONG_FILM_MAX_SAMPLES, 1))
+        step = float(
+            pool_cfg.get(
+                "step",
+                paths.conf("cover.long_film_step", def_step),
+            )
+        )
+        return head, tail, max(1.0, step)
+
+    head = float(pool_cfg.get("skip_head", SKIP_HEAD))
+    tail = float(pool_cfg.get("skip_tail", SKIP_TAIL))
+    step = float(pool_cfg.get("step", EP_STEP))
+    return head, tail, max(1.0, step)
 
 
 def _episode_points(anime: str, topic: Path) -> list[tuple[str, float, str]]:
@@ -75,10 +126,11 @@ def _episode_points(anime: str, topic: Path) -> list[tuple[str, float, str]]:
         rec = sources.get(key)
         if not rec:
             continue
-        t, end = SKIP_HEAD, rec["duration"] - SKIP_TAIL
+        skip_head, skip_tail, step = _episode_sample_params(rec["duration"], anime)
+        t, end = skip_head, rec["duration"] - skip_tail
         while t < end:
             pts.append((rec["path"], round(t, 2), f"通篇 {key}"))
-            t += EP_STEP
+            t += step
     return pts
 
 
@@ -93,7 +145,7 @@ def _clip_ep(c: dict, by_path: dict[str, str] | None = None) -> str:
     不该让封面步骤整个失败。
     """
     if isinstance(c.get("season"), int) and isinstance(c.get("episode"), int):
-        return f"S{c['season']:02d}E{c['episode']:02d}"
+        return ep_key(c["season"], c["episode"])
     src = str(c.get("source", ""))
     if by_path and src in by_path:
         return by_path[src]
@@ -136,9 +188,9 @@ def _notes_points(anime: str, topic: Path) -> list[tuple[str, float, str]]:
 
     pts, cur = [], None
     for line in notes.read_text(encoding="utf-8").splitlines():
-        if m := re.match(r"^#{2,4}\s*S(\d{1,2})E(\d{1,2})", line.strip()):
-            cur = f"S{int(m.group(1)):02d}E{int(m.group(2)):02d}"
-        elif cur in anchors and (m := re.match(r"^\|\s*(\d{1,2}):(\d{2})\s*\|", line)):
+        if m := re.match(rf"^#{{2,4}}\s*S(\d{{1,2}})E({EP_NUM_LOOSE})", line.strip(), re.I):
+            cur = ep_key(int(m.group(1)), int(m.group(2)))
+        elif cur in anchors and (m := re.match(r"^\|\s*(\d{1,3}):(\d{2})\s*\|", line)):
             rec = sources.get(cur)
             if rec:
                 t = int(m.group(1)) * 60 + int(m.group(2))
@@ -225,9 +277,9 @@ def _topic_episodes(topic: Path) -> list[str]:
         s = line.strip()
         if not (s.startswith("封面集") or s.startswith("锚点")):
             continue
-        for m in re.finditer(r"S(\d{1,2})\s*(?:E(\d{1,2})|(OVA))", s, re.I):
+        for m in re.finditer(rf"S(\d{{1,2}})\s*(?:E({EP_NUM_LOOSE})|(OVA))", s, re.I):
             ep = 0 if m.group(3) else int(m.group(2))
-            key = f"S{int(m.group(1)):02d}E{ep:02d}"
+            key = ep_key(int(m.group(1)), ep)
             if key not in eps:
                 eps.append(key)
     return eps

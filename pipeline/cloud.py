@@ -39,7 +39,7 @@ from pathlib import Path
 from typing import Any
 
 from . import cloud_colab_boot, cloud_colab_cli, cloud_drive, paths
-from .keys import SP_NUM
+from .keys import EP_NUM, SP_NUM
 
 # ---------------------------------------------------------------------------
 # 常量定义与判据依据（E3：每个常量后面写「为什么是这个数」）
@@ -6186,7 +6186,7 @@ def cmd_sync_code(args: argparse.Namespace) -> int:
 # 这三条命令只搬 library 下打标要的两样输入（镜头表、打标帧）与一样产物，远端路径与本地同一相对路径，
 # 远端 `vindex captions` 不传目录参数即用默认路径（10-17 supercell 实跑核过只要这两样）。
 LIB_CAPTIONS_SESSION = "ava-lib-captions"
-_LIB_KEY = re.compile(rf"SP{SP_NUM}|S\d{{2}}E\d{{2}}")
+_LIB_KEY = re.compile(rf"SP{SP_NUM}|S\d{{2}}E{EP_NUM}")
 
 
 def lib_dirs() -> tuple[str, str, str]:

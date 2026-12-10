@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import bgm, paths
-from .keys import SP_NUM_LOOSE, key_sort, sp_key
+from .keys import EP_NUM_LOOSE, SP_NUM_LOOSE, key_sort, normalize_key, sp_key
 from .script_fields import (
     DEFAULT_VOICE,
     SEGMENT_BLOCK_RE,
@@ -173,12 +173,8 @@ def parse_episodes(text: str) -> list[tuple[str, str]]:
 
 
 def _norm_ep(raw: str) -> str | None:
-    """集号归一化为 `SxxEyy` / `SPxx`（特典）规范形。允许带语义后缀如 `SP41-ninelie`。"""
-    m = re.fullmatch(r"S(\d{1,2})E(\d{1,2})", raw, re.I)
-    if m:
-        return f"S{int(m.group(1)):02d}E{int(m.group(2)):02d}"
-    m = re.fullmatch(rf"SP({SP_NUM_LOOSE})(?:[-_][^\s:]+)?", raw, re.I)
-    return sp_key(int(m.group(1))) if m else None
+    """集号归一化为 `SxxEyy` / `SxxEyyy` / `SPxx`（特典）规范形。允许带语义后缀如 `SP41-ninelie`。"""
+    return normalize_key(raw)
 
 
 # 锚点时间码（ADR-0008，2026-08-27 加；2026-09-06 加可选番名前缀支持跨番；
@@ -189,7 +185,7 @@ def _norm_ep(raw: str) -> str | None:
 # 改一处必须同步另一处。组号全部具名：anime/season/episode/sp/m0/s0/m1/s1。
 ANCHOR_TC = re.compile(
     rf"^(?:(?P<anime>.+?)\s+)?"
-    rf"(?:S(?P<season>\d{{1,2}})E(?P<episode>\d{{1,2}})|SP(?P<sp>{SP_NUM_LOOSE})(?:[-_][^\s:]+)?)\s+"
+    rf"(?:S(?P<season>\d{{1,2}})E(?P<episode>{EP_NUM_LOOSE})|SP(?P<sp>{SP_NUM_LOOSE})(?:[-_][^\s:]+)?)\s+"
     rf"(?P<m0>\d{{1,3}}):(?P<s0>\d{{2}}(?:\.\d+)?)"
     rf"(?:\s*[-–~～]\s*(?P<m1>\d{{1,3}}):(?P<s1>\d{{2}}(?:\.\d+)?))?$", re.I)
 

@@ -601,3 +601,37 @@ class TestShotsCliHelp:
             ingest.main()
         assert exc_ing.value.code == 0
         assert "SP%02d" in capsys.readouterr().out
+
+
+class TestVfrGuard:
+    """M1：shots 检测 VFR 可变帧率片源显式报错并给转 CFR 指引，禁止静默按帧号错位抽帧。"""
+
+    def test_CFR放行_VFR显式报错含转CFR命令(self, tmp_path):
+        assert shots.is_vfr_rates("24000/1001", "24000/1001") is False
+        assert shots.is_vfr_rates("24000/1001", "23990/1000") is False  # <1% 舍入噪声
+        assert shots.is_vfr_rates("30/1", "27400/1001") is True
+
+        shots.check_cfr(tmp_path / "ok.mkv", "24000/1001", "24000/1001")
+        with pytest.raises(SystemExit) as exc:
+            shots.check_cfr(tmp_path / "phone.mp4", "30/1", "27400/1001")
+        msg = str(exc.value)
+        assert "VFR" in msg and "-fps_mode cfr" in msg
+
+    def test_frames遇到meta标is_vfr直接拦截不调extract(self, tmp_path, monkeypatch):
+        vid = tmp_path / "vfr.mp4"
+        vid.write_bytes(b"stub")
+        shots_dir = tmp_path / "shots"
+        shots_dir.mkdir()
+        (shots_dir / "电影_S01E01.json").write_text(json.dumps({
+            "meta": {
+                "kind": "shots", "anime": "电影", "season": 1, "episode": 1,
+                "scene_threshold": 10.0, "min_shot": 0.5,
+                "duration": 100.0, "fps": "30/1", "source": str(vid), "is_vfr": True,
+            },
+            "cuts": [],
+            "shots": [{"i": 0, "start": 0.0, "end": 100.0, "rep": 50.0}],
+        }), encoding="utf-8")
+        monkeypatch.setattr(shots, "_extract", lambda *a, **k: pytest.fail("VFR 应在抽帧前拦截"))
+        with pytest.raises(SystemExit, match="VFR"):
+            shots.frames("电影", "S01E01", out_dir=shots_dir, dest_dir=tmp_path / "fr", check_config=False)
+

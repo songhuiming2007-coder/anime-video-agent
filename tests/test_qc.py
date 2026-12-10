@@ -627,3 +627,28 @@ class TestCheckSkipContract:
         with pytest.raises(ValueError, match="跳过不是通过"):
             qc.Check("任意门禁", True, "跳过", skipped=True)
 
+
+class TestPoolBlackMax:
+    """M1：qc.black_max_by_pool 按素材池配置纯黑上限，默认保持 0.5s 不变。"""
+
+    def test_默认0_5_按池覆盖生效_非法值报错(self, monkeypatch):
+        from pipeline import paths as _paths
+
+        monkeypatch.setattr(_paths, "_CONF", {})
+        assert qc.black_max_for_pool("春物") == pytest.approx(0.5)
+
+        monkeypatch.setattr(_paths, "_CONF", {"qc": {"black_max_by_pool": {"奥本海默": 1.2}}})
+        assert qc.black_max_for_pool("奥本海默") == pytest.approx(1.2)
+        assert qc.black_max_for_pool("春物") == pytest.approx(0.5)
+
+        monkeypatch.setattr(_paths, "_CONF", {"qc": {"black_max_by_pool": {"坏池": -1}}})
+        with pytest.raises(SystemExit, match="正数"):
+            qc.black_max_for_pool("坏池")
+
+    def test_black_defects按传入black_max判定电影暗场(self):
+        # 0.8s 未覆盖暗场：默认 0.5s 判缺陷，电影池 1.2s 放行
+        m = [_span("film.mkv", 10.0, 10.8, 20.0, 20.8, 1, 0)]
+        assert len(qc._black_defects(m, set())) == 1
+        assert qc._black_defects(m, set(), black_max=1.2) == []
+
+

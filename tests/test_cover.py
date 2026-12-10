@@ -372,3 +372,57 @@ class TestCoverBatchGrab:
         assert got[0][1] is not None and got[1][1] is not None
         assert got[3] == (3, None)
         assert not stale_tail.exists(), "截断后残留旧缓存文件必须被删除，不许冒充本次新帧"
+
+
+class TestM1LongFilmAndThreeDigitEp:
+    """M1：>99 分钟电影名场面时间码、>3600s 长片自适应通篇取样、三位集号 S01E100–S01E999。"""
+
+    def test_notes_points抽取超过99分钟的电影名场面与三位集号(self, tmp_path, monkeypatch):
+        (tmp_path / "library" / "notes").mkdir(parents=True)
+        (tmp_path / "library" / "notes" / "奥本海默.md").write_text(
+            "## 分集速查\n\n### S01E01 正片\n\n"
+            "| 105:30 | 三位一体试验引爆 |\n"
+            "| 142:15 | 听证会质询 |\n\n"
+            "### S01E105 长篇集\n\n"
+            "| 08:10 | 百集之后的名场面 |\n",
+            encoding="utf-8",
+        )
+        topic = tmp_path / "01-topic.md"
+        topic.write_text("封面集: S01E01 / S01E105\n", encoding="utf-8")
+        monkeypatch.setattr(cover.paths, "DATA", tmp_path)
+        monkeypatch.setattr(
+            cover, "load_sources",
+            lambda anime: {
+                "S01E01": {"path": "/film.mkv", "duration": 10800.0},
+                "S01E105": {"path": "/ep105.mkv", "duration": 1500.0},
+            },
+        )
+        pts = cover._notes_points("奥本海默", topic)
+        assert pts == [
+            ("/film.mkv", 105 * 60 + 30 + 0.5, "名场面 S01E01"),
+            ("/film.mkv", 142 * 60 + 15 + 0.5, "名场面 S01E01"),
+            ("/ep105.mkv", 8 * 60 + 10 + 0.5, "名场面 S01E105"),
+        ]
+
+    def test_episode_sample_params常规片不变_长片自适应封顶且支持配置覆盖(self, tmp_path, monkeypatch):
+        from pipeline import paths as _paths
+
+        monkeypatch.setattr(_paths, "_CONF", {})
+        # 24 分钟番剧：保持原默认值 (100, 110, 12)
+        assert cover._episode_sample_params(1440.0, "春物") == (100.0, 110.0, 12.0)
+
+        # 2.5 小时电影（9000s > 3600s）：不跳过开场 100s，步长放大避免盲抽 700+ 帧
+        head, tail, step = cover._episode_sample_params(9000.0, "奥本海默")
+        assert head <= 30.0
+        assert tail == 360.0
+        assert step > cover.EP_STEP
+        n_samples = int((9000.0 - head - tail) / step) + 1
+        assert n_samples <= cover.LONG_FILM_MAX_SAMPLES + 5
+
+        # 配置按池覆盖
+        monkeypatch.setattr(
+            _paths, "_CONF",
+            {"cover": {"sample_by_pool": {"奥本海默": {"skip_head": 15, "skip_tail": 240, "step": 45}}}},
+        )
+        assert cover._episode_sample_params(9000.0, "奥本海默") == (15.0, 240.0, 45.0)
+

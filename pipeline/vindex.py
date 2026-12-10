@@ -46,7 +46,7 @@ from datetime import date
 from pathlib import Path
 
 from . import paths, shots          # paths 必须最先：把 HF_HOME 钉到 SSD
-from .keys import SP_NUM, key_sort
+from .keys import EP_NUM_LOOSE, SP_NUM, ep_key, key_sort, parse_key
 
 import numpy as np
 
@@ -698,13 +698,10 @@ def _parse_key(key: str) -> tuple[int | None, int]:
     一部番（`S01E03`）与一池 Live/MV 素材（`SP05`）走同一个键系，
     所以这里两种都认——看不懂 SP 的后果是池索引根本加载不了（embed 跑完才发现）。
     """
-    m = re.fullmatch(r"S(\d{2})E(\d{2})", key)
-    if m:
-        return int(m.group(1)), int(m.group(2))
-    m = re.fullmatch(rf"SP({SP_NUM})", key)
-    if m:
-        return None, int(m.group(1))
-    raise SystemExit(f"FAIL 集键格式不对：{key}（应形如 S01E03、SP05 或 SP100）")
+    parsed = parse_key(key, loose=False)
+    if parsed is not None:
+        return parsed
+    raise SystemExit(f"FAIL 集键格式不对：{key}（应形如 S01E03、S01E100、SP05 或 SP100）")
 
 
 def key_of(u: "Shot") -> str:
@@ -1385,9 +1382,9 @@ def note_episodes(notes: Path) -> set[str]:
     if not notes.exists():
         return set()
     out = set()
-    for m in re.finditer(r"^\|\s*S(\d)\s*(?:E(\d{1,2})|(OVA))\s*\|",
+    for m in re.finditer(rf"^\|\s*S(\d{{1,2}})\s*(?:E({EP_NUM_LOOSE})|(OVA))\s*\|",
                          notes.read_text(encoding="utf-8"), re.M | re.I):
-        out.add(f"S{int(m.group(1)):02d}E{0 if m.group(3) else int(m.group(2)):02d}")
+        out.add(ep_key(int(m.group(1)), 0 if m.group(3) else int(m.group(2))))
     return out
 
 
