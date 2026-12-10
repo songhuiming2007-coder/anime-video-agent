@@ -883,9 +883,34 @@ def build_hud_ass(resolved: ResolvedChapters, width: int = 1920) -> tuple[str, l
     return styles, events
 
 
-def hud_strip_height(video_height: int) -> int:
-    """计算需留存的顶部净画面条带像素高度（1080p → 128px，按 16 像素对齐）。"""
-    return max(16, min(video_height, ((math.ceil(video_height * 128 / 1080) + 15) // 16) * 16))
+def hud_strip_height(video_height: int, *, min_height: float = 128.0) -> int:
+    """计算需留存的顶部净画面条带像素高度（1080p 默认 128px，按 16 像素对齐）。"""
+    base_px = max(128.0, float(min_height))
+    return max(16, min(video_height, ((math.ceil(video_height * base_px / 1080) + 15) // 16) * 16))
+
+
+def doc_corner_strip_height(
+    overlays: tuple[ResolvedDocOverlay, ...] | list[ResolvedDocOverlay],
+    video_height: int = 1080,
+    *,
+    has_top_bar: bool = False,
+    has_music_hud: bool = False,
+    has_sub_chapters: bool = False,
+) -> int:
+    """按该卷实际 `角标:` 最大底边 y1 计算净顶条像素高度（普通卷 128px，三顶栏共存角标 176px）。"""
+    max_y1 = 128.0
+    for ov in overlays:
+        if not ov.corner:
+            continue
+        cbox, _ = compute_corner_box(
+            ov.corner,
+            has_top_bar=has_top_bar,
+            has_music_hud=has_music_hud,
+            has_sub_chapters=has_sub_chapters,
+        )
+        if cbox.y1 > max_y1:
+            max_y1 = cbox.y1
+    return hud_strip_height(video_height, min_height=max_y1)
 
 
 def _clean_music_hud_title(raw: str) -> str:
@@ -1518,7 +1543,7 @@ def _infer_top_hud_flags(script_path: Path) -> tuple[bool, bool, bool]:
         has_top_bar = bool(re.search(r"^##\s*章节\s*[·:：]", text, re.M))
         has_sub_chapters = bool(re.search(r"^###\s*子节\s*[·:：]", text, re.M))
 
-    has_music_hud = bool(re.search(r"^##\s*音乐段\b", text, re.M))
+    has_music_hud = bool(re.search(r"^##\s*音乐段(?:\s|$|[A-Za-z0-9_·:：])", text, re.M))
     if not has_music_hud:
         topic = script_path.parent / "01-topic.md"
         if topic.is_file():

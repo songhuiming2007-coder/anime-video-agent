@@ -831,4 +831,23 @@ class TestDocumentaryHud:
         res_bad = ch.check_script_doc_overlays(sc_bad)
         assert res_bad is not None and res_bad[0] is False and "只能写在" in res_bad[1]
 
+        # 3. 复审 #4：无空格 `## 音乐段M1` 不得因中文后 \b 漏判 has_music_hud
+        sc_m_nospace = _write_script(
+            tmp_path,
+            "## 音乐段M1\n音乐: `曲` 00:00-00:10\n过渡: 淡出\n\n## 段落 1\n配音：甲。\n角标: 资料\n",
+        )
+        _, has_music, _ = ch._infer_top_hud_flags(sc_m_nospace)
+        assert has_music is True
+
+        # 4. 复审 #2：三顶栏共存下移角标（y1=164）时 doc_corner_strip_height 抬高至 176，普通卷维持 128
+        ov = ch.ResolvedDocOverlay(start=0.0, end=5.0, corner="《片名》2020", lower_third=None)
+        box, _ = ch.compute_corner_box(ov.corner, has_top_bar=True, has_music_hud=True, has_sub_chapters=True)
+        h_triple = ch.doc_corner_strip_height(
+            (ov,), 1080, has_top_bar=True, has_music_hud=True, has_sub_chapters=True,
+        )
+        assert h_triple == 176 and box.y1 <= h_triple
+        assert ch.doc_corner_strip_height((ov,), 1080, has_top_bar=True) == 128
+        assert ch.hud_strip_height(1080) == 128
+
+
 

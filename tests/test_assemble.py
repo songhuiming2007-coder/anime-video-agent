@@ -1116,3 +1116,60 @@ class TestAssembleSoundbiteOnlyVolume:
         assert "资料画面：BBC 1969" in ass_txt and ",HUD_DOC_CORNER," in ass_txt
         assert ",HUD_DOC_NAME," not in ass_txt and "受访人" not in ass_txt
 
+    def test_复审2_三顶栏共存角标_旧128px净顶条跳角标防双烧_新176px净顶条完整重烧(
+        self, tmp_path: Path, monkeypatch
+    ):
+        from pipeline import chapters, render as _render
+
+        vol = tmp_path / "01-triple"
+        (vol / "03-audio").mkdir(parents=True)
+        (vol / "_agent").mkdir(parents=True)
+        (vol / "01-topic.md").write_text("番: 测试纪录片\nBGM: 主题曲\n", encoding="utf-8")
+        (vol / "02-script.md").write_text(
+            "## 章节 · A 背景\n### 子节 · A1 开场\n"
+            "## 段落 1\n配音：甲。\n角标: 《片名》2020\n\n"
+            "## 章节 · B 采访\n"
+            "## 原声段 C1 · 证言\n来源: `测试纪录片 SP01` 00:00.00-00:10.00\n",
+            encoding="utf-8",
+        )
+        (vol / "03-audio" / "manifest.json").write_text(
+            json.dumps({"segments": [{"index": 1, "duration": 8.0}]}), encoding="utf-8",
+        )
+        (vol / "_agent" / "hud_clean_top.mp4").write_bytes(b"stub")
+        monkeypatch.setattr(
+            _render, "_bgm_plan",
+            lambda *a, **kw: [({"name": "主题曲", "path": "x.wav", "dur": 30.0, "lufs": -16.0}, 0.0, 0.0)],
+        )
+        monkeypatch.setattr(chapters, "verify_hud_fonts", lambda: tmp_path)
+
+        part = asm.Part(1, "01-triple", vol, vol / "05-final.mp4", vol / "08-cover.jpg", None)
+        base = asm.Base(width=1920, height=1080, fps="24/1", pix_fmt="yuv420p", channels=2, layout="stereo", sample_rate=48000)
+
+        # 情况 A：老卷 1920x128 净顶条未覆盖 y=[130..164] → 跳过角标重烧并告警，绝不双烧或上下双份
+        w128 = tmp_path / "w128"
+        w128.mkdir()
+        logs_128: list[str] = []
+        monkeypatch.setattr(asm, "probe_streams", lambda p, r: [{"codec_type": "video", "width": 1920, "height": 128}])
+        r128 = asm._prepare_hud_reburn(
+            part, [(0.0, 4.0), (10.0, 18.0)], False, w128, 1,
+            logs_128.append, base=base,
+        )
+        assert r128 is not None and r128[1] is not None, logs_128
+        assert any("未覆盖三顶栏下移角标区" in m for m in logs_128)
+        assert ",HUD_DOC_CORNER," not in r128[1].read_text(encoding="utf-8")
+
+        # 情况 B：新卷 1920x176 净顶条完整覆盖 y=[130..164] → 安全重烧角标
+        w176 = tmp_path / "w176"
+        w176.mkdir()
+        logs_176: list[str] = []
+        monkeypatch.setattr(asm, "probe_streams", lambda p, r: [{"codec_type": "video", "width": 1920, "height": 176}])
+        r176 = asm._prepare_hud_reburn(
+            part, [(0.0, 4.0), (10.0, 18.0)], False, w176, 1,
+            logs_176.append, base=base,
+        )
+        assert r176 is not None and r176[1] is not None, logs_176
+        assert not any("未覆盖三顶栏下移角标区" in m for m in logs_176)
+        ass_176 = r176[1].read_text(encoding="utf-8")
+        assert ",HUD_DOC_CORNER," in ass_176 and "《片名》2020" in ass_176
+
+

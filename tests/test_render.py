@@ -1594,31 +1594,46 @@ class TestM2SoundbiteStereoAndSpSubs:
         ], capture_output=True, text=True)
         assert r30.returncode == 0, r30.stderr
 
-        # 2. M1：单声道人声（2000Hz）触发真实未改写的立体声 build_stereo_mix_filter 侧链闪避，实测 300Hz BGM 闪避深度 ≥ 3.5 dB
+        # 2. M1：单声道人声（2000Hz，振幅 0.25 落在侧链工作区）触发真实 6s 立体声 build_stereo_mix_filter，
+        #    避开尾 2s BGM_TAIL_FADE 淡出窗口，与同电平单声道基线直比：若删掉 level_sc=1.4142，
+        #    闪避深度跌落 ~1.9 dB（4.6→2.7 dB），本断言立刻转红。
         bgm_st = tmp_path / "bgm_st.wav"
         vo_mono = tmp_path / "vo_mono.wav"
         subprocess.run([
             "ffmpeg", "-nostdin", "-y", "-v", "error",
-            "-f", "lavfi", "-i", "sine=f=300:r=48000:d=2.0",
-            "-f", "lavfi", "-i", "sine=f=500:r=48000:d=2.0",
-            "-filter_complex", "[0:a][1:a]join=inputs=2:channel_layout=stereo,volume=-10dB[a]",
+            "-f", "lavfi", "-i", "sine=f=300:r=48000:d=6.0",
+            "-f", "lavfi", "-i", "sine=f=300:r=48000:d=6.0",
+            "-filter_complex", "[0:a][1:a]join=inputs=2:channel_layout=stereo[a]",
             "-map", "[a]", "-c:a", "pcm_s16le", str(bgm_st),
         ], check=True, capture_output=True)
-        # 单声道人声代理信号（前 1s 静音，后 1s 2000Hz 发声）
+        # 单声道人声代理信号（前 1.5s 静音，后 4.5s 2000Hz 振幅 0.25 发声）
         subprocess.run([
             "ffmpeg", "-nostdin", "-y", "-v", "error",
-            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=1.0",
-            "-f", "lavfi", "-i", "sine=f=2000:r=48000:d=1.0",
-            "-filter_complex", "[1:a]volume=6dB[s];[0:a][s]concat=n=2:v=0:a=1[a]",
+            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=1.5",
+            "-f", "lavfi", "-i", "sine=f=2000:r=48000:d=4.5",
+            "-filter_complex", "[1:a]volume=2.0[s];[0:a][s]concat=n=2:v=0:a=1[a]",
             "-map", "[a]", "-c:a", "pcm_s16le", str(vo_mono),
         ], check=True, capture_output=True)
         sc_mixed = tmp_path / "ducked_mixed.wav"
-        fg = render.build_stereo_mix_filter(2.0, has_bgm=True, has_soundbite=False)
+        fg = render.build_stereo_mix_filter(6.0, has_bgm=True, has_soundbite=False)
         subprocess.run([
             "ffmpeg", "-nostdin", "-y", "-v", "error",
             "-i", str(bgm_st), "-i", str(vo_mono),
             "-filter_complex", fg, "-map", "[out]", "-ac", "2", "-ar", "48000",
             "-c:a", "pcm_s16le", str(sc_mixed),
+        ], check=True, capture_output=True)
+        # 旧单声道侧链基线（无 level_sc 补偿）
+        sc_mono_ref = tmp_path / "ducked_mono_ref.wav"
+        subprocess.run([
+            "ffmpeg", "-nostdin", "-y", "-v", "error",
+            "-f", "lavfi", "-i", "sine=f=300:r=48000:d=6.0",
+            "-i", str(vo_mono),
+            "-filter_complex",
+            "[0:a]anull[bed];[1:a]asplit=2[sc][vo];"
+            "[bed][sc]sidechaincompress=threshold=0.1:ratio=2.8:attack=25:release=380:knee=2[duck];"
+            "[duck][vo]amix=inputs=2:duration=longest:normalize=0[out]",
+            "-map", "[out]", "-ac", "1", "-ar", "48000",
+            "-c:a", "pcm_s16le", str(sc_mono_ref),
         ], check=True, capture_output=True)
 
         def _bgm_300_db(path: Path, st: float, d: float) -> float:
@@ -1629,27 +1644,23 @@ class TestM2SoundbiteStereoAndSpSubs:
             ], capture_output=True, text=True, check=True)
             return float(_re.search(r"mean_volume:\s*([-\d.]+)\s*dB", r.stderr).group(1))
 
-        db_unducked = _bgm_300_db(sc_mixed, 0.2, 0.5)
-        db_ducked = _bgm_300_db(sc_mixed, 1.3, 0.5)
-        assert db_unducked - db_ducked >= 3.5, f"闪避深度不足：{db_unducked} → {db_ducked}"
+        delta_stereo = _bgm_300_db(sc_mixed, 0.4, 0.6) - _bgm_300_db(sc_mixed, 2.2, 0.6)
+        delta_mono = _bgm_300_db(sc_mono_ref, 0.4, 0.6) - _bgm_300_db(sc_mono_ref, 2.2, 0.6)
+        assert delta_stereo >= 3.5, f"立体声闪避深度过浅：{delta_stereo:.2f} dB"
+        assert abs(delta_stereo - delta_mono) <= 0.4, (
+            f"立体声侧链闪避深度({delta_stereo:.2f} dB)偏离单声道基线({delta_mono:.2f} dB)"
+        )
 
-        # 3. M2：7.1 大动态满幅源片经 pcm_f32le 下混不硬削波（峰值保留 > 0 dBFS 无整型截断），且 5.1(side) 正常通过
+        # 3. M2：7.1 整型无损 FLAC 大动态满幅源片经 aformat=fltp + pan + pcm_f32le 下混不硬削波，
+        #    直接解包 float32 WAV 采样断言峰值 > 1.05（>0 dBFS 完整保留，删掉 aformat=fltp 必被削死在 1.0）。
+        import struct as _struct
+
         src_71 = tmp_path / "film_71.mkv"
         subprocess.run([
             "ffmpeg", "-nostdin", "-y", "-v", "error",
             "-f", "lavfi", "-i", "sine=f=440:r=48000:d=1.0",
-            "-f", "lavfi", "-i", "sine=f=440:r=48000:d=1.0",
-            "-f", "lavfi", "-i", "sine=f=440:r=48000:d=1.0",
-            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=1.0",
-            "-f", "lavfi", "-i", "sine=f=440:r=48000:d=1.0",
-            "-f", "lavfi", "-i", "sine=f=440:r=48000:d=1.0",
-            "-f", "lavfi", "-i", "sine=f=440:r=48000:d=1.0",
-            "-f", "lavfi", "-i", "sine=f=440:r=48000:d=1.0",
             "-filter_complex",
-            "[0:a]volume=15dB[c0];[1:a]volume=15dB[c1];[2:a]volume=15dB[c2];"
-            "[4:a]volume=15dB[c4];[5:a]volume=15dB[c5];[6:a]volume=15dB[c6];[7:a]volume=15dB[c7];"
-            "[c0][c1][c2][3:a][c4][c5][c6][c7]join=inputs=8:channel_layout=7.1"
-            ":map=0.0-FL|1.0-FR|2.0-FC|3.0-LFE|4.0-BL|5.0-BR|6.0-SL|7.0-SR[a]",
+            "[0:a]volume=6.0,pan=7.1|FL=c0|FR=c0|FC=c0|LFE=0*c0|BL=c0|BR=c0|SL=c0|SR=c0[a]",
             "-map", "[a]", "-c:a", "flac", str(src_71),
         ], check=True, capture_output=True)
         out_71 = tmp_path / "out_71.wav"
@@ -1659,6 +1670,11 @@ class TestM2SoundbiteStereoAndSpSubs:
         )
         assert render._ffprobe(out_71, "stream=codec_name", "a:0") == "pcm_f32le"
         assert render._ffprobe(out_71, "stream=channels", "a:0") == "2"
+        raw_71 = out_71.read_bytes()
+        data_pos = raw_71.index(b"data")
+        data_sz = _struct.unpack_from("<I", raw_71, data_pos + 4)[0]
+        peak_71 = max(abs(x) for x in _struct.unpack_from(f"<{data_sz // 4}f", raw_71, data_pos + 8))
+        assert peak_71 > 1.05, f"7.1 FLAC 下混在 pan 内部硬削波：peak={peak_71:.6f}"
 
         # 4. M4：端到端实跑 _prepare_audio（有 BGM + 原声段 与 无 BGM + 原声段），覆盖 _soundbite_bed / _extract_source_audio_slices / _probe_audio_stream
         ep = tmp_path / "ep_real"

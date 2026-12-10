@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from . import paths  # 必须在 sentence_transformers 之前：把模型缓存钉到 SSD
-from .keys import ep_key, sp_key
+from .keys import SP_MAX, ep_key, sp_key
 
 import numpy as np
 import pysubs2
@@ -546,8 +546,8 @@ def build(
 ) -> int:
     """建字幕索引：普通番剧/电影集生成 `.json` + `.npy`；`sp` 路径生成 `<番>_SPxx.json` 供原声段烧录字幕。"""
     if sp is not None:
-        if isinstance(sp, bool) or not isinstance(sp, int) or sp < 1:
-            raise SystemExit(f"FAIL --sp 必须是正整数，实得 {sp!r}")
+        if isinstance(sp, bool) or not isinstance(sp, int) or sp < 1 or sp > SP_MAX:
+            raise SystemExit(f"FAIL --sp 必须是 1–{SP_MAX} 的正整数，实得 {sp!r}")
         units = parse(sub_path, anime, None, sp)
         if not units:
             raise SystemExit(f"FAIL 未从 {sub_path} 解析出任何台词，检查文件格式")

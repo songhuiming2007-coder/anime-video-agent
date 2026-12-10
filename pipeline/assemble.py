@@ -934,6 +934,7 @@ def _prepare_hud_reburn(
         return None
 
     try:
+        can_reburn_corners = True
         if base is not None:
             top_streams = probe_streams(real_top, runner)
             top_v = next((s for s in top_streams if s.get("codec_type") == "video"), None)
@@ -948,6 +949,21 @@ def _prepare_hud_reburn(
                     f"小于现行净顶条 {base.width}x{want_h}，跳过顶栏重算（重跑该卷 render 可补齐）"
                 )
                 return None
+            if corner_overlays:
+                orig_has_sub = bool(resolved and any(c.subs for c in resolved.chapters))
+                corner_want_h = chapters.doc_corner_strip_height(
+                    corner_overlays,
+                    base.height,
+                    has_top_bar=resolved is not None,
+                    has_music_hud=bool(music_spans),
+                    has_sub_chapters=orig_has_sub,
+                )
+                if got_h < corner_want_h:
+                    log(
+                        f"  ⚠ {p.name}/_agent/hud_clean_top.mp4 高度 {got_h}px "
+                        f"未覆盖三顶栏下移角标区（需 {corner_want_h}px），保留原画面角标不重烧（重跑该卷 render 可补齐）"
+                    )
+                    can_reburn_corners = False
 
         projected = (
             chapters.project_chapters_to_kept(resolved, windows, seam=p.seam, tail_fade=tail_fade)
@@ -956,8 +972,11 @@ def _prepare_hud_reburn(
         proj_music = chapters.project_music_spans_to_kept(
             music_spans, windows, seam=p.seam, tail_fade=tail_fade,
         )
-        proj_corners = chapters.project_doc_overlays_to_kept(
-            corner_overlays, windows, seam=p.seam, tail_fade=tail_fade,
+        proj_corners = (
+            chapters.project_doc_overlays_to_kept(
+                corner_overlays, windows, seam=p.seam, tail_fade=tail_fade,
+            )
+            if can_reburn_corners else ()
         )
         if projected is None and not proj_music and not proj_corners:
             return real_top, None, None

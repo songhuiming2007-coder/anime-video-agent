@@ -417,9 +417,11 @@ def final_video_encoder_args(
 _DEFAULT_FINAL_VIDEO_ENCODER_ARGS = final_video_encoder_args
 
 
-# ITU-R BS.775 5.1/7.1 → 立体声对白保护下混滤镜：中置 FC 取 -3 dB（0.707）送入左右声道，
-# 环绕声（BL/BR/SL/SR）衰减至 0.35，避免电影对白在裸降混时被环境效压没且不削波。
+# ITU-R BS.775 5.1/7.1 → 立体声对白保护下混滤镜：先显式切至 fltp 浮点域（防 FLAC/TrueHD/DTS-HD/PCM 等
+# 整型解码流在 pan 系数和 > 1.0 时于滤镜内当场硬削波），再将中置 FC 取 -3 dB（0.707）送入左右声道、
+# 环绕声（BL/BR/SL/SR）衰减至 0.35，保留峰值交下游 pcm_f32le + bgm.measure 线性归一。
 SURROUND_DOWNMIX_FILTER = (
+    "aformat=sample_fmts=fltp,"
     "pan=stereo|FL=0.5*FL+0.707*FC+0.35*BL+0.35*SL"
     "|FR=0.5*FR+0.707*FC+0.35*BR+0.35*SR"
 )
@@ -2913,7 +2915,13 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
         clean_top_tmp: Path | None = None
         if need_clean_top:
             clean_top_tmp = work / "hud_clean_top.mp4"
-            strip_h = chapters_mod.hud_strip_height(H)
+            strip_h = chapters_mod.doc_corner_strip_height(
+                resolved_doc,
+                H,
+                has_top_bar=resolved_chaps is not None,
+                has_music_hud=bool(music_spans),
+                has_sub_chapters=has_sub_chaps,
+            )
             # 音频 loudnorm 必须留在独立 `-af` 链，不可放进含视频的 `-filter_complex`：
             # 异源 concat 片段间若存在 color_range / pix_fmt 切换，libavfilter 会触发整图
             # reinit_filters，把同图里的 loudnorm 中途重建并静默丢弃 ~3 s 内部缓冲。

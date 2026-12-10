@@ -782,8 +782,10 @@ class TestSpCueIndexBuild:
         with pytest.raises(SystemExit, match="先跑 build"):
             subindex.load_all(idx_dir, "奥本海默")
 
-        # 非法 sp<=0 拒绝
+        # 非法 sp<=0 或 sp>999 均统一以 SystemExit 拒绝（不泄裸 ValueError）
         with pytest.raises(SystemExit, match="--sp"):
             subindex.build(srt, "奥本海默", None, 0, idx_dir, sp=0)
+        with pytest.raises(SystemExit, match="--sp"):
+            subindex.build(srt, "奥本海默", None, 0, idx_dir, sp=1000)
 
 
