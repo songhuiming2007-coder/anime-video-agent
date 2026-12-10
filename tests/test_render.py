@@ -1258,3 +1258,72 @@ class TestM1LiveActionRender:
         assert default_args[default_args.index("-q:v") + 1] == "75"
         assert film_args[film_args.index("-q:v") + 1] == "66"
 
+    def test_margin_v覆盖同步影响inspect_subtitles最大行数(self):
+        items = [("", {"index": 1, "duration": 2.0, "text": "测试。"}, {"index": 1, "duration": 2.0, "text": "测试。"})]
+        rep_default = render.inspect_subtitles(items, check_px=False)
+        rep_raised = render.inspect_subtitles(items, check_px=False, margin_v=300)
+        assert rep_raised.max_lines < rep_default.max_lines
+
+    def test_真实ffmpeg_缺失VUI的HDR10与HLG及blur加slow加tpad全部通过(self, tmp_path):
+        """Blocker 2 & Major 5 回归：真实合成缺失 colormatrix/colorprim 的 HDR10/HLG 样本与 4:3 blur+slow 样本，
+        实跑 ffmpeg 验证 zscale 色调映射与复合滤镜链 0 报错且产出 yuv420p。"""
+        if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
+            pytest.skip("需要 ffmpeg/ffprobe")
+
+        # 1. 三组缺失 VUI 的 HDR10 / HLG 样本（libx265 省略 colormatrix 或 colorprim）
+        hdr_cases = [
+            ("hdr10_nomatrix.mkv", "transfer=smpte2084:colorprim=bt2020"),
+            ("hdr10_noprim.mkv", "transfer=smpte2084:colormatrix=bt2020nc"),
+            ("hlg_nomatrix.mkv", "transfer=arib-std-b67:colorprim=bt2020"),
+        ]
+        for fname, x265_vui in hdr_cases:
+            src = tmp_path / fname
+            r_gen = subprocess.run([
+                "ffmpeg", "-nostdin", "-y", "-v", "error",
+                "-f", "lavfi", "-i", "testsrc2=s=160x90:r=24:d=0.5",
+                "-pix_fmt", "yuv420p10le",
+                "-c:v", "libx265", "-preset", "ultrafast",
+                "-x265-params", f"log-level=error:{x265_vui}",
+                str(src),
+            ], capture_output=True, text=True)
+            if r_gen.returncode != 0:
+                pytest.skip(f"当前 ffmpeg 无法用 libx265 合成 HDR 样本：{r_gen.stderr}")
+
+            spec = render._probe_source_spec(src)
+            assert render.is_hdr_spec(spec) is True, (fname, spec)
+            vf, is_cx = render.build_video_filter(spec, width=160, height=90)
+            assert is_cx is False and "setparams=" in vf
+            out = tmp_path / f"out_{fname}.mp4"
+            r_run = subprocess.run([
+                "ffmpeg", "-nostdin", "-y", "-v", "error",
+                "-i", str(src), "-frames:v", "4", "-an", "-sn",
+                "-vf", vf, "-c:v", "libx264", "-preset", "ultrafast", str(out),
+            ], capture_output=True, text=True)
+            assert r_run.returncode == 0, f"{fname} 渲染失败：{r_run.stderr}"
+            pix = render._ffprobe(out, "stream=pix_fmt", "v:0")
+            assert pix == "yuv420p"
+
+        # 2. 真实 4:3 样本走 blur + slow + tpad 复合滤镜链
+        src_43 = tmp_path / "archive_43.mp4"
+        subprocess.run([
+            "ffmpeg", "-nostdin", "-y", "-v", "error",
+            "-f", "lavfi", "-i", "testsrc2=s=120x90:r=24:d=1.0",
+            "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "ultrafast", str(src_43),
+        ], check=True, capture_output=True)
+        out_blur = tmp_path / "blur_out.mp4"
+        fc, is_cx = render.build_video_filter(
+            None, width=160, height=90, slow=1.5, pad=0.25, pillarbox_mode="blur"
+        )
+        assert is_cx is True
+        r_blur = subprocess.run([
+            "ffmpeg", "-nostdin", "-y", "-v", "error",
+            "-ss", "0.000", "-t", "0.500", "-i", str(src_43),
+            "-frames:v", "18", "-an", "-sn",
+            "-filter_complex", fc, "-map", "[vout]",
+            "-r", "24", "-c:v", "libx264", "-preset", "ultrafast", str(out_blur),
+        ], capture_output=True, text=True)
+        assert r_blur.returncode == 0, r_blur.stderr
+        assert render.frame_count(out_blur) == 18
+        assert render._ffprobe(out_blur, "stream=width,height", "v:0") == "160,90"
+
+

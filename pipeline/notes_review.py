@@ -31,6 +31,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import paths
+from .keys import EP_NUM, parse_key
 
 import zhconv
 
@@ -46,7 +47,7 @@ SAMPLE_PASSED = 10               # 报告里随机抽样列出的「通过」条
 REPORT_MARK = "-对抗审查报告"
 CATEGORIES = ("与字幕矛盾", "说话人存疑", "顺序存疑", "字幕无据")
 
-EP_HEADING = re.compile(r"^###\s+(S\d{2}E\d{2})\b.*$", re.M)
+EP_HEADING = re.compile(rf"^###\s+(S\d{{2}}E{EP_NUM})\b.*$", re.M)
 SCENE_ITEM = re.compile(r"^\s{0,3}\d+[.、]\s", re.M)
 _TC = r"\d{1,2}:\d{2}(?::\d{2})?"
 # 引号与时间码之间允许少量连接文字（「…」0:02:41 / 「…」（0:02:41）/ 「…」，0:04:31），但不许吃数字——
@@ -385,10 +386,15 @@ def report_path(anime: str, now: datetime) -> Path:
     return dest
 
 
+def _is_series_key(k: str) -> bool:
+    parsed = parse_key(k, loose=False)
+    return parsed is not None and parsed[0] is not None
+
+
 def film_key(anime: str) -> str:
     from .ingest import load_sources
 
-    keys = [k for k in load_sources(anime) if re.fullmatch(r"S\d{2}E\d{2}", k)]
+    keys = [k for k in load_sources(anime) if _is_series_key(k)]
     return keys[0] if keys else "S01E01"
 
 
@@ -396,7 +402,7 @@ def expected_episodes(anime: str) -> int | None:
     from .ingest import load_sources
 
     try:
-        return sum(1 for k in load_sources(anime) if re.fullmatch(r"S\d{2}E\d{2}", k) and not k.startswith("S00"))
+        return sum(1 for k in load_sources(anime) if _is_series_key(k) and not k.startswith("S00"))
     except (SystemExit, OSError, ValueError):
         return None
 

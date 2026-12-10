@@ -645,10 +645,22 @@ class TestPoolBlackMax:
         with pytest.raises(SystemExit, match="正数"):
             qc.black_max_for_pool("坏池")
 
-    def test_black_defects按传入black_max判定电影暗场(self):
+    def test_black_defects按传入black_max判定电影暗场_源片对照不放宽检测下限(self, monkeypatch):
         # 0.8s 未覆盖暗场：默认 0.5s 判缺陷，电影池 1.2s 放行
         m = [_span("film.mkv", 10.0, 10.8, 20.0, 20.8, 1, 0)]
         assert len(qc._black_defects(m, set())) == 1
         assert qc._black_defects(m, set(), black_max=1.2) == []
+
+        # Minor 3 回归：电影池放宽成片 black_max=1.2 时，源片 blackdetect 必须仍用 min(0.5, 1.2)=0.5，
+        # 防止两段各 0.7s 的合法转场黑拼成 1.4s 时在源片侧漏检导致误报
+        seen_cmds = []
+
+        def fake_run(cmd):
+            seen_cmds.append(cmd)
+            return "black_start:0.0 black_end:0.7", 0
+
+        monkeypatch.setattr(qc, "_run", fake_run)
+        qc._probe_source_blacks({"film.mkv": [_span("film.mkv", 10.0, 10.7, 20.0, 20.7, 1, 0)]}, black_max=1.2)
+        assert seen_cmds and "blackdetect=d=0.5:" in seen_cmds[0][seen_cmds[0].index("-vf") + 1]
 
 

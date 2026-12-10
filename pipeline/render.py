@@ -273,6 +273,34 @@ def _probe_source(path: Path) -> tuple[float, float, float]:
     return src_dur, src_ft, tail_gap
 
 
+_DEFAULT_PROBE_SOURCE = _probe_source
+
+
+def _spec_has_video_meta(rec: dict | None) -> bool:
+    """sources.json 记录是否已包含 M1 色彩与扫描规格（老记录或补丁池通常缺失，需即时 probe）。"""
+    return bool(rec) and "color_transfer" in rec and "field_order" in rec
+
+
+def _probe_source_spec(path: Path) -> dict:
+    """即时 probe 单个片源的色彩与扫描规格，供补丁池或老 sources.json 缺字段时回退。"""
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "stream=color_transfer,color_primaries,color_space,field_order",
+         "-of", "json", str(path)],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    streams = json.loads(out).get("streams") or []
+    if not streams:
+        return {}
+    s = streams[0]
+    return {
+        "color_transfer": str(s.get("color_transfer") or "unknown"),
+        "color_primaries": str(s.get("color_primaries") or "unknown"),
+        "color_space": str(s.get("color_space") or "unknown"),
+        "field_order": str(s.get("field_order") or "progressive"),
+    }
+
+
 def _probe_cut_result(path: Path) -> tuple[int, float]:
     """单次 ffprobe 取齐切后/拼后视频的 (逐包帧数, 容器时长)。
 
@@ -533,7 +561,17 @@ def build_video_filter(
     if is_interlaced_spec(spec):
         pre.append("bwdif=mode=send_frame:parity=auto:deint=interlaced")
     if is_hdr_spec(spec):
+        # 缺失 colormatrix / colorprim 的重封装 HDR10/HLG 在 zscale 会直接 exit 187
+        # （no path between colorspaces）；按 BT.2100 补齐缺失输入参数再线性化映射回 BT.709。
+        trc = str((spec or {}).get("color_transfer") or "smpte2084").strip().lower()
+        prim = str((spec or {}).get("color_primaries") or "").strip().lower()
+        if not prim or prim == "unknown":
+            prim = "bt2020"
+        space = str((spec or {}).get("color_space") or "").strip().lower()
+        if not space or space == "unknown":
+            space = "bt2020nc"
         pre.append(
+            f"setparams=color_primaries={prim}:color_trc={trc}:colorspace={space},"
             "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,"
             "tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
         )
@@ -1087,6 +1125,7 @@ def inspect_subtitles(
     *,
     check_px: bool = True,
     measure_px: Callable[[str], float] | None = None,
+    margin_v: int | None = None,
 ) -> SubtitleReport:
     """对即将上屏的字幕卡执行统一版式检查：空段 / 像素超宽 / 折行 / 超高。
 
@@ -1096,7 +1135,8 @@ def inspect_subtitles(
     from . import subtitle_metrics as sm
 
     cap = sm.max_px()
-    max_lines = int((H - MARGIN_V * 2) // (FONT_SIZE * 1.2))
+    eff_margin_v = int(MARGIN_V) if margin_v is None else int(margin_v)
+    max_lines = max(1, int((H - eff_margin_v * 2) // (FONT_SIZE * 1.2)))
     px_fn = measure_px if measure_px is not None else (sm.text_px if check_px else None)
     target_w = per_line()
 
@@ -1161,12 +1201,14 @@ def verify_subtitles(
     audio: list[dict],
     *,
     measure_px: Callable[[str], float] | None = None,
+    margin_v: int | None = None,
 ) -> SubtitleReport:
     """渲染入口的 0 秒 fail-fast 字幕门禁（D171）：切片与 ffmpeg 编码前拦截空段/超宽/折行。"""
     rep = inspect_subtitles(
         [("", s, a) for s, a in zip(segments, audio)],
         check_px=True,
         measure_px=measure_px,
+        margin_v=margin_v,
     )
     if not (rep.empty or rep.too_wide or rep.multi or rep.too_tall):
         return rep
@@ -1873,7 +1915,18 @@ def _still_frames(
                         f"     报错的诱因是素材太短：把 `画面:` 的起点往前挪（用满整段源）"
                         f"或改指一个更长的源片，不要指望放慢到卡住还看着像在动"
                     )
-            clip = {"source": str(src), "start": clip_start, "dur": dur}
+            spec = src_specs.get(src_key) if src_specs is not None else None
+            if (
+                not _spec_has_video_meta(spec)
+                and _probe_source is _DEFAULT_PROBE_SOURCE
+                and Path(src).is_file()
+            ):
+                spec = _probe_source_spec(Path(src))
+                if src_specs is not None:
+                    src_specs[src_key] = spec
+            slot_pool = _resolve_tag(episode, ep_tag)[0] if (ep_tag and bgm.anime_of(episode)) else None
+            slot_pb = resolve_pillarbox_mode(episode, slot_pool) if slot_pool else pillarbox_mode
+            clip = {"source": str(src), "start": clip_start, "dur": dur, "_pillarbox": slot_pb}
             seg_path = work / f"visual-{k:02d}.mp4"
             vis_jobs.append((k, clip, seg_path, n, slow, avail, dur, start, info))
             continue
@@ -1913,10 +1966,11 @@ def _still_frames(
         def _run_vis(job):
             k, clip, seg_path, n, slow, avail, dur, start, info = job
             spec = src_specs.get(_src_cache_key(clip["source"])) if src_specs else None
-            if spec is not None or pillarbox_mode != "black":
+            job_pb = str(clip.get("_pillarbox") or pillarbox_mode)
+            if spec is not None or job_pb != "black":
                 cut(
                     clip, seg_path, slow=slow, frames=n, src_info=info,
-                    video_spec=spec, pillarbox_mode=pillarbox_mode,
+                    video_spec=spec, pillarbox_mode=job_pb,
                 )
             else:
                 cut(clip, seg_path, slow=slow, frames=n, src_info=info)
@@ -2304,13 +2358,14 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
         else:
             music_font = FONT
 
-    # D171：所有纯 JSON/字体前置校验已过，切片与编码前做 0 秒字幕版式拦截，
-    # 绝不跑完高负载全片编码才在 07 qc 因折行/超宽报错。
-    verify_subtitles(segments, sub_audio)
-
     pool_name = bgm.anime_of(episode)
     pillarbox_mode = resolve_pillarbox_mode(episode, pool_name)
     sub_style = resolve_subtitle_style(episode, pool_name)
+
+    # D171：所有纯 JSON/字体前置校验已过，切片与编码前做 0 秒字幕版式拦截，
+    # 绝不跑完高负载全片编码才在 07 qc 因折行/超宽报错（同步生效的 margin_v）。
+    verify_subtitles(segments, sub_audio, margin_v=int(sub_style["margin_v"]))
+
     src_specs = _load_source_specs()
 
     work = Path(tempfile.mkdtemp(prefix="render-", dir=str(episode)))
@@ -2340,14 +2395,25 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
                         src_cache[src_key] = info
             elif uniq_srcs:
                 src_cache[uniq_srcs[0]] = _probe_source(Path(uniq_srcs[0]))
+            # 补丁池（04-patch/）或老 sources.json 缺失色彩/隔行字段时即时 probe 补齐，避免静默跳过 HDR/去隔行
+            if _probe_source is _DEFAULT_PROBE_SOURCE:
+                missing_specs = [s for s in uniq_srcs if not _spec_has_video_meta(src_specs.get(s))]
+                if len(missing_specs) > 1:
+                    with ThreadPoolExecutor(max_workers=min(workers, len(missing_specs))) as spool:
+                        for skey, sp in zip(missing_specs, spool.map(lambda s: _probe_source_spec(Path(s)), missing_specs)):
+                            src_specs[skey] = sp
+                elif missing_specs:
+                    src_specs[missing_specs[0]] = _probe_source_spec(Path(missing_specs[0]))
 
         def _do_cut(j):
             skey = _src_cache_key(j[0]["source"])
             spec = src_specs.get(skey)
-            if spec is not None or pillarbox_mode != "black":
+            clip_pool = j[0].get("anime") or pool_name
+            clip_pb = resolve_pillarbox_mode(episode, clip_pool)
+            if spec is not None or clip_pb != "black":
                 cut(
                     j[0], j[1], frames=j[2], src_info=src_cache.get(skey),
-                    video_spec=spec, pillarbox_mode=pillarbox_mode,
+                    video_spec=spec, pillarbox_mode=clip_pb,
                 )
             else:
                 cut(j[0], j[1], frames=j[2], src_info=src_cache.get(skey))

@@ -471,8 +471,13 @@ def _probe_source_blacks(
     *,
     black_max: float | None = None,
 ) -> tuple[set[tuple], list[str]]:
-    """对分组后的源片/部件跑分段黑帧对照，返回 (已覆盖映射集合, 失败源说明列表)。"""
-    limit = BLACK_MAX if black_max is None else float(black_max)
+    """对分组后的源片/部件跑分段黑帧对照，返回 (已覆盖映射集合, 失败源说明列表)。
+
+    源片检测门槛取 `min(BLACK_MAX, limit)`：当电影池放宽成片 `black_max`（如 1.2s）时，
+    两段源片各含 0.7s 合法转场黑拼成 1.4s 黑场，成片按 1.2s 检出，若源片也按 1.2s 扫会漏检
+    0.7s 导致误报；按 0.5s 扫才能准确对照回两段合法源黑。
+    """
+    limit = BLACK_MAX if black_max is None else min(BLACK_MAX, float(black_max))
     tasks: list[tuple[str, float, float]] = [
         (src, lo, hi)
         for src, spans in by_src.items()
@@ -727,10 +732,11 @@ def check(video: Path, plan: dict | None = None,
 
     # 字幕。烧录之后没法从成片反查，所以查它的来源。
     # D132：查上屏的那份文本——过了本期字幕替换表之后的
-    from .render import apply_subtitle_map, load_subtitle_map
+    from .render import apply_subtitle_map, load_subtitle_map, resolve_subtitle_style
     if plan and audio:
         shown = apply_subtitle_map(audio, load_subtitle_map(video.parent))
-        out.extend(_subtitle_checks([("", s, a) for s, a in zip(plan["segments"], shown)]))
+        sub_mv = int(resolve_subtitle_style(video.parent, _pool_of(video.parent, plan))["margin_v"])
+        out.extend(_subtitle_checks([("", s, a) for s, a in zip(plan["segments"], shown)], margin_v=sub_mv))
     elif asm:
         # 总装期：字幕卡由三期成片原样流拷贝带进来（未重编码，参数一致性自检与
         # 解码零报错在 assemble.sh 里），所以查它的产出方——逐期用它自己的
@@ -773,7 +779,9 @@ def check(video: Path, plan: dict | None = None,
     return out
 
 
-def _subtitle_checks(items: list[tuple[str, dict, dict]]) -> list[Check]:
+def _subtitle_checks(
+    items: list[tuple[str, dict, dict]], *, margin_v: int | None = None
+) -> list[Check]:
     """字幕四项：`items` = [(前缀, 段落, manifest 段)]。
 
     查**渲染器真正会写出去的那份文本**，也就是过了 `render.wrap` 之后的每一行。
@@ -792,7 +800,7 @@ def _subtitle_checks(items: list[tuple[str, dict, dict]]) -> list[Check]:
     """
     from .render import inspect_subtitles
 
-    rep = inspect_subtitles(items, check_px=True)
+    rep = inspect_subtitles(items, check_px=True, margin_v=margin_v)
     multi = [c.card_id for c in rep.multi]
     return [
         Check("字幕无空段", not rep.empty, f"空段 {rep.empty}" if rep.empty else "无"),

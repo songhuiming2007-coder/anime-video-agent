@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from pipeline import calibration, check_script, clips, cloud, render, shots, vindex
+from pipeline import calibration, check_script, clips, cloud, notes_review, render, shots, vindex
 from pipeline.keys import EP_MAX, SP_MAX, ep_key, format_key, key_sort, normalize_key, parse_key, sp_key
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -108,6 +108,13 @@ class TestParseSites:
         assert clips._parse_ep_scope("S01E105") == ([(1, 105), (1, None), (None, None)], 0)
         assert check_script._norm_ep("S01E105") == "S01E105"
         assert check_script.ANCHOR_TC.match("长篇剧 S01E105 12:34").group("episode") == "105"
+        # Blocker 5 回归：notes_review 同步支持 S01E100–S01E999 且不认 S01E1000
+        assert notes_review.EP_HEADING.findall("### S01E99 九十九\n### S01E100 百集\n### S01E1000 越界\n") == [
+            "S01E99", "S01E100"
+        ]
+        assert notes_review._is_series_key("S01E100") is True
+        assert notes_review._is_series_key("S01E1000") is False
+        assert notes_review._is_series_key("SP100") is False
 
 
 def test_vindex_caption_keys按集号排(tmp_path):

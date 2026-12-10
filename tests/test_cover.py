@@ -388,7 +388,9 @@ class TestM1LongFilmAndThreeDigitEp:
             encoding="utf-8",
         )
         topic = tmp_path / "01-topic.md"
-        topic.write_text("封面集: S01E01 / S01E105\n", encoding="utf-8")
+        topic.write_text("封面集: S01E01 / S01E105 / S01E1000\n", encoding="utf-8")
+        # Minor 2：4 位集号 S01E1000 不得截断为 S01E100
+        assert cover._topic_episodes(topic) == ["S01E01", "S01E105"]
         monkeypatch.setattr(cover.paths, "DATA", tmp_path)
         monkeypatch.setattr(
             cover, "load_sources",
