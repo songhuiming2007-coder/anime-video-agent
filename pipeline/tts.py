@@ -3067,6 +3067,7 @@ def _reusable(
     out_dir: Path,
     cfg: dict,
     overlay: dict | None = None,
+    only_indices: set[int] | None = None,
 ) -> dict[int, Take]:
     """从旧 manifest 里挑可复用的段：文本没变 + 钉种子没变 + 音色没变 + 合成文本没变 + wav 在盘。
 
@@ -3081,6 +3082,8 @@ def _reusable(
     陈旧不拦复用，由 `run()` 结尾报账 + 人工点名（`--redo`/`--force`）——见
     `SYNTH_LOGIC_VERSION` 的注释（2026-09-13 拍板）。
     """
+    if only_indices is not None and not only_indices:
+        return {}
     if overlay is None:
         overlay = cfg.get("overlay")
     fp = _voice_fingerprint(cfg)
@@ -3116,7 +3119,11 @@ def _reusable(
     seg_voice_changed: list[int] = []
     emo_changed: list[int] = []
     pause_changed: list[int] = []
+    checked_rows: list[dict] = []
     for t in old.get("segments", []):
+        if only_indices is not None and t.get("index") not in only_indices:
+            continue
+        checked_rows.append(t)
         take = Take(**{**t, "qc_skip": t.get("qc_skip")})
         if texts.get(take.index) != take.text:
             continue
@@ -3178,10 +3185,10 @@ def _reusable(
             pause_changed.append(take.index)
             continue
         done[take.index] = take
-    if inputs_changed and not all_voice_invalidated and old.get("segments"):
+    if inputs_changed and not all_voice_invalidated and checked_rows:
         if affected:
             print(f"     读音表/注入表变了，重做受影响段：{'、'.join(map(str, sorted(affected)))}")
-        elif any(t.get("speakable") is not None for t in old["segments"]):
+        elif any(t.get("speakable") is not None for t in checked_rows):
             print("     读音表/注入表变了，但各段合成文本不变，全部复用")
     if seed_changed:
         print(f"     钉种子变了，重做这些段：{'、'.join(map(str, sorted(seed_changed)))}")
@@ -3192,6 +3199,72 @@ def _reusable(
     if pause_changed:
         print(f"     旧产物未记 pause_after 且需非默认停顿，重做这些段：{'、'.join(map(str, sorted(pause_changed)))}")
     return done
+
+
+def _load_old_manifests_for_run(
+    out_dir: Path,
+    manifest_path: Path,
+    shard: tuple[int, int] | None,
+) -> tuple[dict | None, dict | None, str | None]:
+    """读取本轮引擎守卫与增量复用所依据的旧清单（D181）。
+
+    返回 `(primary_mf, backfill_mf, source_note)`：
+    - 非分片模式（`shard is None`）：只读 `manifest_path`（即 `manifest.json`）。
+    - 分片模式（`shard is not None`）：除本片 `manifest.shard-k-of-N.json` 外，还检查主清单
+      `out_dir / "manifest.json"`：
+      1. 只有分片清单 → 以分片清单为准（同轮分片断后续跑）；
+      2. 只有主清单 → 回退读取主清单（从单卡或已合并多卡期切分片增量重配，绝不废掉未改段审听）；
+      3. 两者并存：
+         - 主清单严格更新（`main_mtime > shard_mtime`，如合并后跑过 `--apply-patch` 或单卡重跑，
+           残留分片清单已过时）→ 仅采信主清单，忽略过时分片清单；
+         - 分片清单更新（同轮分片中途断后续跑）→ 以分片清单为主，并把主清单作为 `backfill_mf`，
+           仅在同引擎/模型前提下补齐**分片清单中尚未出现过的段号**（已在分片清单中的段绝不回退主清单）。
+    """
+    def _try_load(path: Path, label: str) -> tuple[dict | None, float | None]:
+        if not path.exists():
+            return None, None
+        try:
+            mtime = path.stat().st_mtime
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as e:
+            print(f"WARN 旧 {label} 不可读，human_review 与复用记录可能丢失: {e}", file=sys.stderr)
+            return None, None
+        if not isinstance(data, dict):
+            print(f"WARN 旧 {label} 顶层不是 JSON 对象，已忽略", file=sys.stderr)
+            return None, None
+        return data, mtime
+
+    if shard is None:
+        mf, _ = _try_load(manifest_path, manifest_path.name)
+        return mf, None, None
+
+    main_path = out_dir / "manifest.json"
+    shard_mf, shard_mtime = _try_load(manifest_path, manifest_path.name)
+    main_mf, main_mtime = _try_load(main_path, main_path.name)
+    shard_lbl = f"{shard[0]}/{shard[1]}"
+
+    if shard_mf is not None and main_mf is not None:
+        assert shard_mtime is not None and main_mtime is not None
+        if main_mtime > shard_mtime:
+            return (
+                main_mf,
+                None,
+                f"分片 {shard_lbl} 检测到主清单 {main_path.name} 比残留分片清单 {manifest_path.name} 更新，按主清单判定增量复用",
+            )
+        return (
+            shard_mf,
+            main_mf,
+            f"分片 {shard_lbl} 沿用进行中的 {manifest_path.name}（未写入段回退复用主清单 {main_path.name}）",
+        )
+    if shard_mf is not None:
+        return shard_mf, None, None
+    if main_mf is not None:
+        return (
+            main_mf,
+            None,
+            f"分片 {shard_lbl} 复用主清单 {main_path.name} 判定增量重配（未改动段跳过）",
+        )
+    return None, None, None
 
 
 def _cfg_with_overlay(cfg: dict, overlay: dict) -> dict:
@@ -4198,15 +4271,15 @@ def _run_loaded(
         cfg = _cfg_with_overlay(cfg, overlay)
 
         # 重跑合成必须保住已有打点：manifest 是整份重写的，不先取出就会把
-        # 人工评审结果抹掉（而打点是有人时成本的动作）
-        existing_review = None
-        old_mf = None
-        if manifest_path.exists():
-            try:
-                old_mf = json.loads(manifest_path.read_text(encoding="utf-8"))
-                existing_review = old_mf.get("human_review")
-            except Exception as e:
-                print(f"WARN 旧 manifest 不可读，human_review 将丢失: {e}", file=sys.stderr)
+        # 人工评审结果抹掉（而打点是有人时成本的动作）。
+        # 分片模式下除本片 manifest.shard-k-of-N.json 外，还会回退读取主 manifest.json（D181），
+        # 防止从单卡/已合并多卡切到 --shard k/N 时把已审听的未改段全部重配。
+        old_mf, backfill_mf, reuse_note = _load_old_manifests_for_run(out_dir, manifest_path, shard)
+        if reuse_note and not force:
+            print(f"[*] {reuse_note}")
+        existing_review = old_mf.get("human_review") if old_mf is not None else None
+        if existing_review is None and backfill_mf is not None:
+            existing_review = backfill_mf.get("human_review")
 
         # **全量重配的摩擦**（2026-09-13 事故沉淀）。`--force` 顺手一敲就把用户已逐段
         # 审听的 40 段全部重配（本地 36 分钟 + 云端 ¥0.847），32 段「确认无问题」作废。
@@ -4305,16 +4378,32 @@ def _run_loaded(
         done: dict[int, Take] = {}
         if repad_done is not None:
             done = repad_done
-        elif manifest_path.exists() and not force:
-            old = json.loads(manifest_path.read_text(encoding="utf-8"))
+        elif old_mf is not None and not force:
             # 混引擎时复用判据要退回**旧引擎**的指纹，否则新引擎把整期判成陈旧，
             # 点名重做就变成全量重做（那正是这道开关要避的）。只回退配置指纹这一层，
             # 段级的文本/读音表/钉种子比对一字不动。
-            reuse_cfg = ({**cfg, "engine": old.get("engine"), "model": old.get("model")}
+            reuse_cfg = ({**cfg, "engine": old_mf.get("engine"), "model": old_mf.get("model")}
                          if mixing else cfg)
-            done = _reusable(old, segs, out_dir, reuse_cfg, overlay=overlay)
-            if shard_idx_set is not None:
-                done = {i: t for i, t in done.items() if i in shard_idx_set}
+            done = _reusable(
+                old_mf, segs, out_dir, reuse_cfg, overlay=overlay, only_indices=shard_idx_set
+            )
+            if backfill_mf is not None and shard_idx_set is not None:
+                same_engine = (
+                    backfill_mf.get("engine"), backfill_mf.get("model")
+                ) == (old_mf.get("engine"), old_mf.get("model"))
+                if same_engine:
+                    primary_indices = {
+                        row.get("index")
+                        for row in old_mf.get("segments", [])
+                        if isinstance(row, dict)
+                    }
+                    missing_in_primary = shard_idx_set - primary_indices
+                    if missing_in_primary:
+                        backfill_done = _reusable(
+                            backfill_mf, segs, out_dir, reuse_cfg, overlay=overlay,
+                            only_indices=missing_in_primary,
+                        )
+                        done.update(backfill_done)
         if redo:
             named = _apply_redo(done, segs, redo, cfg)
             print(f"点名重做 {len(named)} 段：{'、'.join(s.label for s in named)}")

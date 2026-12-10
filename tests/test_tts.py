@@ -5093,3 +5093,155 @@ class TestTtsShardingD178:
         assert len(seg100["sentences"]) == 3
         assert seg100["seeds_used"] == [11, 11, 11]
 
+    def test_分片增量复用_回退主manifest且处理残留与断续与切引擎守卫_D181(self, tmp_path, monkeypatch):
+        """D181：已有主 manifest.json 的期次切到 `--shard k/N` 时必须复用未改段，
+        绝不因 manifest.shard-k-of-N.json 尚不存在而把已审听的未改段全部重配；
+        同时覆盖过期残留分片清单、同轮分片断续回填、及切引擎硬拦。"""
+        import os
+        import time
+
+        data = tmp_path / "data"
+        (data / "library").mkdir(parents=True)
+        ep = data / "episodes" / "04-d181-reuse"
+        ep.mkdir(parents=True)
+        cfg_dir = tmp_path / "config"
+        cfg_dir.mkdir()
+        (cfg_dir / "ref.wav").write_bytes(b"r")
+        cfg_path = cfg_dir / "voice.json"
+        cfg_obj = {
+            "engine": "qwen3_tts",
+            "model": "mlx-community/M-d181",
+            "ref_audio": str(cfg_dir / "ref.wav"),
+            "seed_offset": 7,
+            "emotions": {"平静叙述": {"emo_vector": None, "emo_alpha": 1.0}},
+            "speed": {"慢": 0.92, "中": 1.0, "快": 1.08},
+        }
+        cfg_path.write_text(json.dumps(cfg_obj, ensure_ascii=False), encoding="utf-8")
+
+        script_v1 = (
+            "## 段落 1\n配音：第一段纯中文保持不动。\n\n"
+            "## 段落 2\n配音：第二段旧文案待修改。\n\n"
+            "## 段落 3\n配音：第三段纯中文保持不动。\n\n"
+            "## 段落 4\n配音：第四段旧文案待修改。\n"
+        )
+        (ep / "02-script.md").write_text(script_v1, encoding="utf-8")
+
+        monkeypatch.setattr(paths, "DATA", data)
+        monkeypatch.setattr(paths, "CONFIG", cfg_dir)
+        monkeypatch.setattr(t, "_asr_backends", lambda: ("stub", None))
+
+        wav_text_map: dict[Path, str] = {}
+        synth_calls: list[str] = []
+
+        class StubEngine:
+            def __init__(self, cfg):
+                self.kind = cfg["engine"]
+                self.cfg = cfg
+                self.seed_offset = int(cfg.get("seed_offset", 0))
+                self.segment_seeds = {str(k): int(v) for k, v in (cfg.get("segment_seeds") or {}).items()}
+
+            def synthesize(self, text, dest, attempt, seed=0, emo_params=None, voice=None):
+                wav_text_map[dest] = text
+                synth_calls.append(text)
+                TestTtsShardingD178._write_pcm_wav(dest, secs=max(0.25, round(t.expected_duration(text), 3)))
+
+        def fake_transcribe(p: Path) -> str:
+            return wav_text_map[p]
+
+        def fake_probe_duration(p: Path) -> float:
+            with wave.open(str(p), "rb") as w:
+                return round(w.getnframes() / w.getframerate(), 3)
+
+        monkeypatch.setattr(t, "Engine", StubEngine)
+        monkeypatch.setattr(t, "transcribe", fake_transcribe)
+        monkeypatch.setattr(t, "probe_duration", fake_probe_duration)
+        monkeypatch.setattr(t, "_trim_silence", lambda _p, check_tail=False: None)
+        monkeypatch.setattr(t, "_longest_gap", lambda _p: 0.0)
+
+        # 1) 首次单卡跑出主 manifest.json，模拟旧合成逻辑 v9 与已有人工打点
+        main_mf_path = t.run(ep, cfg_path=cfg_path)
+        main_doc = json.loads(main_mf_path.read_text(encoding="utf-8"))
+        for row in main_doc["segments"]:
+            row["synth_logic"] = 9
+        main_doc["synth_logic"] = 9
+        main_doc["human_review"] = {"overall": 5, "note": "v1 已审听"}
+        main_mf_path.write_text(json.dumps(main_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        # 2) 仅改第 2、4 段文案，第 1、3 段一字不动 → 双卡分片增量重配
+        script_v2 = (
+            "## 段落 1\n配音：第一段纯中文保持不动。\n\n"
+            "## 段落 2\n配音：第二段改成带《书名号》的新文案。\n\n"
+            "## 段落 3\n配音：第三段纯中文保持不动。\n\n"
+            "## 段落 4\n配音：第四段改成带「引号」的新文案。\n"
+        )
+        (ep / "02-script.md").write_text(script_v2, encoding="utf-8")
+        synth_calls.clear()
+
+        sh1_path = t.run(ep, cfg_path=cfg_path, shard="1/2")
+        sh2_path = t.run(ep, cfg_path=cfg_path, shard="2/2")
+        assert len(synth_calls) == 2, f"仅应重配改动的 P2/P4，实际合成：{synth_calls}"
+        assert any("第二段" in s for s in synth_calls) and any("第四段" in s for s in synth_calls)
+        assert not any("第一段" in s or "第三段" in s for s in synth_calls)
+
+        sh1_doc = json.loads(sh1_path.read_text(encoding="utf-8"))
+        sh2_doc = json.loads(sh2_path.read_text(encoding="utf-8"))
+        assert {r["index"]: r["synth_logic"] for r in sh1_doc["segments"]} == {1: 9, 2: t.SYNTH_LOGIC_VERSION}
+        assert {r["index"]: r["synth_logic"] for r in sh2_doc["segments"]} == {3: 9, 4: t.SYNTH_LOGIC_VERSION}
+
+        merged_path = t.merge_shards(ep, expected_total=2, cleanup=True)
+        merged_doc = json.loads(merged_path.read_text(encoding="utf-8"))
+        assert merged_doc["human_review"] == {"overall": 5, "note": "v1 已审听"}
+        assert {r["index"]: r["synth_logic"] for r in merged_doc["segments"]} == {
+            1: 9,
+            2: t.SYNTH_LOGIC_VERSION,
+            3: 9,
+            4: t.SYNTH_LOGIC_VERSION,
+        }
+
+        # 3) 场景 3a：盘上残留旧 manifest.shard-1-of-2.json（mtime 严格早于主 manifest.json，且段 2 文本过时）
+        #    → 应忽略过期分片清单、直接复用较新的主 manifest.json，零合成
+        stale_sh1 = copy.deepcopy(sh1_doc)
+        stale_sh1["segments"][1]["text"] = "过时旧文本"
+        stale_sh1["segments"][1]["speakable"] = "过时旧文本"
+        sh1_path.write_text(json.dumps(stale_sh1, ensure_ascii=False, indent=2), encoding="utf-8")
+        now_ts = time.time()
+        os.utime(sh1_path, (now_ts - 600, now_ts - 600))
+        os.utime(merged_path, (now_ts, now_ts))
+
+        synth_calls.clear()
+        t.run(ep, cfg_path=cfg_path, shard="1/2")
+        assert synth_calls == [], "主清单更新时应忽略过时残留分片清单，零重配"
+
+        # 4) 场景 3b：同轮分片中途中断续跑（shard 清单 mtime 更新于主清单，仅写入了段 2，段 1 尚未写入）
+        #    → 段 2 采信分片清单，段 1 回退复用主清单，零重配；若段 2 在分片清单里显式失配则不得回退主清单
+        partial_sh1 = json.loads(sh1_path.read_text(encoding="utf-8"))
+        partial_sh1["segments"] = [r for r in partial_sh1["segments"] if r["index"] == 2]
+        sh1_path.write_text(json.dumps(partial_sh1, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.utime(merged_path, (now_ts - 60, now_ts - 60))
+        os.utime(sh1_path, (now_ts + 60, now_ts + 60))
+
+        synth_calls.clear()
+        t.run(ep, cfg_path=cfg_path, shard="1/2")
+        assert synth_calls == [], "进行中分片缺段应从主清单回填复用，零重配"
+        resumed_sh1 = json.loads(sh1_path.read_text(encoding="utf-8"))
+        assert [r["index"] for r in resumed_sh1["segments"]] == [1, 2]
+
+        # 若段 2 在更新的分片清单里记录了不同文本（说明 wav 已被本片覆写且与现稿不符），不得回退主清单蒙混复用
+        diverged_sh1 = copy.deepcopy(resumed_sh1)
+        diverged_sh1["segments"][1]["text"] = "已被本片覆写的另一版本"
+        sh1_path.write_text(json.dumps(diverged_sh1, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.utime(sh1_path, (now_ts + 120, now_ts + 120))
+        synth_calls.clear()
+        t.run(ep, cfg_path=cfg_path, shard="1/2")
+        assert len(synth_calls) == 1 and "第二段" in synth_calls[0], "分片清单已记录的失配段不得回退主清单复用"
+
+        # 5) 切引擎守卫：删掉分片清单后仅剩主 manifest.json（engine=qwen3_tts），用另一引擎跑分片必须硬拦
+        sh1_path.unlink()
+        other_cfg_path = cfg_dir / "voice_other.json"
+        other_cfg_path.write_text(
+            json.dumps({**cfg_obj, "engine": "qwen3_tts_cuda"}, ensure_ascii=False), encoding="utf-8"
+        )
+        with pytest.raises(SystemExit, match="引擎/模型变了"):
+            t.run(ep, cfg_path=other_cfg_path, shard="1/2")
+
+

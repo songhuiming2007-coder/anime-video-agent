@@ -30,6 +30,7 @@
 | D178 | 待人验收（2026-12-09） | 长企划卷（200+ 段）支持多张云端小卡分片并行跑 TTS 并自动合并 `manifest.json` | `pipeline/tts.py`、`pipeline/cloud.py`、`pipeline/agent/tools.py` | D102 | 已落地 `tts run --shard k/N`（原 `index`/种子/跨片 `turn_gap`/单期指纹与全量跑 100% 等价，独立写 `manifest.shard-k-of-N.json` 与分片锁）、`tts merge-shards`（全分片/无重复/指纹一致/音频真存在校验，缺片或漂移诚实拒合）及 `cloud push/run/pull --slots` 多槽位分发拉回自动合并（兼容单卡 `--slot`）；待多卡云端真机验收。 |
 | D179 | 待人验收（2026-12-09） | `pipeline/acquire.py` 下载器支持自动探测 `aria2c` 分段提速，并提供批量两阶段下载能力 | `pipeline/acquire.py::{fetch_argv,cmd_fetch}`、`tests/test_acquire.py` | ADR-0021 | `fetch_argv()` 已支持 YouTube 域自动探测 `aria2c` 附加 `-x 16 -s 16 -k 1M`（未装静默回落，B 站/直链 curl 零副作用）；`cmd_fetch` 已支持 ≥2 条同 cookies YouTube 候选自动走单会话 `--skip-download --write-info-json` + `aria2c` 并发拉取与无损混流，失败/HLS 项回落原生 `yt-dlp` 且保留已成功项；待真网实测验收。 |
 | D180 | 待人验收（2026-12-09） | `speakable` 剥除《》「」等包裹标点时保留逗号气口，消除歌名/引语与正文黏连 | `pipeline/tts.py::{_mute_for_speech,speakable_traced,SYNTH_LOGIC_VERSION}`、`tests/test_tts.py` | D177, D178 | 沿用自 IndexTTS 时代的 `_MUTE.sub("", s)` 将 `《》「」『』“”` 直接删空导致 Qwen3-TTS 念专名与引语无气口；已改为 `_mute_for_speech`（仅在两侧均邻近发音正文且无既有停顿标点时转 `,`，ASCII 撇号/括号照旧静默剥除，不含此类标点的纯中文段 `speakable` 零变动以保增量复用），`SYNTH_LOGIC_VERSION` 升至 10；本地实测停顿 260–580ms 且回读无杂音，待本期增量重配后人耳验收。 |
+| D181 | 待人验收（2026-12-10） | 多卡分片 `--shard k/N` 复用旧音频时须回退读取主 `manifest.json`，避免首次切分片把未改段全部重配 | `pipeline/tts.py::{_load_old_manifests_for_run,_reusable,run}`、`tests/test_tts.py` | D178, D180 | D178 分片模式下 `run()` 仅读取 `manifest.shard-k-of-N.json`，从单卡或已合并多卡期首次切分片增量重配时 `old_mf=None` 导致未改段全部重配、已审听段落作废；已新增 `_load_old_manifests_for_run` 兼顾四态（仅分片清单、仅主清单回退、主清单更新于残留分片清单时忽略过时分片清单、分片清单更新于主清单时仅对分片未记录段号回填主清单）并收紧切引擎守卫；`_reusable` 增加 `only_indices` 避免跨片噪音日志；单测与双点变异检验通过，待下次多卡增量重配实测验收。 |
 
 ---
 
@@ -58,7 +59,7 @@
 ## 维护规则
 
 1. **三节固定结构与受控状态**：本表固定为「一、待处理 / 复现中」「二、已施工·待人验收」「三、暂缓与长期备忘」三节；状态列前缀受控（§一：`待处理`/`复现中`/`待人审`/`待验证`；§二：`待人验收`/`待观察`；§三：`暂缓`/`备忘`/`观察`/`设计边界`）。
-2. **解决即移出，编号永不回填**：人验收通过后直接删除对应行（git 保留完整历史）。新号顺延递增，已分配高水位：`B2` / `D180` / `N58`。
+2. **解决即移出，编号永不回填**：人验收通过后直接删除对应行（git 保留完整历史）。新号顺延递增，已分配高水位：`B2` / `D181` / `N58`。
 3. **单元格瘦身上限（机检守卫）**：状态列 ≤ 60 字、单行 ≤ 800 字；正文只留根因/现行结论、锚点与下一步（验收项或重启条件），过程日志留 git commit 与本地工单。
 4. **公开隐私边界与升级门槛**：本表入 git 公开，禁写本机绝对路径（`/Users/`、`/Volumes/`）或工单现场原文；纯一次性后台小 bug 修完直接 `tickets close` 结单，仅跨期/系统性或待人验收项升级进本表。
 5. **双账本协同与机械守卫**：开发入口统一跑 `uv run python -m pipeline.tickets inbox`；ADR frontmatter `related-issues` 与 plans 正文第一节引用本表编号。本表结构、重号、受控状态、行宽与路径隐私由 `tests/test_docs_invariants.py` 自动拦截。
