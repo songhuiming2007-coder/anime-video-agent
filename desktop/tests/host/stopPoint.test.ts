@@ -120,17 +120,17 @@ describe("Spec 11 TC-6 / D182：SEAL_SCRIPT 封板（diff / 免改 / 无草稿 /
       const manual = spawnSync("/usr/bin/git", ["diff", "--no-index", "02-script.draft.md", "02-script.md"], { cwd: epAbs, encoding: "utf-8" });
       expect(manual.status).toBe(1);
       expect(patch).toBe(manual.stdout);
-      // 2. 草稿与终稿一致（免改）→ 显式封板留痕
+      // 2. 草稿与终稿一致（免改）→ 显式封板留痕且返回精确 UTF-8 字节数
       writeFileSync(join(epAbs, "02-script.draft.md"), SCRIPT);
       const rNoDiff = (await svc.dispatch("script.seal", { epKey: "SP11" })) as { bytes: number };
-      expect(rNoDiff.bytes).toBeGreaterThan(0);
       const noDiffPatch = readFileSync(patchPath, "utf-8");
+      expect(rNoDiff.bytes).toBe(Buffer.byteLength(noDiffPatch, "utf-8"));
       expect(noDiffPatch).toContain("# reason: no_diff");
-      // 3. 无草稿直接定稿 → 显式封板留痕
+      // 3. 无草稿直接定稿 → 显式封板留痕且返回精确 UTF-8 字节数
       execFileSync("/bin/rm", ["-f", join(epAbs, "02-script.draft.md")]);
       const rNoDraft = (await svc.dispatch("script.seal", { epKey: "SP11" })) as { bytes: number };
-      expect(rNoDraft.bytes).toBeGreaterThan(0);
       const noDraftPatch = readFileSync(patchPath, "utf-8");
+      expect(rNoDraft.bytes).toBe(Buffer.byteLength(noDraftPatch, "utf-8"));
       expect(noDraftPatch).toContain("# reason: no_draft");
       // 4. 含【待核】标记 → 拒封且既有补丁不被清空
       writeFileSync(join(epAbs, "02-script.md"), `${SCRIPT}\n## 段落 9\n配音：尾巴。【待核：出处】\n`);

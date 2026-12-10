@@ -103,6 +103,9 @@ describe("TV-7 时间线标签（S8-R9 / H-10）", () => {
     expect(eventLabel(ev({ approval_id: "appr_1", stop: "05", decision: "approved", confirms: "artifact" }))).toBe(
       "已确认终端批准：05",
     );
+    expect(eventLabel(ev({ approval_id: "appr_1", stop: "02.5", decision: "approved", source: "artifact", confirms: "stage_passed" }))).toBe(
+      "工序已越过，自动收口：02.5",
+    );
     expect(eventLabel(ev({ approval_id: "appr_1", stop: "03.5", decision: "rejected" }))).toBe("停机点决策：03.5 → 打回");
     const ht = parseEventLine(
       JSON.stringify({ event_id: "evt_ht", timestamp: "2026-10-20T13:13:57Z", episode: "ep", type: "human_time_recorded", payload: { stop: "02.5", minutes: 3.5 } }),

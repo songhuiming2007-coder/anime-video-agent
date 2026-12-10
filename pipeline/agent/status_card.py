@@ -19,6 +19,7 @@ import shlex
 from pathlib import Path
 from typing import Any
 
+from pipeline import align
 from pipeline.agent.resolver import scope_of
 from pipeline.agent.tools import (
     DRAFT_FILENAME,
@@ -42,9 +43,12 @@ def _check_audio_exists(d: Path) -> bool:
         audio_dir = d / "03-audio"
         if not audio_dir.is_dir():
             return False
-        if (audio_dir / "manifest.json").exists():
+        if align.has_valid_audio_manifest(d):
             return True
-        return any(not f.name.startswith(".") for f in audio_dir.iterdir())
+        return any(
+            not f.name.startswith(".") and f.name != "manifest.json"
+            for f in audio_dir.iterdir()
+        )
     except Exception:
         return False
 
@@ -992,7 +996,7 @@ def render_approval_card(
             # D47：定稿被改之后，已有的封板与配音都可能过期——只提示，不拒
             if (Path(ep) / "02-diff.patch").exists():
                 danger_parts.append("改后封板失效，需重新封板")
-            if (Path(ep) / "03-audio" / "manifest.json").exists():
+            if align.has_valid_audio_manifest(Path(ep)):
                 danger_parts.append("已配音，改动段落需 tts --redo")
 
         danger_str = "；".join(danger_parts) if danger_parts else "无"

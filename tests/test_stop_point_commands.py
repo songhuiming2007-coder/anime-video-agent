@@ -260,6 +260,43 @@ class TestSealScript:
         (repo / "02-script.md").unlink()
         assert run_cli(repo, "/seal-script") == 1
 
+    def test_空稿与不可读或非UTF8正稿拒封不裸抛异常(self, repo, capsys):
+        """D182 / P1-1：0 字节、纯空白、目录、非法 UTF-8 正稿/草稿均返回受控退出码 1 且不写 02-diff.patch。"""
+        script = repo / "02-script.md"
+        draft = repo / "02-script.draft.md"
+        patch = repo / "02-diff.patch"
+        # ① 无草稿 + 0 字节正稿 → 拒封
+        draft.unlink()
+        script.write_text("", encoding="utf-8")
+        assert run_cli(repo, "/seal-script") == 1
+        assert not patch.exists()
+        assert "内容为空" in capsys.readouterr().err
+        # ② 同为空白草稿 + 纯空白正稿 → 拒封
+        draft.write_text("  \n\t\n", encoding="utf-8")
+        script.write_text("  \n\t\n", encoding="utf-8")
+        assert run_cli(repo, "/seal-script") == 1
+        assert not patch.exists()
+        assert "内容为空" in capsys.readouterr().err
+        # ③ 非法 UTF-8 正稿 → 受控报错退出 1，不裸抛 UnicodeDecodeError
+        draft.unlink()
+        script.write_bytes(b"\xff\xfe\x80")
+        assert run_cli(repo, "/seal-script") == 1
+        assert not patch.exists()
+        assert "UTF-8" in capsys.readouterr().err
+        # ④ 正稿有效但草稿含非法 UTF-8 字节 → 受控报错退出 1，不裸抛 UnicodeDecodeError
+        script.write_text(SCRIPT, encoding="utf-8")
+        draft.write_bytes(b"\xff\xfe\x80")
+        assert run_cli(repo, "/seal-script") == 1
+        assert not patch.exists()
+        assert "UTF-8" in capsys.readouterr().err
+        # ⑤ 正稿被误建为目录 → 受控报错退出 1，不裸抛 IsADirectoryError
+        draft.unlink()
+        script.unlink()
+        script.mkdir()
+        assert run_cli(repo, "/seal-script") == 1
+        assert not patch.exists()
+        assert "找不到 02-script.md" in capsys.readouterr().err
+
     def test_有待核标记拒封_无论有无草稿或零改动(self, repo, capsys):
         """D104 + D182：封板即过 02.5，稿里还留着【待核】【待你定】无论有无草稿一律拒封且不覆盖既有 patch。"""
         script = repo / "02-script.md"
@@ -817,6 +854,27 @@ class TestD48ApproveSeals:
         assert not (ep_025 / "02-diff.patch").exists()
         assert not _status_of(ep_025, aid).endswith("APPROVED")
 
+    def test_空稿或非UTF8正稿批准02_5受控拒批不裸抛异常(self, ep_025, capsys):
+        """二轮 P1 & D48-MUT-5：空正稿在 before_gate 内拒封不批准且不误报已封板；非 UTF-8 正稿转为受控 ApprovalError。"""
+        # ① 空正稿（无待办标记，进入 before_gate 触发 _cmd_seal_script 失败）→ 退 1、不写 patch、不误打印「已封板」
+        (ep_025 / "02-script.draft.md").unlink()
+        (ep_025 / "02-script.md").write_text("   \n", encoding="utf-8")
+        aid_empty = _pending_025(ep_025)
+        assert run_cli(ep_025, "/approve", "02.5", "--id", aid_empty) == 1
+        cap = capsys.readouterr()
+        assert "内容为空" in cap.err and "解封物缺失" not in cap.err
+        assert "已封板" not in cap.out
+        assert not (ep_025 / "02-diff.patch").exists()
+        assert not _status_of(ep_025, aid_empty).endswith("APPROVED")
+
+        # ② 非法 UTF-8 正稿 → 在 _pending_marks_error 受控拦截为退出码 1（不裸抛 UnicodeDecodeError）
+        (ep_025 / "02-script.md").write_bytes(b"\xff\xfe\x80")
+        aid_bad = _pending_025(ep_025)
+        assert run_cli(ep_025, "/approve", "02.5", "--id", aid_bad) == 1
+        assert "UTF-8" in capsys.readouterr().err
+        assert not (ep_025 / "02-diff.patch").exists()
+        assert not _status_of(ep_025, aid_bad).endswith("APPROVED")
+
     def test_已过03配音后批准02_5不写补丁并报已越过(self, ep_025, capsys):
         """D182：有效 03-audio/manifest.json 已落地时，/approve 02.5 不额外写 02-diff.patch 并报已越过。"""
         aid = _pending_025(ep_025)
@@ -831,6 +889,61 @@ class TestD48ApproveSeals:
         assert "工序已越过 02.5，无需确认" in err
         assert not (ep_025 / "02-diff.patch").exists()
         assert _status_of(ep_025, aid).endswith("SUPERSEDED")
+
+    def test_失败的approve_02_5不写补丁且不自动批准(self, ep_025, capsys):
+        """P0-1：错误 id、已 REJECTED、已 SUPERSEDED、或 REPL 未 /approvals 调 /approve 02.5，
+        均严禁抢先写出 02-diff.patch，更不得借自愈把在位 PENDING 变成 APPROVED。"""
+        from pipeline import approvals, status
+
+        # ① 传入不存在的 --id：不写 patch，在位 PENDING 仍为 PENDING
+        aid = _pending_025(ep_025)
+        assert run_cli(ep_025, "/approve", "02.5", "--id", "appr_bogus_id") == 1
+        assert not (ep_025 / "02-diff.patch").exists()
+        assert approvals.get(aid, ep_025).status == approvals.ApprovalStatus.PENDING  # type: ignore[union-attr]
+        assert status.inspect_episode(ep_025).current_step == "02.5 人审改稿"
+
+        # ② REPL 未展示过 02.5 直接 `/approve 02.5`：不写 patch
+        assert cli._handle_repl_approve(ep_025, "/approve 02.5", {}) == 1
+        assert not (ep_025 / "02-diff.patch").exists()
+        assert approvals.get(aid, ep_025).status == approvals.ApprovalStatus.PENDING  # type: ignore[union-attr]
+
+        # ③ 对已 REJECTED 的 id 调 /approve 02.5：退 1、不写 patch、工序仍停 02.5
+        approvals.reject(ep_025, "02.5", {"target": "段1", "problem": "需重写"}, approval_id=aid, source="cli")
+        assert run_cli(ep_025, "/approve", "02.5", "--id", aid) == 1
+        assert not (ep_025 / "02-diff.patch").exists()
+        assert status.inspect_episode(ep_025).current_step == "02.5 人审改稿"
+
+        # ④ 改稿后产生新 PENDING，对已 SUPERSEDED 的旧 id 调 /approve 02.5：退 1、不写 patch
+        (ep_025 / "02-script.md").write_text(SCRIPT + "\n## 段落 3\n配音：改版。\n", encoding="utf-8")
+        fresh_id = _pending_025(ep_025)
+        (ep_025 / "02-script.md").write_text(SCRIPT + "\n## 段落 3\n配音：再改版。\n", encoding="utf-8")
+        newest_id = _pending_025(ep_025)
+        assert newest_id != fresh_id
+        assert run_cli(ep_025, "/approve", "02.5", "--id", fresh_id) == 1
+        assert not (ep_025 / "02-diff.patch").exists()
+        assert approvals.get(newest_id, ep_025).status == approvals.ApprovalStatus.PENDING  # type: ignore[union-attr]
+
+    def test_REPL无草稿批准与已过03配音拒批(self, ep_025, capsys):
+        """D182 / P2-4：REPL 路径覆盖无草稿显式封板，以及已过 03 配音不写补丁报已越过。"""
+        (ep_025 / "02-script.draft.md").unlink()
+        aid = _pending_025(ep_025)
+        assert cli._handle_repl_approve(ep_025, f"/approve 02.5 --id {aid}", {}) == 0
+        assert "# reason: no_draft" in (ep_025 / "02-diff.patch").read_text(encoding="utf-8")
+
+        # 另起一期：已过 03 配音后经 REPL 调 /approve 02.5 → 退 1 且不写补丁
+        ep2 = ep_025.parent / "ep-025-repl-passed"
+        ep2.mkdir()
+        (ep2 / "01-topic.md").write_text("# 选题\n类型：杂谈\n", encoding="utf-8")
+        (ep2 / "02-script.md").write_text(SCRIPT, encoding="utf-8")
+        aid2 = _pending_025(ep2)
+        (ep2 / "03-audio").mkdir()
+        (ep2 / "03-audio" / "manifest.json").write_text(
+            json.dumps({"segments": [{"index": 1, "duration": 4.0}]}), encoding="utf-8"
+        )
+        capsys.readouterr()
+        assert cli._handle_repl_approve(ep2, f"/approve 02.5 --id {aid2}", {}) == 1
+        assert "工序已越过 02.5，无需确认" in capsys.readouterr().err
+        assert not (ep2 / "02-diff.patch").exists()
 
     def test_封板新鲜时不重封(self, ep_025):
         aid = _pending_025(ep_025)  # 先有待审项（封板后状态就越过 02.5 了）

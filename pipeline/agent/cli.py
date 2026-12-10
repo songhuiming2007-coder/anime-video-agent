@@ -346,8 +346,6 @@ def _handle_repl_approve(
         )
         return 2
 
-    if _seal_before_approve(ep_dir, stop) != 0:
-        return 1
     try:
         target_id = _resolve_repl_approval_id(stop, explicit_id, displayed_ids)
         # 交互终端下批准 05：若对象仍处于待批准且尚未生成解封物，自动补跑 review --approve（与桌面端一步批准一致）
@@ -363,7 +361,12 @@ def _handle_repl_approve(
                         print(f"[ERROR] 自动批准排片失败：{exc}", file=sys.stderr)
                         return 1
         res = approvals.approve(
-            ep_dir, stop, approval_id=target_id, source="repl", finalize=finalize  # type: ignore[arg-type]
+            ep_dir,
+            stop,  # type: ignore[arg-type]
+            approval_id=target_id,
+            source="repl",
+            finalize=finalize,
+            before_gate=_make_025_before_gate(stop),
         )
         print(f"[OK] 已批准 {res.type} ({res.approval_id})")
         return 0
@@ -1617,14 +1620,18 @@ def _cmd_save_script(ep_dir: Path | str, expect_size: int, expect_mtime_ns: int,
     return 0
 
 
-def _build_seal_record(reason: str, script: Path, draft_name: str | None = None) -> str:
-    """D182：缺草稿直接定稿或人审确认免改时的显式封板留痕文本（纯函数）。
+def _build_seal_record(
+    reason: str,
+    script_name: str,
+    raw_bytes: bytes,
+    draft_name: str | None = None,
+) -> str:
+    """D182：缺草稿直接定稿或人审确认免改时的显式封板留痕文本（纯函数，零 I/O）。
 
     以 `#` 注释头落入 `02-diff.patch`，与真实 `git diff --no-index` 清晰区分，同时记录
     定稿此刻的字节数与 SHA-256 供审计，满足 02.5 物理闸门非空且新于 `02-script.md` 要求。
     """
-    raw = script.read_bytes()
-    digest = hashlib.sha256(raw).hexdigest()
+    digest = hashlib.sha256(raw_bytes).hexdigest()
     title = (
         "# 02.5 显式封板留痕（无草稿直接定稿）"
         if reason == "no_draft"
@@ -1637,9 +1644,9 @@ def _build_seal_record(reason: str, script: Path, draft_name: str | None = None)
     if draft_name:
         lines.append(f"# draft: {draft_name}")
     lines.extend([
-        f"# script: {script.name}",
+        f"# script: {script_name}",
         f"# sha256: {digest}",
-        f"# bytes: {len(raw)}",
+        f"# bytes: {len(raw_bytes)}",
     ])
     return "\n".join(lines) + "\n"
 
@@ -1647,15 +1654,28 @@ def _build_seal_record(reason: str, script: Path, draft_name: str | None = None)
 def _cmd_seal_script(ep_dir: Path | str) -> int:
     """`/seal-script`：02.5 显式封板写 `02-diff.patch`（Spec 11 §2.2 + D104 + D182）。
 
+    - 要求 `02-script.md` 为可读、非空 UTF-8 常规文件且不含 `【待核】/【待你定】` 标记；
     - 有草稿且有改动：走 `git diff --no-index`，产物与终端手工封板逐字节一致；
-    - 缺草稿（人直接定稿）或草稿与终稿一致（人确认免改）：只要 `02-script.md` 在位且无
-      `【待核】/【待你定】` 标记，写入清晰可识别的显式封板留痕，不再硬阻断。
+    - 缺草稿（人直接定稿）或草稿与终稿一致（人确认免改）：写入清晰可识别的显式封板留痕。
     """
     script = _episode_file(ep_dir, "02-script.md")
     draft = _episode_file(ep_dir, "02-script.draft.md")
-    if not script.exists():
+    if not script.is_file():
         print("[ERROR] 找不到 02-script.md，无法封板。", file=sys.stderr)
         return 1
+    try:
+        raw_bytes = script.read_bytes()
+        script_text = raw_bytes.decode("utf-8")
+    except OSError as exc:
+        print(f"[ERROR] 无法读取 02-script.md：{exc}", file=sys.stderr)
+        return 1
+    except UnicodeDecodeError as exc:
+        print(f"[ERROR] 02-script.md 不是有效的 UTF-8 文本：{exc}", file=sys.stderr)
+        return 1
+    if not script_text.strip():
+        print("[ERROR] 02-script.md 内容为空，无法封板。", file=sys.stderr)
+        return 1
+
     # D104：封板即过 02.5（status 凭 02-diff.patch 进 03），无论有无草稿，稿里还有待办标记一律拒封
     from pipeline.approvals import _pending_marks_error
 
@@ -1665,10 +1685,13 @@ def _cmd_seal_script(ep_dir: Path | str) -> int:
         return 1
 
     if not draft.exists():
-        patch_text = _build_seal_record("no_draft", script)
+        patch_text = _build_seal_record("no_draft", script.name, raw_bytes)
         paths.atomic_write(script.parent / "02-diff.patch", patch_text)
         print(len(patch_text.encode("utf-8")))
         return 0
+    if not draft.is_file():
+        print("[ERROR] 02-script.draft.md 不是常规文件，无法封板。", file=sys.stderr)
+        return 1
 
     proc = subprocess.run(
         ["git", "diff", "--no-index", draft.name, script.name],
@@ -1676,7 +1699,7 @@ def _cmd_seal_script(ep_dir: Path | str) -> int:
         capture_output=True,
     )
     if proc.returncode == 0:
-        patch_text = _build_seal_record("no_diff", script, draft_name=draft.name)
+        patch_text = _build_seal_record("no_diff", script.name, raw_bytes, draft_name=draft.name)
         paths.atomic_write(script.parent / "02-diff.patch", patch_text)
         print(len(patch_text.encode("utf-8")))
         return 0
@@ -1685,31 +1708,40 @@ def _cmd_seal_script(ep_dir: Path | str) -> int:
         print(f"[ERROR] git diff 失败（退出码 {proc.returncode}）：{err}", file=sys.stderr)
         return 1
 
-    paths.atomic_write(script.parent / "02-diff.patch", proc.stdout.decode("utf-8"))
+    try:
+        diff_text = proc.stdout.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        print(f"[ERROR] git diff 输出包含非法 UTF-8 字节（请检查草稿编码）：{exc}", file=sys.stderr)
+        return 1
+    paths.atomic_write(script.parent / "02-diff.patch", diff_text)
     print(len(proc.stdout))
     return 0
 
 
-def _seal_before_approve(ep_dir: Path | str, stop: str) -> int:
-    """D48 / D182：批准 02.5 时，封板缺失或已过期就先封板（与「封板」按钮、终端 `/seal-script` 同源）。
+def _make_025_before_gate(stop: str) -> Callable[[Path], None] | None:
+    """D48 / D182：返回传给 `approvals.approve(..., before_gate=...)` 的 02.5 锁内封板钩子。
 
-    封板是确定性步骤，人点「批准」本身就是 02.5 的人审动作，不该再要人先去敲一条命令。
-    已越过 02.5（存在有效 03-audio/manifest.json）时不额外写补丁，交由 approve() 报已越过。
-    返回 0 = 可以继续批准；非 0 = 封板失败（如缺正稿或含待办标记），原样报错、不批准。
+    仅在 `approvals.approve()` 锁内定位并确认目标对象为 PENDING、指纹一致且无待办标记之后才调用，
+    杜绝非法/终态/过期 `/approve 02.5` 抢先写盘击穿 02.5 物理闸门（P0-1）。
     """
     if stop != "02.5":
-        return 0
-    from pipeline.approvals import _gate_valid, _stage_passed
+        return None
 
-    ep = Path(ep_dir)
-    if _stage_passed(ep, "02.5") or _gate_valid(ep, "02.5"):
-        return 0
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
-        rc = _cmd_seal_script(ep_dir)
-    if rc == 0:
-        print(f"[OK] 已封板 02-diff.patch（{buf.getvalue().strip()} 字节）")
-    return rc
+    def _seal(ep: Path) -> None:
+        from pipeline.approvals import ApprovalError
+
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            rc = _cmd_seal_script(ep)
+        if rc != 0:
+            err_msg = err_buf.getvalue().strip()
+            if err_msg.startswith("[ERROR]"):
+                err_msg = err_msg[len("[ERROR]"):].strip()
+            raise ApprovalError(err_msg or "02.5 自动封板失败")
+        print(f"[OK] 已封板 02-diff.patch（{out_buf.getvalue().strip()} 字节）")
+
+    return _seal
 
 
 def voice_info_payload(ep_dir: Path | str) -> dict:
@@ -3417,8 +3449,6 @@ def main(argv: list[str] | None = None) -> int:
             from pipeline import approvals
             from pipeline.approvals import ApprovalError
 
-            if _seal_before_approve(ep_dir, args[2]) != 0:
-                return 1
             try:
                 res = approvals.approve(
                     ep_dir,
@@ -3426,6 +3456,7 @@ def main(argv: list[str] | None = None) -> int:
                     approval_id=args[4],
                     source="cli",
                     finalize=cli_finalize,
+                    before_gate=_make_025_before_gate(args[2]),
                 )
                 print(f"[OK] 已批准 {res.type} ({res.approval_id})")
                 return 0

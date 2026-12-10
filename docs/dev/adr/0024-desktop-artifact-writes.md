@@ -31,8 +31,8 @@ Spec 11 需要三类新写入，全部是人（不是模型）在停机点上的
 - core 侧落盘纪律与 `write_episode_file`（`pipeline/agent/tools.py:62-125`）同款：期目录必须在 `data/episodes` 之下（双端 resolve 防 symlink 穿透）、目标文件名闭集、落盘必须 `paths.atomic_write`（`paths.py:118-128`）。
 - **不进 LLM 工具表**：这些子命令是 UI 的人令通道，不是模型工具。`write_episode_file` 的白名单（`{01-topic.md, 02-script.draft.md}`，tools.py:26-28）**不扩入** `02-script.md`——模型的写通道与人的写通道分开，前者保持现状（creative scope 只写草稿，落定为 `02-script.md` 永远是人的动作），工具表总数不变（红线 6 不受影响，无需 ADR-0025 口径调整）。
   - **2026-10-08 修订（D47，人裁决）**：白名单扩入 `02-script.md`，模型可在人审批下改定稿（只能改、不能新建；02-script.md 存在后 draft 冻结；每次写都弹卡并附 diff；写前留底 `_agent/script-history/`）。人审闸门由 02.5 批准与封板新鲜度承担，不靠「谁写的文件」；标注数据的出处由留底保住。详见 `2026-10-08-agent-edits-final-script-spec.md`（已清理，历史见 git）。本 ADR 其余条目中「agent 永远不写 `02-script.md`」的表述按此修订理解；人的写通道（裸形态子命令）不变。（**后续修订**：ADR-0030 起写入定稿免卡并继续留底；D135 起对已存在的 `02-script.md` 仅接受 `edits` 局部替换，不再接收整篇 `content` 覆盖。）
-  - **2026-10-08 增补（D48）**：人批准 02.5（桌面端待答区「批准」或终端 `/approve 02.5`）时，若 `02-diff.patch` 缺失或早于 `02-script.md`，core 先执行与 `/seal-script` 同一条 `git diff` 封板再批准；零改动照旧拒封、且不批准。写入对象仍是 `02-diff.patch`，触发源仍是人的显式点击。
-  - **2026-12-10 增补（D182）**：当 `02-script.md` 在位且无 `【待核】/【待你定】` 标记时，若无 `02-script.draft.md`（人直接定稿）或草稿与终稿一致（人确认免改），`/seal-script` 改为向 `02-diff.patch` 写入含 `# reason: no_draft|no_diff` 与定稿 `sha256`/字节数的显式封板留痕（有草稿且有改动仍走原 `git diff --no-index`）；有效 `03-audio/manifest.json` 已落盘时，02.5 待批对象在自愈时转 `SUPERSEDED(stage_passed)`，不再悬置或触发补封（单测见 `tests/test_stop_point_commands.py`、`tests/test_approvals.py`）。
+  - **2026-10-08 增补（D48）**：人批准 02.5（桌面端待答区「批准」或终端 `/approve 02.5`）时，若 `02-diff.patch` 缺失或早于 `02-script.md`，core 先执行与 `/seal-script` 同一条 `git diff` 封板再批准；原口径「零改动拒封」见下方 D182 修订。写入对象仍是 `02-diff.patch`，触发源仍是人的显式点击。
+  - **2026-12-10 增补（D182）**：当 `02-script.md` 为非空可读 UTF-8 常规文件且无 `【待核】/【待你定】` 标记时，若无 `02-script.draft.md`（人直接定稿）或草稿与终稿一致（人确认免改），`/seal-script` 向 `02-diff.patch` 写入含 `# reason: no_draft|no_diff` 与定稿 `sha256`/字节数的显式封板留痕（有草稿且有改动仍走 `git diff --no-index`）；自动封板经 `approvals.approve(..., before_gate=...)` 在锁内校验目标为 `PENDING` 且指纹匹配后才执行（防失败 `/approve` 抢先写盘）；有效 `03-audio/manifest.json` 已落盘时，02.5 `PENDING` 转 `SUPERSEDED(stage_passed)`、此前由解封物对齐的未确认旧对象同步收口 `confirmed_by="artifact"`（单测见 `tests/test_stop_point_commands.py`、`tests/test_approvals.py`）。
 
 ### 2. 正文经 stdin 传递，指纹不符即拒存
 
@@ -49,7 +49,7 @@ Spec 11 需要三类新写入，全部是人（不是模型）在停机点上的
 
 ### 4. 封板是 core 命令，不是 shell 重定向
 
-`git diff --no-index 02-script.draft.md 02-script.md > 02-diff.patch` 的 shell 重定向形态无法被 `shell: false` 的 spawn 闭集表达。封板改为 core 子命令 `/seal-script`：core 以 `subprocess`（无 shell）执行同一条 `git diff --no-index`，捕获 stdout 后经 `atomic_write` 落盘，产物字节格式与终端手工封板一致（已实测：有差异时退出 1 且输出 unified diff；无差异时退出 0、输出为空 → 拒封，与 approvals 闸门「非空」判据一致，`approvals.py:330-331`）。
+`git diff --no-index 02-script.draft.md 02-script.md > 02-diff.patch` 的 shell 重定向形态无法被 `shell: false` 的 spawn 闭集表达。封板改为 core 子命令 `/seal-script`：有草稿且有差异时，core 以 `subprocess`（无 shell）执行同一条 `git diff --no-index`，捕获 stdout 后经 `atomic_write` 落盘，产物字节格式与终端手工封板一致；缺草稿或无差异时，按 D182 写入带定稿 `sha256`/字节数的显式封板留痕，仍满足 approvals 闸门「非空且新于 `02-script.md`」判据（`approvals.py::_gate_valid`），空稿、不可读稿或含待办标记一律拒封。
 
 ## 不做的事
 

@@ -19,6 +19,8 @@ ruff 在 `dev` 依赖里（`pyproject.toml`）。没装就失败而不是跳过�
 
 from __future__ import annotations
 
+import ast
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -32,6 +34,37 @@ RULES = (
 )
 TARGETS = ["pipeline", "scripts", "tools", "tests"]
 
+# argparse HelpFormatter._expand_help 用 `help_str % params` 格式化：
+# 合法片段只有 `%%` 或 `%(name)s` 等命名占位符，裸 `%`（如 `75%`、`SP%02d`）一跑 `--help` 即崩。
+_ARGPARSE_FMT_CALLS = frozenset({"add_argument", "add_parser", "add_subparsers", "ArgumentParser"})
+_ARGPARSE_VALID_PCT = re.compile(r"%(?:%|\([A-Za-z_][A-Za-z0-9_]*\)[#0\- +]?(?:\d+)?(?:\.\d+)?[diouxXeEfFgGcrsa])")
+
+
+def find_unescaped_argparse_percent(source: str, rel_path: str) -> list[str]:
+    """静态扫描 argparse `help=`/`usage=` 字面量中的未转义 `%`（纯函数，含正反例自测）。"""
+    tree = ast.parse(source, filename=rel_path)
+    hits: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        call_name = (
+            func.attr if isinstance(func, ast.Attribute)
+            else func.id if isinstance(func, ast.Name)
+            else None
+        )
+        if call_name not in _ARGPARSE_FMT_CALLS:
+            continue
+        for kw in node.keywords:
+            if kw.arg not in ("help", "usage"):
+                continue
+            if isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                text = kw.value.value
+                stripped = _ARGPARSE_VALID_PCT.sub("", text)
+                if "%" in stripped:
+                    hits.append(f"{rel_path}:{kw.value.lineno}: {call_name}({kw.arg}=...) 含未转义 `%`: {text!r}")
+    return hits
+
 
 def test_没有必然出错的静态问题():
     r = subprocess.run(
@@ -43,3 +76,24 @@ def test_没有必然出错的静态问题():
         raise AssertionError("没装 ruff：`uv pip install --python .venv/bin/python ruff`（dev 依赖），"
                              "或 `uv sync --extra dev` 时带上本机在用的其余 extras")
     assert r.returncode == 0, f"ruff {RULES} 报错：\n{r.stdout}{r.stderr}"
+
+
+def test_argparse_percent_checker_self_test():
+    ok = (
+        'p.add_argument("--sp", help="SP%%02d（25/50/75%%），默认 %(default)s")\n'
+        'ArgumentParser(description="50% 不经过 _expand_help", usage="%(prog)s [opts]")\n'
+    )
+    bad_pct = 'sub.add_parser("cf", help="长镜头三帧（25/50/75%）")\n'
+    bad_fmt = 'g.add_argument("--sp", help="SP%02d")\n'
+    assert find_unescaped_argparse_percent(ok, "ok.py") == []
+    assert len(find_unescaped_argparse_percent(bad_pct, "bad1.py")) == 1
+    assert len(find_unescaped_argparse_percent(bad_fmt, "bad2.py")) == 1
+
+
+def test_pipeline_argparse_help_no_unescaped_percent():
+    """全仓 `pipeline/` 的 argparse `help=`/`usage=` 不得含未转义 `%`（防 `--help` 崩溃）。"""
+    violations: list[str] = []
+    for py in sorted((ROOT / "pipeline").rglob("*.py")):
+        rel = py.relative_to(ROOT).as_posix()
+        violations.extend(find_unescaped_argparse_percent(py.read_text(encoding="utf-8"), rel))
+    assert not violations, "发现未转义 `%` 的 argparse 帮助串（一跑 --help 就崩）：\n" + "\n".join(violations)

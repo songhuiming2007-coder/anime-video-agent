@@ -132,6 +132,38 @@ class TestThumbPath:
         b = _thumb_path(Path("/x"), "s04c1", 12.50, 4.00, 0, self.SRC_PATCH_SAME_NAME)
         assert a != b
 
+    def test_inplace_overwrite_source_fp_changes_name(self):
+        """P2-3：同一路径片源被原地覆写（size/mtime_ns 变化）时，缓存路径随之变化；指纹未变则稳定命中。"""
+        a = _thumb_path(Path("/x"), "s04c1", 12.50, 4.00, 0, self.SRC_A, source_fp=(1000, 100))
+        b = _thumb_path(Path("/x"), "s04c1", 12.50, 4.00, 0, self.SRC_A, source_fp=(1000, 100))
+        c = _thumb_path(Path("/x"), "s04c1", 12.50, 4.00, 0, self.SRC_A, source_fp=(2048, 200))
+        assert a == b
+        assert a != c
+
+    def test_none_source_matches_empty_source(self):
+        """P2-3：source=None 与 source='' 归一化一致，不把字面量 'None' 当片源路径。"""
+        assert _thumb_path(Path("/x"), "s04c1", 1.0, 2.0, 0, None) == _thumb_path(Path("/x"), "s04c1", 1.0, 2.0, 0, "")
+
+    def test_frames_wires_source_and_fp_cache_and_handles_missing_source(self, tmp_path):
+        """P2-3 / P2-4：零 mock 验证 `_frames` 确实向 `_thumb_path` 传入 `source` 与 `source_fp`，且缺 `source` 不抛 KeyError。"""
+        # 1. 缺 source 键 → 返回空列表而不裸抛 KeyError
+        assert review._frames({"start": 1.0, "dur": 4.0}, tmp_path, "s01c0") == []
+
+        # 2. 真实片源文件预置缓存：命中精确 (source, source_fp) 路径即零 ffmpeg 直接返回 3 张图
+        src = tmp_path / "SP01.mp4"
+        src.write_bytes(b"fake-v1")
+        st = src.stat()
+        fp = (st.st_size, st.st_mtime_ns)
+        thumbs_dir = tmp_path / "thumbs"
+        thumbs_dir.mkdir()
+        expected = []
+        for n in range(3):
+            p = _thumb_path(thumbs_dir, "s01c0", 10.0, 4.0, n, src, source_fp=fp)
+            p.write_bytes(b"jpg")
+            expected.append(p)
+        got = review._frames({"source": str(src), "start": 10.0, "dur": 4.0}, thumbs_dir, "s01c0")
+        assert got == expected
+
 
 class TestClipEp:
     """抽检页片段的集号标签兜底（2026-08-18 复盘③）：手工补的片段只有

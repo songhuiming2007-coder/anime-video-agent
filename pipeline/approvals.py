@@ -22,7 +22,7 @@ import re
 import shutil
 import threading
 import time
-from typing import TYPE_CHECKING, Any, Iterator, Literal
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal
 import uuid
 
 from pipeline import align, paths
@@ -156,7 +156,7 @@ class Approval:
     created_at: str = ""                 # ISO 8601 UTC，Z 标记
     resolved_at: str | None = None
     resolved_by: str | None = None       # "repl" | "cli" | "artifact"（惰性对齐）
-    confirmed_by: str | None = None      # v0.4 S3-R7：artifact 对齐后人的显式确认来源（"repl" | "cli"）
+    confirmed_by: str | None = None      # v0.4 S3-R7：artifact 对齐后人的显式确认来源（"repl" | "cli"），或 D182 工序越过自动收口（"artifact"）
     confirmed_at: str | None = None      # v0.4 S3-R7：显式确认时刻（ISO 8601 UTC，Z 标记）
     feedback: dict[str, str] | None = None  # rejected 时必填：{"target": ..., "problem": ...}
     note: str = ""                       # 05 携带 review --approve 提示等
@@ -370,6 +370,8 @@ def _pending_marks_error(ep_dir: Path, stop: str) -> str | None:
         text = (ep_dir / "02-script.md").read_text(encoding="utf-8")
     except OSError:
         return None      # 缺稿由指纹 / 解封物两道闸报，这里不重复
+    except UnicodeDecodeError:
+        return "02-script.md 不是有效的 UTF-8 文本，无法扫描待办标记，不能批准 02.5"
     marks = pending_marks(text)
     if not marks:
         return None
@@ -664,9 +666,43 @@ def _self_heal_locked(
     pending_events: list[tuple[str, dict[str, Any]]] = []
     drifted_stops: list[ApprovalType] = []
 
-    # 1. 现有 PENDING 对象的「工序越过（§2.3 条件 3 / D182）」与「指纹漂移（§2.3 条件 2）」检测
+    # 1. 现有对象的「工序越过（§2.3 条件 3 / D182）」与 PENDING 对象的「指纹漂移（§2.3 条件 2）」检测
     now = _utc_now_iso()
     for item in state.items:
+        # D182 / P0-2：已过下游工序时，此前经解封物惰性对齐但尚未显式确认的旧对象一并收口，
+        # 防止桌面端 AnswerDock（actionable）在下游阶段永久悬置且改稿后死锁。
+        if (
+            item.status == ApprovalStatus.APPROVED
+            and item.resolved_by == "artifact"
+            and item.confirmed_by is None
+            and _stage_passed(ep_dir, item.type)
+        ):
+            item.confirmed_by = "artifact"
+            item.confirmed_at = now
+            state.dirty = True
+            transitions.append(
+                Transition(
+                    approval_id=item.approval_id,
+                    stop=item.type,
+                    from_status=ApprovalStatus.APPROVED,
+                    to_status=ApprovalStatus.APPROVED,
+                    reason="stage_passed",
+                )
+            )
+            pending_events.append(
+                (
+                    "approval_resolved",
+                    {
+                        "approval_id": item.approval_id,
+                        "stop": item.type,
+                        "decision": "approved",
+                        "source": "artifact",
+                        "confirms": "stage_passed",
+                    },
+                )
+            )
+            continue
+
         if item.status != ApprovalStatus.PENDING:
             continue
         # §2.3 条件 3 / D182：02.5 在有效 03-audio/manifest.json 落地时、03.5 在 04-clips.json 存在时自动转为 SUPERSEDED
@@ -741,11 +777,7 @@ def _self_heal_locked(
         if curr_stop is not None:
             candidate_stops.append(curr_stop)
     for d_stop in drifted_stops:
-        if (
-            _STOP_GATE.get(d_stop) is not None
-            and not _stage_passed(ep_dir, d_stop)
-            and d_stop not in candidate_stops
-        ):
+        if _STOP_GATE.get(d_stop) is not None and d_stop not in candidate_stops:
             candidate_stops.append(d_stop)
 
     for stop in candidate_stops:
@@ -881,7 +913,9 @@ def get_status_card_guidance(ep_dir: Path | str) -> tuple[list[str], bool]:
             latest_by_stop[item.type] = item
 
         has_uncovered_rejected = any(
-            st_type not in pending_stops and obj.status == ApprovalStatus.REJECTED
+            st_type not in pending_stops
+            and not _stage_passed(ep_path, st_type)
+            and obj.status == ApprovalStatus.REJECTED
             for st_type, obj in latest_by_stop.items()
         )
         return (pending_labels, has_uncovered_rejected)
@@ -944,11 +978,14 @@ def approve(
     approval_id: str | None = None,
     source: str = "repl",
     finalize: dict[str, str] | None = None,
+    before_gate: Callable[[Path], None] | None = None,
 ) -> Approval:
     """显式 ack 通过（§4.1 v0.4/v0.5 S3-R6/R7/R10/R11 冻结顺序，全程一次进锁）。
 
     `finalize`（S3-R12）：**仅 09 必填**（人最终选定的封面文件与标题原文），其余停机点
     给了一律 ApprovalError；落库字段比入参多两个 core 自填的指纹（§3.3）。
+    `before_gate`（D48 / D182）：可选解封物自动生成钩子，仅在锁内定位目标为 PENDING、
+    指纹匹配且无待办标记、但解封物缺失或过期时触发，杜绝失败的 approve 抢先写盘。
     """
     if stop not in HUMAN_STOPS:
         raise ApprovalError(f"非法停机点类型: {stop!r}")
@@ -1051,6 +1088,8 @@ def approve(
             marks_err = _pending_marks_error(ep_path, stop)
             if marks_err:
                 raise ApprovalError(marks_err)
+            if before_gate is not None and _STOP_GATE.get(stop) is not None and not _gate_valid(ep_path, stop):
+                before_gate(ep_path)
             if _STOP_GATE.get(stop) is not None and not _gate_valid(ep_path, stop):
                 raise ApprovalError(_gate_error_message(ep_path, stop))
 
@@ -1087,6 +1126,14 @@ def approve(
             return target_obj
 
         # 4. 确认路径（v0.4 S3-R7 & v0.5 S3-R11 & v0.7 R-2）：APPROVED 且 resolved_by == "artifact" 且未确认
+        # D182 / P0-2：若该停机点已被下游物理产物越过且从未获人显式确认，统一报已越过，避免死锁
+        if (
+            target_obj.status == ApprovalStatus.APPROVED
+            and target_obj.resolved_by == "artifact"
+            and target_obj.confirmed_by in (None, "artifact")
+            and _stage_passed(ep_path, stop)
+        ):
+            raise ApprovalError(f"工序已越过 {stop}，无需确认")
         if (
             target_obj.status == ApprovalStatus.APPROVED
             and target_obj.resolved_by == "artifact"
@@ -1177,6 +1224,12 @@ def reject(
                     raise ApprovalError(f"工序已越过 {stop}，无需确认")
                 raise ApprovalError("对象已被替换（关联产物已变更），请重新审阅")
             if target_obj.status == ApprovalStatus.APPROVED:
+                if (
+                    target_obj.resolved_by == "artifact"
+                    and target_obj.confirmed_by in (None, "artifact")
+                    and _stage_passed(ep_path, stop)
+                ):
+                    raise ApprovalError(f"工序已越过 {stop}，无需确认")
                 raise ApprovalError(f"对象 {approval_id} 已处于 approved 终态，不可异决策打回")
         else:
             if any(
@@ -1207,6 +1260,12 @@ def reject(
                     raise ApprovalError(f"工序已越过 {stop}，无需确认")
                 raise ApprovalError("对象已被替换（关联产物已变更），请重新审阅")
             if target_obj.status == ApprovalStatus.APPROVED:
+                if (
+                    target_obj.resolved_by == "artifact"
+                    and target_obj.confirmed_by in (None, "artifact")
+                    and _stage_passed(ep_path, stop)
+                ):
+                    raise ApprovalError(f"工序已越过 {stop}，无需确认")
                 raise ApprovalError(f"停机点 {stop} 对象已处于 approved 终态，不可异决策打回")
 
         # 同决策幂等：已处于 REJECTED 终态直接返回，不重复记账或追加反馈文件

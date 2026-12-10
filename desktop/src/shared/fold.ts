@@ -139,6 +139,7 @@ export function eventLabel(e: { kind: string; type: string; payload: Record<stri
       return `命令卡${verdict}（${source}）：${String(p.command ?? "")}`;
     }
     if (p.confirms === "artifact") return `已确认终端批准：${String(p.stop ?? "")}`;
+    if (p.confirms === "stage_passed") return `工序已越过，自动收口：${String(p.stop ?? "")}`;
     const rawDecision = String(p.decision ?? "");
     const decisionText = rawDecision === "approved" ? "批准" : rawDecision === "rejected" ? "打回" : rawDecision;
     return `停机点决策：${String(p.stop ?? "")} → ${decisionText}`;

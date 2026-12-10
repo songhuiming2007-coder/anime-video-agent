@@ -1785,11 +1785,11 @@ def test_02_5_stage_passed_by_audio_manifest(tmp_path: Path, monkeypatch: pytest
     pending_025 = ensure_pending(ep, stale_status_025)
     assert pending_025 is not None and pending_025.type == "02.5"
 
-    # 1. 反例：03-audio/manifest.json 为空/损坏 JSON/非对象/segments 非列表 → 不算已过 03，02.5 保持 PENDING
+    # 1. 反例：03-audio/manifest.json 为空/损坏 JSON/非对象/segments 非列表或空段表 → 不算已过 03，02.5 保持 PENDING
     audio_dir = ep / "03-audio"
     audio_dir.mkdir()
     mf = audio_dir / "manifest.json"
-    for bad_text in ("", "{坏", "[]", json.dumps({"segments": "bad"})):
+    for bad_text in ("", "{坏", "[]", json.dumps({"segments": "bad"}), json.dumps({"segments": []})):
         mf.write_text(bad_text, encoding="utf-8")
         assert [p.type for p in list_pending(ep)] == ["02.5"], f"损坏清单 {bad_text!r} 不应清掉 02.5"
         assert get(pending_025.approval_id, ep).status == ApprovalStatus.PENDING  # type: ignore[union-attr]
@@ -1824,11 +1824,13 @@ def test_02_5_stage_passed_by_audio_manifest(tmp_path: Path, monkeypatch: pytest
     (ep / "02-script.md").write_text("## 段落 1\n配音：03.5 后改了一句。\n", encoding="utf-8")
     assert all(p.type != "02.5" for p in list_pending(ep))
 
-    # 4. 此时对 02.5 调 approve / reject 统一报「工序已越过 02.5，无需确认」
+    # 4. 此时对 02.5 调 approve / reject（带 id 与不带 id）统一报「工序已越过 02.5，无需确认」
     with pytest.raises(ApprovalError, match="工序已越过 02.5，无需确认"):
         approve(ep, "02.5")
     with pytest.raises(ApprovalError, match="工序已越过 02.5，无需确认"):
         approve(ep, "02.5", approval_id=pending_025.approval_id)
+    with pytest.raises(ApprovalError, match="工序已越过 02.5，无需确认"):
+        reject(ep, "02.5", {"target": "s01", "problem": "测试"})
     with pytest.raises(ApprovalError, match="工序已越过 02.5，无需确认"):
         reject(ep, "02.5", {"target": "s01", "problem": "测试"}, approval_id=pending_025.approval_id)
 
@@ -1851,7 +1853,7 @@ def test_02_5_stage_passed_by_audio_manifest(tmp_path: Path, monkeypatch: pytest
 
 
 def test_02_5_pending_plus_script_drift_after_audio_never_rebuilds(tmp_path: Path) -> None:
-    """D182 边界：02.5 尚为 PENDING 且 02-script.md 已改动、同时 03-audio/manifest.json 已落地 → 不进 drifted_stops 重建。"""
+    """D182 边界：02.5 尚为 PENDING 且 02-script.md 已改动、同时 03-audio/manifest.json 已落地 → 先按 stage_passed 收口、永不重建。"""
     ep = _make_episode_at_02_5(tmp_path, "ep-025-drift-after-audio")
     pending_025 = ensure_pending(ep)
     assert pending_025 is not None and pending_025.type == "02.5"
@@ -1868,3 +1870,68 @@ def test_02_5_pending_plus_script_drift_after_audio_never_rebuilds(tmp_path: Pat
     pendings = list_pending(ep)
     assert [p.type for p in pendings] == ["03.5"]
     assert get(pending_025.approval_id, ep).status == ApprovalStatus.SUPERSEDED  # type: ignore[union-attr]
+
+
+def test_02_5_artifact_aligned_unconfirmed_closes_when_audio_lands(tmp_path: Path) -> None:
+    """D182 / P0-2：终端封板后对齐为 APPROVED(artifact, confirmed_by=None)，再过 03 配音且后续改稿，
+    自愈必须将其收口（confirmed_by='artifact'）以卸下桌面端悬置卡，且不再死锁。"""
+    ep = _make_episode_at_02_5(tmp_path, "ep-025-artifact-deadlock")
+    p = ensure_pending(ep)
+    assert p is not None and p.type == "02.5"
+
+    # 模拟终端手工封板 + 自愈惰性对齐（尚未在桌面端点确认）
+    patch = ep / "02-diff.patch"
+    patch.write_text("--- a\n+++ b\n@@ -1 +1 @@\n-old\n+new\n", encoding="utf-8")
+    ns = (ep / "02-script.md").stat().st_mtime_ns + 5_000_000
+    os.utime(patch, ns=(ns, ns))
+    assert list_pending(ep) == []
+    aligned = get(p.approval_id, ep)
+    assert aligned is not None
+    assert aligned.status == ApprovalStatus.APPROVED
+    assert aligned.resolved_by == "artifact"
+    assert aligned.confirmed_by is None
+
+    # 直接进 03 配音，随后在 03.5 顺听期间修改 02-script.md（旧 02-diff.patch 过期）
+    (ep / "03-audio").mkdir()
+    (ep / "03-audio" / "manifest.json").write_text(
+        json.dumps({"segments": [{"index": 1, "duration": 3.0}]}),
+        encoding="utf-8",
+    )
+    (ep / "02-script.md").write_text("## 段落 1\n配音：03.5 修词后。\n", encoding="utf-8")
+
+    # 自愈后 02.5 不再处于未确认态（桌面端 actionable 卸载该卡），不记假的人审日志
+    pendings = list_pending(ep)
+    assert [x.type for x in pendings] == ["03.5"]
+    closed = get(p.approval_id, ep)
+    assert closed is not None
+    assert closed.status == ApprovalStatus.APPROVED
+    assert closed.resolved_by == "artifact"
+    assert closed.confirmed_by == "artifact"
+    assert closed.confirmed_at
+    assert not (ep / "_agent" / "approvals.jsonl").exists()
+
+    # 此时无论带不带 id 调 approve / reject，均统一报已越过而非「解封物缺失」死锁
+    with pytest.raises(ApprovalError, match="工序已越过 02.5，无需确认"):
+        approve(ep, "02.5", approval_id=p.approval_id, source="cli")
+    with pytest.raises(ApprovalError, match="工序已越过 02.5，无需确认"):
+        approve(ep, "02.5", source="repl")
+    with pytest.raises(ApprovalError, match="工序已越过 02.5，无需确认"):
+        reject(ep, "02.5", {"target": "段1", "problem": "测试"}, approval_id=p.approval_id, source="cli")
+
+
+def test_02_5_rejected_feedback_hidden_after_audio_lands(tmp_path: Path) -> None:
+    """P2-2：02.5 被 REJECTED 后若直接补跑过 03 配音，状态卡不再残留过时的 02.5 驳回反馈提示。"""
+    ep = _make_episode_at_02_5(tmp_path, "ep-025-rejected-then-audio")
+    p = ensure_pending(ep)
+    assert p is not None
+    reject(ep, "02.5", {"target": "段1", "problem": "再润色"}, approval_id=p.approval_id)
+    assert "驳回反馈:" in build_status_card(ep)
+
+    (ep / "03-audio").mkdir()
+    (ep / "03-audio" / "manifest.json").write_text(
+        json.dumps({"segments": [{"index": 1, "duration": 3.0}]}),
+        encoding="utf-8",
+    )
+    card_after = build_status_card(ep)
+    assert "驳回反馈:" not in card_after
+    assert "待审批: 03.5 配音顺听" in card_after

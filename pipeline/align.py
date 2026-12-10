@@ -248,8 +248,9 @@ def has_clips_approved_diff(episode: Path) -> bool:
 def has_valid_audio_manifest(episode: Path) -> bool:
     """03-audio/manifest.json 已落盘且结构有效（D182：status 与 approvals 共享单一真源）。
 
-    判据：常规文件 + 可解析为 JSON dict + 若含 `segments` 键则必须为列表。
-    既拦截空文件 / 截断损坏 JSON / 非对象形态，又兼容最小测试夹具（`{}`、`{"engine": ...}`）。
+    判据：常规文件 + 可解析为 JSON dict + 若含 `segments` 键则必须为非空列表。
+    既拦截空文件 / 截断损坏 JSON / 非对象形态 / 空段表 `{"segments": []}`，
+    又兼容历史最小测试夹具（`{}`、`{"engine": ...}`）。
     """
     mf_path = episode / "03-audio" / "manifest.json"
     if not mf_path.is_file():
@@ -260,7 +261,9 @@ def has_valid_audio_manifest(episode: Path) -> bool:
         return False
     if not isinstance(data, dict):
         return False
-    if "segments" in data and not isinstance(data["segments"], list):
-        return False
+    if "segments" in data:
+        segs = data["segments"]
+        if not isinstance(segs, list) or len(segs) == 0:
+            return False
     return True
 

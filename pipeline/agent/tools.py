@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator, Sequence
 
-from pipeline import paths
+from pipeline import align, paths
 
 # 期文件写入白名单（§2.4）。D43 / Spec 17（ADR-0027）：所有模式开放全部工具，
 # 白名单不再按 scope 收窄——任何模式可写这三份。审卡：01-topic.md、07-titles.md 每次弹卡；
@@ -116,7 +116,7 @@ def topic_bgm_write_refusal(
     ep = Path(ep_dir)
     if (ep.parent / PROJECT_FILE).is_file():
         return None
-    if (ep / "03-audio" / "manifest.json").exists():
+    if align.has_valid_audio_manifest(ep):
         return None
     if not _TOPIC_BGM_LINE_RE.search(_strip_markdown_fences(new_content)):
         return None

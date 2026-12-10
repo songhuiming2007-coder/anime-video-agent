@@ -571,15 +571,21 @@ class TestScanDuration:
 
 
 class TestShotsCliHelp:
-    """argparse help 字符串中的 `%` 须转义为 `%%`，否则 `--help` 直接抛 ValueError。"""
+    """argparse help 字符串中的 `%` 须转义为 `%%`，否则 `--help` 直接抛 ValueError/TypeError。"""
 
-    def test_help_and_subcommands_render_without_value_error(self, monkeypatch, capsys):
+    def test_help_and_all_subcommands_render_without_error(self, monkeypatch, capsys):
         import sys
+
+        from pipeline import ingest
 
         for argv in (
             ["shots", "--help"],
+            ["shots", "calibrate", "--help"],
             ["shots", "build", "--help"],
+            ["shots", "rebuild", "--help"],
+            ["shots", "frames", "--help"],
             ["shots", "caption-frames", "--help"],
+            ["shots", "gallery", "--help"],
         ):
             monkeypatch.setattr(sys, "argv", argv)
             with pytest.raises(SystemExit) as exc:
@@ -588,3 +594,10 @@ class TestShotsCliHelp:
         out = capsys.readouterr().out
         assert "25/50/75%" in out
         assert "SP%02d" in out
+
+        # P1-2 同源缺陷：pipeline.ingest sources --help 的 SP%%02d
+        monkeypatch.setattr(sys, "argv", ["ingest", "sources", "--help"])
+        with pytest.raises(SystemExit) as exc_ing:
+            ingest.main()
+        assert exc_ing.value.code == 0
+        assert "SP%02d" in capsys.readouterr().out

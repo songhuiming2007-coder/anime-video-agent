@@ -615,7 +615,7 @@ def main() -> None:
     g.add_argument("--season", type=int)
     g.add_argument("--episode", type=int)
     g.add_argument("--sp", type=int, metavar="N",
-                   help="登记为 SP 特典集 SP%02d（MV/Live/物证，ADR-0010），"
+                   help="登记为 SP 特典集 SP%%02d（MV/Live/物证，ADR-0010），"
                         "与 --season/--episode 互斥")
 
     z = sub.add_parser("phase0", help="整季入库：验对轴 → 建索引 → 登记片源")

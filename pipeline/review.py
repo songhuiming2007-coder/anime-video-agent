@@ -86,29 +86,42 @@ def _align_txt(seg: dict, audio_seg: dict | None, manifest_present: bool) -> str
     return f"　{txt}"
 
 
-def _source_key(source: str | Path) -> str:
-    """将片源路径归一化后压成 10 位 SHA-256 短哈希（D183，纯函数，零 I/O）。
+def _source_key(
+    source: str | Path | None,
+    source_fp: tuple[int, int] | None = None,
+) -> str:
+    """将片源路径归一化（及可选文件指纹）压成 10 位 SHA-256 短哈希（D183，纯函数，零 I/O）。
 
-    用完整归一化路径而非仅文件名/SP 号：跨番或主池 vs 补丁池可能出现同名 `SP01.mp4`，
-    按路径哈希保证跨源替换必改缓存键、同源路径等价写法（如冗余斜杠）稳定命中缓存。
+    - 用完整归一化路径而非仅文件名/SP 号：跨番或主池 vs 补丁池可能出现同名 `SP01.mp4`，
+      按路径哈希保证跨源替换必改缓存键、同源路径等价写法（如冗余斜杠）稳定命中缓存；
+    - 可选 `source_fp=(size, mtime_ns)` 由 `_frames()` 顺手传入：原地覆写同一路径片源
+      时也能自动失效旧缩略图，同时保持本函数与 `_thumb_path` 零 I/O 可纯测。
     """
-    raw = str(source)
+    raw = "" if source is None else str(source)
     norm = Path(os.path.normpath(raw)).as_posix() if raw else ""
-    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:10]
+    payload = f"{norm}|{int(source_fp[0])}:{int(source_fp[1])}" if source_fp is not None else norm
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:10]
 
 
-def _thumb_path(dest_dir: Path, tag: str, start: float, dur: float, n: int,
-                source: str | Path) -> Path:
+def _thumb_path(
+    dest_dir: Path,
+    tag: str,
+    start: float,
+    dur: float,
+    n: int,
+    source: str | Path | None,
+    *,
+    source_fp: tuple[int, int] | None = None,
+) -> Path:
     """三帧其中一帧该落盘的路径。
 
     **文件名里编进片源哈希与 start/dur，不是纯序号。** 换排片时 (段号, clip 序号) 不变，
-    可能是改了 start/dur，也可能是跨 SP / 跨池换源却恰好命中同一起止秒数（D183）。
-    纯序号命名（`s04c1-0.jpg`）或仅带 start/dur 会让 `_frames()` 的 `if not p.exists()`
-    把旧图当成「已经是最新的」直接复用，审图页看到的还是上一版画面且不报错。
-    带上片源短哈希与 start/dur 后，任一要素变化文件名即变化，旧文件成为孤儿——
-    不需要额外的失效逻辑，孤儿本来就是可重生成的中间缓存（`04-thumbs/`），这里不自动删。
+    可能是改了 start/dur，也可能是跨 SP / 跨池换源却恰好命中同一起止秒数（D183），
+    甚至同一路径片源被原地重下覆写。带上片源短哈希（含可选文件指纹）与 start/dur 后，
+    任一要素变化文件名即变化，旧文件成为孤儿——不需要额外的失效逻辑，孤儿本来就是
+    可重生成的中间缓存（`04-thumbs/`），这里不自动删。
     """
-    return dest_dir / f"{tag}-{_source_key(source)}-{start:.2f}-{dur:.2f}-{n}.jpg"
+    return dest_dir / f"{tag}-{_source_key(source, source_fp)}-{start:.2f}-{dur:.2f}-{n}.jpg"
 
 
 def _frames(clip: dict, dest_dir: Path, tag: str) -> list[Path]:
@@ -117,16 +130,26 @@ def _frames(clip: dict, dest_dir: Path, tag: str) -> list[Path]:
     三帧而不是一帧，是因为一个片段里镜头可能切换——只看中间帧会漏掉
     「前半段是对的人、后半段切走了」这种情况，而那正是要抓的错。
     """
-    start, dur, source = clip["start"], clip["dur"], clip["source"]
+    source = clip.get("source")
+    if not source:
+        return []
+    source_str = str(source)
+    source_fp: tuple[int, int] | None = None
+    try:
+        st = Path(source_str).stat()
+        source_fp = (st.st_size, st.st_mtime_ns)
+    except OSError:
+        source_fp = None
+    start, dur = clip["start"], clip["dur"]
     ts = [start + EDGE, start + dur / 2, start + max(EDGE, dur - EDGE)]
     out = []
     for n, t in enumerate(ts):
-        p = _thumb_path(dest_dir, tag, start, dur, n, source)
+        p = _thumb_path(dest_dir, tag, start, dur, n, source_str, source_fp=source_fp)
         if not p.exists():
             subprocess.run(
                 # -ss 放在 -i 前面走关键帧快速定位；审图不需要帧级精确
                 ["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", f"{t:.3f}",
-                 "-i", clip["source"], "-frames:v", "1",
+                 "-i", source_str, "-frames:v", "1",
                  "-vf", f"scale={THUMB_W}:-2", "-q:v", THUMB_Q, str(p)],
                 check=False, capture_output=True,
             )

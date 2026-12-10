@@ -311,9 +311,13 @@ def test_给AVA的提示不喊口号() -> None:
     assert loud == [], loud
 
 
-@pytest.mark.parametrize("bad_manifest", ["", "{broken", "[]", '{"segments": "bad"}'])
+@pytest.mark.parametrize("bad_manifest", ["", "{broken", "[]", '{"segments": "bad"}', '{"segments": []}'])
 def test_status_corrupt_audio_manifest_stays_at_02_5(tmp_path: Path, bad_manifest: str):
-    """D182：03-audio/manifest.json 为空/损坏/非对象/segments 非列表时，不得误判已过 03 配音。"""
+    """D182 / P2-1：03-audio/manifest.json 为空/损坏/非对象/segments 非列表或空段表时，
+    status、status_card 与 topic_bgm_write_refusal 均不得误判已过 03 配音。"""
+    from pipeline.agent.status_card import _check_audio_exists
+    from pipeline.agent.tools import topic_bgm_write_refusal
+
     (tmp_path / "01-topic.md").write_text("# Topic\n类型：杂谈\n", encoding="utf-8")
     (tmp_path / "02-script.md").write_text("# Script\n", encoding="utf-8")
     audio_dir = tmp_path / "03-audio"
@@ -323,3 +327,5 @@ def test_status_corrupt_audio_manifest_stays_at_02_5(tmp_path: Path, bad_manifes
     assert status.current_step == "02.5 人审改稿"
     assert status.is_blocked is True
     assert "03 配音" not in status.completed_steps
+    assert _check_audio_exists(tmp_path) is False
+    assert topic_bgm_write_refusal(tmp_path, "01-topic.md", "# Topic\nBGM：测试曲\n") is not None

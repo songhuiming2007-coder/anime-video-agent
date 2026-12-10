@@ -486,7 +486,10 @@ def _parked_at_05(tmp_path: Path) -> Path:
     (ep / "02-diff.patch").write_text("diff", encoding="utf-8")
     audio_dir = ep / "03-audio"
     audio_dir.mkdir(parents=True, exist_ok=True)
-    (audio_dir / "manifest.json").write_text(json.dumps({"segments": []}), encoding="utf-8")
+    (audio_dir / "manifest.json").write_text(
+        json.dumps({"segments": [{"index": 1, "duration": 5.0}]}),
+        encoding="utf-8",
+    )
 
     clips_data = {
         "anime": "测试番",
