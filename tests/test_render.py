@@ -1175,3 +1175,86 @@ class TestEncoderAndProbes:
         assert adur - pkt_dur < 0.2, f"疑似 loudnorm 重建丢包：容器 {adur:.3f}s，包覆盖仅 {pkt_dur:.3f}s"
         pkt_chk = qc._audio_packet_check(out, adur)
         assert pkt_chk is not None and pkt_chk.ok is True
+
+
+class TestM1LiveActionRender:
+    """M1：隔行去拉丝、HDR10/HLG BT.709 色调映射、4:3 模糊背景、硬字幕底框与池级 vt_quality。"""
+
+    def test_SDR逐行默认滤镜串逐字节不变(self):
+        vf, is_cx = render.build_video_filter(None, width=1920, height=1080)
+        assert is_cx is False
+        assert vf == (
+            "scale=1920:1080:force_original_aspect_ratio=decrease,"
+            "pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p"
+        )
+
+    @pytest.mark.parametrize("transfer", ["smpte2084", "arib-std-b67"])
+    def test_HDR10与HLG注入线性化与Hable色调映射回BT709(self, transfer):
+        vf, is_cx = render.build_video_filter({"color_transfer": transfer}, width=1920, height=1080)
+        assert is_cx is False
+        assert "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p" in vf
+        assert "bwdif" not in vf
+
+    @pytest.mark.parametrize("field_order", ["tt", "bb", "tb", "bt"])
+    def test_隔行片源前置bwdif_与HDR同时存在时bwdif在色调映射之前(self, field_order):
+        vf, is_cx = render.build_video_filter(
+            {"field_order": field_order, "color_transfer": "smpte2084"},
+            width=1920, height=1080,
+        )
+        assert is_cx is False
+        assert vf.startswith("bwdif=mode=send_frame:parity=auto:deint=interlaced,")
+        assert vf.index("bwdif") < vf.index("tonemap=tonemap=hable")
+
+    def test_pillarbox_blur构造复合滤镜链与优先级解析(self, tmp_path, monkeypatch):
+        from pipeline import paths as _paths
+
+        fc, is_cx = render.build_video_filter(
+            {"field_order": "tt"}, width=1920, height=1080, pillarbox_mode="blur"
+        )
+        assert is_cx is True
+        assert "bwdif=mode=send_frame:parity=auto:deint=interlaced,split=2[bg][fg];" in fc
+        assert "gblur=sigma=24" in fc and "overlay=(W-w)/2:(H-h)/2" in fc and fc.endswith("[vout]")
+
+        with pytest.raises(SystemExit, match="pillarbox_mode"):
+            render.build_video_filter(pillarbox_mode="stretch")
+
+        monkeypatch.setattr(_paths, "_CONF", {"video": {"pillarbox_by_pool": {"档案池": "blur"}}})
+        ep = _topic(tmp_path, "番: 档案池\n")
+        assert render.resolve_pillarbox_mode(ep, "档案池") == "blur"
+        assert render.resolve_pillarbox_mode(ep, "普通番") == "black"
+        ep_override = _topic(tmp_path / "ov", "番: 普通番\n画幅填充: blur\n")
+        assert render.resolve_pillarbox_mode(ep_override, "普通番") == "blur"
+
+    def test_硬字幕底框bg_box默认关闭_开启后写BorderStyle3并支持池级期级覆盖(self, tmp_path, monkeypatch):
+        from pipeline import paths as _paths
+
+        segments = [{"index": 1, "duration": 2.0}]
+        audio = [{"index": 1, "text": "这是一句测试字幕。", "duration": 2.0,
+                  "sentences": [{"text": "这是一句测试字幕。", "start": 0.0, "duration": 2.0}]}]
+
+        plain = render.build_ass(segments, audio, tmp_path / "plain.ass").read_text(encoding="utf-8")
+        boxed = render.build_ass(
+            segments, audio, tmp_path / "boxed.ass", bg_box=True, margin_v=110
+        ).read_text(encoding="utf-8")
+        assert ",1,3,1,2," in plain and ",3,8,0,2," not in plain
+        assert ",3,8,0,2," in boxed and "&H66000000" in boxed and ",110,1\n" in boxed
+
+        monkeypatch.setattr(_paths, "_CONF", {"subtitle": {"bg_box_by_pool": {"纪录片": True}}})
+        assert render.resolve_subtitle_style(None, "普通番")["bg_box"] is False
+        assert render.resolve_subtitle_style(None, "纪录片")["bg_box"] is True
+        ep = _topic(tmp_path / "ep_box", "番: 普通番\n字幕底框: 开\n字幕下边距: 105\n")
+        st = render.resolve_subtitle_style(ep, "普通番")
+        assert st == {"bg_box": True, "margin_v": 105}
+
+    def test_vt_quality_by_pool按素材池覆盖并保留默认75(self, monkeypatch):
+        from pipeline import paths as _paths
+
+        monkeypatch.setattr(render, "VT_QUALITY", "75")
+        monkeypatch.setattr(render, "_videotoolbox_available", lambda: True)
+        monkeypatch.setattr(_paths, "_CONF", {"video": {"vt_quality_by_pool": {"奥本海默": 66}}})
+
+        default_args = render.final_video_encoder_args("auto", pool="春物")
+        film_args = render.final_video_encoder_args("auto", pool="奥本海默")
+        assert default_args[default_args.index("-q:v") + 1] == "75"
+        assert film_args[film_args.index("-q:v") + 1] == "66"
+

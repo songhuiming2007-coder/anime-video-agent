@@ -26,7 +26,7 @@ import threading
 from pathlib import Path
 
 from . import bgm, paths
-from .keys import SP_NUM_LOOSE, sp_key
+from .keys import EP_NUM_LOOSE, SP_NUM_LOOSE, ep_key, sp_key
 from .music import FOREGROUND_LUFS  # 试听型前景响度，music.py 单源
 from .align import SEG_TOL, has_clips_approved_diff, verify_alignment, verify_script_vo_hash   # 叶子模块，无环；不挂 clips（否则把检索的 ML 栈拖进渲染）
 
@@ -54,6 +54,10 @@ VT_QUALITY = str(paths.conf("video.vt_quality", "75"))
 # 硬件能力探测用固定合法质量值，与用户可调的 VT_QUALITY 解耦，
 # 避免非法配置值把能力探测打挂并静默误报为「硬件不可用」。
 _VT_PROBE_QUALITY = "65"
+# ITU-R BT.2100 HDR10 (PQ) / HLG 传输特性：命中时必须线性化并做 Hable 色调映射回 BT.709 限幅 yuv420p。
+HDR_TRANSFERS = frozenset({"smpte2084", "arib-std-b67"})
+# FFmpeg 隔行扫描场序标记：命中时必须前置 bwdif 去隔行，避免实拍/档案素材出现拉丝锯齿。
+INTERLACED_ORDERS = frozenset({"tt", "bb", "tb", "bt"})
 # 中间临时切片参数：拼成 video.mp4 后最终合成还会经最终编码器重编码烧字幕，
 # 中间段改用高码率快编码，避免整片慢编两遍且减少一代有损压缩。
 CUT_CRF = paths.conf("video.cut_crf", "12")
@@ -342,7 +346,18 @@ def _videotoolbox_available() -> bool:
     return r.returncode == 0
 
 
-def final_video_encoder_args(encoder: str | None = None) -> list[str]:
+def resolve_vt_quality(pool: str | None = None) -> str:
+    """按素材池解析 VideoToolbox 质量档（纯函数）：`video.vt_quality_by_pool.<池>` 优先，默认回退 VT_QUALITY（75）。"""
+    if pool:
+        by_pool = paths.conf("video.vt_quality_by_pool", {})
+        if isinstance(by_pool, dict) and pool in by_pool:
+            return _parse_vt_quality(by_pool[pool])
+    return _parse_vt_quality(VT_QUALITY)
+
+
+def final_video_encoder_args(
+    encoder: str | None = None, pool: str | None = None
+) -> list[str]:
     """最终合成的视频编码参数：支持 auto（macOS 优先 VT、其余回退 libx264）/ videotoolbox / libx264。"""
     mode = (ENCODER if encoder is None else encoder).strip().lower()
     if mode not in ("auto", "videotoolbox", "libx264"):
@@ -350,7 +365,7 @@ def final_video_encoder_args(encoder: str | None = None) -> list[str]:
             f"FAIL video.encoder 不支持 {mode!r}（仅允许 auto / videotoolbox / libx264）"
         )
     if mode == "videotoolbox":
-        vt_q = _parse_vt_quality(VT_QUALITY)
+        vt_q = resolve_vt_quality(pool)
         if not _videotoolbox_available():
             raise SystemExit(
                 "FAIL video.encoder=videotoolbox 但本机 ffmpeg 无法启用 h264_videotoolbox；"
@@ -362,13 +377,16 @@ def final_video_encoder_args(encoder: str | None = None) -> list[str]:
             "-profile:v", "high", "-spatial_aq", "1",
         ]
     if mode == "auto" and _videotoolbox_available():
-        vt_q = _parse_vt_quality(VT_QUALITY)
+        vt_q = resolve_vt_quality(pool)
         return [
             "-c:v", "h264_videotoolbox", "-q:v", vt_q,
             "-pix_fmt", "yuv420p", "-color_range", "tv",
             "-profile:v", "high", "-spatial_aq", "1",
         ]
     return ["-c:v", "libx264", "-preset", PRESET, "-crf", CRF, "-pix_fmt", "yuv420p"]
+
+
+_DEFAULT_FINAL_VIDEO_ENCODER_ARGS = final_video_encoder_args
 
 
 @functools.lru_cache(maxsize=1)
@@ -475,6 +493,126 @@ def check_video_track(video: Path, frames: int, total: float) -> None:
             f"容差 1 帧 {ft * 1000:.1f}ms）")
 
 
+def is_hdr_spec(spec: dict | None) -> bool:
+    """片源是否为 HDR10 (PQ) / HLG，需要线性化 + Hable 色调映射回 BT.709。"""
+    if not spec:
+        return False
+    return str(spec.get("color_transfer") or "").strip().lower() in HDR_TRANSFERS
+
+
+def is_interlaced_spec(spec: dict | None) -> bool:
+    """片源是否为隔行扫描（tt/bb/tb/bt），需要前置 bwdif 去隔行。"""
+    if not spec:
+        return False
+    return str(spec.get("field_order") or "").strip().lower() in INTERLACED_ORDERS
+
+
+def build_video_filter(
+    spec: dict | None = None,
+    *,
+    width: int | None = None,
+    height: int | None = None,
+    slow: float = 1.0,
+    pad: float | None = None,
+    pillarbox_mode: str = "black",
+) -> tuple[str, bool]:
+    """构造切片视频滤镜链，返回 `(filter_str, is_complex)`（纯函数）。
+
+    - 隔行源（`tt`/`bb`/`tb`/`bt`）前置 `bwdif=mode=send_frame:parity=auto:deint=interlaced`；
+    - HDR10 / HLG（`smpte2084`/`arib-std-b67`）走线性化 + Hable 色调映射回 BT.709 限幅 `yuv420p`；
+    - `pillarbox_mode="black"`（默认）：普通 `-vf` 黑边缩放填充，存量 SDR 逐行片源输出与原串逐字节一致；
+    - `pillarbox_mode="blur"`：`-filter_complex` 高斯模糊背景铺底 + 原比例前景居中叠加（4:3 / 竖屏档案片源用）。
+    """
+    mode = str(pillarbox_mode or "black").strip().lower()
+    if mode not in ("black", "blur"):
+        raise SystemExit(f"FAIL video.pillarbox_mode 不支持 {pillarbox_mode!r}（仅允许 black / blur）")
+    w = W if width is None else width
+    h = H if height is None else height
+
+    pre: list[str] = []
+    if is_interlaced_spec(spec):
+        pre.append("bwdif=mode=send_frame:parity=auto:deint=interlaced")
+    if is_hdr_spec(spec):
+        pre.append(
+            "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,"
+            "tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
+        )
+
+    post: list[str] = []
+    if slow > 1.0:
+        post.append(f"setpts=PTS*{slow:.6f}")
+    if pad is not None:
+        post.append(f"tpad=stop_mode=clone:stop_duration={pad:.3f}")
+
+    if mode == "black":
+        core = (
+            f"scale={w}:{h}:force_original_aspect_ratio=decrease,"
+            f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p"
+        )
+        return ",".join([*pre, core, *post]), False
+
+    head = f"[0:v]{','.join(pre)},split=2[bg][fg];" if pre else "[0:v]split=2[bg][fg];"
+    mid = (
+        f"[bg]scale={w}:{h}:force_original_aspect_ratio=increase,"
+        f"crop={w}:{h},gblur=sigma=24,setsar=1[bg2];"
+        f"[fg]scale={w}:{h}:force_original_aspect_ratio=decrease,setsar=1[fg2];"
+        f"[bg2][fg2]overlay=(W-w)/2:(H-h)/2,format=yuv420p"
+    )
+    tail = ("," + ",".join(post)) if post else ""
+    return f"{head}{mid}{tail}[vout]", True
+
+
+_PILLARBOX_TOPIC_RE = re.compile(r"^\s*(?:画幅填充|pillarbox)\s*[:：]\s*(\S+)", re.M | re.I)
+
+
+def resolve_pillarbox_mode(
+    episode: Path | None = None, pool: str | None = None
+) -> str:
+    """解析 4:3 / 竖屏画幅填充模式（期级 01-topic.md > 池级配置 > 全局配置 > 默认 black）。"""
+    raw: str | None = None
+    if episode is not None:
+        topic = episode / "01-topic.md"
+        if topic.is_file():
+            m = _PILLARBOX_TOPIC_RE.search(topic.read_text(encoding="utf-8"))
+            if m:
+                raw = m.group(1)
+    if raw is None and pool:
+        by_pool = paths.conf("video.pillarbox_by_pool", {})
+        if isinstance(by_pool, dict) and pool in by_pool:
+            raw = str(by_pool[pool])
+    if raw is None:
+        raw = str(paths.conf("video.pillarbox_mode", "black"))
+    mode = raw.strip().lower()
+    if mode not in ("black", "blur"):
+        raise SystemExit(f"FAIL 画幅填充模式不支持 {raw!r}（仅允许 black / blur）")
+    return mode
+
+
+def _load_source_specs() -> dict[str, dict]:
+    """从 sources.json 构建 `{规范路径: 片源记录}`，供渲染查色彩/隔行规格；缺文件返回空。"""
+    src_path = paths.DATA / "library" / "sources.json"
+    if not src_path.is_file():
+        return {}
+    try:
+        db = json.loads(src_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    out: dict[str, dict] = {}
+    if not isinstance(db, dict):
+        return out
+    for pool_recs in db.values():
+        if not isinstance(pool_recs, dict):
+            continue
+        for rec in pool_recs.values():
+            if not isinstance(rec, dict) or not rec.get("path"):
+                continue
+            p = Path(rec["path"])
+            out[_src_cache_key(p)] = rec
+            if not p.is_absolute():
+                out[_src_cache_key(paths.ROOT / p)] = rec
+    return out
+
+
 def cut(
     clip: dict,
     dest: Path,
@@ -482,6 +620,8 @@ def cut(
     *,
     frames: int,
     src_info: tuple[float, float, float] | None = None,
+    video_spec: dict | None = None,
+    pillarbox_mode: str = "black",
 ) -> None:
     """切一个片段，切前切后都校验（CLAUDE.md「截取守卫」，缺一不可）。
 
@@ -558,20 +698,21 @@ def cut(
     # 源片真不够长由守卫 1 拦，不靠垫。
     pad = (ext + max(0.0, frames * out_ft - (want + ext))
            + slow * (src_ft + tail_gap) + out_ft)
-    vf = (f"scale={W}:{H}:force_original_aspect_ratio=decrease,"
-          f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p")
-    if slow > 1.0:
-        vf += f",setpts=PTS*{slow:.6f}"
-    vf += f",tpad=stop_mode=clone:stop_duration={pad:.3f}"
+    filt, is_complex = build_video_filter(
+        video_spec, slow=slow, pad=pad, pillarbox_mode=pillarbox_mode
+    )
     cmd = ["ffmpeg", "-nostdin", "-y", "-loglevel", "error",
            "-ss", f"{clip['start']:.3f}"]
     if slow > 1.0:
         # 输入级 -t（放在 -i 前）：只读 take 秒，交给 setpts 拉成 want。
         # 若写成输出级 -t take，它会按**输出**时长截，放慢后正好被砍成 1/slow。
         cmd += ["-t", f"{take:.3f}"]
-    cmd += ["-i", str(src), "-frames:v", str(frames),
-            "-an", "-sn", "-vf", vf,
-            "-r", FPS, "-c:v", "libx264", "-preset", CUT_PRESET, "-crf", CUT_CRF,
+    cmd += ["-i", str(src), "-frames:v", str(frames), "-an", "-sn"]
+    if is_complex:
+        cmd += ["-filter_complex", filt, "-map", "[vout]"]
+    else:
+        cmd += ["-vf", filt]
+    cmd += ["-r", FPS, "-c:v", "libx264", "-preset", CUT_PRESET, "-crf", CUT_CRF,
             str(dest)]
     subprocess.run(cmd, check=True, capture_output=True)
 
@@ -1063,20 +1204,103 @@ def verify_subtitles(
     raise SystemExit("\n".join(lines))
 
 
+_BG_BOX_TOPIC_RE = re.compile(r"^\s*(?:字幕底框|subtitle_bg_box)\s*[:：]\s*(\S+)", re.M | re.I)
+_MARGIN_V_TOPIC_RE = re.compile(r"^\s*(?:字幕下边距|subtitle_margin_v)\s*[:：]\s*(\S+)", re.M | re.I)
+
+
+def _parse_bool_flag(raw: object, field: str) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    s = str(raw).strip().lower()
+    if s in ("true", "1", "yes", "on", "开", "开启"):
+        return True
+    if s in ("false", "0", "no", "off", "关", "关闭"):
+        return False
+    raise SystemExit(f"FAIL {field} 不支持 {raw!r}（仅允许 开/关 或 true/false）")
+
+
+def resolve_subtitle_style(
+    episode: Path | None = None, pool: str | None = None
+) -> dict[str, object]:
+    """解析硬字幕避让样式（期级 01-topic.md > 池级配置 > 全局配置 > 默认关闭）。
+
+    默认 `bg_box=False`、`margin_v=MARGIN_V`，保证存量动漫成片 vo.ass 逐字节不变。
+    """
+    bg_box_raw: object = None
+    margin_v_raw: object = None
+    if episode is not None:
+        topic = episode / "01-topic.md"
+        if topic.is_file():
+            text = topic.read_text(encoding="utf-8")
+            if m := _BG_BOX_TOPIC_RE.search(text):
+                bg_box_raw = m.group(1)
+            if m := _MARGIN_V_TOPIC_RE.search(text):
+                margin_v_raw = m.group(1)
+
+    if bg_box_raw is None and pool:
+        by_pool = paths.conf("subtitle.bg_box_by_pool", {})
+        if isinstance(by_pool, dict) and pool in by_pool:
+            bg_box_raw = by_pool[pool]
+    if bg_box_raw is None:
+        bg_box_raw = paths.conf("subtitle.bg_box", False)
+    bg_box = _parse_bool_flag(bg_box_raw, "subtitle.bg_box")
+
+    if margin_v_raw is None and pool:
+        mv_by_pool = paths.conf("subtitle.margin_v_by_pool", {})
+        if isinstance(mv_by_pool, dict) and pool in mv_by_pool:
+            margin_v_raw = mv_by_pool[pool]
+    if margin_v_raw is None:
+        margin_v = int(MARGIN_V)
+    else:
+        try:
+            margin_v = int(str(margin_v_raw).strip())
+        except (TypeError, ValueError) as exc:
+            raise SystemExit(f"FAIL subtitle.margin_v 必须是正整数，收到 {margin_v_raw!r}") from exc
+        if margin_v < 0:
+            raise SystemExit(f"FAIL subtitle.margin_v 必须为非负整数，收到 {margin_v_raw!r}")
+    return {"bg_box": bg_box, "margin_v": margin_v}
+
+
+def subtitle_style_line(
+    name: str = "VO", *, bg_box: bool = False, margin_v: int | None = None
+) -> str:
+    """生成单行 ASS Style 定义（纯函数）。
+
+    - `bg_box=False`（默认）：`BorderStyle=1,Outline=3,Shadow=1`，与既有 `VO`/`SRC` 样式逐字节一致；
+    - `bg_box=True`：`BorderStyle=3,Outline=8,Shadow=0` + 半透明黑底框 `&H66000000`，遮挡源片自带硬字幕。
+    """
+    mv = int(MARGIN_V) if margin_v is None else int(margin_v)
+    if bg_box:
+        return (
+            f"Style: {name},{FONT},{FONT_SIZE},&H00FFFFFF,&H66000000,&H66000000,"
+            f"0,0,0,0,100,100,0,0,3,8,0,2,{MARGIN_LR},{MARGIN_LR},{mv},1"
+        )
+    return (
+        f"Style: {name},{FONT},{FONT_SIZE},&H00FFFFFF,&H00000000,&H80000000,"
+        f"0,0,0,0,100,100,0,0,1,3,1,2,{MARGIN_LR},{MARGIN_LR},{mv},1"
+    )
+
+
 def build_ass(segments: list[dict], audio: list[dict], dest: Path,
               starts: dict[int, float] | None = None,
               extra: list[tuple[float, float, str]] | None = None,
-              hud: tuple[str, list[str]] | None = None) -> Path:
+              hud: tuple[str, list[str]] | None = None,
+              *,
+              bg_box: bool = False,
+              margin_v: int | None = None) -> Path:
     """口播原文按句上屏。时间轴取自配音每句的真实时长，天然严丝合缝。
 
     试听型的段落起点带音乐段偏移（`starts`：段落号 → 成片起点）；
     `starts` 为 None 时段落连续累计（普通期，行为不变）。
     `extra`（D86）：试看块的原片台词（成片起、止、文本），用 `SRC` 样式上屏；
     `hud`：方案 C 章节顶栏 `(样式行, 事件行)`；None = 不加，vo.ass 逐字节不变。
+    `bg_box` / `margin_v`：硬字幕避让底框（ASS `BorderStyle=3`）与下边距覆盖；默认关闭，vo.ass 逐字节不变。
 
     用 ASS 而不是 SRT：SRT 没有样式，字号边距要在滤镜里另外传，
     而 `force_style` 对中文字体名的转义在不同 ffmpeg 构建上表现不一致。
     """
+    vo_style = subtitle_style_line("VO", bg_box=bg_box, margin_v=margin_v)
+    src_style = (subtitle_style_line("SRC", bg_box=bg_box, margin_v=margin_v) + "\n") if extra else ""
     head = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: {W}
@@ -1086,8 +1310,8 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name,Fontname,Fontsize,PrimaryColour,OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding
-Style: VO,{FONT},{FONT_SIZE},&H00FFFFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,3,1,2,{MARGIN_LR},{MARGIN_LR},{MARGIN_V},1
-{SRC_STYLE_LINE if extra else ""}{hud[0] if hud else ""}
+{vo_style}
+{src_style}{hud[0] if hud else ""}
 [Events]
 Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
 """
@@ -1592,6 +1816,8 @@ def _still_frames(
     *,
     workers: int = 1,
     src_cache: dict[str, tuple[float, float, float]] | None = None,
+    src_specs: dict[str, dict] | None = None,
+    pillarbox_mode: str = "black",
 ) -> list[tuple[Path, float, float, int]]:
     """音乐段画面。
 
@@ -1686,7 +1912,14 @@ def _still_frames(
     if vis_jobs:
         def _run_vis(job):
             k, clip, seg_path, n, slow, avail, dur, start, info = job
-            cut(clip, seg_path, slow=slow, frames=n, src_info=info)
+            spec = src_specs.get(_src_cache_key(clip["source"])) if src_specs else None
+            if spec is not None or pillarbox_mode != "black":
+                cut(
+                    clip, seg_path, slow=slow, frames=n, src_info=info,
+                    video_spec=spec, pillarbox_mode=pillarbox_mode,
+                )
+            else:
+                cut(clip, seg_path, slow=slow, frames=n, src_info=info)
             return k, seg_path, dur, start, n, slow, avail
 
         if workers > 1 and len(vis_jobs) > 1:
@@ -1711,7 +1944,11 @@ def _resolve_tag(episode: Path, ep_tag: str) -> tuple[str, str]:
     anime = bgm.anime_of(episode)
     if anime is None:
         raise SystemExit(f"FAIL 音乐段画面需要 01-topic.md 的 `番: `字段")
-    m = re.fullmatch(rf"(?:(.+?)\s+)?(S\d{{1,2}}E\d{{1,2}}|SP{SP_NUM_LOOSE}(?:[-_][^\s:]+)?)", ep_tag)
+    m = re.fullmatch(
+        rf"(?:(.+?)\s+)?(S\d{{1,2}}E{EP_NUM_LOOSE}|SP{SP_NUM_LOOSE}(?:[-_][^\s:]+)?)",
+        ep_tag,
+        re.I,
+    )
     if m and m.group(1):
         prefix = m.group(1).strip()
         declared = list(dict.fromkeys([anime] + bgm.animes_of(episode)))
@@ -1724,6 +1961,10 @@ def _resolve_tag(episode: Path, ep_tag: str) -> tuple[str, str]:
     sp_m = re.fullmatch(rf"SP({SP_NUM_LOOSE})(?:[-_][^\s:]+)?", ep_tag, re.I)
     if sp_m:
         ep_tag = sp_key(int(sp_m.group(1)))
+    else:
+        ep_m = re.fullmatch(rf"S(\d{{1,2}})E({EP_NUM_LOOSE})", ep_tag, re.I)
+        if ep_m:
+            ep_tag = ep_key(int(ep_m.group(1)), int(ep_m.group(2)))
     return anime, ep_tag
 
 
@@ -2067,6 +2308,11 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
     # 绝不跑完高负载全片编码才在 07 qc 因折行/超宽报错。
     verify_subtitles(segments, sub_audio)
 
+    pool_name = bgm.anime_of(episode)
+    pillarbox_mode = resolve_pillarbox_mode(episode, pool_name)
+    sub_style = resolve_subtitle_style(episode, pool_name)
+    src_specs = _load_source_specs()
+
     work = Path(tempfile.mkdtemp(prefix="render-", dir=str(episode)))
     try:
         # 1. 逐个切片（两道守卫在 cut 里，多线程并行加速；源文件元信息按唯一路径预探一次并缓存）
@@ -2096,7 +2342,15 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
                 src_cache[uniq_srcs[0]] = _probe_source(Path(uniq_srcs[0]))
 
         def _do_cut(j):
-            cut(j[0], j[1], frames=j[2], src_info=src_cache.get(_src_cache_key(j[0]["source"])))
+            skey = _src_cache_key(j[0]["source"])
+            spec = src_specs.get(skey)
+            if spec is not None or pillarbox_mode != "black":
+                cut(
+                    j[0], j[1], frames=j[2], src_info=src_cache.get(skey),
+                    video_spec=spec, pillarbox_mode=pillarbox_mode,
+                )
+            else:
+                cut(j[0], j[1], frames=j[2], src_info=src_cache.get(skey))
             return j[1]
 
         # 进度在主线程打印：工作线程只干活。`done_cnt += 1` 放 worker 里是非原子
@@ -2139,6 +2393,7 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
                 stills = _still_frames(
                     episode, music_plan, parts_by_seg, work,
                     workers=still_workers, src_cache=src_cache,
+                    src_specs=src_specs, pillarbox_mode=pillarbox_mode,
                 )
                 # 按成片时间交错：段落切片序列与定格段按起点排序后依次 concat。
                 elems: list[tuple[float, list[Path]]] = [
@@ -2190,7 +2445,9 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
                         starts=seg_starts,
                         # D86：试看块（音画同源）切自番剧集时，窗口内的原片中文台词一并上屏
                         extra=_avsync_cues(episode, music_plan) if music_plan is not None else None,
-                        hud=chapters_mod.merge_hud_parts(chap_hud, music_hud))
+                        hud=chapters_mod.merge_hud_parts(chap_hud, music_hud),
+                        bg_box=bool(sub_style["bg_box"]),
+                        margin_v=int(sub_style["margin_v"]))
         vf_ass = f"ass={ass.name}"
         if fonts_dir is not None and (resolved_chaps is not None or music_spans):
             fonts_link = work / "_fonts"
@@ -2200,7 +2457,11 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
                 except OSError:
                     shutil.copytree(fonts_dir.resolve(), fonts_link)
             vf_ass = f"ass={ass.name}:fontsdir=_fonts"
-        enc_args = final_video_encoder_args()
+        enc_args = (
+            final_video_encoder_args(pool=pool_name)
+            if final_video_encoder_args is _DEFAULT_FINAL_VIDEO_ENCODER_ARGS
+            else final_video_encoder_args()
+        )
         audio_enc_args = final_audio_encoder_args()
         enc_label = "h264_videotoolbox" if "h264_videotoolbox" in enc_args else f"libx264/{PRESET}"
         print(f"  最终合成（{enc_label}）…", file=sys.stderr)
