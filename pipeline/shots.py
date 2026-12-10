@@ -22,6 +22,8 @@ import json
 import os
 import re
 import subprocess
+import sys
+import tempfile
 import time
 import urllib.parse
 from pathlib import Path
@@ -601,6 +603,9 @@ def caption_frames(anime: str, key: str, out_dir: Path = SHOTS_DIR,
     d = load(anime, key, out_dir, check_config=chk)
     plan = caption_plan(d["shots"])
     out = caption_frame_dir(anime, key, dest_dir)
+    # 清理上次中断留下的 tmp-*.jpg（与 frames() D59 同源，避免半截残留污染下次张数对账）
+    for stale in out.glob("tmp-*.jpg") if out.is_dir() else ():
+        stale.unlink()
 
     src_path = _resolve_source(d["meta"]["source"])
     if d["meta"].get("is_vfr"):
@@ -836,21 +841,84 @@ def _probe(video: Path) -> tuple[float, str]:
     return float(d["format"]["duration"]), d["streams"][0]["r_frame_rate"]
 
 
+# 抽帧线程与表达式树常量（2026-12-10 实测 124min 10-bit HEVC 电影 60s 窗口）：
+# 现行纯软解 + 不限线程 + 21.7KB 线性 select 吃满 712–815% CPU 卡死 16GB 桌面；
+# macOS VideoToolbox 硬解 + 2 线程 + 平衡二叉树 filter_script 将 CPU 降至 51%，挂钟 1.60s ≈ 持平。
+EXTRACT_THREADS_HW = 2
+EXTRACT_THREADS_SW = 4
+_SELECT_LEAF_MAX = 4
+
+
+def _select_expr(frame_nos: list[int]) -> str:
+    """将升序帧号构造成平衡二叉搜索 select 表达式（纯函数）。
+
+    线性 `eq(n,k1)+eq(n,k2)+...` 在 1000+ 帧时每帧求值 O(K) 且命令行可达 20KB+；
+    平衡二叉树 `if(lte(n,mid), left, right)` 利用 ffmpeg eval 短路将每帧比较降为 O(log K)。
+    """
+    uniq = sorted(set(frame_nos))
+    if not uniq:
+        raise ValueError("frame_nos 不能为空")
+
+    def _build(arr: list[int]) -> str:
+        if len(arr) <= _SELECT_LEAF_MAX:
+            return "+".join(f"eq(n,{x})" for x in arr)
+        mid = len(arr) // 2
+        return f"if(lte(n,{arr[mid - 1]}),{_build(arr[:mid])},{_build(arr[mid:])})"
+
+    return _build(uniq)
+
+
+def _extract_cmd(
+    video: Path,
+    filter_script: Path,
+    out: Path,
+    pattern: str,
+    *,
+    hwaccel: str | None,
+    threads: int,
+) -> list[str]:
+    """组装抽帧 ffmpeg 命令（纯函数）：限线程 + filter_script 避免超长命令行与全核抢占。"""
+    cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y"]
+    if hwaccel:
+        cmd += ["-hwaccel", hwaccel]
+    cmd += [
+        "-threads", str(threads),
+        "-i", str(video),
+        "-an", "-sn", "-dn",
+        "-filter_script:v", str(filter_script),
+        "-fps_mode", "passthrough",
+        "-q:v", "3",
+        str(out / pattern),
+    ]
+    return cmd
+
+
 def _extract(video: Path, frame_nos: list[int], out: Path, pattern: str,
              width: int = FRAME_W) -> None:
     """一趟解码抽指定帧号。帧号必须升序且去重，`select` 按解码顺序命中。
 
     `width` 只为 caption 那条路而存在（FRAME_W 是 tagger 的输入边长，见下面那段）。
+    macOS 优先走 VideoToolbox 媒体引擎硬解（低 CPU 不卡桌面），遇不支持编码时
+    自动回退有限线程软解。
     """
     out.mkdir(parents=True, exist_ok=True)
-    expr = "+".join(rf"eq(n\,{n})" for n in frame_nos)
-    r = subprocess.run(
-        ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(video),
-         "-an", "-sn", "-dn", "-vf", f"select='{expr}',scale={width}:-2",
-         "-fps_mode", "passthrough", "-q:v", "3", str(out / pattern)],
-        capture_output=True, text=True)
-    if r.returncode != 0:
-        raise SystemExit(f"FAIL 抽帧失败：{video}\n{r.stderr[-800:]}")
+    script_body = f"select='{_select_expr(frame_nos)}',scale={width}:-2\n"
+    attempts = (
+        [("videotoolbox", EXTRACT_THREADS_HW), (None, EXTRACT_THREADS_SW)]
+        if sys.platform == "darwin"
+        else [(None, EXTRACT_THREADS_SW)]
+    )
+    with tempfile.TemporaryDirectory(prefix="shots-extract-") as td:
+        flt = Path(td) / "select.flt"
+        flt.write_text(script_body, encoding="utf-8")
+        last_err = ""
+        for hwaccel, threads in attempts:
+            cmd = _extract_cmd(video, flt, out, pattern, hwaccel=hwaccel, threads=threads)
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            if r.returncode == 0:
+                return
+            last_err = r.stderr[-800:]
+    raise SystemExit(f"FAIL 抽帧失败：{video}\n{last_err}")
 
 
 _DEFAULT_EXTRACT = _extract

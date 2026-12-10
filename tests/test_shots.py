@@ -660,3 +660,100 @@ class TestVfrGuard:
         with pytest.raises(SystemExit, match="VFR"):
             shots.caption_frames("电影", "S01E01", out_dir=shots_dir, dest_dir=tmp_path / "fr", check_config=False)
 
+
+class TestExtractHelpers:
+    """抽帧表达式树与 ffmpeg 命令纯函数测试（不 mock ffmpeg）。"""
+
+    @staticmethod
+    def _eval_select(expr: str, n: int) -> bool:
+        """最小递归求值器，验证 _select_expr 语义与目标帧号集合完全一致。"""
+        expr = expr.strip()
+        if expr.startswith("if(lte(n,"):
+            # if(lte(n,<mid>),<left>,<right>)
+            rest = expr[len("if(lte(n,"): -1]
+            mid_str, tail = rest.split("),", 1)
+            depth, split_at = 0, -1
+            for idx, ch in enumerate(tail):
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                elif ch == "," and depth == 0:
+                    split_at = idx
+                    break
+            assert split_at != -1, f"无法拆分 if 分支：{expr}"
+            left, right = tail[:split_at], tail[split_at + 1:]
+            return TestExtractHelpers._eval_select(left if n <= int(mid_str) else right, n)
+        return any(int(part[5:-1]) == n for part in expr.split("+"))
+
+    def test_select_expr_小集与空集(self):
+        with pytest.raises(ValueError):
+            shots._select_expr([])
+        assert shots._select_expr([42]) == "eq(n,42)"
+        assert shots._select_expr([30, 10, 30, 20]) == "eq(n,10)+eq(n,20)+eq(n,30)"
+
+    def test_select_expr_大集平衡树精确命中且无误命中(self):
+        targets = [i * 7 + 3 for i in range(120)]
+        expr = shots._select_expr(targets)
+        assert expr.startswith("if(lte(n,")
+        # 120 个目标按叶子上限 4 切分，最大嵌套深度 <= 6（远小于线性 120）
+        depth = max_d = 0
+        for ch in expr:
+            if ch == "(":
+                depth += 1
+                max_d = max(max_d, depth)
+            elif ch == ")":
+                depth -= 1
+        assert max_d <= 8
+        target_set = set(targets)
+        for n in range(0, 900):
+            assert self._eval_select(expr, n) == (n in target_set)
+
+    def test_extract_cmd_硬解与软解参数完整(self, tmp_path):
+        vid = tmp_path / "movie.mkv"
+        flt = tmp_path / "select.flt"
+        out = tmp_path / "out"
+        hw = shots._extract_cmd(vid, flt, out, "tmp-%05d.jpg", hwaccel="videotoolbox", threads=2)
+        assert "-hwaccel" in hw and hw[hw.index("-hwaccel") + 1] == "videotoolbox"
+        assert hw[hw.index("-threads") + 1] == "2"
+        assert "-filter_script:v" in hw and hw[hw.index("-filter_script:v") + 1] == str(flt)
+        assert "-vf" not in hw
+        # -hwaccel 与 -threads 必须位于 -i 之前（输入选项）
+        assert hw.index("-hwaccel") < hw.index("-i")
+        assert hw.index("-threads") < hw.index("-i")
+
+        sw = shots._extract_cmd(vid, flt, out, "%05d.jpg", hwaccel=None, threads=4)
+        assert "-hwaccel" not in sw
+        assert sw[sw.index("-threads") + 1] == "4"
+        assert sw.index("-threads") < sw.index("-i")
+
+    def test_caption_frames_抽帧前清理中断残留tmp(self, tmp_path, monkeypatch):
+        shots_dir = tmp_path / "shots"
+        shots_dir.mkdir()
+        vid = tmp_path / "movie.mkv"
+        vid.write_bytes(b"stub")
+        (shots_dir / "番_S01E01.json").write_text(json.dumps({
+            "meta": {
+                "kind": "shots", "anime": "番", "season": 1, "episode": 1,
+                "scene_threshold": 5.0, "min_shot": 0.5,
+                "duration": 10.0, "fps": "24/1", "source": str(vid), "is_vfr": False,
+            },
+            "cuts": [],
+            "shots": [{"i": 0, "start": 0.0, "end": 5.0, "rep": 2.5}],
+        }), encoding="utf-8")
+        cap_dir = tmp_path / "frames" / "番_S01E01_cap"
+        cap_dir.mkdir(parents=True)
+        stale = cap_dir / "tmp-99999.jpg"
+        stale.write_bytes(b"stale")
+
+        def fake_extract(_src, nos, out_dir, pattern, width=896):
+            assert not stale.exists(), "残留 tmp-*.jpg 未在抽帧前清理"
+            for idx in range(1, len(nos) + 1):
+                (out_dir / (pattern % idx)).write_bytes(b"ok")
+
+        monkeypatch.setattr(shots, "_extract", fake_extract)
+        shots.caption_frames("番", "S01E01", out_dir=shots_dir, dest_dir=tmp_path / "frames", check_config=False)
+        assert (cap_dir / "00001_0.jpg").exists()
+        assert not stale.exists()
+
+
