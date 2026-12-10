@@ -13,6 +13,7 @@
 | D101 | 待处理（2026-10-15） | 文案浮夸腔残留与「娓娓道来」叙事感待 A/B | `skills/write-script/SKILL.md`、`pipeline/paths.py`、`docs/WORKFLOW.md` | D100 | 说明书与 runbook 标题已改中性并增 `语体:` 字段；待定两项：① 终稿样例驱动「娓娓道来」的下一轮 A/B；② `paths.py` excepthook / runbook 正文残余「严禁」与停机点叹号是否统一改中性。 |
 | D129 | 待人审（2026-10-20） | 企划卷补料一律进企划池的规程已起草待审 | `skills/acquire-assets/SKILL.md`、`skills/write-script/SKILL.md` | D121, D126, D127 | 人定「企划卷补料一律进企划池，补丁池仅归独立期」，对应两份 skill 条文已起草；待人审阅确认后移出。 |
 | D182 | 待处理（2026-12-10） | 停机点 02.5 封板强依赖 `02-script.draft.md` 非空 diff，导致直接定稿或已过 03 配音的期目录必报错 | `pipeline/agent/cli.py::_cmd_seal_script`、`pipeline/approvals.py` | D104 | 当前 `/seal-script` 无 `02-script.draft.md` 或 diff 为空即硬拒，且 `03-audio/manifest.json` 已存在时审批卡仍悬置 02.5 阻断；下一步：① 缺草稿（人直接写定稿）或人确认免改时，只要 `02-script.md` 在位且无待办标记即允许显式封板留痕；② `03-audio/manifest.json` 已落地时不再推送 02.5 封板卡。 |
+| D183 | 待处理（2026-12-10） | `review.py` 缩略图缓存名 `_thumb_path` 未编入片源标识，跨源替换后若起止秒数相同会误复用旧图 | `pipeline/review.py::_thumb_path` | — | `_thumb_path(dest_dir, tag, start, dur, n)` 仅编码 `start`/`dur` 而不含 `ep`/`source` 哈希，跨 SP 换源若恰好命中同一起止秒数，`if not p.exists()` 会把上一版片源缩略图当最新直接展示且零报错；下一步：在缓存文件名中纳入片源标识（或 `source` 短哈希），并补单测覆盖「同 `start/dur` 换源不撞缓存」。 |
 
 ---
 
@@ -60,7 +61,7 @@
 ## 维护规则
 
 1. **三节固定结构与受控状态**：本表固定为「一、待处理 / 复现中」「二、已施工·待人验收」「三、暂缓与长期备忘」三节；状态列前缀受控（§一：`待处理`/`复现中`/`待人审`/`待验证`；§二：`待人验收`/`待观察`；§三：`暂缓`/`备忘`/`观察`/`设计边界`）。
-2. **解决即移出，编号永不回填**：人验收通过后直接删除对应行（git 保留完整历史）。新号顺延递增，已分配高水位：`B2` / `D182` / `N58`。
+2. **解决即移出，编号永不回填**：人验收通过后直接删除对应行（git 保留完整历史）。新号顺延递增，已分配高水位：`B2` / `D183` / `N58`。
 3. **单元格瘦身上限（机检守卫）**：状态列 ≤ 60 字、单行 ≤ 800 字；正文只留根因/现行结论、锚点与下一步（验收项或重启条件），过程日志留 git commit 与本地工单。
 4. **公开隐私边界与升级门槛**：本表入 git 公开，禁写本机绝对路径（`/Users/`、`/Volumes/`）或工单现场原文；纯一次性后台小 bug 修完直接 `tickets close` 结单，仅跨期/系统性或待人验收项升级进本表。
 5. **双账本协同与机械守卫**：开发入口统一跑 `uv run python -m pipeline.tickets inbox`；ADR frontmatter `related-issues` 与 plans 正文第一节引用本表编号。本表结构、重号、受控状态、行宽与路径隐私由 `tests/test_docs_invariants.py` 自动拦截。
