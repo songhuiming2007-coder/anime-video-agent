@@ -17,6 +17,7 @@
 | [检索降级红旗](2026-08-21-检索降级红旗.md) | D2（D7 已收口） | ADR-0005 | 未动工 |
 | [D99 事实关卡：抓取留档 + fact_add + 写入时校验](2026-10-15-fact-gate-spec.md) | D99 | ADR-0021, ADR-0030, ADR-0032 | 已施工·机检通过（`fact_add` 工具出处规格书） |
 | [接入 chrome-devtools-mcp：主力 Chrome 后台无扰检索与交互](2026-11-14-chrome-devtools-mcp-spec.md) | — | ADR-0021, ADR-0030, ADR-0032 | 已施工·机检通过（`chrome` 工具出处规格书） |
+| [真人电影、电视剧与纪录片扩展改造计划](2026-12-10-live-action-film-doc-upgrade.md) | — | ADR-0003, ADR-0007, ADR-0010, ADR-0013, ADR-0015, ADR-0022 | 待动工（拆分为 M1–M4 四阶段） |
 | [EGOIST 素材池快照（归档引用）](archive/2026-09-11-egoist-pool-notes.md) | — | — | 被 `skills/acquire-assets/SKILL.md` 引用的历史快照 |
 
 ---
