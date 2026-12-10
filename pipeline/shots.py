@@ -161,8 +161,19 @@ def _key(season: int | None, episode: int) -> str:
     return format_key(season, episode)
 
 
-#: VFR 判定门槛：1% 偏离容忍容器舍入，可靠拦截可变帧率片源（与 ingest.VFR_TOL 同源）。
+#: VFR 判定门槛：1% 偏离容忍容器舍入，可靠拦截可变帧率片源（全仓唯一真源，ingest.py 复用）。
 VFR_TOL = 0.01
+INTERLACED_ORDERS = frozenset({"tt", "bb", "tb", "bt"})
+_STANDARD_CFR = (
+    ("24000/1001", 24000 / 1001),
+    ("24", 24.0),
+    ("25", 25.0),
+    ("30000/1001", 30000 / 1001),
+    ("30", 30.0),
+    ("50", 50.0),
+    ("60000/1001", 60000 / 1001),
+    ("60", 60.0),
+)
 
 
 def _parse_fps_ratio(raw: str | None) -> float | None:
@@ -185,13 +196,40 @@ def _parse_fps_ratio(raw: str | None) -> float | None:
     return v if v > 0 else None
 
 
-def is_vfr_rates(r_fps: str | None, avg_fps: str | None, tol: float = VFR_TOL) -> bool:
-    """比较 r_frame_rate 与 avg_frame_rate 判断片源是否为可变帧率（VFR）。纯函数。"""
+def is_vfr_rates(
+    r_fps: str | None,
+    avg_fps: str | None,
+    tol: float = VFR_TOL,
+    *,
+    field_order: str | None = None,
+) -> bool:
+    """比较 r_frame_rate 与 avg_frame_rate 判断片源是否为可变帧率（VFR）。纯函数。
+
+    广电/DVD 1080i 隔行源常报场率 r_frame_rate=60000/1001 与帧率 avg_frame_rate=30000/1001
+    （r ≈ 2 × avg），此类标准隔行场率标定不误判为 VFR。
+    """
     r = _parse_fps_ratio(r_fps)
     avg = _parse_fps_ratio(avg_fps)
     if r is None or avg is None:
         return False
+    if str(field_order or "").strip().lower() in INTERLACED_ORDERS:
+        if abs(r - 2.0 * avg) / (2.0 * avg) <= tol:
+            return False
     return abs(avg - r) / r > tol
+
+
+def _cfr_target_fps(r_fps: str | None, avg_fps: str | None) -> str:
+    """为转 CFR 指引命令选择合理目标帧率（避免手机/录屏时间基 r_frame_rate=1000/1 污染 -r）。"""
+    r = _parse_fps_ratio(r_fps)
+    if r is not None and 1.0 <= r <= 120.0:
+        return str(r_fps).strip()
+    avg = _parse_fps_ratio(avg_fps)
+    if avg is not None and 1.0 <= avg <= 120.0:
+        best_label, best_val = min(_STANDARD_CFR, key=lambda kv: abs(kv[1] - avg))
+        if abs(best_val - avg) / best_val <= 0.05:
+            return best_label
+        return f"{avg:.3f}".rstrip("0").rstrip(".")
+    return "24000/1001"
 
 
 def check_cfr(
@@ -200,10 +238,11 @@ def check_cfr(
     avg_fps: str | None = None,
     *,
     is_vfr: bool | None = None,
+    field_order: str | None = None,
 ) -> None:
     """VFR 守卫：检测到可变帧率片源时显式报错并给转 CFR 指引，禁止静默按帧号错位抽帧。"""
-    if is_vfr is True or is_vfr_rates(r_fps, avg_fps):
-        target_fps = r_fps or "24000/1001"
+    if is_vfr is True or is_vfr_rates(r_fps, avg_fps, field_order=field_order):
+        target_fps = _cfr_target_fps(r_fps, avg_fps)
         rate_note = f"（r_frame_rate={r_fps}, avg_frame_rate={avg_fps}）" if avg_fps else "（片源登记为 VFR）"
         raise SystemExit(
             f"FAIL 检测到可变帧率（VFR）片源：{video.name}{rate_note}。\n"
@@ -213,18 +252,22 @@ def check_cfr(
         )
 
 
-def _probe_vfr(video: Path) -> tuple[str | None, str | None]:
+def _probe_vfr(video: Path) -> tuple[str | None, str | None, str | None]:
     out = subprocess.run(
         ["ffprobe", "-v", "error", "-select_streams", "v:0",
-         "-show_entries", "stream=r_frame_rate,avg_frame_rate",
+         "-show_entries", "stream=r_frame_rate,avg_frame_rate,field_order",
          "-of", "json", str(video)],
         capture_output=True, text=True, check=True,
     ).stdout
     streams = json.loads(out).get("streams") or []
     if not streams:
-        return None, None
+        return None, None, None
     s = streams[0]
-    return s.get("r_frame_rate"), s.get("avg_frame_rate")
+    return s.get("r_frame_rate"), s.get("avg_frame_rate"), s.get("field_order")
+
+
+_DEFAULT_PROBE_VFR = _probe_vfr
+_DEFAULT_SCAN = scan
 
 
 def build(video: Path, anime: str, season: int | None, episode: int,
@@ -242,6 +285,9 @@ def build(video: Path, anime: str, season: int | None, episode: int,
             f"FAIL 片源登记表里没有 {anime} {_key(season, episode)}，先跑 `ingest phase0`")
     if src.get("is_vfr"):
         check_cfr(video, src.get("fps"), is_vfr=True)
+    elif "is_vfr" not in src and (scan is _DEFAULT_SCAN or _probe_vfr is not _DEFAULT_PROBE_VFR):
+        r_fps, avg_fps, field_order = _probe_vfr(video)
+        check_cfr(video, r_fps, avg_fps, field_order=field_order)
 
     t0 = time.perf_counter()
     cuts = scan(video)
@@ -364,6 +410,7 @@ def meta(anime: str, season: int, episode: int, src: dict) -> dict:
         "min_shot": min_shot(),
         "duration": src["duration"],
         "fps": src["fps"],
+        "is_vfr": bool(src.get("is_vfr", False)),
         "source": _store_source(src["path"]),
     }
 
@@ -458,9 +505,9 @@ def frames(anime: str, key: str, out_dir: Path = SHOTS_DIR,
     src_path = _resolve_source(m["source"])
     if m.get("is_vfr"):
         check_cfr(src_path, m.get("fps"), is_vfr=True)
-    elif _extract is _DEFAULT_EXTRACT:
-        r_fps, avg_fps = _probe_vfr(src_path)
-        check_cfr(src_path, r_fps, avg_fps)
+    elif _extract is _DEFAULT_EXTRACT or _probe_vfr is not _DEFAULT_PROBE_VFR:
+        r_fps, avg_fps, field_order = _probe_vfr(src_path)
+        check_cfr(src_path, r_fps, avg_fps, field_order=field_order)
 
     _extract(src_path, [_frame_no(s["rep"], m["fps"]) for s in shots],
              out, "%05d.jpg")
@@ -558,9 +605,9 @@ def caption_frames(anime: str, key: str, out_dir: Path = SHOTS_DIR,
     src_path = _resolve_source(d["meta"]["source"])
     if d["meta"].get("is_vfr"):
         check_cfr(src_path, d["meta"].get("fps"), is_vfr=True)
-    elif _extract is _DEFAULT_EXTRACT:
-        r_fps, avg_fps = _probe_vfr(src_path)
-        check_cfr(src_path, r_fps, avg_fps)
+    elif _extract is _DEFAULT_EXTRACT or _probe_vfr is not _DEFAULT_PROBE_VFR:
+        r_fps, avg_fps, field_order = _probe_vfr(src_path)
+        check_cfr(src_path, r_fps, avg_fps, field_order=field_order)
 
     nos = [_frame_no(t, d["meta"]["fps"]) for _, _, t in plan]
     _extract(src_path, nos, out, "tmp-%05d.jpg",

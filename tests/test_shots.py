@@ -606,27 +606,50 @@ class TestShotsCliHelp:
 class TestVfrGuard:
     """M1：shots 检测 VFR 可变帧率片源显式报错并给转 CFR 指引，禁止静默按帧号错位抽帧。"""
 
-    def test_CFR放行_VFR显式报错含转CFR命令(self, tmp_path):
+    def test_CFR放行_场率2x隔行豁免_VFR显式报错含合理CFR目标帧率(self, tmp_path):
         assert shots.is_vfr_rates("24000/1001", "24000/1001") is False
         assert shots.is_vfr_rates("24000/1001", "23990/1000") is False  # <1% 舍入噪声
+        # Major 4：1080i 场率 60000/1001 vs 帧率 30000/1001 不误判 VFR
+        assert shots.is_vfr_rates("60000/1001", "30000/1001", field_order="tt") is False
+        assert shots.is_vfr_rates("60000/1001", "30000/1001", field_order="progressive") is True
         assert shots.is_vfr_rates("30/1", "27400/1001") is True
 
         shots.check_cfr(tmp_path / "ok.mkv", "24000/1001", "24000/1001")
         with pytest.raises(SystemExit) as exc:
-            shots.check_cfr(tmp_path / "phone.mp4", "30/1", "27400/1001")
+            shots.check_cfr(tmp_path / "phone.mp4", "1000/1", "29850/1000")
         msg = str(exc.value)
         assert "VFR" in msg and "-fps_mode cfr" in msg
+        # Major 4 回归：r_frame_rate=1000/1 时间基绝不能拼出 -r 1000/1，应吸附至 30000/1001
+        assert "-r 1000/1" not in msg and "-r 30000/1001" in msg
 
-    def test_frames遇到meta标is_vfr直接拦截不调extract(self, tmp_path, monkeypatch):
+    def test_meta如实写入is_vfr_且build_frames_caption_frames均走真实probe_vfr拦截(self, tmp_path, monkeypatch):
+        from pipeline import ingest, paths as _paths
+
         vid = tmp_path / "vfr.mp4"
         vid.write_bytes(b"stub")
+        monkeypatch.setattr(_paths, "_CONF", {"visual": {"scene_threshold": {"电影": 10.0}}})
+
+        # Blocker 6 回归：shots.meta() 必须落盘 is_vfr
+        m_vfr = shots.meta("电影", 1, 1, {"path": str(vid), "duration": 100.0, "fps": "30/1", "is_vfr": True})
+        assert m_vfr["is_vfr"] is True
+        m_cfr = shots.meta("电影", 1, 1, {"path": str(vid), "duration": 100.0, "fps": "24000/1001"})
+        assert m_cfr["is_vfr"] is False
+
+        # 老 sources.json 缺 is_vfr 字段时，shots.build() 在 scan() 之前先走 _probe_vfr 拦截
+        monkeypatch.setattr(ingest, "load_sources", lambda a: {"S01E01": {"path": str(vid), "duration": 100.0, "fps": "30/1"}})
+        monkeypatch.setattr(shots, "_probe_vfr", lambda p: ("1000/1", "29850/1000", "progressive"))
+        monkeypatch.setattr(shots, "scan", lambda *a, **k: pytest.fail("VFR 应在 scan() 解码前拦截"))
+        with pytest.raises(SystemExit, match="VFR"):
+            shots.build(vid, "电影", 1, 1, out_dir=tmp_path / "shots")
+
+        # 镜头表无 is_vfr（老产物）时，frames() 与 caption_frames() 均经 _probe_vfr 拦截
         shots_dir = tmp_path / "shots"
-        shots_dir.mkdir()
+        shots_dir.mkdir(exist_ok=True)
         (shots_dir / "电影_S01E01.json").write_text(json.dumps({
             "meta": {
                 "kind": "shots", "anime": "电影", "season": 1, "episode": 1,
                 "scene_threshold": 10.0, "min_shot": 0.5,
-                "duration": 100.0, "fps": "30/1", "source": str(vid), "is_vfr": True,
+                "duration": 100.0, "fps": "30/1", "source": str(vid),
             },
             "cuts": [],
             "shots": [{"i": 0, "start": 0.0, "end": 100.0, "rep": 50.0}],
@@ -634,4 +657,6 @@ class TestVfrGuard:
         monkeypatch.setattr(shots, "_extract", lambda *a, **k: pytest.fail("VFR 应在抽帧前拦截"))
         with pytest.raises(SystemExit, match="VFR"):
             shots.frames("电影", "S01E01", out_dir=shots_dir, dest_dir=tmp_path / "fr", check_config=False)
+        with pytest.raises(SystemExit, match="VFR"):
+            shots.caption_frames("电影", "S01E01", out_dir=shots_dir, dest_dir=tmp_path / "fr", check_config=False)
 
