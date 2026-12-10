@@ -1,7 +1,7 @@
 // 02.5 停机点编辑器（Spec 11 §2.2/§4.4）：CodeMirror 6 源码编辑器 + markdown-it 预览 + 工具条 + 人审要点侧栏。
 //
 // 写路径只有一条：人的显式点击 → host → spawn `ava <期> /save-script`（stdin 传正文、指纹不符拒存）。
-// 「封板」经 `/seal-script`（core 内跑终端同一条 `git diff --no-index`，空 diff 拒封）。
+// 「封板」经 `/seal-script`（有草稿且有改动走 `git diff --no-index`，缺草稿/免改落显式留痕，D182）。
 // 「机检」spawn `pipeline.check_script`，PASS/FAIL/INFO 原文照传——UI 不解析判定语义。
 //
 // 脏状态纪律（红队 🔴-2）：dirty 时「封板」与「从草稿新建」禁用——封板对象必须是磁盘上人已确认的版本。

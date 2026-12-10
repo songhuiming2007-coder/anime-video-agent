@@ -1971,7 +1971,7 @@ export class HostService {
     return { size: fp.size, mtimeNs: fp.mtime_ns.toString() };
   }
 
-  /** 封板：core 内同一条 `git diff --no-index`，空 diff 拒封（core 侧退出 1）。 */
+  /** 封板：有草稿且有改动走 `git diff --no-index`，缺草稿/免改时落显式封板留痕（D182）。 */
   private async scriptSeal(e: EpisodeEntry): Promise<{ bytes: number }> {
     const r = await this.core("SEAL_SCRIPT", { ep: e.abs });
     const tails = { stdoutTail: r.stdoutTail, stderrTail: r.stderrTail };

@@ -309,3 +309,17 @@ def test_给AVA的提示不喊口号() -> None:
     texts = [n.value for n in ast.walk(ast.parse(src)) if isinstance(n, ast.Constant) and isinstance(n.value, str)]
     loud = [t for t in texts if any(m in t for m in ("🛑", "严禁", "！"))]
     assert loud == [], loud
+
+
+@pytest.mark.parametrize("bad_manifest", ["", "{broken", "[]", '{"segments": "bad"}'])
+def test_status_corrupt_audio_manifest_stays_at_02_5(tmp_path: Path, bad_manifest: str):
+    """D182：03-audio/manifest.json 为空/损坏/非对象/segments 非列表时，不得误判已过 03 配音。"""
+    (tmp_path / "01-topic.md").write_text("# Topic\n类型：杂谈\n", encoding="utf-8")
+    (tmp_path / "02-script.md").write_text("# Script\n", encoding="utf-8")
+    audio_dir = tmp_path / "03-audio"
+    audio_dir.mkdir()
+    (audio_dir / "manifest.json").write_text(bad_manifest, encoding="utf-8")
+    status = inspect_episode(tmp_path)
+    assert status.current_step == "02.5 人审改稿"
+    assert status.is_blocked is True
+    assert "03 配音" not in status.completed_steps

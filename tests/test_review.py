@@ -95,24 +95,41 @@ class TestApprove:
 
 
 class TestThumbPath:
+    SRC_A = "data/library/raw/anime/SP01.mp4"
+    SRC_B = "data/library/raw/anime/SP02.mp4"
+    SRC_PATCH_SAME_NAME = "data/episodes/ep1/04-patch/SP01.mp4"
+
     def test_same_content_same_name(self):
-        # 内容不变，重跑要能复用旧图——这就是缓存存在的意义，不能测没了
-        a = _thumb_path(Path("/x"), "s04c1", 525.61, 7.479, 0)
-        b = _thumb_path(Path("/x"), "s04c1", 525.61, 7.479, 0)
-        assert a == b
+        # 同一片源同起止秒数，重跑要能稳定命中旧图缓存——这就是缓存存在的意义，不能测没了
+        a = _thumb_path(Path("/x"), "s04c1", 525.61, 7.479, 0, self.SRC_A)
+        b = _thumb_path(Path("/x"), "s04c1", 525.61, 7.479, 0, Path(self.SRC_A))
+        c = _thumb_path(Path("/x"), "s04c1", 525.61, 7.479, 0, "data/library//raw/anime/./SP01.mp4")
+        assert a == b == c
 
     def test_start_change_changes_name(self):
         # 换排片最常改的就是 start——文件名必须跟着变，
         # 否则旧缩略图会被 `if not p.exists()` 当成最新的直接复用
-        a = _thumb_path(Path("/x"), "s04c1", 625.0, 7.479, 0)
-        b = _thumb_path(Path("/x"), "s04c1", 525.61, 7.479, 0)
+        a = _thumb_path(Path("/x"), "s04c1", 625.0, 7.479, 0, self.SRC_A)
+        b = _thumb_path(Path("/x"), "s04c1", 525.61, 7.479, 0, self.SRC_A)
         assert a != b
 
     def test_dur_change_changes_name(self):
         # dur 决定中点/出点帧落在哪一秒，同样得反映进文件名，
         # 不然只改 dur 也会撞上同一个陈旧缓存问题
-        a = _thumb_path(Path("/x"), "s04c1", 525.61, 7.479, 1)
-        b = _thumb_path(Path("/x"), "s04c1", 525.61, 5.0, 1)
+        a = _thumb_path(Path("/x"), "s04c1", 525.61, 7.479, 1, self.SRC_A)
+        b = _thumb_path(Path("/x"), "s04c1", 525.61, 5.0, 1, self.SRC_A)
+        assert a != b
+
+    def test_cross_sp_source_change_same_start_dur_changes_name(self):
+        """D183：跨 SP 换源（即使 tag/start/dur/n 完全相同）必须产出不同缓存路径，绝不撞缓存。"""
+        a = _thumb_path(Path("/x"), "s04c1", 12.50, 4.00, 0, self.SRC_A)
+        b = _thumb_path(Path("/x"), "s04c1", 12.50, 4.00, 0, self.SRC_B)
+        assert a != b
+
+    def test_cross_pool_same_basename_changes_name(self):
+        """D183：主库与补丁池含同名 SP01.mp4 时，按完整归一化路径哈希仍必区分。"""
+        a = _thumb_path(Path("/x"), "s04c1", 12.50, 4.00, 0, self.SRC_A)
+        b = _thumb_path(Path("/x"), "s04c1", 12.50, 4.00, 0, self.SRC_PATCH_SAME_NAME)
         assert a != b
 
 

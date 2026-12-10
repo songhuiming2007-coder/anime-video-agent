@@ -548,6 +548,19 @@ def _locked_approvals(
                     lock_fh.close()
 
 
+def _stage_passed(ep_dir: Path, stop: str) -> bool:
+    """停机点对应工序已被下游物理产物越过（§2.3 条件 3 / D182）。
+
+    - 02.5：03-audio/manifest.json 已落盘且有效（已过 03 配音，不再悬置 02.5 封板卡）
+    - 03.5：04-clips.json 已存在（status.py 退出条件）
+    """
+    if stop == "02.5":
+        return align.has_valid_audio_manifest(ep_dir)
+    if stop == "03.5":
+        return (ep_dir / "04-clips.json").exists()
+    return False
+
+
 def _ensure_pending_locked(
     state: _StoreState,
     ep_dir: Path,
@@ -556,6 +569,8 @@ def _ensure_pending_locked(
     pending_events: list[tuple[str, dict[str, Any]]] | None = None,
 ) -> Approval | None:
     """在已持锁的 state 上幂等补建指定停机点的 pending（永不再进锁，v0.5 S3-R10）。"""
+    if _stage_passed(ep_dir, stop):
+        return None
     curr_fp = _fingerprint(ep_dir, _STOP_ARTIFACTS[stop])
 
     # 1. 已存在同 (类型, 指纹) 的 PENDING -> 幂等直接返回
@@ -649,14 +664,13 @@ def _self_heal_locked(
     pending_events: list[tuple[str, dict[str, Any]]] = []
     drifted_stops: list[ApprovalType] = []
 
-    # 1. 现有 PENDING 对象的「工序越过（§2.3 条件 3）」与「指纹漂移（§2.3 条件 2）」检测
+    # 1. 现有 PENDING 对象的「工序越过（§2.3 条件 3 / D182）」与「指纹漂移（§2.3 条件 2）」检测
     now = _utc_now_iso()
-    has_clips = (ep_dir / "04-clips.json").exists()
     for item in state.items:
         if item.status != ApprovalStatus.PENDING:
             continue
-        # §2.3 条件 3：03.5 在 04-clips.json 存在时（status.py:313 退出条件）自动转为 SUPERSEDED
-        if item.type == "03.5" and has_clips:
+        # §2.3 条件 3 / D182：02.5 在有效 03-audio/manifest.json 落地时、03.5 在 04-clips.json 存在时自动转为 SUPERSEDED
+        if _stage_passed(ep_dir, item.type):
             item.status = ApprovalStatus.SUPERSEDED
             item.resolved_at = now
             item.resolved_by = "artifact"
@@ -727,7 +741,11 @@ def _self_heal_locked(
         if curr_stop is not None:
             candidate_stops.append(curr_stop)
     for d_stop in drifted_stops:
-        if _STOP_GATE.get(d_stop) is not None and d_stop not in candidate_stops:
+        if (
+            _STOP_GATE.get(d_stop) is not None
+            and not _stage_passed(ep_dir, d_stop)
+            and d_stop not in candidate_stops
+        ):
             candidate_stops.append(d_stop)
 
     for stop in candidate_stops:
@@ -968,8 +986,8 @@ def approve(
                     f"审批对象 {approval_id} 类型为 {target_obj.type}，与请求的 {stop} 不符"
                 )
             if target_obj.status == ApprovalStatus.SUPERSEDED:
-                if stop == "03.5" and (ep_path / "04-clips.json").exists():
-                    raise ApprovalError("工序已越过 03.5，无需确认")
+                if _stage_passed(ep_path, stop):
+                    raise ApprovalError(f"工序已越过 {stop}，无需确认")
                 raise ApprovalError("对象已被替换（关联产物已变更），请重新审阅")
             if target_obj.status == ApprovalStatus.REJECTED:
                 raise ApprovalError(f"对象 {approval_id} 已处于 rejected 终态，不可异决策批准")
@@ -978,7 +996,7 @@ def approve(
                 t.stop == stop and t.reason == "stage_passed"
                 for t in transitions
             ):
-                raise ApprovalError("工序已越过 03.5，无需确认")
+                raise ApprovalError(f"工序已越过 {stop}，无需确认")
             # 未给 id（仅 REPL）：若本次自愈刚把同类型对象转为 SUPERSEDED，拒绝操作替身
             if any(
                 t.stop == stop and t.to_status == ApprovalStatus.SUPERSEDED
@@ -1004,12 +1022,12 @@ def approve(
                         target_obj = item
                         break
             if target_obj is None:
-                if stop == "03.5" and (ep_path / "04-clips.json").exists():
-                    raise ApprovalError("工序已越过 03.5，无需确认")
+                if _stage_passed(ep_path, stop):
+                    raise ApprovalError(f"工序已越过 {stop}，无需确认")
                 raise ApprovalError(f"当期不存在停机点 {stop} 的待审批对象")
             if target_obj.status == ApprovalStatus.SUPERSEDED:
-                if stop == "03.5" and (ep_path / "04-clips.json").exists():
-                    raise ApprovalError("工序已越过 03.5，无需确认")
+                if _stage_passed(ep_path, stop):
+                    raise ApprovalError(f"工序已越过 {stop}，无需确认")
                 raise ApprovalError("对象已被替换（关联产物已变更），请重新审阅")
             if target_obj.status == ApprovalStatus.REJECTED:
                 raise ApprovalError(f"停机点 {stop} 对象已处于 rejected 终态，不可异决策批准")
@@ -1155,8 +1173,8 @@ def reject(
                     f"审批对象 {approval_id} 类型为 {target_obj.type}，与请求的 {stop} 不符"
                 )
             if target_obj.status == ApprovalStatus.SUPERSEDED:
-                if stop == "03.5" and (ep_path / "04-clips.json").exists():
-                    raise ApprovalError("工序已越过 03.5，无需确认")
+                if _stage_passed(ep_path, stop):
+                    raise ApprovalError(f"工序已越过 {stop}，无需确认")
                 raise ApprovalError("对象已被替换（关联产物已变更），请重新审阅")
             if target_obj.status == ApprovalStatus.APPROVED:
                 raise ApprovalError(f"对象 {approval_id} 已处于 approved 终态，不可异决策打回")
@@ -1165,7 +1183,7 @@ def reject(
                 t.stop == stop and t.reason == "stage_passed"
                 for t in transitions
             ):
-                raise ApprovalError("工序已越过 03.5，无需确认")
+                raise ApprovalError(f"工序已越过 {stop}，无需确认")
             if any(
                 t.stop == stop and t.to_status == ApprovalStatus.SUPERSEDED
                 for t in transitions
@@ -1181,12 +1199,12 @@ def reject(
                         target_obj = item
                         break
             if target_obj is None:
-                if stop == "03.5" and (ep_path / "04-clips.json").exists():
-                    raise ApprovalError("工序已越过 03.5，无需确认")
+                if _stage_passed(ep_path, stop):
+                    raise ApprovalError(f"工序已越过 {stop}，无需确认")
                 raise ApprovalError(f"当期不存在停机点 {stop} 的待审批对象")
             if target_obj.status == ApprovalStatus.SUPERSEDED:
-                if stop == "03.5" and (ep_path / "04-clips.json").exists():
-                    raise ApprovalError("工序已越过 03.5，无需确认")
+                if _stage_passed(ep_path, stop):
+                    raise ApprovalError(f"工序已越过 {stop}，无需确认")
                 raise ApprovalError("对象已被替换（关联产物已变更），请重新审阅")
             if target_obj.status == ApprovalStatus.APPROVED:
                 raise ApprovalError(f"停机点 {stop} 对象已处于 approved 终态，不可异决策打回")

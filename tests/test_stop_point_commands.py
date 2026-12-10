@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -220,32 +221,67 @@ class TestSealScript:
         assert patch.read_bytes() == expected
         assert capsys.readouterr().out.strip() == str(len(expected))
 
-    def test_空diff拒封且既有patch不被清空(self, repo, monkeypatch, capsys):
-        """MUT-6：空 diff 时写空文件 / 或改用 difflib 都会被这里挡住。"""
-        (repo / "02-diff.patch").write_text("上一轮的封板痕迹\n", encoding="utf-8")
+    def test_有草稿无改动显式封板留痕(self, repo, capsys):
+        """D182：人确认免改（草稿与终稿一致）时允许显式封板并落清晰留痕，过 02.5 物理闸门。"""
+        from pipeline.approvals import _gate_valid
+
         (repo / "02-script.draft.md").write_text(SCRIPT, encoding="utf-8")   # 与正稿一致
         rc = run_cli(repo, "/seal-script")
-        assert rc == 1
-        assert (repo / "02-diff.patch").read_text(encoding="utf-8") == "上一轮的封板痕迹\n"
-        assert "未做任何修改" in capsys.readouterr().err
+        assert rc == 0
+        patch = repo / "02-diff.patch"
+        assert patch.exists()
+        raw = patch.read_bytes()
+        assert capsys.readouterr().out.strip() == str(len(raw))
+        text = raw.decode("utf-8")
+        expected_sha = hashlib.sha256((repo / "02-script.md").read_bytes()).hexdigest()
+        assert "# reason: no_diff" in text
+        assert "# draft: 02-script.draft.md" in text
+        assert f"# sha256: {expected_sha}" in text
+        assert _gate_valid(repo, "02.5") is True
 
-    def test_缺draft退1(self, repo, capsys):
+    def test_无草稿直接定稿显式封板留痕(self, repo, capsys):
+        """D182：无 02-script.draft.md（人直接写定稿）时允许显式封板并落清晰留痕。"""
+        from pipeline.approvals import _gate_valid
+
         (repo / "02-script.draft.md").unlink()
-        assert run_cli(repo, "/seal-script") == 1
-        assert not (repo / "02-diff.patch").exists()
+        assert run_cli(repo, "/seal-script") == 0
+        patch = repo / "02-diff.patch"
+        assert patch.exists()
+        raw = patch.read_bytes()
+        assert capsys.readouterr().out.strip() == str(len(raw))
+        text = raw.decode("utf-8")
+        expected_sha = hashlib.sha256((repo / "02-script.md").read_bytes()).hexdigest()
+        assert "# reason: no_draft" in text
+        assert "# draft:" not in text
+        assert f"# sha256: {expected_sha}" in text
+        assert _gate_valid(repo, "02.5") is True
 
     def test_缺正稿退1(self, repo):
         (repo / "02-script.md").unlink()
         assert run_cli(repo, "/seal-script") == 1
 
-    def test_有待核标记拒封(self, repo, capsys):
-        """D104：封板即过 02.5，稿里还留着【待核】就不写 02-diff.patch。"""
+    def test_有待核标记拒封_无论有无草稿或零改动(self, repo, capsys):
+        """D104 + D182：封板即过 02.5，稿里还留着【待核】【待你定】无论有无草稿一律拒封且不覆盖既有 patch。"""
         script = repo / "02-script.md"
-        script.write_text(script.read_text(encoding="utf-8") + "\n## 段落 99\n配音：尾巴。【待核：出处】\n",
-                          encoding="utf-8")
+        marked = script.read_text(encoding="utf-8") + "\n## 段落 99\n配音：尾巴。【待核：出处】\n"
+        script.write_text(marked, encoding="utf-8")
+        # ① 有草稿有改动 + 待核 → 拒封
         assert run_cli(repo, "/seal-script") == 1
         assert not (repo / "02-diff.patch").exists()
         assert "段99" in capsys.readouterr().err
+        # ② 有草稿无改动 + 待核 → 仍拒封，且既有 patch 不被改写
+        (repo / "02-script.draft.md").write_text(marked, encoding="utf-8")
+        (repo / "02-diff.patch").write_text("上一轮的封板痕迹\n", encoding="utf-8")
+        assert run_cli(repo, "/seal-script") == 1
+        assert (repo / "02-diff.patch").read_text(encoding="utf-8") == "上一轮的封板痕迹\n"
+        assert "段99" in capsys.readouterr().err
+        # ③ 无草稿 + 待你定 → 仍拒封
+        (repo / "02-script.draft.md").unlink()
+        (repo / "02-diff.patch").unlink()
+        script.write_text(SCRIPT + "\n## 段落 88\n配音：待定。【待你定：收束】\n", encoding="utf-8")
+        assert run_cli(repo, "/seal-script") == 1
+        assert not (repo / "02-diff.patch").exists()
+        assert "段88" in capsys.readouterr().err
 
 
 # ---------------------------------------------------------------------------
@@ -704,7 +740,7 @@ def test_停机点子命令在最小_PATH_下行为不变(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# D48：批准 02.5 时自动封板（封板缺失或过期才封；零改动拒且不批准）
+# D48 + D182：批准 02.5 时自动封板（含缺草稿/免改显式封板；带待办标记仍拒；已过 03 不写补丁）
 # ---------------------------------------------------------------------------
 
 
@@ -750,16 +786,51 @@ class TestD48ApproveSeals:
         assert cli._handle_repl_approve(ep_025, f"/approve 02.5 --id {aid}", {}) == 0
         assert (ep_025 / "02-diff.patch").stat().st_size > 0
 
-    def test_零改动拒封且不批准(self, ep_025, capsys):
+    def test_有草稿无改动批准自动显式封板(self, ep_025, capsys):
+        """D182：人审确认免改（草稿与正稿一致）→ 批准 02.5 自动落 no_diff 封板留痕并批准。"""
         (ep_025 / "02-script.draft.md").write_text(SCRIPT, encoding="utf-8")
+        aid = _pending_025(ep_025)
+        assert run_cli(ep_025, "/approve", "02.5", "--id", aid) == 0
+        out = capsys.readouterr().out
+        assert "已封板" in out
+        patch = ep_025 / "02-diff.patch"
+        assert patch.exists() and "# reason: no_diff" in patch.read_text(encoding="utf-8")
+        assert _status_of(ep_025, aid).endswith("APPROVED")
+
+    def test_无草稿直接定稿批准自动显式封板(self, ep_025, capsys):
+        """D182：缺 02-script.draft.md 直接定稿 → 批准 02.5 自动落 no_draft 封板留痕并批准。"""
+        (ep_025 / "02-script.draft.md").unlink()
+        aid = _pending_025(ep_025)
+        assert run_cli(ep_025, "/approve", "02.5", "--id", aid) == 0
+        patch = ep_025 / "02-diff.patch"
+        assert patch.exists() and "# reason: no_draft" in patch.read_text(encoding="utf-8")
+        assert _status_of(ep_025, aid).endswith("APPROVED")
+
+    def test_含待办标记批准仍拒封且不批准(self, ep_025, capsys):
+        """D104 + D182：无草稿但带【待核】标记 → 封板失败即停，不写 patch、不批准。"""
+        (ep_025 / "02-script.draft.md").unlink()
+        (ep_025 / "02-script.md").write_text(SCRIPT + "\n## 段落 9\n配音：待查。【待核：出处】\n", encoding="utf-8")
         aid = _pending_025(ep_025)
         assert run_cli(ep_025, "/approve", "02.5", "--id", aid) == 1
         err = capsys.readouterr().err
-        assert "未做任何修改" in err
-        # 封板失败就停：不再去调批准（否则人还会看到一条「解封物缺失」，两条原因叠在一起）
-        assert "解封物缺失" not in err
+        assert "待办标记" in err and "解封物缺失" not in err
         assert not (ep_025 / "02-diff.patch").exists()
         assert not _status_of(ep_025, aid).endswith("APPROVED")
+
+    def test_已过03配音后批准02_5不写补丁并报已越过(self, ep_025, capsys):
+        """D182：有效 03-audio/manifest.json 已落地时，/approve 02.5 不额外写 02-diff.patch 并报已越过。"""
+        aid = _pending_025(ep_025)
+        audio_dir = ep_025 / "03-audio"
+        audio_dir.mkdir()
+        (audio_dir / "manifest.json").write_text(
+            json.dumps({"segments": [{"index": 1, "duration": 4.0}]}),
+            encoding="utf-8",
+        )
+        assert run_cli(ep_025, "/approve", "02.5", "--id", aid) == 1
+        err = capsys.readouterr().err
+        assert "工序已越过 02.5，无需确认" in err
+        assert not (ep_025 / "02-diff.patch").exists()
+        assert _status_of(ep_025, aid).endswith("SUPERSEDED")
 
     def test_封板新鲜时不重封(self, ep_025):
         aid = _pending_025(ep_025)  # 先有待审项（封板后状态就越过 02.5 了）

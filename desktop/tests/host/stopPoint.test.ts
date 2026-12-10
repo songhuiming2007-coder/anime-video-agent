@@ -105,25 +105,41 @@ describe("Spec 11 TD-5 / TC-5：SAVE_SCRIPT 的指纹纪律（host ↔ core 真�
   });
 });
 
-describe("Spec 11 TC-6：SEAL_SCRIPT 空 diff 拒封", () => {
-  it("有 diff → 落补丁且返回字节数；无 diff → E_CORE「未做任何修改」且既有补丁不被清空", async () => {
+describe("Spec 11 TC-6 / D182：SEAL_SCRIPT 封板（diff / 免改 / 无草稿 / 待办标记拒封）", () => {
+  it("有 diff 落真 git diff；无 diff / 无草稿落显式封板留痕；含待办标记拒封且既有补丁不被清空", async () => {
     const { svc } = await startService();
-    // 让正稿 = 草稿 + 一处改动
-    writeFileSync(join(epAbs, "02-script.md"), SCRIPT);
-    writeFileSync(join(epAbs, "02-script.draft.md"), DRAFT);
-    const r = (await svc.dispatch("script.seal", { epKey: "SP11" })) as { bytes: number };
-    expect(r.bytes).toBeGreaterThan(0);
     const patchPath = join(epAbs, "02-diff.patch");
-    const patch = readFileSync(patchPath, "utf-8");
-    expect(patch).toContain("---");
-    // 手工 git diff --no-index 对照：字节一致（有差异时 git 退 1，故用 spawnSync）
-    const manual = spawnSync("/usr/bin/git", ["diff", "--no-index", "02-script.draft.md", "02-script.md"], { cwd: epAbs, encoding: "utf-8" });
-    expect(manual.status).toBe(1);
-    expect(patch).toBe(manual.stdout);
-    // 让两者相同 → 拒封
-    writeFileSync(join(epAbs, "02-script.draft.md"), SCRIPT);
-    await expect(svc.dispatch("script.seal", { epKey: "SP11" })).rejects.toMatchObject({ code: "E_CORE" });
-    expect(readFileSync(patchPath, "utf-8")).toBe(patch); // 既有补丁不被清空
+    try {
+      // 1. 有草稿有改动 → 落补丁与手工 git diff --no-index 逐字节一致
+      writeFileSync(join(epAbs, "02-script.md"), SCRIPT);
+      writeFileSync(join(epAbs, "02-script.draft.md"), DRAFT);
+      const r = (await svc.dispatch("script.seal", { epKey: "SP11" })) as { bytes: number };
+      expect(r.bytes).toBeGreaterThan(0);
+      const patch = readFileSync(patchPath, "utf-8");
+      expect(patch).toContain("---");
+      const manual = spawnSync("/usr/bin/git", ["diff", "--no-index", "02-script.draft.md", "02-script.md"], { cwd: epAbs, encoding: "utf-8" });
+      expect(manual.status).toBe(1);
+      expect(patch).toBe(manual.stdout);
+      // 2. 草稿与终稿一致（免改）→ 显式封板留痕
+      writeFileSync(join(epAbs, "02-script.draft.md"), SCRIPT);
+      const rNoDiff = (await svc.dispatch("script.seal", { epKey: "SP11" })) as { bytes: number };
+      expect(rNoDiff.bytes).toBeGreaterThan(0);
+      const noDiffPatch = readFileSync(patchPath, "utf-8");
+      expect(noDiffPatch).toContain("# reason: no_diff");
+      // 3. 无草稿直接定稿 → 显式封板留痕
+      execFileSync("/bin/rm", ["-f", join(epAbs, "02-script.draft.md")]);
+      const rNoDraft = (await svc.dispatch("script.seal", { epKey: "SP11" })) as { bytes: number };
+      expect(rNoDraft.bytes).toBeGreaterThan(0);
+      const noDraftPatch = readFileSync(patchPath, "utf-8");
+      expect(noDraftPatch).toContain("# reason: no_draft");
+      // 4. 含【待核】标记 → 拒封且既有补丁不被清空
+      writeFileSync(join(epAbs, "02-script.md"), `${SCRIPT}\n## 段落 9\n配音：尾巴。【待核：出处】\n`);
+      await expect(svc.dispatch("script.seal", { epKey: "SP11" })).rejects.toMatchObject({ code: "E_CORE" });
+      expect(readFileSync(patchPath, "utf-8")).toBe(noDraftPatch);
+    } finally {
+      writeFileSync(join(epAbs, "02-script.md"), SCRIPT);
+      writeFileSync(join(epAbs, "02-script.draft.md"), DRAFT);
+    }
   });
 });
 

@@ -568,3 +568,23 @@ class TestScanDuration:
         partial_cuts = shots.scan(vid, duration=3.0)
         assert any(abs(t - 1.5) < 0.1 for t, _ in partial_cuts)
         assert all(t <= 3.05 for t, _ in partial_cuts)
+
+
+class TestShotsCliHelp:
+    """argparse help 字符串中的 `%` 须转义为 `%%`，否则 `--help` 直接抛 ValueError。"""
+
+    def test_help_and_subcommands_render_without_value_error(self, monkeypatch, capsys):
+        import sys
+
+        for argv in (
+            ["shots", "--help"],
+            ["shots", "build", "--help"],
+            ["shots", "caption-frames", "--help"],
+        ):
+            monkeypatch.setattr(sys, "argv", argv)
+            with pytest.raises(SystemExit) as exc:
+                shots.main()
+            assert exc.value.code == 0, argv
+        out = capsys.readouterr().out
+        assert "25/50/75%" in out
+        assert "SP%02d" in out

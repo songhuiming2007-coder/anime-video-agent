@@ -13,7 +13,7 @@ import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from .align import has_clips_approved_diff
+from .align import has_clips_approved_diff, has_valid_audio_manifest
 
 _SHELL_UNSAFE = set(" \t\n\r\"'\\$&;|<>()[]*?#~")
 
@@ -205,7 +205,7 @@ def _detect_advisories(d: Path) -> list[str]:
     # 7. 02.8 对抗审查还没跑（D48 ②，2026-10-09 人裁决：只提示、不拦）。只在有稿件、还没配音时提示
     try:
         has_script = (d / "02-script.draft.md").exists() or (d / "02-script.md").exists()
-        if has_script and not (d / "02-adversarial.md").exists() and not (d / "03-audio" / "manifest.json").exists():
+        if has_script and not (d / "02-adversarial.md").exists() and not has_valid_audio_manifest(d):
             advisories.append("02.8 对抗审查还没跑：`adversarial`（审事实、衔接、语言；只提示不拦）")
     except OSError as e:
         advisories.append(f"02.8 报告检查失败：{e}")
@@ -294,7 +294,7 @@ def _inspect_episode_core(d: Path) -> EpisodeStatus:
     has_script_draft = (d / "02-script.draft.md").exists()
     has_script = (d / "02-script.md").exists()
     has_diff = (d / "02-diff.patch").exists()
-    has_audio = (d / "03-audio" / "manifest.json").exists()
+    has_audio = has_valid_audio_manifest(d)
     has_clips = (d / "04-clips.json").exists()
     has_approved = (d / "04-clips.approved.json").exists()
     has_final = (d / "05-final.mp4").exists()

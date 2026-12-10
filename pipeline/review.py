@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html
 import json
 import os
@@ -85,20 +86,29 @@ def _align_txt(seg: dict, audio_seg: dict | None, manifest_present: bool) -> str
     return f"　{txt}"
 
 
-def _thumb_path(dest_dir: Path, tag: str, start: float, dur: float, n: int) -> Path:
+def _source_key(source: str | Path) -> str:
+    """将片源路径归一化后压成 10 位 SHA-256 短哈希（D183，纯函数，零 I/O）。
+
+    用完整归一化路径而非仅文件名/SP 号：跨番或主池 vs 补丁池可能出现同名 `SP01.mp4`，
+    按路径哈希保证跨源替换必改缓存键、同源路径等价写法（如冗余斜杠）稳定命中缓存。
+    """
+    raw = str(source)
+    norm = Path(os.path.normpath(raw)).as_posix() if raw else ""
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:10]
+
+
+def _thumb_path(dest_dir: Path, tag: str, start: float, dur: float, n: int,
+                source: str | Path) -> Path:
     """三帧其中一帧该落盘的路径。
 
-    **文件名里编进 start/dur，不是纯序号。** 换排片时 (段号, clip 序号) 不变，
-    只有 start/dur 变——不管是人工改 `04-clips.json`，还是重跑 `clips.py`
-    换了检索结果。纯序号命名（`s04c1-0.jpg`）会让 `_frames()` 的
-    `if not p.exists()` 把旧图当成「已经是最新的」直接复用，审图页看到的
-    还是上一版画面（2026-08-10 踩过：手改 start 换镜头，重跑 review 后
-    三帧原地不动，是上一条台词的画面，而且不报错）。带上 start/dur 后
-    内容一变文件名跟着变，旧文件成为孤儿——不需要额外的失效逻辑，
-    孤儿本来就是可重生成的中间缓存（`04-thumbs/`），清理约定见 CLAUDE.md，
-    这里不自动删。
+    **文件名里编进片源哈希与 start/dur，不是纯序号。** 换排片时 (段号, clip 序号) 不变，
+    可能是改了 start/dur，也可能是跨 SP / 跨池换源却恰好命中同一起止秒数（D183）。
+    纯序号命名（`s04c1-0.jpg`）或仅带 start/dur 会让 `_frames()` 的 `if not p.exists()`
+    把旧图当成「已经是最新的」直接复用，审图页看到的还是上一版画面且不报错。
+    带上片源短哈希与 start/dur 后，任一要素变化文件名即变化，旧文件成为孤儿——
+    不需要额外的失效逻辑，孤儿本来就是可重生成的中间缓存（`04-thumbs/`），这里不自动删。
     """
-    return dest_dir / f"{tag}-{start:.2f}-{dur:.2f}-{n}.jpg"
+    return dest_dir / f"{tag}-{_source_key(source)}-{start:.2f}-{dur:.2f}-{n}.jpg"
 
 
 def _frames(clip: dict, dest_dir: Path, tag: str) -> list[Path]:
@@ -107,11 +117,11 @@ def _frames(clip: dict, dest_dir: Path, tag: str) -> list[Path]:
     三帧而不是一帧，是因为一个片段里镜头可能切换——只看中间帧会漏掉
     「前半段是对的人、后半段切走了」这种情况，而那正是要抓的错。
     """
-    start, dur = clip["start"], clip["dur"]
+    start, dur, source = clip["start"], clip["dur"], clip["source"]
     ts = [start + EDGE, start + dur / 2, start + max(EDGE, dur - EDGE)]
     out = []
     for n, t in enumerate(ts):
-        p = _thumb_path(dest_dir, tag, start, dur, n)
+        p = _thumb_path(dest_dir, tag, start, dur, n, source)
         if not p.exists():
             subprocess.run(
                 # -ss 放在 -i 前面走关键帧快速定位；审图不需要帧级精确

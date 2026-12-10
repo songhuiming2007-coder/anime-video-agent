@@ -830,7 +830,7 @@ def main() -> int:
     f.add_argument("episode", help="SxxEyy 或 SPxx")
 
     cf = sub.add_parser("caption-frames",
-                        help="抽 VLM 打标专用帧：长镜头三帧（25/50/75%），其余单帧")
+                        help="抽 VLM 打标专用帧：长镜头三帧（25/50/75%%），其余单帧")
     cf.add_argument("anime")
     cf.add_argument("episode", help="SxxEyy 或 SPxx")
 

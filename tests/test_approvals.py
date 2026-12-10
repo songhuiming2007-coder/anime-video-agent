@@ -1769,3 +1769,102 @@ def test_02_5_refuses_pending_marks(tmp_path: Path) -> None:
     os.utime(patch, ns=(ns, ns))
     ok = approve(ep, "02.5", approval_id=fresh.approval_id, source="cli")
     assert ok.status == ApprovalStatus.APPROVED
+
+
+def test_02_5_stage_passed_by_audio_manifest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """D182：有效 03-audio/manifest.json 落地后，不再悬置/重建 02.5 阻断卡；损坏清单不误放行。"""
+    from pipeline import jobs
+
+    ep = _make_episode_at_02_5(tmp_path, "ep-025-passed")
+    pub = jobs.EventPublisher(queue_capacity=64, data_root=tmp_path)
+    pub.start()
+    monkeypatch.setattr(jobs, "_GLOBAL_PUBLISHER", pub)
+
+    stale_status_025 = inspect_episode(ep)
+    assert stale_status_025.current_step == "02.5 人审改稿"
+    pending_025 = ensure_pending(ep, stale_status_025)
+    assert pending_025 is not None and pending_025.type == "02.5"
+
+    # 1. 反例：03-audio/manifest.json 为空/损坏 JSON/非对象/segments 非列表 → 不算已过 03，02.5 保持 PENDING
+    audio_dir = ep / "03-audio"
+    audio_dir.mkdir()
+    mf = audio_dir / "manifest.json"
+    for bad_text in ("", "{坏", "[]", json.dumps({"segments": "bad"})):
+        mf.write_text(bad_text, encoding="utf-8")
+        assert [p.type for p in list_pending(ep)] == ["02.5"], f"损坏清单 {bad_text!r} 不应清掉 02.5"
+        assert get(pending_025.approval_id, ep).status == ApprovalStatus.PENDING  # type: ignore[union-attr]
+
+    # 2. 有效 03-audio/manifest.json 落地（即使无 02-diff.patch）→ 02.5 转 SUPERSEDED(stage_passed)，切到 03.5
+    mf.write_text(
+        json.dumps({"segments": [{"index": 1, "duration": 4.0}]}),
+        encoding="utf-8",
+    )
+    with approvals._locked_approvals(ep) as st:
+        transitions = approvals._self_heal_locked(st, ep)
+    assert any(
+        t.approval_id == pending_025.approval_id
+        and t.stop == "02.5"
+        and t.to_status == ApprovalStatus.SUPERSEDED
+        and t.reason == "stage_passed"
+        for t in transitions
+    ), f"应产生 02.5 reason='stage_passed' 转移，实际: {transitions}"
+
+    pendings = list_pending(ep)
+    assert all(p.type != "02.5" for p in pendings), "已过 03 配音后不得再悬置 02.5"
+    assert [p.type for p in pendings] == ["03.5"]
+    stored = get(pending_025.approval_id, ep)
+    assert stored is not None and stored.status == ApprovalStatus.SUPERSEDED and stored.resolved_by == "artifact"
+
+    card = build_status_card(ep)
+    assert "待审批: 02.5" not in card
+    assert "待审批: 03.5 配音顺听" in card
+
+    # 3. 传过期 status 或改写 02-script.md 触发指纹漂移，均绝不重建 02.5
+    assert ensure_pending(ep, stale_status_025) is None
+    (ep / "02-script.md").write_text("## 段落 1\n配音：03.5 后改了一句。\n", encoding="utf-8")
+    assert all(p.type != "02.5" for p in list_pending(ep))
+
+    # 4. 此时对 02.5 调 approve / reject 统一报「工序已越过 02.5，无需确认」
+    with pytest.raises(ApprovalError, match="工序已越过 02.5，无需确认"):
+        approve(ep, "02.5")
+    with pytest.raises(ApprovalError, match="工序已越过 02.5，无需确认"):
+        approve(ep, "02.5", approval_id=pending_025.approval_id)
+    with pytest.raises(ApprovalError, match="工序已越过 02.5，无需确认"):
+        reject(ep, "02.5", {"target": "s01", "problem": "测试"}, approval_id=pending_025.approval_id)
+
+    # 5. 事件镜像：02.5 恰好一条 superseded，且无后续二次 REQUESTED
+    pub.close()
+    evts = [json.loads(ln) for ln in (ep / "events.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    resolved_025 = [
+        e for e in evts
+        if e["type"] == "approval_resolved"
+        and e["payload"].get("stop") == "02.5"
+        and e["payload"].get("decision") == "superseded"
+    ]
+    assert len(resolved_025) == 1
+    assert resolved_025[0]["payload"]["approval_id"] == pending_025.approval_id
+    requested_025 = [
+        e for e in evts
+        if e["type"] == "approval_requested" and e["payload"].get("stop") == "02.5"
+    ]
+    assert len(requested_025) == 1
+
+
+def test_02_5_pending_plus_script_drift_after_audio_never_rebuilds(tmp_path: Path) -> None:
+    """D182 边界：02.5 尚为 PENDING 且 02-script.md 已改动、同时 03-audio/manifest.json 已落地 → 不进 drifted_stops 重建。"""
+    ep = _make_episode_at_02_5(tmp_path, "ep-025-drift-after-audio")
+    pending_025 = ensure_pending(ep)
+    assert pending_025 is not None and pending_025.type == "02.5"
+
+    # 同时改写 02-script.md（制造指纹漂移）并落下有效 03-audio/manifest.json
+    (ep / "02-script.md").write_text("## 段落 1\n配音：改过的台词。\n", encoding="utf-8")
+    audio_dir = ep / "03-audio"
+    audio_dir.mkdir()
+    (audio_dir / "manifest.json").write_text(
+        json.dumps({"segments": [{"index": 1, "duration": 3.5}]}),
+        encoding="utf-8",
+    )
+
+    pendings = list_pending(ep)
+    assert [p.type for p in pendings] == ["03.5"]
+    assert get(pending_025.approval_id, ep).status == ApprovalStatus.SUPERSEDED  # type: ignore[union-attr]

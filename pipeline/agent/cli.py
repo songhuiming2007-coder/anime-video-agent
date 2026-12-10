@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import difflib
+import hashlib
 import io
 import json
 import os
@@ -1616,21 +1617,46 @@ def _cmd_save_script(ep_dir: Path | str, expect_size: int, expect_mtime_ns: int,
     return 0
 
 
-def _cmd_seal_script(ep_dir: Path | str) -> int:
-    """`/seal-script`：core 内跑终端同一条 `git diff --no-index`，空 diff 拒封（§2.2）。
+def _build_seal_record(reason: str, script: Path, draft_name: str | None = None) -> str:
+    """D182：缺草稿直接定稿或人审确认免改时的显式封板留痕文本（纯函数）。
 
-    产物与终端手工封板字节一致：同一个 git 二进制、同一组参数、cwd 同为期目录。
-    shell 重定向无法被 `shell: false` 的 spawn 闭集表达，所以才有了这个子命令。
+    以 `#` 注释头落入 `02-diff.patch`，与真实 `git diff --no-index` 清晰区分，同时记录
+    定稿此刻的字节数与 SHA-256 供审计，满足 02.5 物理闸门非空且新于 `02-script.md` 要求。
+    """
+    raw = script.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    title = (
+        "# 02.5 显式封板留痕（无草稿直接定稿）"
+        if reason == "no_draft"
+        else "# 02.5 显式封板留痕（人审确认免改，与草稿一致）"
+    )
+    lines = [
+        title,
+        f"# reason: {reason}",
+    ]
+    if draft_name:
+        lines.append(f"# draft: {draft_name}")
+    lines.extend([
+        f"# script: {script.name}",
+        f"# sha256: {digest}",
+        f"# bytes: {len(raw)}",
+    ])
+    return "\n".join(lines) + "\n"
+
+
+def _cmd_seal_script(ep_dir: Path | str) -> int:
+    """`/seal-script`：02.5 显式封板写 `02-diff.patch`（Spec 11 §2.2 + D104 + D182）。
+
+    - 有草稿且有改动：走 `git diff --no-index`，产物与终端手工封板逐字节一致；
+    - 缺草稿（人直接定稿）或草稿与终稿一致（人确认免改）：只要 `02-script.md` 在位且无
+      `【待核】/【待你定】` 标记，写入清晰可识别的显式封板留痕，不再硬阻断。
     """
     script = _episode_file(ep_dir, "02-script.md")
     draft = _episode_file(ep_dir, "02-script.draft.md")
     if not script.exists():
         print("[ERROR] 找不到 02-script.md，无法封板。", file=sys.stderr)
         return 1
-    if not draft.exists():
-        print("[ERROR] 找不到 02-script.draft.md（早期目录可能没有草稿），无法封板。", file=sys.stderr)
-        return 1
-    # D104：封板即过 02.5（status 凭 02-diff.patch 进 03），稿里还有待办标记就不封
+    # D104：封板即过 02.5（status 凭 02-diff.patch 进 03），无论有无草稿，稿里还有待办标记一律拒封
     from pipeline.approvals import _pending_marks_error
 
     marks_err = _pending_marks_error(script.parent, "02.5")
@@ -1638,17 +1664,22 @@ def _cmd_seal_script(ep_dir: Path | str) -> int:
         print(f"[ERROR] {marks_err}", file=sys.stderr)
         return 1
 
+    if not draft.exists():
+        patch_text = _build_seal_record("no_draft", script)
+        paths.atomic_write(script.parent / "02-diff.patch", patch_text)
+        print(len(patch_text.encode("utf-8")))
+        return 0
+
     proc = subprocess.run(
         ["git", "diff", "--no-index", draft.name, script.name],
         cwd=script.parent,
         capture_output=True,
     )
     if proc.returncode == 0:
-        print(
-            "[ERROR] 未做任何修改，无封板痕迹可留：未写 02-diff.patch（零改动不可封板）。",
-            file=sys.stderr,
-        )
-        return 1
+        patch_text = _build_seal_record("no_diff", script, draft_name=draft.name)
+        paths.atomic_write(script.parent / "02-diff.patch", patch_text)
+        print(len(patch_text.encode("utf-8")))
+        return 0
     if proc.returncode != 1:
         err = proc.stderr.decode("utf-8", errors="replace").strip()
         print(f"[ERROR] git diff 失败（退出码 {proc.returncode}）：{err}", file=sys.stderr)
@@ -1660,16 +1691,18 @@ def _cmd_seal_script(ep_dir: Path | str) -> int:
 
 
 def _seal_before_approve(ep_dir: Path | str, stop: str) -> int:
-    """D48：批准 02.5 时，封板缺失或已过期就先封板（与「封板」按钮、终端 `/seal-script` 同一条 `git diff`）。
+    """D48 / D182：批准 02.5 时，封板缺失或已过期就先封板（与「封板」按钮、终端 `/seal-script` 同源）。
 
     封板是确定性步骤，人点「批准」本身就是 02.5 的人审动作，不该再要人先去敲一条命令。
-    返回 0 = 可以继续批准；非 0 = 封板失败（如零改动），原样报错、不批准。
+    已越过 02.5（存在有效 03-audio/manifest.json）时不额外写补丁，交由 approve() 报已越过。
+    返回 0 = 可以继续批准；非 0 = 封板失败（如缺正稿或含待办标记），原样报错、不批准。
     """
     if stop != "02.5":
         return 0
-    from pipeline.approvals import _gate_valid
+    from pipeline.approvals import _gate_valid, _stage_passed
 
-    if _gate_valid(Path(ep_dir), "02.5"):
+    ep = Path(ep_dir)
+    if _stage_passed(ep, "02.5") or _gate_valid(ep, "02.5"):
         return 0
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
