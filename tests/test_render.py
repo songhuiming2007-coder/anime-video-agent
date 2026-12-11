@@ -1630,7 +1630,8 @@ class TestM2SoundbiteStereoAndSpSubs:
             "-i", str(vo_mono),
             "-filter_complex",
             "[0:a]anull[bed];[1:a]asplit=2[sc][vo];"
-            "[bed][sc]sidechaincompress=threshold=0.1:ratio=2.8:attack=25:release=380:knee=2[duck];"
+            f"[bed][sc]sidechaincompress=threshold={render.BGM_THRESHOLD}:ratio={render.BGM_RATIO}"
+            f":attack={render.BGM_ATTACK}:release={render.BGM_RELEASE}:makeup=1[duck];"
             "[duck][vo]amix=inputs=2:duration=longest:normalize=0[out]",
             "-map", "[out]", "-ac", "1", "-ar", "48000",
             "-c:a", "pcm_s16le", str(sc_mono_ref),
