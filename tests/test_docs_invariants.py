@@ -279,9 +279,17 @@ def test_m4_phase0_and_write_script_live_action_invariants():
 
     skill = (REPO_ROOT / "skills/write-script/SKILL.md").read_text(encoding="utf-8")
     assert "[拉片视听](genres/拉片视听.md)" in skill
-    assert "02-subtitles.json" in skill
+    assert "02-subtitles.json" in skill and "pipeline.render` 硬拦截" in skill
     assert "## 原声段" in skill
     assert (REPO_ROOT / "skills/write-script/genres/拉片视听.md").is_file()
+
+    # 上游 01 选题模板、STANDARD N2 与 02 写稿手册同步覆盖新题材与事实库查证链路
+    topic_rb = (REPO_ROOT / "docs/runbook/01-topic.md").read_text(encoding="utf-8")
+    script_rb = (REPO_ROOT / "docs/runbook/02-script.md").read_text(encoding="utf-8")
+    std_doc = (REPO_ROOT / "docs/dev/STANDARD.md").read_text(encoding="utf-8")
+    assert "拉片视听" in topic_rb
+    assert "拉片视听" in std_doc
+    assert "事实库" in script_rb
 
 
 

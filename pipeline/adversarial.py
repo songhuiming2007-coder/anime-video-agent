@@ -216,21 +216,50 @@ def gather_evidence(ep: Path, script_name: str) -> Evidence:
     )
 
 
-def _is_verified_fact(entry: dict) -> bool:
-    """只放行已核验（「一手 / 二手」）且未被系统/审查降级或越权伪造的条目。"""
+def _fact_reject_reason(entry: dict) -> str | None:
+    """判定一条 `facts.jsonl` 记录能否进入已核验真值；不可进入时返回具体拒因，通过返回 None。
+
+    与 `pipeline/facts.py`（D99 PR-2）及 `pipeline/fact_review.py`（D99 PR-3）保持同一契约：
+    - 必须有非空 `id`；
+    - `level` 必须为「一手 / 二手」且 `level_by` 严格为 `"human"`（缺省或 `None` 一律拒收）；
+    - 若存在 `check` 字段，必须为对象且 `match` 为 `"exact"`（过滤 `approx` / `none` 等未逐字命中条目）；
+    - 若存在 `review` 字段（独立核对），`verdict` 须为空或 `"支持"`（「部分」「不支持」均存在未消解失实风险，不作已证实真值）。
+    """
+    fid = str(entry.get("id") or "").strip()
+    if not fid:
+        return "缺少编号"
     level = str(entry.get("level") or "").strip()
     if level not in VERIFIED_FACT_LEVELS:
-        return False
-    level_by = entry.get("level_by")
-    if level_by is not None and str(level_by).strip() != "human":
-        return False
-    return True
+        return level or "未知"
+    if str(entry.get("level_by") or "").strip() != "human":
+        return "非人定级"
+    if "check" in entry and entry["check"] is not None:
+        chk = entry["check"]
+        if not isinstance(chk, dict):
+            return "摘录校验异常"
+        match = str(chk.get("match") or "").strip()
+        if match != "exact":
+            return f"摘录未逐字命中（{match or '空'}）"
+    if "review" in entry and entry["review"] is not None:
+        rv = entry["review"]
+        if not isinstance(rv, dict):
+            return "独立核对异常"
+        verdict = str(rv.get("verdict") or "").strip()
+        if verdict and verdict != "支持":
+            return f"独立核对{verdict}"
+    return None
+
+
+def _is_verified_fact(entry: dict) -> bool:
+    """只放行已由人工核验（「一手 / 二手」且 `level_by=="human"`）、摘录逐字命中且无未消解独立核对异议的条目。"""
+    return isinstance(entry, dict) and _fact_reject_reason(entry) is None
 
 
 def gather_facts(ep: Path, gaps: list[str]) -> tuple[list[FactEntry], list[tuple[str, str, str]]]:
     """自动检查本期目录及所属企划目录（若有）的 `facts.jsonl`，只提取已核验（一手/二手）条目。
 
-    未核实 / 待核 / 非人定级条目绝不作为已证实真值喂给审查者，仅在 gaps 中汇总提示数量，
+    未核实 / 待核 / 非人定级 / 摘录未逐字命中 / 独立核对「部分」「不支持」及格式异常条目
+    绝不作为已证实真值喂给审查者，仅在 gaps 中汇总提示数量，
     并把它们的编号记入 `unverified_facts` 供引用回查时给出更准确的诊断。
     """
     from . import facts as facts_mod
@@ -258,12 +287,16 @@ def gather_facts(ep: Path, gaps: list[str]) -> tuple[list[FactEntry], list[tuple
             gaps.append(f"{source}事实库（{fp.name}）读取失败（{exc}）：未提供给审查者")
             continue
         counts: dict[str, int] = {}
-        for e in raw_entries:
+        for idx, e in enumerate(raw_entries, 1):
             if not isinstance(e, dict):
+                reason = "格式异常"
+                skipped.append((source, f"第{idx}行", reason))
+                counts[reason] = counts.get(reason, 0) + 1
                 continue
-            fid = str(e.get("id") or "").strip()
-            level = str(e.get("level") or "").strip()
-            if _is_verified_fact(e) and fid:
+            reason = _fact_reject_reason(e)
+            if reason is None:
+                fid = str(e.get("id") or "").strip()
+                level = str(e.get("level") or "").strip()
                 claim = str(e.get("claim") or "").strip()
                 excerpts = [
                     str(x).strip()
@@ -282,8 +315,8 @@ def gather_facts(ep: Path, gaps: list[str]) -> tuple[list[FactEntry], list[tuple
                     )
                 )
             else:
-                reason = "非人定级" if level in VERIFIED_FACT_LEVELS else (level or "未知")
-                skipped.append((source, fid or "?", reason))
+                fid = str(e.get("id") or "").strip() or f"第{idx}行"
+                skipped.append((source, fid, reason))
                 counts[reason] = counts.get(reason, 0) + 1
         if counts:
             n_skip = sum(counts.values())

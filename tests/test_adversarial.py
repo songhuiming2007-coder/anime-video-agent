@@ -469,6 +469,8 @@ def test_facts_jsonl_merges_episode_and_project_with_source_disambiguation(tmp_p
 @pytest.mark.parametrize("ref, expected", [
     ("F001 影片于1969年7月在伦敦首映", ""),
     ("F001 Premiered in London in July 1969.", ""),
+    ("F001 伦敦", ""),                                       # 边界：恰为 FACTS_EXCERPT_MIN=2 字应通过
+    ("F001 1969", ""),
     ("F002：The shoot lasted fourteen weeks", ""),
     ("本期/F001 **Premiered in London**", ""),
     ("F001 影片于1970年在巴黎首映", "事实条目 F001 中没有摘录"),
@@ -523,3 +525,80 @@ def test_end_to_end_report_with_facts_and_hallucinated_fact_citation(ep: Path, m
     assert "⚠ 审查者引用不存在（事实条目 F003 属于未核验条目（待核），不在已核验事实库里）" in report
     assert "⚠ 审查者引用不存在（事实条目 F001 中没有摘录「捏造的错误摘录」）" in report
     assert "本期事实库有 3 条未核验条目" in report
+
+
+def test_is_verified_fact_enforces_human_level_by_exact_check_and_clean_review():
+    # 正例：人工定级一手/二手，且无异常 check/review 或明确 exact + 支持
+    assert adv._is_verified_fact({"id": "F001", "level": "一手", "level_by": "human", "claim": "x"})
+    assert adv._is_verified_fact({
+        "id": "F002", "level": "二手", "level_by": "human",
+        "check": {"match": "exact"}, "review": {"verdict": "支持", "reason": "ok"}, "claim": "x",
+    })
+    # 负例：缺省/null/非 human 的 level_by 一律拒收
+    assert adv._fact_reject_reason({"id": "F001", "level": "一手", "claim": "x"}) == "非人定级"
+    assert adv._fact_reject_reason({"id": "F002", "level": "二手", "level_by": None, "claim": "x"}) == "非人定级"
+    assert adv._fact_reject_reason({"id": "F003", "level": "一手", "level_by": "", "claim": "x"}) == "非人定级"
+    assert not adv._is_verified_fact({"id": "F001", "level": "一手", "claim": "x"})
+    assert not adv._is_verified_fact({"id": "F002", "level": "二手", "level_by": None, "claim": "x"})
+    # 负例：check.match 非 exact 拒收
+    assert adv._fact_reject_reason({
+        "id": "F004", "level": "一手", "level_by": "human", "check": {"match": "none"}, "claim": "x",
+    }) == "摘录未逐字命中（none）"
+    assert adv._fact_reject_reason({
+        "id": "F005", "level": "一手", "level_by": "human", "check": {"match": "approx"}, "claim": "x",
+    }) == "摘录未逐字命中（approx）"
+    assert adv._fact_reject_reason({
+        "id": "F006", "level": "一手", "level_by": "human", "check": {}, "claim": "x",
+    }) == "摘录未逐字命中（空）"
+    # 负例：fact_review 判「不支持」「部分」均不作已证实真值
+    assert adv._fact_reject_reason({
+        "id": "F007", "level": "一手", "level_by": "human",
+        "review": {"verdict": "不支持", "reason": "动机改写"}, "claim": "x",
+    }) == "独立核对不支持"
+    assert adv._fact_reject_reason({
+        "id": "F008", "level": "二手", "level_by": "human",
+        "review": {"verdict": "部分", "reason": "有一处说过头"}, "claim": "x",
+    }) == "独立核对部分"
+    # 负例：缺编号给出精确拒因，不误标非人定级
+    assert adv._fact_reject_reason({"id": "", "level": "一手", "level_by": "human", "claim": "x"}) == "缺少编号"
+
+
+def test_gather_facts_reports_non_dict_missing_id_and_review_or_check_rejects(ep: Path):
+    rows = [
+        {"id": "F001", "claim": "合格已核验条目", "excerpts": ["Verified line."],
+         "level": "一手", "level_by": "human", "check": {"match": "exact"}, "review": {"verdict": "支持"}},
+        {"id": "F002", "claim": "省略level_by的伪造一手", "excerpts": ["No level_by."], "level": "一手"},
+        {"id": "F003", "claim": "null level_by伪造二手", "excerpts": ["Null level_by."], "level": "二手", "level_by": None},
+        {"id": "F004", "claim": "近似命中被手升的条目", "excerpts": ["Approx excerpt."],
+         "level": "一手", "level_by": "human", "check": {"match": "approx"}},
+        {"id": "F005", "claim": "独立核对部分支持的夸大说法", "excerpts": ["Partial review."],
+         "level": "一手", "level_by": "human", "check": {"match": "exact"}, "review": {"verdict": "部分", "reason": "说过头"}},
+        {"id": "F006", "claim": "独立核对不支持的条目", "excerpts": ["Rejected review."],
+         "level": "一手", "level_by": "human", "check": {"match": "exact"}, "review": {"verdict": "不支持", "reason": "矛盾"}},
+        {"id": "", "claim": "缺编号但人定级条目", "excerpts": ["No id."], "level": "一手", "level_by": "human"},
+        ["not-a-dict-row"],
+    ]
+    (ep / "facts.jsonl").write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
+
+    ev = adv.gather_evidence(ep, "02-script.draft.md")
+    assert [f.id for f in ev.facts] == ["F001"]
+    assert ev.unverified_facts == [
+        ("本期", "F002", "非人定级"),
+        ("本期", "F003", "非人定级"),
+        ("本期", "F004", "摘录未逐字命中（approx）"),
+        ("本期", "F005", "独立核对部分"),
+        ("本期", "F006", "独立核对不支持"),
+        ("本期", "第7行", "缺少编号"),
+        ("本期", "第8行", "格式异常"),
+    ]
+    user = adv.build_user_prompt(ev)
+    assert "合格已核验条目" in user
+    for leaked in (
+        "省略level_by", "null level_by", "近似命中被手升", "独立核对部分支持", "独立核对不支持", "缺编号但人定级",
+    ):
+        assert leaked not in user
+    gap_line = next(g for g in ev.gaps if "本期事实库有 7 条未核验条目" in g)
+    for tag in ("非人定级 2 条", "摘录未逐字命中（approx） 1 条", "独立核对部分 1 条", "独立核对不支持 1 条", "缺少编号 1 条", "格式异常 1 条"):
+        assert tag in gap_line
+    assert "独立核对部分" in adv.verify_item(_fact(出处={"类型": "事实库", "引用": "F005 独立核对部分支持"}), ev)["核对"]
+    assert "摘录未逐字命中（approx）" in adv.verify_item(_fact(出处={"类型": "事实库", "引用": "F004 近似命中被手升"}), ev)["核对"]
