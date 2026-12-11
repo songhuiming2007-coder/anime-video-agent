@@ -1,6 +1,6 @@
 # 真人电影、电视剧与纪录片扩展改造计划
 
-> 状态：**待动工（已拆分为 M1–M4 四个可独立验收的施工阶段）**
+> 状态：**M1–M4 均已施工落仓（M4：`3e194ef`、`b983936`，机检全绿且文档人审已过）；M1–M3 待真机验收（由人确认）**
 
 ## 1. 目标与对应 issue / 相关 ADR
 
@@ -183,7 +183,7 @@ cd desktop && npm run typecheck && npm run test
 - [ ] **真机验收（由人确认）**：在真实真人电影/剧集上完成 `faces` 聚类贴名与 `vprobe presence` 抽检，以及 `vprobe captions` 实拍召回抽检。
 
 ### M4（生态与桌面端收口）
-- [ ] `adversarial.py` 自动预取并核验 `facts.jsonl` 已核验条目。
-- [ ] `skills/write-script/` 与 `docs/runbook/00-phase0-calibration.md` 补齐真人影视与纪录片规范并通过文档不变量与装配路由测试。
-- [ ] `desktop/` 排查并解除仅限两位数集号与番剧硬编码校验，`typecheck` 与 `test` 全绿。
-- [ ] 全仓 `uv run pytest -q` 全绿，且既有动漫期全量无回归。
+- [x] `adversarial.py` 自动预取并核验 `facts.jsonl` 已核验条目。
+- [x] `skills/write-script/` 与 `docs/runbook/00-phase0-calibration.md` 补齐真人影视与纪录片规范并通过文档不变量与装配路由测试。
+- [x] `desktop/` 排查并解除仅限两位数集号与番剧硬编码校验，`typecheck` 与 `test` 全绿。
+- [x] 全仓 `uv run pytest -q` 全绿，且既有动漫期全量无回归。
