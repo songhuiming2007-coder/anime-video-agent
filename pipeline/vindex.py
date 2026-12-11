@@ -38,6 +38,7 @@ import argparse
 import csv
 import glob
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -309,13 +310,13 @@ def tag(files: list[Path], batch: int = 1, prof: dict | None = None,
 # ---------------------------------------------------------------- 通道 1 索引
 
 
-def presence_path(anime: str, key: str, out_dir: Path = VINDEX_DIR) -> Path:
-    return out_dir / f"{anime}_{key}.presence.json"
+def presence_path(anime: str, key: str, out_dir: Path | None = None) -> Path:
+    return (VINDEX_DIR if out_dir is None else out_dir) / f"{anime}_{key}.presence.json"
 
 
 def write_presence(anime: str, key: str, rows: list[dict], producer: str,
-                   extra: dict, out_dir: Path = VINDEX_DIR) -> Path:
-    """落一集的角色在场索引。**两个 producer 共用这一个写入口，格式只有一份。**
+                   extra: dict, out_dir: Path | None = None) -> Path:
+    """落一集的角色在场索引。**各 producer 共用这一个写入口，格式只有一份。**
 
     `rows` 每行 `{"i": 镜头号, "char": {角色: 分数}}`，下标即镜头号。
     （2026-10-09 N2：不再落 general 标签——备用料从未真实存在（ccip 不产），
@@ -325,6 +326,7 @@ def write_presence(anime: str, key: str, rows: list[dict], producer: str,
     加载时按它把分数折成布尔。写进文件而不是读配置，是因为文件里的分数是当时那个
     producer 的量纲，换 producer 之后拿新阈值去卡旧分数没有意义。
     """
+    out_dir = VINDEX_DIR if out_dir is None else out_dir
     d = shots.load(anime, key)
     out_dir.mkdir(parents=True, exist_ok=True)
     dest = presence_path(anime, key, out_dir)
@@ -402,6 +404,7 @@ class Presence:
     by_ep: dict[str, list[dict]]          # SxxEyy -> [{i, start, end, tags:set, scores:dict}]
     alias: dict[str, str]
     threshold: float
+    producer: str = "ccip"
 
     def tag_of(self, name: str) -> str:
         t = self.alias.get(str(name).strip())
@@ -425,14 +428,14 @@ class Presence:
         """
         return {t for rows in self.by_ep.values() for s in rows for t in s["tags"]}
 
-    def presence_score(self, season: int, episode: int, start: float, end: float,
+    def presence_score(self, season: int | None, episode: int, start: float, end: float,
                        name: str) -> float:
         """[start, end) 相交镜头里该角色的最大在场分；没检出 0.0。
 
         `present` 的实现全在这里（`>= threshold`），交集逻辑只留一份，
         两条路不可能再出现不一致。
         """
-        eps = self.by_ep.get(f"S{season:02d}E{episode:02d}")
+        eps = self.by_ep.get(shots._key(season, episode))
         if not eps:
             return 0.0
         t = self.tag_of(name)
@@ -442,7 +445,7 @@ class Presence:
                 best = max(best, s["scores"].get(t, 0.0))
         return best
 
-    def present(self, season: int, episode: int, start: float, end: float,
+    def present(self, season: int | None, episode: int, start: float, end: float,
                 name: str) -> bool:
         """[start, end) 与之相交的镜头里，有没有哪个含这个角色。
 
@@ -451,32 +454,70 @@ class Presence:
         return self.presence_score(season, episode, start, end, name) >= self.threshold
 
 
-def presence_producer() -> str:
-    p = paths.conf("visual.presence_producer", "ccip")
-    if p not in ("ccip", "tagger"):
-        raise SystemExit(f"FAIL visual.presence_producer = {p!r} 不认识，可选：ccip、tagger")
+VALID_PRESENCE_PRODUCERS = ("ccip", "arcface", "tagger", "none")
+
+
+def presence_producer(anime: str | None = None) -> str:
+    """通道 1 产出器：优先按池读 `visual.presence_producer_by_pool.<池>`，回退全局 `visual.presence_producer`。
+
+    合法值：`ccip`（动漫人脸）、`arcface`（实拍真人人脸）、`tagger`（动漫 booru 标签器）、
+    `none`（本池显式关闭通道 1，写 `人物:` 查询时当场报错指引改用其他通道）。
+    """
+    p = None
+    if anime:
+        by_pool = paths.conf("visual.presence_producer_by_pool")
+        if isinstance(by_pool, dict) and by_pool.get(anime) is not None:
+            p = str(by_pool[anime]).strip()
+    if p is None:
+        p = str(paths.conf("visual.presence_producer", "ccip")).strip()
+    if p not in VALID_PRESENCE_PRODUCERS:
+        raise SystemExit(
+            f"FAIL visual.presence_producer = {p!r} 不认识，"
+            f"可选：{'、'.join(VALID_PRESENCE_PRODUCERS)}"
+        )
     return p
 
 
-def load_presence(anime: str, out_dir: Path = VINDEX_DIR,
+def _producer_for(anime: str) -> str:
+    """调用 `presence_producer(anime)`，同时兼容既有单测的无参 monkeypatch（`lambda: 'ccip'`）。"""
+    fn = presence_producer
+    try:
+        if not inspect.signature(fn).parameters:
+            return fn()
+    except (TypeError, ValueError):
+        pass
+    return fn(anime)
+
+
+def load_presence(anime: str, out_dir: Path | None = None,
                   threshold: float | None = None) -> Presence:
-    """加载一部番的角色在场索引，**元信息对不上就失败**。
+    """加载一部作品/素材池的角色在场索引，**元信息对不上就失败**。
 
     判定阈值默认取文件里记的那个（`decision_threshold`），因为**分数的量纲随
-    producer 而不同**：tagger 存的是标签概率，ccip 存的是 1 − 角色距离。
-    拿一种量纲的阈值去卡另一种，得到的仍然是一个能用的布尔值——只是它不对应任何东西。
+    producer 而不同**：tagger 存的是标签概率，ccip 存的是 1 − CCIP 距离，arcface 存的是
+    余弦相似度（1 − 余弦距离）。拿一种量纲的阈值去卡另一种，得到的仍然是一个能用的布尔值——
+    只是它不对应任何东西（ADR-0003 / ADR-0004 严禁跨 producer 比分数）。
 
-    model_id/revision 必须与当前配置一致（ADR-0003「加载时硬校验」）。
-    2026-08-16 审计 2-2 之前这里漏了：producer 检查拦不住 camie→wd 这种换
-    tagger（producer 字段都还是 "tagger"），两种量纲的概率分静默混用。
+    当池配置为 `none` 时当场报错并指引改用 `锚点:` / `查询:` / `场景:`，绝不静默返回空集伪装成漏检。
     """
-    want = presence_producer()
+    out_dir = VINDEX_DIR if out_dir is None else out_dir
+    want = _producer_for(anime)
+    if want == "none":
+        raise SystemExit(
+            f"FAIL 素材池《{anime}》不启用通道 1（visual.presence_producer_by_pool.{anime} = none）。\n"
+            f"     不能使用 `人物:` 查询（绝不静默返回空集伪装成漏检）。\n"
+            f"     请改用 `锚点:`、`查询:` 或 `场景:`；若确需人物过滤，先将本池改为 ccip / arcface / tagger 并建索引"
+        )
     if want == "ccip":
         from .faces import CCIP_MODEL, CCIP_REPO    # 延迟 import，faces 又依赖本模块
         want_model = CCIP_REPO + "/" + CCIP_MODEL
         # ccip 写侧记的是仓库级 revision（faces.build_presence），model_id 却是
         # 仓库名/模型名的组合——按组合名查本地缓存查不到，得显式给
         want_rev = paths.model_revision(CCIP_REPO)
+    elif want == "arcface":
+        from .faces import ARCFACE_MODEL_ID, arcface_revision
+        want_model = ARCFACE_MODEL_ID
+        want_rev = arcface_revision()
     else:
         prof = profile()
         want_model = prof["repo"]
@@ -492,7 +533,7 @@ def load_presence(anime: str, out_dir: Path = VINDEX_DIR,
         if m.get("producer") != want:
             raise SystemExit(
                 f"FAIL {p.name} 是 {m.get('producer')} 建的，当前配置要 {want}。\n"
-                f"     两者的分数量纲不同，不可混用。改 visual.presence_producer，"
+                f"     两者的分数量纲不同，不可混用。改 visual.presence_producer_by_pool.{anime}，"
                 f"或用当前 producer 重建索引")
         if rec_thr is None:
             rec_thr = m["decision_threshold"]
@@ -516,7 +557,7 @@ def load_presence(anime: str, out_dir: Path = VINDEX_DIR,
         sh = sh_doc["shots"] if sh_doc is not None else shots.load(anime, key)["shots"]
         # scores 与 tags 走同一条阈值线（>= thr 才进），所以「能排序」和
         # 「算在场」是同一批标签，语义零变化（ADR-0004）。scores 里的分是
-        # 1−距离 / 概率，只用于同一段落内的 tie-break，不跨段落比较。
+        # 1−距离 / 概率，只用于同一段落内的 tie-break，不跨段落、不跨 producer 比较。
         by_ep[key] = [
             {"i": r["i"], "start": sh[r["i"]]["start"], "end": sh[r["i"]]["end"],
              "tags": {t for t, sc in r["char"].items() if sc >= thr},
@@ -526,9 +567,9 @@ def load_presence(anime: str, out_dir: Path = VINDEX_DIR,
         raise SystemExit(
             f"FAIL {out_dir} 下没有《{anime}》的角色在场索引。\n"
             f"     producer={want} 的建法见 `python -m pipeline.faces --help`"
-            if want == "ccip" else
+            if want in ("ccip", "arcface") else
             f"FAIL 先跑 `python -m pipeline.vindex presence {anime} <集号>`")
-    return Presence(anime, by_ep, alias_map(anime), thr_used or 0.0)
+    return Presence(anime, by_ep, alias_map(anime), thr_used or 0.0, producer=want)
 
 
 def _check_meta(m: dict, path: Path, kind: str, model_id: str | None = None,
@@ -757,9 +798,22 @@ CAPTIONS_REPO = "Qwen/Qwen3-VL-8B-Instruct"
 EMBED_REPO = "BAAI/bge-m3"           # ADR-0015 指定的 captions 向量模型
 EMBED_DIM = 1024                     # bge-m3 密集向量维度；换模型必须连它一起改
 
-CAPTION_PROMPT_VERSION = "v1"        # **改 prompt 等于换模型**：版本不一致加载硬失败
-CAPTION_MAX_CHARS = 30               # ADR-0015：≤30 字结构化意象
+# **改 prompt 等于换模型**（ADR-0015）：版本不一致加载硬失败。
+# M3 升级默认口径为 v2（支持 anime / live_action 模板与超长镜头自适应采样）；
+# 保留 v1 常量与显式按池切换（`visual.caption_prompt_version.<池> = "v1"`），
+# 让已有 v1 索引的加载行为清晰可控、绝不静默混用。
+CAPTION_PROMPT_VERSION_V1 = "v1"
+CAPTION_PROMPT_VERSION = "v2"
+VALID_PROMPT_VERSIONS = (CAPTION_PROMPT_VERSION_V1, CAPTION_PROMPT_VERSION)
+
+CAPTION_PROFILE_ANIME = "anime"
+CAPTION_PROFILE_LIVE = "live_action"
+VALID_PROMPT_PROFILES = (CAPTION_PROFILE_ANIME, CAPTION_PROFILE_LIVE)
+
+CAPTION_MAX_CHARS = 30               # ADR-0015：anime 模板 ≤30 字结构化意象
+CAPTION_MAX_CHARS_LIVE = 60          # M3 实拍 v2：额外覆盖景别、运镜/构图、年代质感与画面内文字，上限 60 字
 CAPTION_MAX_NEW_TOKENS = 64          # 30 字 + 余量；限长输出是成本杠杆（ADR-0003）
+CAPTION_MAX_NEW_TOKENS_LIVE = 128    # 60 字 + 余量
 CAPTION_TEMPERATURES = (0.2, 0.0)    # 首次 / 降温重试一次（ADR-0015）
 CAPTION_BATCH = 4                    # 一次前向几个镜头；OOM 减半重试一次
 
@@ -768,6 +822,26 @@ CAPTION_SYSTEM = (
     "必须覆盖：时间/空间（场景）、人物动作、光影色调、情绪氛围。\n"
     "禁止：评价性词汇（“精美”“经典”）、剧情推测、超出画面的信息。\n"
     "格式：直接输出描述句，不加任何前缀。")
+
+CAPTION_SYSTEM_LIVE = (
+    "你是实拍影视与纪录片分镜分析师。用不超过 60 个汉字描述这个镜头。\n"
+    "必须覆盖：景别、运镜或构图、时间/空间与主体动作、光影色调与年代/档案质感、"
+    "以及画面内可见文字（路牌、字幕条、文献标题、标识，有则照录，无则不编）。\n"
+    "禁止：评价性词汇（“精美”“经典”）、剧情推测、超出画面的信息。\n"
+    "格式：直接输出描述句，不加任何前缀。")
+
+CAPTION_PROFILES: dict[str, dict] = {
+    CAPTION_PROFILE_ANIME: {
+        "system": CAPTION_SYSTEM,
+        "max_chars": CAPTION_MAX_CHARS,
+        "max_new_tokens": CAPTION_MAX_NEW_TOKENS,
+    },
+    CAPTION_PROFILE_LIVE: {
+        "system": CAPTION_SYSTEM_LIVE,
+        "max_chars": CAPTION_MAX_CHARS_LIVE,
+        "max_new_tokens": CAPTION_MAX_NEW_TOKENS_LIVE,
+    },
+}
 
 # 禁词表只装 ADR-0015 明令的两类：评价词与剧情推测。
 # **不装情绪词也不装罕见词**——「情绪氛围」是要求里必须覆盖的一维，
@@ -784,11 +858,50 @@ CAPTION_BANNED = (
 CAPTION_SECONDS_PER_SHOT = 1.5
 
 
+def caption_prompt_version(anime: str | None = None) -> str:
+    """该池期望的 caption prompt 版本（`visual.caption_prompt_version.<池>`，默认 `v2`）。"""
+    ver = None
+    if anime:
+        table = paths.conf("visual.caption_prompt_version")
+        if isinstance(table, dict) and table.get(anime) is not None:
+            ver = str(table[anime]).strip()
+    if ver is None:
+        ver = CAPTION_PROMPT_VERSION
+    if ver not in VALID_PROMPT_VERSIONS:
+        raise SystemExit(
+            f"FAIL visual.caption_prompt_version[{anime!r}] = {ver!r} 不认识，"
+            f"可选：{'、'.join(VALID_PROMPT_VERSIONS)}"
+        )
+    return ver
+
+
+def caption_prompt_profile(anime: str | None = None) -> str:
+    """该池的 caption prompt 模板（`visual.caption_prompt_profile.<池>`，`anime` 或 `live_action`，默认 `anime`）。"""
+    prof = None
+    if anime:
+        table = paths.conf("visual.caption_prompt_profile")
+        if isinstance(table, dict) and table.get(anime) is not None:
+            prof = str(table[anime]).strip()
+    if prof is None:
+        prof = CAPTION_PROFILE_ANIME
+    if prof not in CAPTION_PROFILES:
+        raise SystemExit(
+            f"FAIL visual.caption_prompt_profile[{anime!r}] = {prof!r} 不认识，"
+            f"可选：{'、'.join(VALID_PROMPT_PROFILES)}"
+        )
+    if anime and prof != CAPTION_PROFILE_ANIME and caption_prompt_version(anime) == CAPTION_PROMPT_VERSION_V1:
+        raise SystemExit(
+            f"FAIL 《{anime}》同时配置了 prompt_version=v1 与 prompt_profile={prof}："
+            f"live_action 模板仅在 v2 可用"
+        )
+    return prof
+
+
 def caption_chars(text: str) -> int:
     """caption 的字数：只数汉字/字母/数字（`str.isalnum`），标点与空格不计。
 
-    ADR-0015 写的是「不超过 30 个汉字」，所以量的是**字**不是字符——
-    量字符会把「。，、」算进去，把一条 29 字的合格描述判成超长。
+    ADR-0015 写的是「不超过 30 个汉字」（实拍 v2 为 60 字），所以量的是**字**不是字符——
+    量字符会把「。，、」算进去，把一条合格描述判成超长。
     """
     return sum(1 for c in text if c.isalnum())
 
@@ -799,15 +912,23 @@ def clean_caption(text: str) -> str:
     return t.strip().strip('"\'“”「」『』').strip()
 
 
-def check_caption(text: str) -> str | None:
-    """不合格的原因；合格返回 None。**纯函数**：重试与对账都按它判。"""
+def check_caption(text: str, profile: str = CAPTION_PROFILE_ANIME) -> str | None:
+    """不合格的原因；合格返回 None。**纯函数**：重试与对账都按它判。
+
+    `profile="anime"` 上限 30 字，`profile="live_action"` 上限 60 字；沿用同一禁词表。
+    """
+    if profile not in CAPTION_PROFILES:
+        raise SystemExit(
+            f"FAIL 不认识的 prompt_profile = {profile!r}，可选：{'、'.join(VALID_PROMPT_PROFILES)}"
+        )
+    max_chars = CAPTION_PROFILES[profile]["max_chars"]
     t = clean_caption(text)
     n = caption_chars(t)
     # 字数口径是唯一口径：只剩标点的输出就是空输出（不是「短」而是「没有描述」）
     if n == 0:
         return "空输出"
-    if n > CAPTION_MAX_CHARS:
-        return f"超长 {n} 字（>{CAPTION_MAX_CHARS}）"
+    if n > max_chars:
+        return f"超长 {n} 字（>{max_chars}）"
     hit = [w for w in CAPTION_BANNED if w in t]
     if hit:
         return f"含禁词「{hit[0]}」"
@@ -824,12 +945,29 @@ def is_oom(exc: BaseException) -> bool:
             or "out of memory" in str(exc).lower())
 
 
-def caption_input_spec() -> dict:
+def caption_input_spec(version: str | None = None) -> dict:
     """caption 的输入规格：帧数与采样位点。**改了它等于换了索引的输入**，
-    所以写进 meta 并在加载时硬校验（与 model_id / prompt_version 同一层级）。"""
-    return {"long_shot": shots.CAPTION_LONG_SHOT,
-            "points": list(shots.CAPTION_POINTS),
-            "width": shots.CAPTION_FRAME_W}
+    所以写进 meta 并在加载时硬校验（与 model_id / prompt_version 同一层级）。
+
+    - `v1`：保留旧 3 键规格（`long_shot / points / width`），只给显式锁 v1 的旧池对账；
+    - `v2`（默认）：新增超长镜头自适应采样规格（`ultra_long_shot=20.0 / adaptive_step=10.0 / max_frames=8`），
+      新旧规格在 `check_caption_meta` 硬校验、绝不静默混用。
+    """
+    ver = version or CAPTION_PROMPT_VERSION
+    if ver == CAPTION_PROMPT_VERSION_V1:
+        return {"long_shot": shots.CAPTION_LONG_SHOT,
+                "points": list(shots.CAPTION_POINTS),
+                "width": shots.CAPTION_FRAME_W}
+    if ver == CAPTION_PROMPT_VERSION:
+        return {"long_shot": shots.CAPTION_LONG_SHOT,
+                "points": list(shots.CAPTION_POINTS),
+                "ultra_long_shot": shots.CAPTION_ULTRA_LONG_SHOT,
+                "adaptive_step": shots.CAPTION_ADAPTIVE_STEP_S,
+                "max_frames": shots.CAPTION_MAX_FRAMES,
+                "width": shots.CAPTION_FRAME_W}
+    raise SystemExit(
+        f"FAIL 不认识的 prompt_version = {ver!r}，可选：{'、'.join(VALID_PROMPT_VERSIONS)}"
+    )
 
 
 def captions_path(anime: str, key: str, out_dir: Path = VINDEX_DIR) -> Path:
@@ -920,38 +1058,81 @@ def _check_model_identity(m: dict, path: Path) -> None:
             f"     权重清单变了（换了模型或换了精度），描述不可比：重建 captions")
 
 
-def caption_meta(anime: str, key: str, m: dict) -> dict:
+def caption_meta(anime: str, key: str, m: dict,
+                 *, prompt_version: str | None = None,
+                 prompt_profile: str | None = None) -> dict:
     """captions 的自描述元信息（ADR-0003 索引自描述标准的延伸）。"""
+    ver = prompt_version if prompt_version is not None else caption_prompt_version(anime)
+    prof = prompt_profile if prompt_profile is not None else caption_prompt_profile(anime)
+    if ver not in VALID_PROMPT_VERSIONS:
+        raise SystemExit(
+            f"FAIL 不认识的 prompt_version = {ver!r}，可选：{'、'.join(VALID_PROMPT_VERSIONS)}"
+        )
+    if prof not in CAPTION_PROFILES:
+        raise SystemExit(
+            f"FAIL 不认识的 prompt_profile = {prof!r}，可选：{'、'.join(VALID_PROMPT_PROFILES)}"
+        )
+    if ver == CAPTION_PROMPT_VERSION_V1 and prof != CAPTION_PROFILE_ANIME:
+        raise SystemExit(
+            f"FAIL prompt_version=v1 仅支持 anime 模板，不能与 prompt_profile={prof!r} 组合"
+        )
     return {
         "kind": "captions", "anime": anime, "episode": key,
         "model_id": CAPTIONS_REPO, "revision": paths.model_revision(CAPTIONS_REPO),
         "model_fingerprint": model_fingerprint(caption_model_ref()),
-        "prompt_version": CAPTION_PROMPT_VERSION,
-        "frames": caption_input_spec(), "max_chars": CAPTION_MAX_CHARS,
+        "prompt_version": ver,
+        "prompt_profile": prof,
+        "frames": caption_input_spec(ver),
+        "max_chars": CAPTION_PROFILES[prof]["max_chars"],
         "shots": _shots_fingerprint(m),
         "built_at": date.today().isoformat(),
     }
 
 
 def check_caption_meta(m: dict, path: Path, shots_dir: Path | None = None, check: bool = True) -> dict:
-    """captions 元信息硬校验：模型 / revision / prompt 版本 / 输入规格 / 镜头切分。
+    """captions 元信息硬校验：模型 / revision / prompt 版本与模板 / 输入规格 / 镜头切分。
 
-    `prompt_version` 是 captions 新增的自描述维度（ADR-0015）：**改 prompt 等于换模型**。
-    版本对不上时不许混用——旧 captions 是另一套指令的产物，混进同一个索引里，
+    `prompt_version` 与 `prompt_profile` 是 captions 的自描述维度（ADR-0015）：
+    **改 prompt 等于换模型**。版本、模板或采样规格对不上时不许混用——
+    旧 captions 是另一套指令或帧数规格的产物，混进同一个索引里，
     检索照样返回 Top-K、分数照样落在正常区间，只是描述口径已经悄悄漂了一半。
     """
     kind = m.get("kind")
     if kind != "captions":
         raise SystemExit(f"FAIL {path.name} 不是 captions 索引（kind={kind}）")
     _check_model_identity(m, path)
-    if m.get("prompt_version") != CAPTION_PROMPT_VERSION:
+    anime = m.get("anime")
+    want_ver = caption_prompt_version(anime)
+    want_prof = caption_prompt_profile(anime)
+    file_ver = m.get("prompt_version")
+    if file_ver != want_ver:
+        hint = (
+            f"若确需继续使用存量 v1 索引，可在 config/project.json 的 "
+            f"visual.caption_prompt_version.{anime} 显式设为 \"v1\"；否则重建 captions"
+            if file_ver == CAPTION_PROMPT_VERSION_V1 and anime
+            else "重建 captions"
+        )
         raise SystemExit(
-            f"FAIL {path.name} 的 prompt 版本是 {m.get('prompt_version')}，"
-            f"当前是 {CAPTION_PROMPT_VERSION}。\n"
-            f"     改 prompt 等于换模型：旧描述与新描述不可比。重建 captions")
-    if m.get("frames") != caption_input_spec():
+            f"FAIL {path.name} 的 prompt 版本是 {file_ver}，"
+            f"当前是 {want_ver}。\n"
+            f"     改 prompt 等于换模型：旧描述与新描述不可比。{hint}")
+    file_prof = m.get("prompt_profile")
+    if file_prof is None and want_ver == CAPTION_PROMPT_VERSION_V1:
+        file_prof = CAPTION_PROFILE_ANIME
+    if file_prof != want_prof:
         raise SystemExit(
-            f"FAIL {path.name} 的取样规格是 {m.get('frames')}，当前是 {caption_input_spec()}。\n"
+            f"FAIL {path.name} 的 prompt_profile 是 {file_prof!r}，"
+            f"当前配置是 {want_prof!r}。\n"
+            f"     动漫（30 字）与实拍（60 字）描述口径不可混用：重建 captions 或核对 visual.caption_prompt_profile")
+    want_max = CAPTION_PROFILES[want_prof]["max_chars"]
+    if m.get("max_chars") is not None and m.get("max_chars") != want_max:
+        raise SystemExit(
+            f"FAIL {path.name} 的 max_chars 是 {m.get('max_chars')}，"
+            f"当前模板 {want_prof} 期望 {want_max}。重建 captions")
+    want_spec = caption_input_spec(want_ver)
+    if m.get("frames") != want_spec:
+        raise SystemExit(
+            f"FAIL {path.name} 的取样规格是 {m.get('frames')}，当前是 {want_spec}。\n"
             f"     帧数与位点变了，这批 caption 不再是同一种输入下的产物。重建 captions")
     s_dir = shots_dir if shots_dir is not None else shots.SHOTS_DIR
     if s_dir != shots.SHOTS_DIR or not check:
@@ -1029,7 +1210,8 @@ def caption_user_text(n_frames: int) -> str:
     return "镜头代表帧。"
 
 
-def caption_messages(frames: list[Path]) -> list[dict]:
+def caption_messages(frames: list[Path],
+                     profile: str = CAPTION_PROFILE_ANIME) -> list[dict]:
     """一个镜头的对话结构。**纯函数 + 结构是硬要求**：
 
     transformers 4.57 的 `ProcessorMixin.apply_chat_template` 会把
@@ -1038,17 +1220,25 @@ def caption_messages(frames: list[Path]) -> list[dict]:
     be integers, not 'str'`；而 tokenizer 自己的模板路径不挑——本地拿 tokenizer
     试会误以为没问题，这个坑只在 processor 上出现）。
     """
+    if profile not in CAPTION_PROFILES:
+        raise SystemExit(
+            f"FAIL 不认识的 prompt_profile = {profile!r}，可选：{'、'.join(VALID_PROMPT_PROFILES)}"
+        )
     content = [{"type": "image", "image": str(f)} for f in frames]
     content.append({"type": "text", "text": caption_user_text(len(frames))})
-    return [{"role": "system", "content": [{"type": "text", "text": CAPTION_SYSTEM}]},
+    return [{"role": "system", "content": [{"type": "text", "text": CAPTION_PROFILES[profile]["system"]}]},
             {"role": "user", "content": content}]
 
 
 def _generate(requests: list[list[Path]], temperature: float,
-              seed: int) -> list[str]:
+              seed: int, *, profile: str = CAPTION_PROFILE_ANIME) -> list[str]:
     """一批镜头 → 每个镜头一条原文输出。**请求数 ≠ 返回数当场失败**（不许静默错位）。"""
+    if profile not in CAPTION_PROFILES:
+        raise SystemExit(
+            f"FAIL 不认识的 prompt_profile = {profile!r}，可选：{'、'.join(VALID_PROMPT_PROFILES)}"
+        )
     proc, model, torch = vlm()
-    convs = [caption_messages(frames) for frames in requests]
+    convs = [caption_messages(frames, profile=profile) for frames in requests]
     inputs = proc.apply_chat_template(
         convs, add_generation_prompt=True, tokenize=True, return_dict=True,
         return_tensors="pt", padding=True).to(model.device)
@@ -1056,8 +1246,9 @@ def _generate(requests: list[list[Path]], temperature: float,
               else {"do_sample": False})
     # 固定种子：同一次批量组成下重跑能得到同一批输出（审计要的是可复查，不是随机性）
     torch.manual_seed(seed)
+    max_new = CAPTION_PROFILES[profile]["max_new_tokens"]
     with torch.no_grad():
-        out = model.generate(**inputs, max_new_tokens=CAPTION_MAX_NEW_TOKENS, **kwargs)
+        out = model.generate(**inputs, max_new_tokens=max_new, **kwargs)
     texts = proc.batch_decode(out[:, inputs["input_ids"].shape[1]:],
                               skip_special_tokens=True)
     if len(texts) != len(requests):
@@ -1120,8 +1311,11 @@ def build_captions(anime: str, key: str, out_dir: Path = VINDEX_DIR,
         rows = [{"shot": s["i"], "start": s["start"], "end": s["end"],
                  "caption": "", "status": "pending"} for s in d["shots"]]
 
+    ver = meta["prompt_version"]
+    prof = meta.get("prompt_profile") or CAPTION_PROFILE_ANIME
+    adaptive = (ver != CAPTION_PROMPT_VERSION_V1)
     by_shot = {r["shot"]: r for r in rows}
-    n_frames = {s["i"]: len(shots.caption_points(s["start"], s["end"]))
+    n_frames = {s["i"]: len(shots.caption_points(s["start"], s["end"], adaptive=adaptive))
                 for s in d["shots"]}
     todo = [r["shot"] for r in rows if r["status"] != "ok"]
     if limit is not None:
@@ -1146,6 +1340,11 @@ def build_captions(anime: str, key: str, out_dir: Path = VINDEX_DIR,
         _atomic_write(dest, json.dumps({"meta": meta, "captions": rows},
                                        ensure_ascii=False, indent=1))
 
+    def _call_gen(req_batch: list[list[Path]], temp: float, seed_val: int) -> list[str]:
+        if prof == CAPTION_PROFILE_ANIME:
+            return _generate(req_batch, temp, seed=seed_val)
+        return _generate(req_batch, temp, seed=seed_val, profile=prof)
+
     if not todo:
         return {"shots": len(rows),
                 "ok": sum(1 for r in rows if r["status"] == "ok"),
@@ -1159,7 +1358,7 @@ def build_captions(anime: str, key: str, out_dir: Path = VINDEX_DIR,
         chunk = todo[i:i + n]
         req = [[_frame(s, k) for k in range(n_frames[s])] for s in chunk]
         try:
-            texts = _generate(req, CAPTION_TEMPERATURES[0], seed=chunk[0])
+            texts = _call_gen(req, CAPTION_TEMPERATURES[0], chunk[0])
         except Exception as e:              # 分流要看清是 OOM 还是别的
             if is_oom(e) and n > 1:
                 n = max(1, n // 2)
@@ -1171,16 +1370,16 @@ def build_captions(anime: str, key: str, out_dir: Path = VINDEX_DIR,
                 f"     已打完的 {done} 个镜头在 {dest.name} 里，重跑即续跑")
         for j, (s, raw) in enumerate(zip(chunk, texts)):
             r = by_shot[s]
-            reason = check_caption(raw)
+            reason = check_caption(raw, profile=prof)
             tries = 1
             if reason:                      # 降温重试一次，只重跑这一条
                 try:
-                    text2 = _generate(req[j:j + 1], CAPTION_TEMPERATURES[1], seed=s)[0]
+                    text2 = _call_gen(req[j:j + 1], CAPTION_TEMPERATURES[1], s)[0]
                 except Exception as e:      # 重试自己失败：按 failed 记账，不拖垮整集
                     text2, reason, tries = "", f"重试失败：{e}", 2
                 else:
                     tries = 2
-                    reason2 = check_caption(text2)
+                    reason2 = check_caption(text2, profile=prof)
                     raw, reason = text2, reason2
             r["frames"] = n_frames[s]
             r["tries"] = tries
@@ -1350,6 +1549,7 @@ def build_embed(anime: str, out_dir: Path = VINDEX_DIR, batch: int = 64,
                 "dim": EMBED_DIM, "normalize": "l2",
                 "captions_model": CAPTIONS_REPO,
                 "prompt_version": meta["prompt_version"],
+                "prompt_profile": meta.get("prompt_profile", CAPTION_PROFILE_ANIME),
                 "failed_rows": sum(1 for r in rows if r["status"] != "ok"),
                 "shots": meta["shots"],
                 "built_at": date.today().isoformat(),
@@ -1469,8 +1669,11 @@ def status(anime: str) -> dict[str, int]:
         "字幕索引": subtitle_index_count(anime, INDEX_DIR),
         "笔记": n_notes,
         "镜头表": len(list(shots.SHOTS_DIR.glob(f"{ea}_*.json"))),
-        "角色在场": len(list(VINDEX_DIR.glob(f"{ea}_*.presence.json"))),
     }
+    n_presence = len(list(VINDEX_DIR.glob(f"{ea}_*.presence.json")))
+    # 通道 1 配置为 none 且盘上无残留时不计入对账（同画面语义逻辑），有残留仍报出
+    if _producer_for(anime) != "none" or n_presence:
+        out["角色在场"] = n_presence
     n_scene = len(list(VINDEX_DIR.glob(f"{ea}_*.scene.npy")))
     # 未启用但盘上有残留 → 照样报出来，让人看见这份半吊子状态
     if scene_enabled(anime) or n_scene:
@@ -1590,15 +1793,20 @@ def main() -> int:
     paths.require_data()
 
     if a.cmd == "presence":
-        # **这条命令只建 tagger producer 的索引。** ccip 那条路的流程不一样
-        # （要先全季检测、聚类、人贴名，才谈得上落索引），入口在 pipeline.faces。
-        # 配置指着 ccip 却跑这条命令，多半是记混了，直接拦住而不是建出一份
+        # **这条命令只建 tagger producer 的索引。** ccip / arcface 那条路的流程不一样
+        # （要先全片检测、聚类、人贴名，才谈得上落索引），入口在 pipeline.faces。
+        # 配置指着非 tagger 却跑这条命令，多半是记混了，直接拦住而不是建出一份
         # 加载时才报「producer 不符」的索引。
-        if presence_producer() != "tagger":
+        prod = _producer_for(a.anime)
+        if prod == "none":
             raise SystemExit(
-                f"FAIL 当前 visual.presence_producer = {presence_producer()}，"
+                f"FAIL 素材池《{a.anime}》的通道 1 已配置为 none（未启用），不建在场索引。\n"
+                f"     如需人物过滤请先将 visual.presence_producer_by_pool.{a.anime} 设为 ccip / arcface / tagger")
+        if prod != "tagger":
+            raise SystemExit(
+                f"FAIL 当前《{a.anime}》的通道 1 配置为 {prod}，"
                 f"这条命令建的是 tagger 的索引。\n"
-                f"     ccip 那条路走：python -m pipeline.faces --help")
+                f"     {prod} 那条路走：python -m pipeline.faces --help")
         bad = 0
         for key in a.episode:
             # 多集批命令逐集报 FAIL，不打断整批（E10）：detect/presence 是
@@ -1682,6 +1890,8 @@ def main() -> int:
     st_ = status(a.anime)
     for k, v in st_.items():
         print(f"  {k:<8} {v}")
+    if "角色在场" not in st_:
+        print("  角色在场   未启用（presence_producer=none；写 `人物:` 会当场报错）")
     if "画面语义" not in st_:
         print("  画面语义   未启用（门槛未标定，见 ADR-0015；写 `场景` 会当场报错）")
     cap = caption_counts(a.anime)

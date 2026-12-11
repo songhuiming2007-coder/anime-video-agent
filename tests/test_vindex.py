@@ -1085,3 +1085,216 @@ class TestVindexPerfAndGlobGuards:
         (tmp_path / f"{anime}_S01E01.captions.json").write_text("{}", encoding="utf-8")
         assert vindex.subtitle_index_count(anime, tmp_path) == 1
         assert vindex.caption_keys(anime, tmp_path) == ["S01E01"]
+
+
+class TestPresenceProducerByPoolAndNone:
+    """M3：按池配置 presence_producer（ccip / arcface / tagger / none），none 显式报错绝不静默返回空集。"""
+
+    FP = {"detector": "transnetv2", "scene_threshold": 0.5, "min_shot": 0.5, "duration": 100.0}
+
+    def test_按池覆盖优先于全局且合法值严格受控(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(vindex.paths, "CONFIG", tmp_path)
+        monkeypatch.setattr(vindex.paths, "_CONF", None)
+        (tmp_path / "project.json").write_text(json.dumps({
+            "visual": {
+                "presence_producer": "ccip",
+                "presence_producer_by_pool": {
+                    "奥本海默": "arcface",
+                    "历史纪录片": "none",
+                    "旧番": "tagger",
+                    "坏池": "clip",
+                },
+            }
+        }), encoding="utf-8")
+        assert vindex.presence_producer("春物") == "ccip"
+        assert vindex.presence_producer() == "ccip"
+        assert vindex.presence_producer("奥本海默") == "arcface"
+        assert vindex.presence_producer("历史纪录片") == "none"
+        assert vindex.presence_producer("旧番") == "tagger"
+        with pytest.raises(SystemExit, match="不认识"):
+            vindex.presence_producer("坏池")
+
+    def test_producer为none时load_presence当场报错指引改用其他通道(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(vindex.paths, "CONFIG", tmp_path)
+        monkeypatch.setattr(vindex.paths, "_CONF", None)
+        (tmp_path / "project.json").write_text(json.dumps({
+            "visual": {"presence_producer_by_pool": {"历史纪录片": "none"}}
+        }), encoding="utf-8")
+        with pytest.raises(SystemExit) as exc:
+            vindex.load_presence("历史纪录片", out_dir=tmp_path)
+        msg = str(exc.value)
+        assert "不启用通道 1" in msg and "人物:" in msg
+        assert "锚点:" in msg and "查询:" in msg and "场景:" in msg
+
+    def test_arcface加载校验与跨producer硬拒(self, tmp_path, monkeypatch):
+        from pipeline.faces import ARCFACE_MODEL_ID, CCIP_MODEL, CCIP_REPO
+
+        monkeypatch.setattr(vindex.paths, "CONFIG", tmp_path)
+        monkeypatch.setattr(vindex.paths, "_CONF", None)
+        (tmp_path / "project.json").write_text(json.dumps({
+            "visual": {"presence_producer_by_pool": {"奥本海默": "arcface"}}
+        }), encoding="utf-8")
+        monkeypatch.setattr(vindex.shots, "load", lambda a, k, **kw: {
+            "meta": self.FP, "shots": [{"i": 0, "start": 0.0, "end": 10.0}],
+        })
+        monkeypatch.setattr(vindex, "alias_map", lambda a: {"奥本海默": "opp", "opp": "opp"})
+        monkeypatch.setattr(vindex.paths, "model_revision", lambda repo: "rev-af")
+
+        # 合法 arcface 文件可加载并保留 producer="arcface"
+        (tmp_path / "奥本海默_S01E01.presence.json").write_text(json.dumps({
+            "meta": {
+                "kind": "presence", "producer": "arcface", "anime": "奥本海默",
+                "episode": "S01E01", "model_id": ARCFACE_MODEL_ID, "revision": "rev-af",
+                "decision_threshold": 0.55, "keep_threshold": 0.55, "shots": self.FP,
+            },
+            "shots": [{"i": 0, "char": {"opp": 0.78}}],
+        }), encoding="utf-8")
+        pres = vindex.load_presence("奥本海默", out_dir=tmp_path)
+        assert pres.producer == "arcface"
+        assert pres.present(1, 1, 2.0, 4.0, "奥本海默") is True
+
+        # 把同目录换成 ccip 产物 → 严禁跨 producer 混用，当场硬拒
+        (tmp_path / "奥本海默_S01E01.presence.json").write_text(json.dumps({
+            "meta": {
+                "kind": "presence", "producer": "ccip", "anime": "奥本海默",
+                "episode": "S01E01", "model_id": CCIP_REPO + "/" + CCIP_MODEL, "revision": "rev-af",
+                "decision_threshold": 0.95, "keep_threshold": 0.95, "shots": self.FP,
+            },
+            "shots": [{"i": 0, "char": {"opp": 0.98}}],
+        }), encoding="utf-8")
+        with pytest.raises(SystemExit):
+            vindex.load_presence("奥本海默", out_dir=tmp_path)
+
+    def test_status在producer为none且无残留时不计入角色在场(self, tmp_path, monkeypatch):
+        from pipeline import ingest, subindex
+
+        monkeypatch.setattr(vindex.paths, "CONFIG", tmp_path)
+        monkeypatch.setattr(vindex.paths, "_CONF", None)
+        (tmp_path / "project.json").write_text(json.dumps({
+            "visual": {"presence_producer_by_pool": {"纪录片": "none"}}
+        }), encoding="utf-8")
+        monkeypatch.setattr(vindex, "VINDEX_DIR", tmp_path / "vindex")
+        (tmp_path / "vindex").mkdir()
+        monkeypatch.setattr(vindex.shots, "SHOTS_DIR", tmp_path / "shots")
+        (tmp_path / "shots").mkdir()
+        monkeypatch.setattr(ingest, "load_sources", lambda a: {"S01E01": {}})
+        monkeypatch.setattr(subindex, "INDEX_DIR", tmp_path / "sub")
+        (tmp_path / "sub").mkdir()
+        monkeypatch.setattr(vindex, "scene_enabled", lambda a: False)
+
+        st = vindex.status("纪录片")
+        assert "角色在场" not in st
+        # 若盘上有残留 presence.json，即使配了 none 仍须暴露出来
+        (tmp_path / "vindex" / "纪录片_S01E01.presence.json").write_text("{}", encoding="utf-8")
+        st2 = vindex.status("纪录片")
+        assert st2["角色在场"] == 1
+
+
+class TestCaptionV2AndLiveActionProfile:
+    """M3：VLM 实拍打标 v2（live_action 60 字上限、实拍维度提示词、新旧规格硬校验不混用）。"""
+
+    FP = {"detector": "transnetv2", "scene_threshold": 0.5, "min_shot": 0.5, "duration": 90.0}
+
+    def test_默认升级为v2且保留v1常量与独立取样规格(self):
+        assert vindex.CAPTION_PROMPT_VERSION == "v2"
+        assert vindex.CAPTION_PROMPT_VERSION_V1 == "v1"
+        spec_v2 = vindex.caption_input_spec()
+        spec_v1 = vindex.caption_input_spec("v1")
+        assert spec_v2 != spec_v1
+        assert spec_v2["ultra_long_shot"] == 20.0
+        assert spec_v2["adaptive_step"] == 10.0
+        assert spec_v2["max_frames"] == 8
+        assert "ultra_long_shot" not in spec_v1
+
+    def test_live_action模板60字上限与禁词校验(self):
+        assert vindex.CAPTION_MAX_CHARS_LIVE == 60
+        for kw in ("景别", "运镜", "构图", "光影", "年代", "路牌", "字幕条", "文献标题"):
+            assert kw in vindex.CAPTION_SYSTEM_LIVE, kw
+
+        assert vindex.check_caption("字" * 60, profile="live_action") is None
+        assert "超长 61" in vindex.check_caption("字" * 61, profile="live_action")
+        assert "禁词" in vindex.check_caption("中景固定镜头，街头路牌写着长安街，画面精美", profile="live_action")
+        assert "禁词" in vindex.check_caption("特写手持跟拍，档案文献标题清晰，似乎要下雨", profile="live_action")
+        assert vindex.check_caption("   ", profile="live_action") == "空输出"
+        # anime 默认仍是 30 字
+        assert "超长 31" in vindex.check_caption("字" * 31)
+
+    def test_v1与v2及anime与live_action元信息硬校验绝不混用(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(vindex.paths, "CONFIG", tmp_path)
+        monkeypatch.setattr(vindex.paths, "_CONF", None)
+        monkeypatch.setattr(vindex, "caption_model_ref", lambda: vindex.CAPTIONS_REPO)
+        monkeypatch.setattr(vindex, "_check_meta_shots", lambda m, p, **kw: None)
+        (tmp_path / "project.json").write_text(json.dumps({
+            "visual": {
+                "caption_prompt_version": {"旧番": "v1"},
+                "caption_prompt_profile": {"纪录片": "live_action"},
+            }
+        }), encoding="utf-8")
+
+        # 1. 旧 v1 产物在默认 v2 池下必须硬拒
+        m_v1 = vindex.caption_meta("春物", "S01E01", self.FP, prompt_version="v1", prompt_profile="anime")
+        with pytest.raises(SystemExit, match="prompt"):
+            vindex.check_caption_meta(m_v1, tmp_path / "x.json")
+
+        # 2. 显式锁 v1 的旧池可加载 v1 产物，但拒绝 v2 产物
+        m_old = vindex.caption_meta("旧番", "S01E01", self.FP)
+        assert m_old["prompt_version"] == "v1" and m_old["frames"] == vindex.caption_input_spec("v1")
+        vindex.check_caption_meta(m_old, tmp_path / "old.json")
+
+        m_old_v2 = vindex.caption_meta("旧番", "S01E01", self.FP, prompt_version="v2", prompt_profile="anime")
+        with pytest.raises(SystemExit, match="prompt"):
+            vindex.check_caption_meta(m_old_v2, tmp_path / "mix.json")
+
+        # 3. 篡改 v2 的超长镜头采样上限（如 max_frames=6）→ 取样规格硬拒
+        m_doc = vindex.caption_meta("纪录片", "S01E01", self.FP)
+        assert m_doc["prompt_version"] == "v2"
+        assert m_doc["prompt_profile"] == "live_action"
+        assert m_doc["max_chars"] == 60
+        vindex.check_caption_meta(m_doc, tmp_path / "doc.json")
+
+        m_bad_frames = dict(m_doc, frames={**m_doc["frames"], "max_frames": 6})
+        with pytest.raises(SystemExit, match="取样规格"):
+            vindex.check_caption_meta(m_bad_frames, tmp_path / "bad_frames.json")
+
+        # 4. anime 与 live_action 模板不匹配 → 硬拒
+        m_wrong_prof = dict(m_doc, prompt_profile="anime", max_chars=30)
+        with pytest.raises(SystemExit, match="prompt_profile"):
+            vindex.check_caption_meta(m_wrong_prof, tmp_path / "wrong_prof.json")
+
+    def test_build_captions实拍v2走自适应多帧与60字校验(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(vindex.paths, "CONFIG", tmp_path / "cfg")
+        monkeypatch.setattr(vindex.paths, "_CONF", None)
+        monkeypatch.setattr(vindex, "caption_model_ref", lambda: vindex.CAPTIONS_REPO)
+        (tmp_path / "cfg").mkdir()
+        (tmp_path / "cfg" / "project.json").write_text(json.dumps({
+            "visual": {"caption_prompt_profile": {"纪录片": "live_action"}}
+        }), encoding="utf-8")
+
+        frames = tmp_path / "frames"
+        (frames / "纪录片_S01E01_cap").mkdir(parents=True)
+        table = {
+            "meta": self.FP,
+            "shots": [{"i": 0, "start": 0.0, "end": 50.0, "rep": 25.0}],  # 50s → 自适应 5 帧
+        }
+        monkeypatch.setattr(vindex.shots, "FRAMES_DIR", frames)
+        monkeypatch.setattr(vindex.shots, "load", lambda a, k, **kw: table)
+        for k in range(5):
+            vindex.shots.caption_frame_path("纪录片", "S01E01", 0, k, frames).write_bytes(b"x")
+
+        seen = []
+
+        def fake_gen(req, temp, seed, *, profile="anime"):
+            seen.append((profile, [len(r) for r in req]))
+            # 45 字实拍描述（>30 且 <=60），只有 live_action 模板才应放行
+            return ["中景手持跟拍，1969年黑白胶片颗粒质感，档案室内研究人员翻阅文件，桌面文献标题写着阿波罗十一号"]
+
+        monkeypatch.setattr(vindex, "_generate", fake_gen)
+        r = vindex.build_captions("纪录片", "S01E01", out_dir=tmp_path / "vindex")
+        assert r == {"shots": 1, "ok": 1, "failed": 0, "skipped": 0}
+        assert seen == [("live_action", [5])]
+        doc = json.loads((tmp_path / "vindex" / "纪录片_S01E01.captions.json").read_text(encoding="utf-8"))
+        assert doc["meta"]["prompt_version"] == "v2"
+        assert doc["meta"]["prompt_profile"] == "live_action"
+        assert doc["meta"]["max_chars"] == 60
+        assert doc["meta"]["frames"] == vindex.caption_input_spec("v2")
+        assert doc["captions"][0]["frames"] == 5

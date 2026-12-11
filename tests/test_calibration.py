@@ -269,3 +269,53 @@ def test_P2_4_turn_gap与命名音色cpm标定写入与边界拦截(cfg: Path):
     for bad_cpm in ("50", "500", "165.5"):
         with pytest.raises(C.CalibrationError):
             C.plan("voices.caocao.cpm", bad_cpm, EVID, via_card=True)
+
+
+def test_M3新增标定键白名单_枚举校验_transnetv2概率阈值与preview格式化(cfg: Path, tmp_path: Path):
+    # 1. arcface_same / arcface_margin 写入 project.json 并追加 _arcface_note
+    C.write("visual.arcface_same.奥本海默", "0.48", EVID, via_card=True)
+    C.write("visual.arcface_margin.奥本海默", "0.12", EVID, via_card=True)
+    d = _load(cfg, "project.json")
+    assert d["visual"]["arcface_same"]["奥本海默"] == 0.48
+    assert d["visual"]["arcface_margin"]["奥本海默"] == 0.12
+    assert "**奥本海默 = 0.48**" in d["visual"]["_arcface_note"]
+    assert "**奥本海默 = 0.12**" in d["visual"]["_arcface_note"]
+
+    for bad_key, bad_val in (
+        ("visual.arcface_same.奥本海默", "1.5"),
+        ("visual.arcface_same.奥本海默", "-0.1"),
+        ("visual.arcface_margin.奥本海默", "1.2"),
+    ):
+        with pytest.raises(C.CalibrationError):
+            C.plan(bad_key, bad_val, EVID, via_card=True)
+
+    # 2. visual.shot_detector.<池> 仅放行 scdet / transnetv2，且 preview 不因字符串值炸 :g 格式化
+    ok, lines = C.preview(["set", "visual.shot_detector.奥本海默", "transnetv2", "--evidence", EVID])
+    assert ok, lines
+    assert any("transnetv2" in ln for ln in lines)
+
+    C.write("visual.shot_detector.奥本海默", "transnetv2", EVID, via_card=True)
+    d = _load(cfg, "project.json")
+    assert d["visual"]["shot_detector"]["奥本海默"] == "transnetv2"
+    assert "**奥本海默 = transnetv2**" in d["visual"]["_shot_detector_note"]
+
+    with pytest.raises(C.CalibrationError, match="不合法"):
+        C.plan("visual.shot_detector.奥本海默", "pyscenedetect", EVID, via_card=True)
+
+    # 3. 设为 transnetv2 后，该池的 scene_threshold 接受概率值 0.5 且拒绝 scdet 量纲 10.0
+    C.write("visual.scene_threshold.奥本海默", "0.5", EVID, via_card=True)
+    assert _load(cfg, "project.json")["visual"]["scene_threshold"]["奥本海默"] == 0.5
+    with pytest.raises(C.CalibrationError, match="超出取值域"):
+        C.plan("visual.scene_threshold.奥本海默", "10", EVID, via_card=True)
+
+    # 4. visual.presence_producer_by_pool.<池> 放行 ccip/arcface/tagger/none 并拒非法值
+    for val in ("arcface", "none", "ccip", "tagger"):
+        C.write("visual.presence_producer_by_pool.纪录片", val, EVID, via_card=True)
+        assert _load(cfg, "project.json")["visual"]["presence_producer_by_pool"]["纪录片"] == val
+    with pytest.raises(C.CalibrationError, match="不合法"):
+        C.plan("visual.presence_producer_by_pool.纪录片", "yolo", EVID, via_card=True)
+
+    # 弹卡预检在字符串值上正常产出人审卡
+    v = _review(f'calibration set visual.presence_producer_by_pool.纪录片 none --evidence "{EVID}"', tmp_path)
+    assert v.action == "ask"
+    assert "新值 none" in v.request.card_text

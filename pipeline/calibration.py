@@ -11,8 +11,11 @@ AGENTS.md Code Freeze 的第二个窄口子（第一个是读音表，D51）：�
 
 | 键路径 | 文件 | 取值域 |
 |---|---|---|
-| `visual.scene_threshold.<番>`、`visual.scene_threshold.<番>/SPxx` | project.json | 1–50 |
+| `visual.scene_threshold.<番>`、`visual.scene_threshold.<番>/SPxx` | project.json | `scdet` 1–50；`transnetv2` 0.05–0.99 |
+| `visual.shot_detector.<池>` | project.json | `scdet` / `transnetv2` |
+| `visual.presence_producer_by_pool.<池>` | project.json | `ccip` / `arcface` / `tagger` / `none` |
 | `visual.ccip_same.<番>`、`visual.ccip_margin.<番>` | project.json | 0–1 |
+| `visual.arcface_same.<池>`、`visual.arcface_margin.<池>` | project.json | 0–1 |
 | `visual.face_expand.<番>` | project.json | 1–3 |
 | `script.cpm` | project.json | 150–400 |
 | `script.turn_gap` | project.json | 0–3 秒 |
@@ -51,18 +54,25 @@ class Rule:
     container: tuple[str, ...]     # 值所在的字典路径；名字为空时（script.cpm）最后一段即键
     note: tuple[str, ...] | None   # 实录追加到的 `_note` 路径；None = 追加到 `<容器>/<名字>` 同级的 note_key
     note_key: str | None           # scenes 的 `<番>._no_match_note`
-    lo: float
-    hi: float
+    lo: float | None = None
+    hi: float | None = None
     integer: bool = False
     named: bool = True             # False：键路径就是完整键（script.cpm）
     allow_sp: bool = False         # 名字可带 `/SPxx`（scene_threshold 的按集键覆盖）
+    choices: tuple[str, ...] = ()  # 非空时为受控枚举字符串（如 shot_detector / presence_producer_by_pool）
 
 
 RULES: tuple[Rule, ...] = (
     Rule("project.json", "visual.scene_threshold.", "", ("visual", "scene_threshold"),
          ("visual", "_scene_threshold_note"), None, 1, 50, allow_sp=True),
+    Rule("project.json", "visual.shot_detector.", "", ("visual", "shot_detector"),
+         ("visual", "_shot_detector_note"), None, choices=("scdet", "transnetv2")),
+    Rule("project.json", "visual.presence_producer_by_pool.", "", ("visual", "presence_producer_by_pool"),
+         ("visual", "_presence_producer_note"), None, choices=("ccip", "arcface", "tagger", "none")),
     Rule("project.json", "visual.ccip_same.", "", ("visual", "ccip_same"), ("visual", "_ccip_note"), None, 0, 1),
     Rule("project.json", "visual.ccip_margin.", "", ("visual", "ccip_margin"), ("visual", "_ccip_note"), None, 0, 1),
+    Rule("project.json", "visual.arcface_same.", "", ("visual", "arcface_same"), ("visual", "_arcface_note"), None, 0, 1),
+    Rule("project.json", "visual.arcface_margin.", "", ("visual", "arcface_margin"), ("visual", "_arcface_note"), None, 0, 1),
     Rule("project.json", "visual.face_expand.", "", ("visual", "face_expand"), ("visual", "_ccip_note"), None, 1, 3),
     Rule("project.json", "script.cpm", "", ("script",), ("script", "_cpm_note"), None, 150, 400,
          integer=True, named=False),
@@ -124,14 +134,40 @@ def parse_target(key: str) -> Target:
     raise CalibrationError(f"键路径「{key}」不在标定白名单内（AGENTS.md Code Freeze 例外只放：{allowed}）")
 
 
-def parse_value(target: Target, raw: str) -> float | int:
+def _fmt_value(v) -> str:
+    return f"{v:g}" if isinstance(v, (int, float)) else str(v)
+
+
+def _scene_threshold_bounds(target: Target, cfg: dict | None) -> tuple[float, float]:
+    """根据该池已配置的 `shot_detector` 决定 `scene_threshold` 合法量纲。
+
+    `scdet` 为 [1, 50]；`transnetv2` 为概率 [0.05, 0.99]，防止两套量纲互相误填。
+    """
+    assert target.rule.lo is not None and target.rule.hi is not None
+    if cfg is not None and target.rule.prefix == "visual.scene_threshold.":
+        det_table = _get(cfg, ("visual", "shot_detector"))
+        if isinstance(det_table, dict):
+            pool = target.name.partition("/")[0]
+            det = det_table.get(target.name) or det_table.get(pool)
+            if det == "transnetv2":
+                return 0.05, 0.99
+    return target.rule.lo, target.rule.hi
+
+
+def parse_value(target: Target, raw: str, *, cfg: dict | None = None) -> float | int | str:
+    r = target.rule
+    if r.choices:
+        val = raw.strip()
+        if val not in r.choices:
+            raise CalibrationError(f"值「{raw}」不合法，可选：{' / '.join(r.choices)}")
+        return val
     try:
         v = float(raw)
     except ValueError:
         raise CalibrationError(f"值「{raw}」不是数") from None
-    r = target.rule
-    if not r.lo <= v <= r.hi:
-        raise CalibrationError(f"值 {raw} 超出取值域 {r.lo:g}–{r.hi:g}")
+    lo, hi = _scene_threshold_bounds(target, cfg)
+    if not lo <= v <= hi:
+        raise CalibrationError(f"值 {raw} 超出取值域 {lo:g}–{hi:g}")
     if r.integer:
         if v != int(v):
             raise CalibrationError(f"{r.prefix} 只收整数，收到 {raw}")
@@ -193,7 +229,7 @@ def _source_text(via_card: bool, approved_by: str | None) -> str:
 
 def _evidence_line(target: Target, value, old, evidence: str, source: str) -> str:
     label = target.name or ".".join(target.key_path())
-    return (f"\n\n**{label} = {value:g}**（{date.today().isoformat()}，{source}；"
+    return (f"\n\n**{label} = {_fmt_value(value)}**（{date.today().isoformat()}，{source}；"
             f"旧值 {old if old is not None else '无'}）：{evidence.strip()}")
 
 
@@ -201,12 +237,12 @@ def plan(key: str, raw_value: str, evidence: str, *, via_card: bool = False,
          approved_by: str | None = None) -> dict:
     """不落盘的写入计划：旧值、新值、追加的实录、影响面。"""
     target = parse_target(key)
-    value = parse_value(target, raw_value)
+    cfg, _raw = _load(target.path)
+    value = parse_value(target, raw_value, cfg=cfg)
     if len(evidence.strip()) < EVIDENCE_MIN_CHARS:
         raise CalibrationError(f"标定实录太短（{len(evidence.strip())} 字，至少 {EVIDENCE_MIN_CHARS} 字）："
                                "写清测了什么、在哪集、看到什么、为什么取这个数")
     source = _source_text(via_card, approved_by)
-    cfg, _raw = _load(target.path)
     if target.rule.prefix == "voices.":
         entry = _get(cfg, ("voices", target.name))
         if not isinstance(entry, dict):
@@ -216,7 +252,7 @@ def plan(key: str, raw_value: str, evidence: str, *, via_card: bool = False,
             )
     old = _get(cfg, target.key_path())
     if isinstance(old, dict):
-        raise CalibrationError(f"{key} 现在是一个对象，不是一个数——结构不认识，请人手改")
+        raise CalibrationError(f"{key} 现在是一个对象，不是标量值——结构不认识，请人手改")
     return {"target": target, "value": value, "old": old,
             "note": _evidence_line(target, value, old, evidence, source), "impact": impact(target, value)}
 
@@ -241,8 +277,30 @@ def impact(target: Target, value) -> list[str]:
             return ["已有镜头表与新值一致（或还没建），无需重建"]
         return [f"已建镜头表里 {len(stale)} 集用的是旧阈值，load() 会判过期，要 shots rebuild："
                 + "、".join(stale[:12]) + ("…" if len(stale) > 12 else "")]
+    if p == "visual.shot_detector.":
+        from . import shots
+
+        anime = target.name
+        stale = []
+        for f in sorted(shots.SHOTS_DIR.glob(f"{anime}_*.json")) if shots.SHOTS_DIR.is_dir() else ():
+            try:
+                det = shots._detector_from_meta(json.loads(f.read_text(encoding="utf-8"))["meta"].get("detector"))
+            except (OSError, ValueError, KeyError):
+                continue
+            if det != value:
+                stale.append(f.stem.removeprefix(f"{anime}_"))
+        if not stale:
+            return [f"设置《{anime}》切镜后端为 {value}（无冲突旧镜头表）"]
+        return [f"已建镜头表里 {len(stale)} 集由旧后端生成，无法 rebuild，须重跑 shots build："
+                + "、".join(stale[:12]) + ("…" if len(stale) > 12 else "")]
+    if p == "visual.presence_producer_by_pool.":
+        if value == "none":
+            return [f"关闭《{target.name}》通道 1：稿件写 `人物:` 会当场报错指引改用 `锚点:` / `查询:` / `场景:`"]
+        return [f"《{target.name}》通道 1 切为 {value}；其他 producer 的旧 presence 索引会被 load_presence 硬拒，须重建"]
     if p in ("visual.ccip_same.", "visual.ccip_margin.", "visual.face_expand."):
         return ["改了要从 faces detect 起重跑这部番的整条人脸链（_ccip_note）"]
+    if p in ("visual.arcface_same.", "visual.arcface_margin."):
+        return [f"改了要重跑 `python -m pipeline.faces presence {target.name}` 并跑 `vprobe presence` 抽检（无需重跑 detect/cluster）"]
     if p == "script.cpm":
         return ["影响所有期的语速粗算（章节顶栏预估格宽与单句 TTS 时长估算）"]
     if p == "script.turn_gap":
@@ -285,7 +343,7 @@ def preview(argv: list[str]) -> tuple[bool, list[str]]:
         return False, [str(exc)]
     t: Target = p["target"]
     return True, [f"写入：config/{t.rule.file} 的 {'.'.join(t.key_path())}（全局配置，所有期生效）",
-                  f"旧值 {p['old'] if p['old'] is not None else '无'} → 新值 {p['value']:g}",
+                  f"旧值 {p['old'] if p['old'] is not None else '无'} → 新值 {_fmt_value(p['value'])}",
                   f"实录追加进 {'.'.join(t.note_path())}：{p['note'].strip()[:200]}",
                   *(f"影响：{line}" for line in p["impact"])]
 
@@ -321,7 +379,7 @@ def main(argv: list[str] | None = None) -> int:
     except CalibrationError as exc:
         raise SystemExit(f"FAIL {exc}") from None
     t: Target = p["target"]
-    print(f"OK config/{t.rule.file} {'.'.join(t.key_path())}：{p['old']} → {p['value']:g}（实录已追加）")
+    print(f"OK config/{t.rule.file} {'.'.join(t.key_path())}：{p['old']} → {_fmt_value(p['value'])}（实录已追加）")
     for line in p["impact"]:
         print(f"   {line}")
     return 0

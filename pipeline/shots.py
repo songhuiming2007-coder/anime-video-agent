@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import html
 import json
+import math
 import os
 import re
 import subprocess
@@ -56,6 +57,19 @@ SCAN_THRESHOLD = 3.0
 # 标定时对比的阈值档位。不是候选答案清单，是让人看见「密度随阈值怎么变」的取样。
 CALIBRATE_GRID = (5.0, 8.0, 10.0, 12.0, 15.0, 20.0)
 
+# 实拍可选切镜后端（M3）：`scdet`（默认，保持存量动漫兼容）或 `transnetv2`（解决实拍叠化/慢淡出/手持晃动）。
+# TransNetV2 输出每帧转场概率 ∈ [0, 1]：扫描下限 0.1 保留候选峰值供免解码 rebuild，标定档位覆盖 0.1–0.7。
+VALID_SHOT_DETECTORS = ("scdet", "transnetv2")
+TRANSNET_REPO = "elya5/transnetv2"
+TRANSNET_ONNX = "transnetv2.onnx"
+TRANSNET_SCAN_THRESHOLD = 0.1
+TRANSNET_CALIBRATE_GRID = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7)
+TRANSNET_FRAME_W = 48
+TRANSNET_FRAME_H = 27
+TRANSNET_WINDOW = 100
+TRANSNET_STRIDE = 50
+TRANSNET_PAD = 25
+
 # scdet 的日志行。**不能按行切**：ffmpeg 的进度行会和它挤在同一行里
 # （实测 `frame= 346 fps=0.0 ... [scdet @ 0x...] lavfi.scd.score: ...`），
 # 按行切会漏掉挤在一起的那些。所以在整段输出上 finditer。
@@ -64,6 +78,39 @@ SCD = re.compile(r"lavfi\.scd\.score:\s*([\d.]+),\s*lavfi\.scd\.time:\s*([\d.]+)
 # 代表帧的宽度。448 是 WD-Tagger 的输入边长；画面通道的 CLIP 只要 224，
 # 取大的那个，小的自己缩——反过来就要重抽。
 FRAME_W = 448
+
+
+def shot_detector(anime: str, key: str | None = None) -> str:
+    """该素材池启用的切镜后端（`visual.shot_detector.<池>`，默认 `scdet` 保持存量兼容）。"""
+    table = paths.conf("visual.shot_detector")
+    raw = table.get(f"{anime}/{key}") if (isinstance(table, dict) and key) else None
+    if raw is None and isinstance(table, dict):
+        raw = table.get(anime)
+    det = "scdet" if raw is None else str(raw).strip()
+    if det not in VALID_SHOT_DETECTORS:
+        raise SystemExit(
+            f"FAIL config/project.json 的 visual.shot_detector[{anime!r}] = {det!r} 不认识，"
+            f"可选：{'、'.join(VALID_SHOT_DETECTORS)}"
+        )
+    return det
+
+
+def _meta_detector_id(detector: str) -> str:
+    """配置后端名 → `shots/*.json` `meta.detector` 规范标识。"""
+    if detector == "scdet":
+        return "ffmpeg-scdet"
+    if detector == "transnetv2":
+        return "transnetv2"
+    raise SystemExit(f"FAIL 不认识的切镜后端：{detector!r}（可选：{'、'.join(VALID_SHOT_DETECTORS)}）")
+
+
+def _detector_from_meta(raw: str | None) -> str:
+    """`meta.detector` → 规范配置后端名（旧镜头表缺省无 detector 字段时按 `scdet` 兼容）。"""
+    if raw is None or raw in ("ffmpeg-scdet", "scdet"):
+        return "scdet"
+    if raw == "transnetv2":
+        return "transnetv2"
+    return str(raw)
 
 
 def threshold(anime: str, key: str | None = None) -> float:
@@ -109,12 +156,232 @@ def min_shot() -> float:
     return float(paths.conf("visual.min_shot", 0.5))
 
 
-def scan(video: Path, duration: float | None = None) -> list[tuple[float, float]]:
+_TRANSNET_SESS = None
+
+
+def _local_transnetv2_path() -> Path | None:
+    cfg_path = paths.conf("visual.transnetv2_model")
+    cands = []
+    if cfg_path:
+        cands.append(Path(str(cfg_path)))
+    cands.append(paths.MODELS / "transnetv2" / TRANSNET_ONNX)
+    for p in cands:
+        if p.is_file():
+            return p
+    return None
+
+
+def _transnetv2_session():
+    """延迟加载 TransNetV2 ONNX 推理会话（零顶层 ML 导入，HF 缓存受 paths 钉盘）。"""
+    global _TRANSNET_SESS
+    if _TRANSNET_SESS is None:
+        import onnxruntime as ort
+
+        local = _local_transnetv2_path()
+        if local is not None:
+            model_path = str(local)
+        else:
+            from huggingface_hub import hf_hub_download
+
+            model_path = hf_hub_download(TRANSNET_REPO, TRANSNET_ONNX)
+        _TRANSNET_SESS = ort.InferenceSession(model_path, providers=["CPUExecutionProvider"])
+    return _TRANSNET_SESS
+
+
+def transnetv2_windows(n_frames: int) -> list[tuple[list[int], int, int]]:
+    """TransNetV2 100 帧滑窗计划（纯函数）：`[(长度 100 的源帧下标, 核心起点, 核心终点)]`。
+
+    每窗步长 50 帧、左右各 25 帧上下文（片首复制第 0 帧、片尾复制末帧），
+    取输出 `[25 : 25 + (core_end - core_start)]` 拼接后与源片帧数严格相等。
+    """
+    if n_frames <= 0:
+        return []
+    out: list[tuple[list[int], int, int]] = []
+    n_win = math.ceil(n_frames / TRANSNET_STRIDE)
+    for w in range(n_win):
+        core_start = w * TRANSNET_STRIDE
+        core_end = min(n_frames, core_start + TRANSNET_STRIDE)
+        win_start = core_start - TRANSNET_PAD
+        idxs = [min(max(0, t), n_frames - 1) for t in range(win_start, win_start + TRANSNET_WINDOW)]
+        out.append((idxs, core_start, core_end))
+    return out
+
+
+def _extract_transnetv2_single_probs(raw_outputs) -> list[float]:
+    """从 TransNetV2 ONNX 输出张量提取单帧转场概率序列（纯函数，兼容多导出格式）。"""
+    import numpy as np
+
+    arr = np.asarray(raw_outputs[0], dtype=np.float32)
+    if arr.ndim == 3:
+        # [B, T, C]（如 [1, 100, 1] 或 [1, 100, 3]）：第 0 通道为单帧切镜分数
+        arr = arr[0, :, 0]
+    elif arr.ndim == 2:
+        # [T, C] 或 [1, T]
+        arr = arr[0] if arr.shape[0] == 1 else arr[:, 0]
+    else:
+        arr = arr.reshape(-1)
+    if arr.size and (float(arr.min()) < -1e-5 or float(arr.max()) > 1.0 + 1e-5):
+        arr = 1.0 / (1.0 + np.exp(-np.clip(arr, -40.0, 40.0)))
+    return [float(x) for x in arr]
+
+
+def transnetv2_probs_to_cuts(
+    probs,
+    fps: float,
+    scan_threshold: float = TRANSNET_SCAN_THRESHOLD,
+) -> list[tuple[float, float]]:
+    """逐帧转场概率 → 候选切点 `[(时刻, 峰值概率)]`（纯函数）。
+
+    保留所有 `>= scan_threshold` 的局部峰值（含平顶平台取中点），将峰值帧 `f` 映射为
+    新镜头首帧时刻 `(f + 1) / fps`（与 TransNetV2 `predictions_to_scenes` 同源）。
+    提高阈值时输出严格为低阈值子集且分数不变，保证免解码 `rebuild` 成立。
+    """
+    if fps <= 0:
+        raise ValueError(f"fps 必须 > 0，收到 {fps}")
+    vals = [float(p) for p in probs]
+    n = len(vals)
+    if n < 2:
+        return []
+
+    cuts: list[tuple[float, float]] = []
+    i = 0
+    while i < n:
+        v = vals[i]
+        if v < scan_threshold:
+            i += 1
+            continue
+        j = i
+        while j + 1 < n and vals[j + 1] == v:
+            j += 1
+        left_ok = (i == 0) or (v > vals[i - 1])
+        right_ok = (j == n - 1) or (v > vals[j + 1])
+        if left_ok and right_ok:
+            peak = (i + j) // 2
+            if peak < n - 1:
+                cuts.append((round((peak + 1) / fps, 4), round(v, 4)))
+        i = j + 1
+    cuts.sort()
+    return cuts
+
+
+def _run_transnetv2_window(sess, window_rgb) -> list[float]:
+    """执行单窗（100 帧 27×48×3 RGB）ONNX 推理，按模型输入契约自动适配维度与 dtype。"""
+    import numpy as np
+
+    inp = sess.get_inputs()[0]
+    x = np.asarray(window_rgb)  # [100, 27, 48, 3] uint8
+    shape = inp.shape
+    if len(shape) == 5:
+        if shape[2] == 3 and shape[4] != 3:
+            x = x.transpose(0, 3, 1, 2)
+        elif shape[2] == TRANSNET_FRAME_W and shape[3] == TRANSNET_FRAME_H:
+            x = x.transpose(0, 2, 1, 3)
+        x = x[None]
+    elif len(shape) == 4:
+        if shape[1] == TRANSNET_FRAME_W and shape[2] == TRANSNET_FRAME_H:
+            x = x.transpose(0, 2, 1, 3)
+    if "uint8" in inp.type:
+        x = x.astype(np.uint8)
+    else:
+        x = x.astype(np.float32)
+    outs = sess.run(None, {inp.name: x})
+    return _extract_transnetv2_single_probs(outs)
+
+
+def scan_transnetv2(video: Path, duration: float | None = None) -> list[tuple[float, float]]:
+    """使用 TransNetV2 扫描实拍片源，返回同构候选切点 `[(时刻, 概率分数)]`。
+
+    通过 ffmpeg 管道按 48×27 RGB24 流式解码（不依赖 OpenCV、原生支持 10-bit HEVC/HDR/MKV），
+    每次仅驻留 100 帧窗口（< 1 MB 内存），输出全部 `>= TRANSNET_SCAN_THRESHOLD` 的峰值候选供免解码 `rebuild`。
+    """
+    import numpy as np
+
+    _dur, fps_str = _probe(video)
+    fps = _parse_fps_ratio(fps_str)
+    if fps is None:
+        raise SystemExit(f"FAIL 无法解析片源帧率 {fps_str!r}：{video}")
+
+    sess = _transnetv2_session()
+    cmd = ["ffmpeg", "-nostdin", "-v", "error"]
+    if duration is not None:
+        cmd += ["-t", f"{duration:.3f}"]
+    cmd += [
+        "-i", str(video), "-an", "-sn", "-dn",
+        "-vf", f"scale={TRANSNET_FRAME_W}:{TRANSNET_FRAME_H}:flags=bilinear",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+    ]
+    frame_bytes = TRANSNET_FRAME_W * TRANSNET_FRAME_H * 3
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert proc.stdout is not None and proc.stderr is not None
+
+    def _read_chunk(max_frames: int) -> list[np.ndarray]:
+        need = frame_bytes * max_frames
+        parts: list[bytes] = []
+        got = 0
+        while got < need:
+            piece = proc.stdout.read(need - got)
+            if not piece:
+                break
+            parts.append(piece)
+            got += len(piece)
+        buf = b"".join(parts)
+        n_got = len(buf) // frame_bytes
+        if n_got == 0:
+            return []
+        arr = np.frombuffer(buf[: n_got * frame_bytes], dtype=np.uint8).reshape(
+            n_got, TRANSNET_FRAME_H, TRANSNET_FRAME_W, 3
+        )
+        return [arr[k] for k in range(n_got)]
+
+    probs: list[float] = []
+    prev_tail: list[np.ndarray] = []
+    try:
+        cur = _read_chunk(TRANSNET_STRIDE)
+        if cur:
+            first_frame = cur[0]
+            prev_tail = [first_frame] * TRANSNET_PAD
+            nxt = _read_chunk(TRANSNET_STRIDE)
+            while cur:
+                last_frame = nxt[-1] if nxt else cur[-1]
+                # 构造 100 帧窗口：前 25 帧上下文 + 当前核心（≤50）+ 右侧上下文补齐至 100
+                right = nxt[:TRANSNET_PAD]
+                win = prev_tail + cur + right
+                if len(win) < TRANSNET_WINDOW:
+                    win = win + [last_frame] * (TRANSNET_WINDOW - len(win))
+                else:
+                    win = win[:TRANSNET_WINDOW]
+                win_probs = _run_transnetv2_window(sess, np.stack(win, axis=0))
+                probs.extend(win_probs[TRANSNET_PAD : TRANSNET_PAD + len(cur)])
+                if not nxt:
+                    break
+                combined = prev_tail + cur
+                prev_tail = combined[-TRANSNET_PAD:]
+                cur = nxt
+                nxt = _read_chunk(TRANSNET_STRIDE)
+        stderr_txt = proc.stderr.read().decode("utf-8", errors="replace")
+        rc = proc.wait()
+    except BaseException:
+        proc.kill()
+        proc.wait()
+        raise
+    finally:
+        proc.stdout.close()
+        proc.stderr.close()
+    if rc != 0:
+        raise SystemExit(f"FAIL ffmpeg 解码失败（transnetv2 扫描）：{video}\n{stderr_txt[-800:]}")
+    return transnetv2_probs_to_cuts(probs, fps)
+
+
+def scan(video: Path, duration: float | None = None, *, detector: str = "scdet") -> list[tuple[float, float]]:
     """解码全片跑场景检测，返回 [(时间, 分数)]，按时间升序。
 
-    一集约一分钟（实测 120 秒素材 5.06 秒挂钟，瓶颈在 10bit HEVC 解码；
-    先 `scale` 降分辨率不会更快，因为省的是滤镜的钱不是解码的钱）。
+    默认走 `scdet`（一集约一分钟，实测 120 秒素材 5.06 秒挂钟）；
+    `detector="transnetv2"` 切至实拍神经切镜后端。
     """
+    if detector == "transnetv2":
+        return scan_transnetv2(video, duration)
+    if detector != "scdet":
+        raise SystemExit(f"FAIL 不认识的切镜后端：{detector!r}（可选：{'、'.join(VALID_SHOT_DETECTORS)}）")
     cmd = ["ffmpeg", "-nostdin", "-v", "info", "-nostats"]
     if duration is not None:
         # 显式拼在 `-i` 之前作为输入截断时长；此前按魔数下标 `cmd[6:6]` 插入，
@@ -292,11 +559,12 @@ def build(video: Path, anime: str, season: int | None, episode: int,
         check_cfr(video, r_fps, avg_fps, field_order=field_order)
 
     t0 = time.perf_counter()
-    cuts = scan(video)
-    # 切分阈值从 meta 拿，不在此处另调一次 threshold()：两个调用点各调一次的下场
-    # 就是集键覆盖只改了 meta 的记录而实际切分仍用番键（2026-09-07 SP04 踩过，
-    # 表内记录 15.0 实际按 10.0 切）——meta 是唯一的取值点
-    m = meta(anime, season, episode, src)
+    # 切分阈值与后端从 meta 拿，不在此处另调一次 threshold()/shot_detector()：
+    # 两个调用点各调一次的下场就是集键覆盖只改了 meta 的记录而实际切分仍用番键
+    # （2026-09-07 SP04 踩过）——meta 是唯一的取值点，同时在解码前就校验阈值合法性。
+    det = shot_detector(anime, _key(season, episode))
+    m = meta(anime, season, episode, src, detector=det)
+    cuts = scan(video) if det == "scdet" else scan_transnetv2(video)
     shots = cut(cuts, m["scene_threshold"], src["duration"], min_shot())
     elapsed = time.perf_counter() - t0
 
@@ -304,8 +572,8 @@ def build(video: Path, anime: str, season: int | None, episode: int,
     dest = out_dir / f"{anime}_{_key(season, episode)}.json"
     paths.atomic_write(dest, json.dumps({
         "meta": m,
-        # 全部候选切点（>= SCAN_THRESHOLD），供改阈值时免解码重算
-        "cuts": [[round(t, 3), round(s, 3)] for t, s in cuts],
+        # 全部候选切点（scdet >= 3.0 / transnetv2 >= 0.1），供改阈值时免解码重算
+        "cuts": [[round(t, 3), round(s, 4 if det == "transnetv2" else 3)] for t, s in cuts],
         "shots": shots,
     }, ensure_ascii=False))
     return {"path": dest, "shots": len(shots), "cuts": len(cuts), "sec": elapsed}
@@ -325,14 +593,28 @@ def rebuild(anime: str, key: str, out_dir: Path = SHOTS_DIR,
     if not dest.exists():
         raise SystemExit(f"FAIL 没有 {dest}，先跑 `shots build`")
     d = json.loads(dest.read_text(encoding="utf-8"))
+    want_det = shot_detector(anime, key)
+    file_det = _detector_from_meta(d["meta"].get("detector"))
+    if file_det != want_det:
+        raise SystemExit(
+            f"FAIL {dest.name} 是 {d['meta'].get('detector', 'ffmpeg-scdet')} 扫描的，"
+            f"当前配置 visual.shot_detector={want_det}（{_meta_detector_id(want_det)}）。\n"
+            f"     不同切镜后端的候选分数量纲不可比，无法免解码 rebuild，请重跑 `python -m pipeline.shots build`"
+        )
+    thr = threshold(anime, key)
+    if want_det == "transnetv2" and not (0.0 < thr <= 1.0):
+        raise SystemExit(
+            f"FAIL 《{anime}》使用 transnetv2 切镜，阈值必须是 (0, 1] 概率值，收到 {thr}"
+            f"（疑似误填了 scdet 阈值）"
+        )
     manual = sorted(set(d["meta"].get("manual_cuts", [])) | set(also_cut or ()))
     for t in manual:
         if not 0.0 < t < d["meta"]["duration"]:
             raise SystemExit(f"FAIL 手动切点 {t}s 超出 {key} 片长 "
                              f"{d['meta']['duration']:.1f}s——看表核对时刻")
     cuts = [(t, s) for t, s in d["cuts"]] + [(t, float("inf")) for t in manual]
-    d["shots"] = cut(cuts, threshold(anime, key), d["meta"]["duration"], min_shot())
-    d["meta"]["scene_threshold"] = threshold(anime, key)
+    d["shots"] = cut(cuts, thr, d["meta"]["duration"], min_shot())
+    d["meta"]["scene_threshold"] = thr
     d["meta"]["min_shot"] = min_shot()
     if manual:
         d["meta"]["manual_cuts"] = manual
@@ -397,18 +679,27 @@ def _resolve_source(raw: str) -> Path:
         f"     若片源挪了位置：改 data/library/sources.json 里该集的 path 后重跑 shots build")
 
 
-def meta(anime: str, season: int, episode: int, src: dict) -> dict:
+def meta(anime: str, season: int | None, episode: int, src: dict,
+         *, detector: str | None = None) -> dict:
     """镜头表的自描述元信息。
 
-    视觉索引加载时拿它对账：**切分参数变了，索引里的镜头编号就不再指向同一段时间**，
+    视觉索引加载时拿它对账：**切分参数或切镜后端变了，索引里的镜头编号就不再指向同一段时间**，
     而这种错不会崩——余弦照样算得出来，分数照样正常，切出来的画面对不上。
     """
+    key = _key(season, episode)
+    det = detector if detector is not None else shot_detector(anime, key)
+    thr = threshold(anime, key)
+    if det == "transnetv2" and not (0.0 < thr <= 1.0):
+        raise SystemExit(
+            f"FAIL 《{anime}》使用 transnetv2 切镜，阈值必须是 (0, 1] 概率值，收到 {thr}"
+            f"（疑似误填了 scdet 的 1–50 阈值）"
+        )
     return {
         "kind": "shots",
         "anime": anime, "season": season, "episode": episode,
-        "detector": "ffmpeg-scdet",
-        "scan_threshold": SCAN_THRESHOLD,
-        "scene_threshold": threshold(anime, _key(season, episode)),
+        "detector": _meta_detector_id(det),
+        "scan_threshold": TRANSNET_SCAN_THRESHOLD if det == "transnetv2" else SCAN_THRESHOLD,
+        "scene_threshold": thr,
         "min_shot": min_shot(),
         "duration": src["duration"],
         "fps": src["fps"],
@@ -418,7 +709,7 @@ def meta(anime: str, season: int, episode: int, src: dict) -> dict:
 
 
 def load(anime: str, key: str, out_dir: Path = SHOTS_DIR, check_config: bool = True) -> dict:
-    """读一集的镜头表，并校验切分参数与当前配置一致。"""
+    """读一集的镜头表，并校验切镜后端与切分参数与当前配置一致。"""
     dest = out_dir / f"{anime}_{key}.json"
     if not dest.exists():
         raise SystemExit(
@@ -427,6 +718,15 @@ def load(anime: str, key: str, out_dir: Path = SHOTS_DIR, check_config: bool = T
     d = json.loads(dest.read_text(encoding="utf-8"))
     m = d["meta"]
     if check_config:
+        want_det = shot_detector(anime, key)
+        file_det = _detector_from_meta(m.get("detector"))
+        if file_det != want_det:
+            raise SystemExit(
+                f"FAIL {dest.name} 的切镜后端与当前配置不一致："
+                f"文件 detector={m.get('detector', 'ffmpeg-scdet')}，"
+                f"配置 visual.shot_detector={want_det}（{_meta_detector_id(want_det)}）。\n"
+                f"     不同切镜后端的候选分数不可比，须重跑 `python -m pipeline.shots build`"
+            )
         if abs(m["scene_threshold"] - threshold(anime, key)) > 1e-9 or abs(m["min_shot"] - min_shot()) > 1e-9:
             raise SystemExit(
                 f"FAIL {dest.name} 的切分参数与当前配置不一致："
@@ -543,28 +843,50 @@ def frame_path(anime: str, key: str, i: int, dest_dir: Path = FRAMES_DIR) -> Pat
 # 不影响正确性；漏掉长镜头的中段才是会露馅的那类错。
 CAPTION_LONG_SHOT = 8.0
 CAPTION_POINTS = (0.25, 0.5, 0.75)
+# M3 实拍超长镜头自适应采样（电影长镜头/纪录片访谈常达 30–120s）：
+# >20s 每 10s 采 1 帧，上限 8 帧（兼顾场景位移与云端 Qwen3-VL 视觉 token 预算上限）。
+# 规格同步写入 captions.json meta（vindex.caption_input_spec），新旧规格加载硬校验绝不混用。
+CAPTION_ULTRA_LONG_SHOT = 20.0
+CAPTION_ADAPTIVE_STEP_S = 10.0
+CAPTION_MAX_FRAMES = 8
 
 # caption 帧宽。448 是 WD-Tagger 的训练输入边长（tagger 那条路不能动，动了等于
 # 给模型喂没见过的分布）；VLM 打标吃分辨率——896 宽（16:9 时约 896×504）在
-# Qwen3-VL 的像素预算之内，长镜头三帧也撑得住。把它写进 captions.json 的 meta，
+# Qwen3-VL 的像素预算之内，长镜头多帧也撑得住。把它写进 captions.json 的 meta，
 # 改了等于换了输入规格，加载时对不上就硬失败。
 CAPTION_FRAME_W = 896
 
 
-def caption_points(start: float, end: float) -> list[float]:
-    """一个镜头的 caption 采样时刻。`>`CAPTION_LONG_SHOT 取三个位点，否则 50% 单帧。
+def _caption_adaptive(anime: str) -> bool:
+    """判断该素材池是否启用超长镜头自适应采样（显式锁 v1 的旧池维持 3 帧规格）。"""
+    table = paths.conf("visual.caption_prompt_version")
+    if isinstance(table, dict) and table.get(anime) == "v1":
+        return False
+    return True
 
-    中间的位点用 `(start + end) / 2` 算，**与镜头表的 `rep` 是同一个表达式**，
-    所以长镜头的中帧就是那张既有的代表帧，不是另取一个相近的时刻。
+
+def caption_points(start: float, end: float, *, adaptive: bool = True) -> list[float]:
+    """一个镜头的 caption 采样时刻（纯函数）。
+
+    - `<= 8s`：50% 单帧（与镜头表 `rep` 同表达式）；
+    - `8s < d <= 20s`：25% / 50% / 75% 三帧（中帧与 `rep` 相同）；
+    - `> 20s`（`adaptive=True`）：自适应等距内点采样，每 `10s` 采 1 帧（至少 4 帧），上限 `8` 帧；
+      奇数帧时中帧与 `rep` 相同，避开切点首尾过渡帧。
     """
     mid = round((start + end) / 2, 3)
     d = end - start
+    if adaptive and d > CAPTION_ULTRA_LONG_SHOT:
+        n = min(CAPTION_MAX_FRAMES, max(len(CAPTION_POINTS) + 1, math.ceil(d / CAPTION_ADAPTIVE_STEP_S)))
+        pts = [round(start + d * k / (n + 1), 3) for k in range(1, n + 1)]
+        if n % 2 == 1:
+            pts[n // 2] = mid
+        return pts
     if d > CAPTION_LONG_SHOT:
         return [round(start + d * 0.25, 3), mid, round(start + d * 0.75, 3)]
     return [mid]
 
 
-def caption_plan(shots: list[dict]) -> list[tuple[int, int, float]]:
+def caption_plan(shots: list[dict], *, adaptive: bool = True) -> list[tuple[int, int, float]]:
     """采样计划：`[(镜头号, 位点序号, 时刻)]`，按镜头与位点排序。
 
     **纯函数，本地抽帧与云端打标从同一处取。** 两边各算一份的后果是帧与镜头
@@ -572,7 +894,7 @@ def caption_plan(shots: list[dict]) -> list[tuple[int, int, float]]:
     """
     return [(s["i"], k, t)
             for s in shots
-            for k, t in enumerate(caption_points(s["start"], s["end"]))]
+            for k, t in enumerate(caption_points(s["start"], s["end"], adaptive=adaptive))]
 
 
 def caption_frame_dir(anime: str, key: str, dest_dir: Path = FRAMES_DIR) -> Path:
@@ -601,11 +923,11 @@ def caption_frames(anime: str, key: str, out_dir: Path = SHOTS_DIR,
     """
     chk = check if check_config is None else check_config
     d = load(anime, key, out_dir, check_config=chk)
-    plan = caption_plan(d["shots"])
+    plan = caption_plan(d["shots"], adaptive=_caption_adaptive(anime))
     out = caption_frame_dir(anime, key, dest_dir)
     # 清理上次中断留下的 tmp-*.jpg（与 frames() D59 同源，避免半截残留污染下次张数对账）
-    for stale in out.glob("tmp-*.jpg") if out.is_dir() else ():
-        stale.unlink()
+    for tmp_file in out.glob("tmp-*.jpg") if out.is_dir() else ():
+        tmp_file.unlink()
 
     src_path = _resolve_source(d["meta"]["source"])
     if d["meta"].get("is_vfr"):
@@ -806,16 +1128,18 @@ def _pct(xs: list[float], p: float) -> float:
     return xs[min(len(xs) - 1, int(p * len(xs)))]
 
 
-def calibrate(video: Path, duration: float | None = None) -> list[dict]:
+def calibrate(video: Path, duration: float | None = None,
+              *, detector: str = "scdet") -> list[dict]:
     """一趟解码，报各阈值下的镜头密度。**这是定阈值的动作，不是建索引的动作。**
 
     只给数，不给推荐值：镜头切得对不对要看画面，看不出来的量不该由代码替人拍板
     （CLAUDE.md「一个量能用来卡门槛，不代表它能用来排序」的同源纪律）。
     """
-    cuts = scan(video, duration)
+    cuts = scan(video, duration) if detector == "scdet" else scan(video, duration, detector=detector)
     total = duration if duration is not None else _probe_duration(video)
+    grid = TRANSNET_CALIBRATE_GRID if detector == "transnetv2" else CALIBRATE_GRID
     rows = []
-    for thr in CALIBRATE_GRID:
+    for thr in grid:
         shots = cut(cuts, thr, total, min_shot())
         lens = [s["end"] - s["start"] for s in shots]
         rows.append({
@@ -925,7 +1249,8 @@ _DEFAULT_EXTRACT = _extract
 
 
 def cut_sheet(video: Path, thr: float, n: int = 24,
-              dest_dir: Path = SHOTS_DIR / "calibrate") -> Path:
+              dest_dir: Path = SHOTS_DIR / "calibrate",
+              *, detector: str = "scdet") -> Path:
     """切点抽检：每个切点出「前一帧 / 切点帧」两张并排。
 
     **表格只能证明数字稳，证明不了切得对。** 阈值 8–15 上镜头数只差 8%（实测 S01E01：
@@ -937,7 +1262,8 @@ def cut_sheet(video: Path, thr: float, n: int = 24,
     说明那一刀切在镜头内部（快速运动、闪光、字幕弹出）。
     """
     duration, fps = _probe(video)
-    marks = [t for t, s in scan(video) if s >= thr and 0 < t < duration]
+    raw_cuts = scan(video) if detector == "scdet" else scan(video, detector=detector)
+    marks = [t for t, s in raw_cuts if s >= thr and 0 < t < duration]
     if not marks:
         raise SystemExit(f"FAIL 阈值 {thr} 下一个切点都没有")
     step = max(1, len(marks) // n)
@@ -957,11 +1283,13 @@ def cut_sheet(video: Path, thr: float, n: int = 24,
     for i, t in enumerate(picked):
         a, b = frames_dir / f"cut-{2 * i + 1:03d}.jpg", frames_dir / f"cut-{2 * i + 2:03d}.jpg"
         cells += [(a, f"{i + 1} 前 {t:.2f}s"), (b, f"{i + 1} 切点")]
-    return sheet.build(cells, dest_dir / f"cuts-t{thr:g}.jpg", cols=6)
+    tag = f"{detector}-" if detector != "scdet" else ""
+    return sheet.build(cells, dest_dir / f"cuts-{tag}t{thr:g}.jpg", cols=6)
 
 
 def long_sheet(video: Path, thr: float, n: int = 8,
-               dest_dir: Path = SHOTS_DIR / "calibrate") -> Path:
+               dest_dir: Path = SHOTS_DIR / "calibrate",
+               *, detector: str = "scdet") -> Path:
     """漏切抽检：最长的 n 个镜头各出首 / 中 / 尾三帧。
 
     **过切和漏切的代价不对称，所以这两张表要一起看。**
@@ -976,7 +1304,8 @@ def long_sheet(video: Path, thr: float, n: int = 8,
     的风险：一个 19 秒的「镜头」到底是长镜头，还是三场戏被并成了一个。
     """
     duration, fps = _probe(video)
-    shots = cut(scan(video), thr, duration, min_shot())
+    raw_cuts = scan(video) if detector == "scdet" else scan(video, detector=detector)
+    shots = cut(raw_cuts, thr, duration, min_shot())
     top = sorted(shots, key=lambda s: s["start"] - s["end"])[:n]
     top.sort(key=lambda s: s["start"])
 
@@ -995,7 +1324,8 @@ def long_sheet(video: Path, thr: float, n: int = 8,
             cells.append((frames_dir / f"long-{k:03d}.jpg",
                           f"{s['start']:.1f}s {s['end'] - s['start']:.1f}秒 {tag}"))
             k += 1
-    return sheet.build(cells, dest_dir / f"long-t{thr:g}.jpg", cols=6)
+    tag = f"{detector}-" if detector != "scdet" else ""
+    return sheet.build(cells, dest_dir / f"long-{tag}t{thr:g}.jpg", cols=6)
 
 
 def main() -> int:
@@ -1005,6 +1335,8 @@ def main() -> int:
     c = sub.add_parser("calibrate", help="定阈值：一趟解码报各阈值下的镜头密度")
     c.add_argument("video", type=Path)
     c.add_argument("--seconds", type=float, help="只跑前 N 秒（试手用，定阈值请跑整集）")
+    c.add_argument("--detector", choices=VALID_SHOT_DETECTORS, default="scdet",
+                   help="切镜后端：scdet（默认）或 transnetv2（实拍叠化/慢淡出）")
     c.add_argument("--sheet", type=float, metavar="阈值",
                    help="出切点抽检联系表：该阈值下每个切点的前一帧与切点帧并排（查过切）")
     c.add_argument("--long", type=float, metavar="阈值",
@@ -1031,7 +1363,7 @@ def main() -> int:
     f.add_argument("episode", help="SxxEyy 或 SPxx")
 
     cf = sub.add_parser("caption-frames",
-                        help="抽 VLM 打标专用帧：长镜头三帧（25/50/75%%），其余单帧")
+                        help="抽 VLM 打标专用帧：长镜头三帧（25/50/75%%），>20s 每 10s 等距采 1 帧上限 8 帧，其余单帧")
     cf.add_argument("anime")
     cf.add_argument("episode", help="SxxEyy 或 SPxx")
 
@@ -1051,26 +1383,35 @@ def main() -> int:
         # （产物文件名不同，无冲突）。此前两个分支各自 return，同传时 --long 被静默
         # 跳过（2026-09-05 审计 P0）。
         if a.sheet is not None:
-            p = cut_sheet(a.video, a.sheet)
+            p = (cut_sheet(a.video, a.sheet) if a.detector == "scdet"
+                 else cut_sheet(a.video, a.sheet, detector=a.detector))
             print(f"OK 切点抽检 → {p}\n"
                   f"   判据：真切点的前后两帧应当完全不同。两帧几乎一样 = 这一刀切在镜头内部。")
         if a.long is not None:
-            p = long_sheet(a.video, a.long)
+            p = (long_sheet(a.video, a.long) if a.detector == "scdet"
+                 else long_sheet(a.video, a.long, detector=a.detector))
             print(f"OK 漏切抽检 → {p}\n"
                   f"   判据：同一个镜头的首中尾三帧应当是同一场戏（人物动、场景不换）。"
                   f"三帧换了场景 = 这里漏切了。")
         if a.sheet is not None or a.long is not None:
             return 0
-        rows = calibrate(a.video, a.seconds)
+        rows = (calibrate(a.video, a.seconds) if a.detector == "scdet"
+                else calibrate(a.video, a.seconds, detector=a.detector))
         print(f"{'阈值':>6} {'镜头数':>7} {'每分钟':>7} {'p10':>7} {'中位':>7} "
               f"{'p90':>7} {'最长':>8}")
         for r_ in rows:
-            print(f"{r_['threshold']:6.1f} {r_['shots']:7d} {r_['per_min']:7.1f} "
+            thr_fmt = f"{r_['threshold']:6.2f}" if a.detector == "transnetv2" else f"{r_['threshold']:6.1f}"
+            print(f"{thr_fmt} {r_['shots']:7d} {r_['per_min']:7.1f} "
                   f"{r_['p10']:7.2f} {r_['median']:7.2f} {r_['p90']:7.2f} {r_['max']:8.1f}")
         print("-" * 60)
-        print("动画单镜头通常 2–5 秒。中位数明显低于 2 秒说明切碎了（转场被当成切点），"
-              "明显高于 5 秒说明漏切。\n"
-              "人看表拍板后，agent 提议 calibration set visual.scene_threshold.<番名> <值> --evidence \"<实录>\"（弹卡写进 config），再跑 build。")
+        if a.detector == "transnetv2":
+            print("TransNetV2 阈值为转场概率 (0, 1]（常见 0.3–0.6）。\n"
+                  "先写切镜后端再写阈值：calibration set visual.shot_detector.<池名> transnetv2 --evidence \"<实录>\"，\n"
+                  "再写 calibration set visual.scene_threshold.<池名> <值> --evidence \"<实录>\"，然后跑 build。")
+        else:
+            print("动画单镜头通常 2–5 秒。中位数明显低于 2 秒说明切碎了（转场被当成切点），"
+                  "明显高于 5 秒说明漏切。\n"
+                  "人看表拍板后，agent 提议 calibration set visual.scene_threshold.<番名> <值> --evidence \"<实录>\"（弹卡写进 config），再跑 build。")
         return 0
 
     if a.cmd == "build":
@@ -1094,7 +1435,7 @@ def main() -> int:
 
     if a.cmd == "caption-frames":
         d = load(a.anime, a.episode)
-        plan = caption_plan(d["shots"])
+        plan = caption_plan(d["shots"], adaptive=_caption_adaptive(a.anime))
         out = caption_frames(a.anime, a.episode)
         print(f"OK caption 帧 {len(plan)} 张（{len(d['shots'])} 个镜头，"
               f"其中 {len(plan) - len(d['shots'])} 张来自 >{CAPTION_LONG_SHOT:g}s 的长镜头）"

@@ -1,15 +1,16 @@
-"""视觉索引的三个探针（ADR-0003 的准入闸门）。
+"""视觉索引的探针（ADR-0003 的准入闸门）。
 
     python -m pipeline.vprobe tagger 春物 S01E01        # 通道 1 能不能认出这部番的角色
+    python -m pipeline.vprobe arcface 某电影            # 实拍通道 1：已贴名簇代表脸留一法阈值评估
     python -m pipeline.vprobe presence 春物 雪乃         # 某个角色认得准不准（相当于验簇纯度）
     python -m pipeline.vprobe scene 罪恶王冠 S01E01 [--write]   # 通道 2：命中率 + 门槛标定
-    python -m pipeline.vprobe captions 罪恶王冠 S01E01 -n 30    # 描述说的是不是那个画面
+    python -m pipeline.vprobe captions 罪恶王冠 S01E01 -n 30    # 描述说的是不是那个画面（支持 v2 实拍模板）
 
 **探针的存在理由是省一整块死代码。** ADR-0003：「探针的成本是半天，
 建完发现不好用的成本是一整块死代码」。第 2 层写得很死——命中率过不去就不建这一层，
 氛围段落继续留给人在第 05 步处理。
 
-**这几个探针复用 `vindex` 的同一套函数，不是一次性脚本。** 探针跑通即该通道跑通，
+**这几个探针复用 `vindex` / `faces` 的同一套函数，不是一次性脚本。** 探针跑通即该通道跑通，
 不返工；探针跑不通就是这条通道的判决书，不是探针的 bug。
 
 产出只给数和图，**不给结论**——「这张图里到底是不是她」只有人能判。
@@ -129,8 +130,163 @@ def presence_probe(anime: str, name: str, n: int = 20,
              for key, s in picked]
     out_dir.mkdir(parents=True, exist_ok=True)
     img = sheet.build(cells, out_dir / f"presence-{anime}-{name}.jpg", cols=5, cell_w=380)
-    return img, {"角色": name, "标签": tag, "命中镜头": len(hits),
+    return img, {"角色": name, "标签": tag, "producer": pres.producer, "命中镜头": len(hits),
                  "抽检": len(picked), "阈值": pres.threshold}
+
+
+def _quantile(xs: list[float], p: float) -> float:
+    """有序分位点（纯函数，用于留一法距离分布汇总）。"""
+    if not xs:
+        return 0.0
+    s = sorted(xs)
+    idx = min(len(s) - 1, max(0, int(p * (len(s) - 1))))
+    return float(s[idx])
+
+
+def evaluate_face_loo(dist, labels: list[str]) -> dict:
+    """已贴名代表脸的留一法（Leave-One-Out）距离分布与可分性评估（纯函数）。
+
+    对每张代表脸 `i` 计算：
+    - `same_min`：到同角色其余代表脸的最小距离；
+    - `other_min`：到其他已贴名角色代表脸的最小距离；
+    - `margin = other_min - same_min`（>0 说明留一 1-NN 判对）。
+
+    只输出观测统计与是否重叠（`overlap = same_max >= other_min`），不自动替人拍板写配置——
+    不同电影/剧集的打光、年龄跨度与群演密度不同，由人看分布后用 `calibration set` 写入。
+    """
+    import numpy as np
+
+    d = np.asarray(dist, dtype=np.float64)
+    n = len(labels)
+    if d.ndim != 2 or d.shape != (n, n):
+        raise SystemExit(f"FAIL 留一法距离矩阵形状 {d.shape} 与标签数 {n} 不匹配")
+    uniq = sorted(set(labels))
+    if len(uniq) < 2:
+        raise SystemExit(
+            f"FAIL 留一法评估至少需要 2 个已贴名角色，当前只有 {len(uniq)} 个。\n"
+            f"     缺第二个角色时无法测得跨角色下沿（other_min）与 margin，不可证伪"
+        )
+
+    same_mins: list[float] = []
+    other_mins: list[float] = []
+    margins: list[float] = []
+    per_char: dict[str, dict[str, list[float]]] = {
+        c: {"same": [], "other": [], "margin": []} for c in uniq
+    }
+    skipped_singletons = 0
+    top1_correct = 0
+    hardest: tuple[str, str, float] | None = None
+
+    for i, lab in enumerate(labels):
+        same_idx = [j for j in range(n) if j != i and labels[j] == lab]
+        other_idx = [j for j in range(n) if labels[j] != lab]
+        if not same_idx:
+            skipped_singletons += 1
+            continue
+        s_min = float(min(d[i, j] for j in same_idx))
+        o_j = min(other_idx, key=lambda j: float(d[i, j]))
+        o_min = float(d[i, o_j])
+        m_val = o_min - s_min
+        same_mins.append(s_min)
+        other_mins.append(o_min)
+        margins.append(m_val)
+        per_char[lab]["same"].append(s_min)
+        per_char[lab]["other"].append(o_min)
+        per_char[lab]["margin"].append(m_val)
+        if s_min < o_min:
+            top1_correct += 1
+        if hardest is None or o_min < hardest[2]:
+            hardest = (lab, labels[o_j], o_min)
+
+    if not same_mins:
+        raise SystemExit("FAIL 每个已贴名角色都只有 1 张代表脸，无法计算同人留一距离")
+
+    same_max = max(same_mins)
+    other_min = min(other_mins)
+    overlap = bool(same_max >= other_min)
+    midpoint_same = None if overlap else round((same_max + other_min) / 2.0, 4)
+
+    char_summary = {}
+    for c in uniq:
+        bucket = per_char[c]
+        if not bucket["same"]:
+            char_summary[c] = {"n": labels.count(c), "skipped_singleton": True}
+            continue
+        char_summary[c] = {
+            "n": len(bucket["same"]),
+            "same_median": round(_quantile(bucket["same"], 0.50), 4),
+            "same_max": round(max(bucket["same"]), 4),
+            "other_min": round(min(bucket["other"]), 4),
+            "margin_min": round(min(bucket["margin"]), 4),
+        }
+
+    return {
+        "n_faces": len(same_mins),
+        "n_characters": len(uniq),
+        "skipped_singletons": skipped_singletons,
+        "top1_correct": top1_correct,
+        "top1_total": len(same_mins),
+        "top1_acc": round(top1_correct / len(same_mins), 4),
+        "same_median": round(_quantile(same_mins, 0.50), 4),
+        "same_p90": round(_quantile(same_mins, 0.90), 4),
+        "same_max": round(same_max, 4),
+        "other_min": round(other_min, 4),
+        "other_p10": round(_quantile(other_mins, 0.10), 4),
+        "other_median": round(_quantile(other_mins, 0.50), 4),
+        "margin_min": round(min(margins), 4),
+        "margin_p10": round(_quantile(margins, 0.10), 4),
+        "margin_median": round(_quantile(margins, 0.50), 4),
+        "overlap": overlap,
+        "midpoint_same": midpoint_same,
+        "hardest_pair": (
+            {"a": hardest[0], "b": hardest[1], "distance": round(hardest[2], 4)}
+            if hardest is not None else None
+        ),
+        "per_character": char_summary,
+    }
+
+
+def arcface_probe(anime: str, out_dir: Path = PROBE_DIR) -> tuple[Path, dict]:
+    """对已贴名簇的代表脸做留一法（LOO）距离分布评估，供标定 `arcface_same` / `arcface_margin`。
+
+    复用 `faces.get_backend(anime)` 自己的距离度量（ArcFace 余弦距离），不跨 producer 混比分数。
+    """
+    import numpy as np
+    from . import faces
+
+    backend = faces.get_backend(anime)
+    db = faces.load_clusters(anime)
+    named = {cid: c["name"] for cid, c in db["clusters"].items() if c.get("name")}
+    if not named:
+        raise SystemExit(
+            f"FAIL 《{anime}》还没有已贴名的簇。先跑：\n"
+            f"     python -m pipeline.faces sheet {anime}\n"
+            f"     python -m pipeline.faces name {anime} <簇号> <角色名>"
+        )
+
+    vecs, labels = [], []
+    for cid, tag in named.items():
+        v = faces.proto_vectors(anime, cid, db)
+        if len(v):
+            vecs.append(v)
+            labels.extend([tag] * len(v))
+    if not vecs:
+        raise SystemExit(f"FAIL 《{anime}》已贴名簇里没有任何代表脸向量")
+
+    all_v = np.vstack(vecs)
+    dist = backend.differences(all_v)
+    ev = evaluate_face_loo(dist, labels)
+    summary = {
+        "anime": anime,
+        "producer": backend.name,
+        "model_id": backend.embedder_id,
+        "distance_metric": backend.distance_metric,
+        **ev,
+    }
+    out_dir.mkdir(parents=True, exist_ok=True)
+    report = out_dir / f"arcface-loo-{anime}.json"
+    paths.atomic_write(report, json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
+    return report, summary
 
 
 # ---------------------------------------------------------------- 通道 2
@@ -331,61 +487,89 @@ def captions_probe(anime: str, key: str | None = None, n: int = 30,
     模型看到的那几帧」，不是「说的是不是缩略图那一帧」。
     """
     keys = vindex.caption_keys(anime) if key is None else [key]
+    if not keys:
+        raise SystemExit(f"FAIL 没有《{anime}》的 captions 产物，先跑 `python -m pipeline.vindex captions {anime} <集键>`")
     picked = [(k, r) for k in keys for r in vindex.load_captions(anime, k)[1]]
     meta = vindex.load_captions(anime, keys[0])[0]
+    prompt_ver = str(meta.get("prompt_version", vindex.CAPTION_PROMPT_VERSION_V1))
+    prompt_prof = str(meta.get("prompt_profile") or vindex.CAPTION_PROFILE_ANIME)
+    max_chars = int(meta.get("max_chars") or vindex.CAPTION_PROFILES.get(prompt_prof, {}).get("max_chars", vindex.CAPTION_MAX_CHARS))
     step = max(1, len(picked) // n)
     picked = picked[::step][:n]
     out_dir.mkdir(parents=True, exist_ok=True)
 
     figs = []
     for k, r in picked:
+        n_fr = int(r.get("frames", 1))
         imgs = "".join(
             f'<img src="{html.escape(_rel(shots.caption_frame_path(anime, k, r["shot"], k_, shots.FRAMES_DIR), out_dir))}"'
-            f' loading="lazy" decoding="async">' for k_ in range(r.get("frames", 1)))
+            f' loading="lazy" decoding="async">' for k_ in range(n_fr))
         bad = ("" if r["status"] == "ok"
                else f'<span class="bad">[{html.escape(str(r["status"]))}] {html.escape(r.get("reason", ""))}</span>')
+        cap_txt = r["caption"] or "（无描述）"
+        n_ch = vindex.caption_chars(r["caption"]) if r["caption"] else 0
+        fr_cls = "frames frames-multi" if n_fr > 3 else "frames"
         figs.append(
-            f'<figure><div class="frames">{imgs}</div>'
-            f'<figcaption><b>{html.escape(k)} #{r["shot"] + 1}</b> {_mmss(r["start"])} {bad}<br>'
-            f'{html.escape(r["caption"] or "（无描述）")}</figcaption></figure>')
+            f'<figure><div class="{fr_cls}">{imgs}</div>'
+            f'<figcaption><b>{html.escape(k)} #{r["shot"] + 1}</b> {_mmss(r["start"])} · '
+            f'{n_fr}帧 · {n_ch}/{max_chars}字 {bad}<br>'
+            f'{html.escape(cap_txt)}</figcaption></figure>')
     tag = key or "整池"
     esc_anime = html.escape(anime)
     esc_tag = html.escape(tag)
+    extra_check = (
+        "<br><b>实拍 v2 核查点：</b>景别、运镜/构图、主体动作、光影/年代质感、画面可见文字（路牌/字幕条/文献标题）是否如实且无编造。"
+        if prompt_prof == vindex.CAPTION_PROFILE_LIVE else ""
+    )
     page = out_dir / f"captions-{anime}_{key or 'pool'}.html"
     page.write_text(
         f'<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
         f'<meta name="viewport" content="width=device-width, initial-scale=1">'
         f"<title>{esc_anime} {esc_tag} caption 抽验</title>"
         f"<style>{CSS}"
-        ".frames img{width:100%;display:block;margin-bottom:2px}</style></head><body>"
+        ".frames img{width:100%;display:block;margin-bottom:2px}"
+        ".frames-multi{display:grid;grid-template-columns:repeat(2,1fr);gap:2px}</style></head><body>"
         f"<h1>{esc_anime} {esc_tag}　caption 抽验（{len(picked)} 个镜头）</h1>"
         f'<div class="meta">模型 <b>{html.escape(vindex.CAPTIONS_REPO)}</b>，prompt '
-        f"<b>{html.escape(str(meta['prompt_version']))}</b>，"
+        f"<b>{html.escape(prompt_ver)}</b>（模板 <b>{html.escape(prompt_prof)}</b>，上限 {max_chars} 字），"
         f"{'按镜头均匀取（不挑好的）' if key is None else f'只抽 {html.escape(key)} 这一集'}。<br>"
         f"<b>判据：这条描述说的是不是这个画面</b>（准确，不是文笔）。"
-        f"目标准确 ≥27/30（ADR-0015），不达标回 prompt 工程，两轮不达触发推翻条件①。</div>"
+        f"目标准确 ≥27/30（ADR-0015），不达标回 prompt 工程，两轮不达触发推翻条件①。{extra_check}</div>"
         f'<div class="row">{"".join(figs)}</div></body></html>', encoding="utf-8")
 
-    md_lines = [f"# {anime} {tag} caption 抽验（{len(picked)} 个镜头）", "",
-                "判据：这条描述说的是不是这个画面（准确），不是文笔好不好。",
-                "「人判」列填 对/错；错了在「错在哪」写一句。目标准确 ≥27/30（ADR-0015）。", "",
-                "| 集键 | 镜头 | 时间码 | 采样帧文件 | 描述 | 人判 | 错在哪 |",
-                "|---|---|---|---|---|---|---|"]
+    md_lines = [
+        f"# {anime} {tag} caption 抽验（{len(picked)} 个镜头）",
+        "",
+        f"模型：`{vindex.CAPTIONS_REPO}` · prompt：`{prompt_ver}` · 模板：`{prompt_prof}`（上限 {max_chars} 字）",
+        "判据：这条描述说的是不是这个画面（准确），不是文笔好不好。",
+    ]
+    if prompt_prof == vindex.CAPTION_PROFILE_LIVE:
+        md_lines.append("实拍 v2 核查点：景别、运镜/构图、主体动作、光影/年代质感、画面可见文字（路牌/字幕条/文献标题），禁词与编造一律判错。")
+    md_lines += [
+        "「人判」列填 对/错；错了在「错在哪」写一句。目标准确 ≥27/30（ADR-0015）。", "",
+        "| 集键 | 镜头 | 时间码 | 帧数 | 字数 | 采样帧文件 | 描述 | 人判 | 错在哪 |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
     for k, r in picked:
+        n_fr = int(r.get("frames", 1))
+        n_ch = vindex.caption_chars(r["caption"]) if r["caption"] else 0
         files = " ".join(shots.caption_frame_path(anime, k, r["shot"], k_,
                                                  shots.FRAMES_DIR).name
-                        for k_ in range(r.get("frames", 1)))
-        md_lines.append(f"| {k} | {r['shot'] + 1} | {_mmss(r['start'])} | {files} | "
+                        for k_ in range(n_fr))
+        md_lines.append(f"| {k} | {r['shot'] + 1} | {_mmss(r['start'])} | {n_fr} | {n_ch}/{max_chars} | {files} | "
                         f"{r['caption'] or '（无描述）'} |  |  |")
     md = out_dir / f"captions-{anime}_{key or 'pool'}.md"
     md.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
 
-    summary = {"模型": vindex.CAPTIONS_REPO, "prompt 版本": meta["prompt_version"],
+    summary = {"模型": vindex.CAPTIONS_REPO, "prompt 版本": prompt_ver,
+               "prompt 模板": prompt_prof, "字数上限": max_chars,
                "范围": tag, "池内集数": len(keys),
                "镜头总数": sum(len(vindex.load_captions(anime, k)[1]) for k in keys),
                "抽验": len(picked),
                "html": str(page), "抽查表": str(md),
                "抽验镜头": [{"集键": k, "shot": r["shot"], "start": r["start"],
+                             "frames": int(r.get("frames", 1)),
+                             "chars": vindex.caption_chars(r["caption"]) if r["caption"] else 0,
                              "caption": r["caption"], "status": r["status"]}
                             for k, r in picked]}
     return page, summary
@@ -406,6 +590,9 @@ def main() -> int:
     t.add_argument("anime")
     t.add_argument("episode")
     t.add_argument("-n", type=int, default=24)
+
+    af = sub.add_parser("arcface", help="实拍通道 1：已贴名代表脸留一法（LOO）阈值评估")
+    af.add_argument("anime", help="素材池名")
 
     p = sub.add_parser("presence", help="逐角色抽检：认出的里面有没有认错的")
     p.add_argument("anime")
@@ -434,6 +621,21 @@ def main() -> int:
         print(json.dumps(summary, ensure_ascii=False, indent=1))
         print(f"\n看图判：open '{img}'")
         print("判据：认出的对不对（精确率），以及这部番的主要角色是不是都在词表里（覆盖）。")
+        return 0
+
+    if a.cmd == "arcface":
+        report, summary = arcface_probe(a.anime)
+        print(json.dumps(summary, ensure_ascii=False, indent=1))
+        print(f"\n留一法证据：{report}")
+        print(f"同人距离：中位 {summary['same_median']:.4f} / P90 {summary['same_p90']:.4f} / 最大 {summary['same_max']:.4f}")
+        print(f"异人距离：最小 {summary['other_min']:.4f} / P10 {summary['other_p10']:.4f} / 中位 {summary['other_median']:.4f}")
+        print(f"领先量（margin）：最小 {summary['margin_min']:.4f} / P10 {summary['margin_p10']:.4f} / 中位 {summary['margin_median']:.4f}")
+        if summary["overlap"]:
+            print("★ 同人最大距离 ≥ 异人最小距离（分布重叠）：先检查 `faces sheet` 是否贴错簇名或拆簇，再重跑本探针。")
+            return 1
+        print(f"两组不重叠（参考中点 same ≈ {summary['midpoint_same']:.4f}）。人拍板后写入：")
+        print(f"   python -m pipeline.calibration set visual.arcface_same.{a.anime} <值> --evidence \"<留一法实录>\"")
+        print(f"   python -m pipeline.calibration set visual.arcface_margin.{a.anime} <值> --evidence \"<留一法实录>\"")
         return 0
 
     if a.cmd == "presence":

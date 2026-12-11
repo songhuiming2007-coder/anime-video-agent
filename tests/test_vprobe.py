@@ -302,3 +302,92 @@ class TestCaptionsProbePool:
         out = self._env(monkeypatch, tmp_path)
         _, summary = vprobe.captions_probe("EGOIST", "SP02", 3, out_dir=out)
         assert {r["集键"] for r in summary["抽验镜头"]} == {"SP02"}
+
+
+class TestArcFaceLooProbe:
+    """M3：ArcFace 留一法（LOO）阈值评估纯函数与探针报告输出。"""
+
+    def test_可分分布输出完整统计且不重叠(self):
+        import numpy as np
+
+        # 两个清晰可分的角色（各 3 张代表脸）：同人距离 [0.10, 0.25]，异人距离 [0.55, 0.70]
+        dist = np.array([
+            [0.00, 0.12, 0.20, 0.60, 0.65, 0.70],
+            [0.12, 0.00, 0.18, 0.58, 0.62, 0.68],
+            [0.20, 0.18, 0.00, 0.55, 0.64, 0.66],
+            [0.60, 0.58, 0.55, 0.00, 0.15, 0.25],
+            [0.65, 0.62, 0.64, 0.15, 0.00, 0.22],
+            [0.70, 0.68, 0.66, 0.25, 0.22, 0.00],
+        ], dtype=np.float64)
+        labels = ["opp", "opp", "opp", "strauss", "strauss", "strauss"]
+        ev = vprobe.evaluate_face_loo(dist, labels)
+        assert ev["n_faces"] == 6 and ev["n_characters"] == 2
+        assert ev["top1_acc"] == 1.0 and ev["overlap"] is False
+        assert ev["same_max"] == 0.22
+        assert ev["other_min"] == 0.55
+        assert ev["midpoint_same"] == pytest.approx((0.22 + 0.55) / 2, abs=1e-4)
+        assert ev["hardest_pair"] == {"a": "opp", "b": "strauss", "distance": 0.55}
+        assert ev["margin_min"] == pytest.approx(0.37, abs=1e-4)
+
+    def test_重叠分布标记overlap并不给推荐中点(self):
+        import numpy as np
+
+        dist = np.array([
+            [0.00, 0.50, 0.40, 0.45],
+            [0.50, 0.00, 0.42, 0.48],
+            [0.40, 0.42, 0.00, 0.20],
+            [0.45, 0.48, 0.20, 0.00],
+        ], dtype=np.float64)
+        ev = vprobe.evaluate_face_loo(dist, ["A", "A", "B", "B"])
+        assert ev["overlap"] is True
+        assert ev["midpoint_same"] is None
+        assert ev["top1_acc"] < 1.0
+
+    def test_单角色拒绝伪造标定_单代表脸角色显式跳过计数(self):
+        import numpy as np
+
+        with pytest.raises(SystemExit, match="至少需要 2 个"):
+            vprobe.evaluate_face_loo(np.zeros((3, 3)), ["A", "A", "A"])
+
+        # 3 角色中 C 只有 1 张代表脸：跳过 C 的同人留一，计数 skipped_singletons=1
+        dist = np.array([
+            [0.0, 0.1, 0.7, 0.8, 0.9],
+            [0.1, 0.0, 0.7, 0.8, 0.9],
+            [0.7, 0.7, 0.0, 0.15, 0.85],
+            [0.8, 0.8, 0.15, 0.0, 0.85],
+            [0.9, 0.9, 0.85, 0.85, 0.0],
+        ], dtype=np.float64)
+        ev = vprobe.evaluate_face_loo(dist, ["A", "A", "B", "B", "C"])
+        assert ev["skipped_singletons"] == 1
+        assert ev["n_faces"] == 4
+        assert ev["per_character"]["C"]["skipped_singleton"] is True
+
+
+class TestCaptionsProbeV2LiveAction:
+    """M3：v2 live_action caption 抽验输出包含模板、60 字上限、实拍核查点与多帧网格。"""
+
+    def test_v2实拍抽验输出含模板字数上限与多帧标记(self, tmp_path, monkeypatch):
+        meta = {"prompt_version": "v2", "prompt_profile": "live_action", "max_chars": 60}
+        rows = [
+            {"shot": 0, "start": 0.0, "end": 50.0,
+             "caption": "中景手持跟拍，黑白胶片颗粒质感，讲台后科学家发言，背景字幕条显示1945年",
+             "status": "ok", "frames": 5},
+        ]
+        monkeypatch.setattr(vindex, "caption_keys", lambda a: ["S01E01"])
+        monkeypatch.setattr(vindex, "load_captions", lambda a, k: (meta, rows))
+        monkeypatch.setattr(vprobe.shots, "caption_frame_path",
+                            lambda a, k, i, kk, d: tmp_path / f"{k}_{i}_{kk}.jpg")
+
+        page, summary = vprobe.captions_probe("奥本海默", "S01E01", 10, out_dir=tmp_path)
+        assert summary["prompt 版本"] == "v2"
+        assert summary["prompt 模板"] == "live_action"
+        assert summary["字数上限"] == 60
+        assert summary["抽验镜头"][0]["frames"] == 5
+
+        html_text = page.read_text(encoding="utf-8")
+        assert "live_action" in html_text and "上限 60 字" in html_text
+        assert "实拍 v2 核查点" in html_text and "frames-multi" in html_text and "5帧" in html_text
+
+        md_text = Path(summary["抽查表"]).read_text(encoding="utf-8")
+        assert "prompt：`v2`" in md_text and "模板：`live_action`" in md_text
+        assert "/60" in md_text and "实拍 v2 核查点" in md_text

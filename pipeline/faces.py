@@ -2,8 +2,16 @@
 
     python -m pipeline.faces detect 春物 S01E01 ...   # ① 检测 + 嵌入（最贵的一步）
     python -m pipeline.faces cluster 春物              # ② 聚类，出联系表
+    python -m pipeline.faces sheet 春物                # 出联系表看图
     python -m pipeline.faces name 春物 3 雪乃           # ③ 人给每簇贴名
     python -m pipeline.faces presence 春物             # ④ 落角色在场索引
+
+支持按素材池插拔两种人脸后端（由 `visual.presence_producer_by_pool.<池>` / `visual.presence_producer` 决定）：
+- `ccip`（动漫默认）：YOLOv8 动漫人脸检测 + 正方形扩边（`face_expand`）+ CCIP 768 维嵌入 + 学出来的度量；
+- `arcface`（实拍影视/纪录片）：InsightFace RetinaFace/SCRFD (`det_10g`) 人脸与 5 点关键点检测
+  + 5 点仿射对齐（112×112，不走动漫 `face_expand=1.6`）+ ArcFace (`w600k_r50` ONNX) 512 维 L2 归一化嵌入 + 余弦距离。
+两种后端复用相同的 4 步工作流与 `vindex.write_presence` 输出格式，元信息自描述 `producer` / `model_id` / `decision_threshold`，
+严禁跨 producer 混用或跨作品抄阈值（ADR-0003 / ADR-0004）。
 
 **为什么不是更便宜的 booru tagger。** ADR-0003 把 tagger 排在这条路之前当探针，
 理由是它可能连聚类和贴名一起顶掉。2026-08-03 探针跑完，答案是不能：
@@ -15,11 +23,10 @@
 | pixai-tagger-v0.9 | 4/12 | 620 GFLOPs，一季 8.4 小时 |
 
 **词表大的认不准，认得准的词表小。** 而这条路的词表不受限——它不从预训练标签集里
-认人，是从这部番自己的素材里聚出簇再由人贴名，所以能覆盖到小町、静老师、川崎、户冢
-这些冷门到任何 booru 标签集都不会收的角色。
+认人，是从这部作品自己的素材里聚出簇再由人贴名，所以能覆盖到任意冷门角色或真人演员。
 
-第 3 步的人工介入**是设计的一部分，不是妥协**：一部番只做一次，与音色、BGM 曲目表、
-番剧笔记同属 Phase 0 资产；而姐妹脸这类只有人能一眼分开。
+第 3 步的人工介入**是设计的一部分，不是妥协**：一部作品只做一次，与音色、BGM 曲目表、
+作品笔记同属 Phase 0 资产；而姐妹脸/同妆容演员这类只有人能一眼分开。
 """
 
 from __future__ import annotations
@@ -77,19 +84,22 @@ CCIP_AUTHOR_THRESHOLD = 0.17847511429108218
 # 2026-09-05 起按番分键（审计 P1-1，与 shots.threshold 的「换番即崩」同源修复），
 # 缺键当场失败，不许抄别番的数。
 def _calibrated(key: str, anime: str) -> float:
-    """逐番标定值的统一读取：按番分键，缺键当场失败。
+    """逐池标定值的统一读取：按池分键，缺键当场失败。
 
-    这三个值曾是全局标量——给新番标定就覆盖旧番口径，「换一部番就要动全局」
-    正是总纲点名的缺陷。按番分键后新番标定只加一行配置。
+    这些值曾是全局标量——给新作品标定就覆盖旧作品口径，「换一部作品就要动全局」
+    正是总纲点名的缺陷。按池分键后新作品标定只加一行配置，绝不跨作品抄阈值。
     """
     table = paths.conf(f"visual.{key}")
     v = table.get(anime) if isinstance(table, dict) else None
     if v is None:
+        note_key = "_arcface_note" if key.startswith("arcface_") else "_ccip_note"
+        hint = (f"先跑 `python -m pipeline.vprobe arcface {anime}` 做留一法标定"
+                if key.startswith("arcface_")
+                else f"先在这部作品上标定（方法见本文件上方各注释与 config/project.json 的 {note_key}）")
         raise SystemExit(
             f"FAIL config/project.json 的 visual.{key} 里没有《{anime}》。\n"
-            f"     逐番标定值，不许抄别番的数：先在这部番上标定"
-            f"（方法见本文件上方各注释与 config/project.json 的 _ccip_note），"
-            f"再写进 visual.{key} 的「{anime}」键")
+            f"     逐池标定值，不许跨作品抄阈值：{hint}，"
+            f"再通过 `python -m pipeline.calibration set visual.{key}.{anime} <值> --evidence ...` 写入")
     return float(v)
 
 
@@ -155,6 +165,59 @@ def face_expand(anime: str) -> float:
 CLUSTER_SAMPLE = 4000
 # 每簇留几张代表脸，用于第 ④ 步给全部脸归队，以及出联系表给人看
 PROTOTYPES = 24
+
+# ---------------------------------------------------------------- 实拍后端常量（InsightFace RetinaFace + ArcFace）
+
+# InsightFace buffalo_l 组合：SCRFD/RetinaFace 检测器（det_10g）+ ArcFace ResNet-50 识别器（w600k_r50）。
+# 权重优先读取本机 `data/models/insightface/buffalo_l/` 平铺文件，缺失时经 HF_HOME（已由 paths 钉盘）下载，
+# 绝不依赖 insightface 包自带的 `~/.insightface/` 系统盘默认缓存。
+ARCFACE_REPO = "lithiumice/insightface"
+ARCFACE_DET_FILE = "models/buffalo_l/det_10g.onnx"
+ARCFACE_REC_FILE = "models/buffalo_l/w600k_r50.onnx"
+ARCFACE_DET_ID = "insightface/buffalo_l/det_10g"
+ARCFACE_MODEL_ID = "insightface/buffalo_l/w600k_r50"
+ARCFACE_DET_SIZE = (640, 640)
+ARCFACE_DET_CONF = 0.5          # InsightFace RetinaFace/SCRFD 默认检测置信度
+ARCFACE_DET_IOU = 0.4           # InsightFace RetinaFace/SCRFD 默认 NMS IoU
+ARCFACE_DET_STRIDES = (8, 16, 32)
+ARCFACE_DET_NUM_ANCHORS = 2
+ARCFACE_DET_MEAN = 127.5        # RetinaFace/SCRFD 训练归一化：(RGB - 127.5) / 128.0
+ARCFACE_DET_STD = 128.0
+
+ARCFACE_SIZE = 112              # ArcFace 标准 5 点仿射对齐输入尺寸（112×112，不走动漫 face_expand=1.6）
+ARCFACE_DIM = 512               # w600k_r50 输出 512 维 L2 归一化特征
+ARCFACE_REC_MEAN = 127.5        # ArcFace 训练归一化：(RGB - 127.5) / 127.5
+ARCFACE_REC_STD = 127.5
+
+# ArcFace 5 点标准参考关键点（InsightFace `face_align.py` arcface_dst，对应 112×112）：
+# 顺序固定为 [左眼, 右眼, 鼻尖, 左嘴角, 右嘴角]。抄错顺序或坐标不会报错，只会让对齐后的脸扭曲/错位。
+ARCFACE_DST = np.array([
+    [38.2946, 51.6963],
+    [73.5318, 51.5014],
+    [56.0252, 71.7366],
+    [41.5493, 92.3655],
+    [70.7299, 92.2041],
+], dtype=np.float32)
+
+# OPTICS 实拍聚类参数：仅用于产出供人工确认的代表簇（真正归队由逐池标定的 arcface_same / arcface_margin 裁决）。
+# 真人同人 ArcFace 余弦距离通常在 0.15–0.55，max_eps=0.6 覆盖跨打光/微侧脸，同时避免跨演员密度桥连。
+ARCFACE_MAX_EPS = 0.6
+ARCFACE_MIN_SAMPLES = 5
+
+
+def arcface_same(anime: str) -> float:
+    """实拍 ArcFace 同人余弦距离上界：严格按池分键读取，无代码默认值，缺键当场硬失败。"""
+    return _calibrated("arcface_same", anime)
+
+
+def arcface_margin(anime: str) -> float:
+    """实拍 ArcFace 归队领先量（第二近 − 最近 ≥ margin）：严格按池分键读取，无代码默认值，缺键硬失败。"""
+    return _calibrated("arcface_margin", anime)
+
+
+def arcface_revision() -> str | None:
+    """ArcFace 模型版本标识（从 HF 缓存读，不走网络；本地平铺文件未进 hub 缓存时返回 None）。"""
+    return paths.model_revision(ARCFACE_REPO)
 
 
 def faces_path(anime: str, key: str) -> Path:
@@ -290,10 +353,518 @@ def cross_differences(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     return differences(np.vstack([a, b]))[:n, n:]
 
 
+# ---------------------------------------------------------------- 实拍后端（RetinaFace + 5 点仿射 + ArcFace）
+
+
+def _local_arcface_path(local_name: str) -> Path | None:
+    """优先查找本地平铺模型文件（`data/models/insightface/buffalo_l/` 或配置目录）。"""
+    cfg_dir = paths.conf("visual.arcface_model_dir")
+    cands = []
+    if cfg_dir:
+        cands.append(Path(str(cfg_dir)) / local_name)
+    cands.append(paths.MODELS / "insightface" / "buffalo_l" / local_name)
+    for p in cands:
+        if p.is_file():
+            return p
+    return None
+
+
+def _arcface_session(hf_filename: str, local_name: str):
+    key = f"arcface:{local_name}"
+    if key not in _M:
+        import onnxruntime as ort
+
+        local = _local_arcface_path(local_name)
+        if local is not None:
+            model_path = str(local)
+        else:
+            from huggingface_hub import hf_hub_download
+
+            model_path = hf_hub_download(ARCFACE_REPO, hf_filename)
+        _M[key] = ort.InferenceSession(model_path, providers=["CPUExecutionProvider"])
+    return _M[key]
+
+
+def estimate_similarity_transform(src_pts: np.ndarray, dst_pts: np.ndarray) -> np.ndarray:
+    """Umeyama 2D 相似变换（纯 NumPy）：旋转 + 等比缩放 + 平移，返回 `(2, 3)` 仿射矩阵。
+
+    前向映射：`[x', y']^T = M @ [x, y, 1]^T`。不引入剪切变形，保持五官相对比例
+    （与 InsightFace `face_align.estimate_norm` 同源）。退化关键点（共点/非有限数）直接报错。
+    """
+    src = np.asarray(src_pts, dtype=np.float64)
+    dst = np.asarray(dst_pts, dtype=np.float64)
+    if src.ndim != 2 or dst.ndim != 2 or src.shape != dst.shape or src.shape[1] != 2 or src.shape[0] < 2:
+        raise ValueError(f"关键点形状不合法：src={src.shape}, dst={dst.shape}（期望同形且为 (N>=2, 2)）")
+    if not (np.all(np.isfinite(src)) and np.all(np.isfinite(dst))):
+        raise ValueError("关键点含 NaN/Inf，无法估计仿射变换")
+
+    mu_s = src.mean(axis=0)
+    mu_d = dst.mean(axis=0)
+    sc = src - mu_s
+    dc = dst - mu_d
+    var_s = float(np.mean(np.sum(sc ** 2, axis=1)))
+    if var_s < 1e-12:
+        raise ValueError("源关键点退化（方差为零），无法估计相似变换")
+
+    cov = (dc.T @ sc) / len(src)
+    u, d, vt = np.linalg.svd(cov)
+    sign = np.ones(2, dtype=np.float64)
+    if np.linalg.det(cov) < 0:
+        sign[1] = -1.0
+    elif np.linalg.matrix_rank(cov) == 1 and np.linalg.det(u) * np.linalg.det(vt) < 0:
+        sign[1] = -1.0
+
+    rot = u @ np.diag(sign) @ vt
+    scale = float(np.sum(d * sign)) / var_s
+    if not np.isfinite(scale) or scale <= 1e-12:
+        raise ValueError("相似变换缩放因子退化，无法对齐人脸")
+
+    t = mu_d - scale * (rot @ mu_s)
+    m = np.zeros((2, 3), dtype=np.float64)
+    m[:, :2] = scale * rot
+    m[:, 2] = t
+    return m
+
+
+def align_face(img, landmarks, size: int = ARCFACE_SIZE):
+    """按 5 点关键点将真人人脸仿射对齐到 `size×size`（默认 112×112，不走动漫 `face_expand`）。
+
+    Pillow `Image.transform(AFFINE)` 以像素中心 `(x + 0.5, y + 0.5)` 求值逆矩阵，
+    因此用 `T(+0.5) @ M^{-1} @ T(-0.5)` 补偿半像素偏移，与 `cv2.warpAffine` 保持亚像素级对齐。
+    """
+    from PIL import Image
+
+    if size <= 0:
+        raise ValueError(f"对齐尺寸必须 > 0，收到 {size}")
+    dst = ARCFACE_DST.astype(np.float64) * (size / 112.0)
+    m = estimate_similarity_transform(landmarks, dst)
+    m3 = np.vstack([m, [0.0, 0.0, 1.0]])
+    inv = np.linalg.inv(m3)
+    t_plus = np.array([[1.0, 0.0, 0.5], [0.0, 1.0, 0.5], [0.0, 0.0, 1.0]], dtype=np.float64)
+    t_minus = np.array([[1.0, 0.0, -0.5], [0.0, 1.0, -0.5], [0.0, 0.0, 1.0]], dtype=np.float64)
+    pil_inv = t_plus @ inv @ t_minus
+    coeffs = tuple(float(x) for x in pil_inv[:2].ravel())
+    return img.convert("RGB").transform(
+        (size, size), Image.Transform.AFFINE, coeffs, resample=Image.Resampling.BILINEAR
+    )
+
+
+def _distance2bbox(points: np.ndarray, distance: np.ndarray,
+                   max_shape: tuple[int, int] | None = None) -> np.ndarray:
+    x1 = points[:, 0] - distance[:, 0]
+    y1 = points[:, 1] - distance[:, 1]
+    x2 = points[:, 0] + distance[:, 2]
+    y2 = points[:, 1] + distance[:, 3]
+    boxes = np.stack([x1, y1, x2, y2], axis=-1)
+    if max_shape is not None:
+        boxes[:, 0] = np.clip(boxes[:, 0], 0, max_shape[1])
+        boxes[:, 1] = np.clip(boxes[:, 1], 0, max_shape[0])
+        boxes[:, 2] = np.clip(boxes[:, 2], 0, max_shape[1])
+        boxes[:, 3] = np.clip(boxes[:, 3], 0, max_shape[0])
+    return boxes
+
+
+def _distance2kps(points: np.ndarray, distance: np.ndarray,
+                  max_shape: tuple[int, int] | None = None) -> np.ndarray:
+    preds = []
+    for i in range(0, distance.shape[1], 2):
+        px = points[:, 0] + distance[:, i]
+        py = points[:, 1] + distance[:, i + 1]
+        if max_shape is not None:
+            px = np.clip(px, 0, max_shape[1])
+            py = np.clip(py, 0, max_shape[0])
+        preds.append(px)
+        preds.append(py)
+    return np.stack(preds, axis=-1).reshape((-1, 5, 2))
+
+
+def _scrfd_decode(
+    outputs: list[np.ndarray],
+    input_size: tuple[int, int],
+    det_scale: float,
+    orig_size: tuple[int, int],
+    *,
+    conf: float = ARCFACE_DET_CONF,
+    iou: float = ARCFACE_DET_IOU,
+    strides: tuple[int, ...] = ARCFACE_DET_STRIDES,
+    num_anchors: int = ARCFACE_DET_NUM_ANCHORS,
+) -> list[tuple[tuple[int, int, int, int], float, np.ndarray]]:
+    """RetinaFace / SCRFD (`det_10g.onnx`) 多尺度 FPN 输出解码（纯 NumPy）。
+
+    `outputs` 为 9 个张量：`[scores×3, bboxes×3, kps×3]`，依次对应 `strides=(8, 16, 32)`。
+    """
+    fmc = len(strides)
+    if len(outputs) < fmc * 3:
+        raise ValueError(f"SCRFD/RetinaFace 输出张量数不足：期望 >= {fmc * 3}，实际 {len(outputs)}")
+    in_w, in_h = input_size
+    ow, oh = orig_size
+    scores_all, boxes_all, kps_all = [], [], []
+    for idx, stride in enumerate(strides):
+        sc = np.asarray(outputs[idx], dtype=np.float32).reshape(-1)
+        bbox_preds = np.asarray(outputs[idx + fmc], dtype=np.float32).reshape(-1, 4) * stride
+        kps_preds = np.asarray(outputs[idx + fmc * 2], dtype=np.float32).reshape(-1, 10) * stride
+
+        fh, fw = in_h // stride, in_w // stride
+        centers = np.stack(np.mgrid[:fh, :fw][::-1], axis=-1).astype(np.float32) * stride
+        centers = centers.reshape(-1, 2)
+        if num_anchors > 1:
+            centers = np.stack([centers] * num_anchors, axis=1).reshape(-1, 2)
+
+        if len(sc) != len(centers) or len(bbox_preds) != len(centers) or len(kps_preds) != len(centers):
+            raise ValueError(
+                f"SCRFD stride={stride} 锚点数不匹配：centers={len(centers)}, "
+                f"scores={len(sc)}, boxes={len(bbox_preds)}, kps={len(kps_preds)}"
+            )
+        pos = np.where(sc >= conf)[0]
+        if pos.size == 0:
+            continue
+        boxes = _distance2bbox(centers, bbox_preds)[pos]
+        kps = _distance2kps(centers, kps_preds)[pos]
+        scores_all.append(sc[pos])
+        boxes_all.append(boxes)
+        kps_all.append(kps)
+
+    if not scores_all:
+        return []
+    scores = np.concatenate(scores_all, axis=0)
+    boxes = np.concatenate(boxes_all, axis=0) / det_scale
+    kps = np.concatenate(kps_all, axis=0) / det_scale
+
+    keep = _nms(boxes, scores, iou)
+    out = []
+    for i in keep:
+        b = (
+            int(np.clip(round(float(boxes[i, 0])), 0, ow)),
+            int(np.clip(round(float(boxes[i, 1])), 0, oh)),
+            int(np.clip(round(float(boxes[i, 2])), 0, ow)),
+            int(np.clip(round(float(boxes[i, 3])), 0, oh)),
+        )
+        out.append((b, float(scores[i]), kps[i].astype(np.float32)))
+    return out
+
+
+def detect_arcface(img) -> list[tuple[tuple[int, int, int, int], float, np.ndarray]]:
+    """RetinaFace / SCRFD 真人人脸检测 → `[((x0, y0, x1, y1), 置信度, kps_5x2)]`。
+
+    预处理照 InsightFace `RetinaFace.detect`：保持纵横比缩放贴左上角补黑至 640×640，
+    RGB `(x - 127.5) / 128.0` NCHW；坐标按缩放比还原回原图。
+    """
+    from PIL import Image
+
+    sess = _arcface_session(ARCFACE_DET_FILE, "det_10g.onnx")
+    rgb = img.convert("RGB")
+    ow, oh = rgb.size
+    in_w, in_h = ARCFACE_DET_SIZE
+    im_ratio = oh / ow
+    model_ratio = in_h / in_w
+    if im_ratio > model_ratio:
+        new_h = in_h
+        new_w = max(1, int(new_h / im_ratio))
+    else:
+        new_w = in_w
+        new_h = max(1, int(new_w * im_ratio))
+    det_scale = float(new_h) / float(oh)
+
+    canvas = Image.new("RGB", (in_w, in_h), (0, 0, 0))
+    canvas.paste(rgb.resize((new_w, new_h), Image.Resampling.BILINEAR), (0, 0))
+    x = (np.asarray(canvas, dtype=np.float32) - ARCFACE_DET_MEAN) / ARCFACE_DET_STD
+    x = x.transpose(2, 0, 1)[None]
+    outputs = sess.run(None, {sess.get_inputs()[0].name: x})
+    return _scrfd_decode(outputs, ARCFACE_DET_SIZE, det_scale, (ow, oh))
+
+
+def l2_normalize(vecs: np.ndarray) -> np.ndarray:
+    """按行 L2 归一化（纯 NumPy）。全零向量保持为零，不产生 NaN。"""
+    v = np.asarray(vecs, dtype=np.float32)
+    if v.ndim != 2:
+        raise ValueError(f"期望二维矩阵 (N, D)，收到 {v.shape}")
+    if v.shape[0] == 0:
+        return v.copy()
+    norms = np.linalg.norm(v, axis=1, keepdims=True)
+    safe = np.where(norms > 1e-12, norms, 1.0)
+    return np.where(norms > 1e-12, v / safe, 0.0).astype(np.float32)
+
+
+def embed_arcface(aligned_crops: list) -> np.ndarray:
+    """112×112 仿射对齐人脸裁片 → ArcFace (`w600k_r50`) 512 维 L2 归一化特征。"""
+    if not aligned_crops:
+        return np.zeros((0, ARCFACE_DIM), dtype=np.float32)
+    sess = _arcface_session(ARCFACE_REC_FILE, "w600k_r50.onnx")
+    batch = []
+    for im in aligned_crops:
+        rgb = im.convert("RGB")
+        if rgb.size != (ARCFACE_SIZE, ARCFACE_SIZE):
+            rgb = rgb.resize((ARCFACE_SIZE, ARCFACE_SIZE))
+        a = (np.asarray(rgb, dtype=np.float32) - ARCFACE_REC_MEAN) / ARCFACE_REC_STD
+        batch.append(a.transpose(2, 0, 1))
+    out = sess.run(None, {sess.get_inputs()[0].name: np.stack(batch)})[0]
+    return l2_normalize(out)
+
+
+def cosine_distance_matrix(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """A 中每条向量到 B 中每条向量的余弦距离矩阵 `1 - cos(a, b) ∈ [0, 2]`（纯 NumPy）。
+
+    内部强制做 L2 归一化，即使传入未归一化向量也保证度量成立；两矩阵维度不符当场抛 ValueError。
+    """
+    a_n = l2_normalize(a)
+    b_n = l2_normalize(b)
+    if a_n.shape[1] != b_n.shape[1]:
+        raise ValueError(f"向量维度不一致：{a_n.shape[1]} vs {b_n.shape[1]}")
+    if a_n.shape[0] == 0 or b_n.shape[0] == 0:
+        return np.zeros((a_n.shape[0], b_n.shape[0]), dtype=np.float32)
+    sim = np.clip(a_n @ b_n.T, -1.0, 1.0)
+    return np.clip(1.0 - sim, 0.0, 2.0).astype(np.float32)
+
+
+def assign_faces(
+    dist: np.ndarray,
+    tags: list[str],
+    same: float,
+    margin: float,
+) -> list[tuple[str | None, float | None, bool]]:
+    """纯函数归队裁决：`dist[n_faces, n_tags]` → `[(命中角色或 None, 相似度 1-d 或 None, 是否因 margin 模糊放弃)]`。
+
+    两条判据缺一不可（CCIP 与 ArcFace 共享同一裁决逻辑，阈值各自逐池标定、绝不混用）：
+    1. `best < same`（像某个已登记角色）；
+    2. `second - best >= margin`（明确像谁，不落在两个角色中间的模糊带）。
+    """
+    d = np.asarray(dist, dtype=np.float64)
+    if d.ndim != 2 or d.shape[1] != len(tags):
+        raise ValueError(f"距离矩阵形状 {d.shape} 与角色数 {len(tags)} 对不上")
+    if not tags:
+        raise ValueError("角色列表 tags 不能为空")
+    if same <= 0 or margin < 0:
+        raise ValueError(f"归队阈值非法：same={same}, margin={margin}")
+    if d.shape[0] == 0:
+        return []
+
+    order = np.argsort(d, axis=1)
+    decisions: list[tuple[str | None, float | None, bool]] = []
+    for row, od in zip(d, order):
+        best = float(row[od[0]])
+        second = float(row[od[1]]) if len(tags) > 1 else float("inf")
+        if best >= same:
+            decisions.append((None, None, False))
+            continue
+        if second - best < margin:
+            decisions.append((None, None, True))
+            continue
+        decisions.append((tags[int(od[0])], round(1.0 - best, 4), False))
+    return decisions
+
+
+# ---------------------------------------------------------------- 后端抽象
+
+
+class FaceBackend:
+    """通道 1 人脸识别后端抽象：同一套 4 步工作流对接不同域模型（ADR-0003）。"""
+
+    name: str
+    detector_id: str
+    embedder_id: str
+    dim: int
+    distance_metric: str
+    max_eps: float
+    min_samples: int
+
+    def detector_revision(self) -> str | None:
+        raise NotImplementedError
+
+    def embedder_revision(self) -> str | None:
+        raise NotImplementedError
+
+    def detect_and_embed(self, img, anime: str, shot_idx: int) -> tuple[list[dict], np.ndarray | None]:
+        raise NotImplementedError
+
+    def crop_for_sheet(self, img, rec: dict, anime: str):
+        raise NotImplementedError
+
+    def differences(self, feats: np.ndarray) -> np.ndarray:
+        raise NotImplementedError
+
+    def cross_differences(self, a: np.ndarray, b: np.ndarray) -> np.ndarray:
+        raise NotImplementedError
+
+    def thresholds(self, anime: str) -> tuple[float, float]:
+        raise NotImplementedError
+
+    def cluster_threshold_meta(self, anime: str) -> float | None:
+        raise NotImplementedError
+
+    def faces_meta_extra(self, anime: str) -> dict:
+        raise NotImplementedError
+
+    def presence_meta_extra(self, anime: str, same: float, margin: float,
+                            named: dict[str, str], tags: list[str]) -> dict:
+        raise NotImplementedError
+
+
+class CcipBackend(FaceBackend):
+    name = "ccip"
+    detector_id = FACE_REPO + "/" + FACE_MODEL
+    embedder_id = CCIP_REPO + "/" + CCIP_MODEL
+    dim = 768
+    distance_metric = "ccip_learned"
+    max_eps = CCIP_MAX_EPS
+    min_samples = CCIP_MIN_SAMPLES
+
+    def detector_revision(self) -> str | None:
+        return paths.model_revision(FACE_REPO)
+
+    def embedder_revision(self) -> str | None:
+        return paths.model_revision(CCIP_REPO)
+
+    def detect_and_embed(self, img, anime: str, shot_idx: int) -> tuple[list[dict], np.ndarray | None]:
+        hits = detect(img)
+        if not hits:
+            return [], None
+        exp = face_expand(anime)
+        feats = embed([crop(img, b, exp) for b, _ in hits])
+        recs = [{"shot": shot_idx, "box": list(b), "score": round(sc, 4)} for b, sc in hits]
+        return recs, feats
+
+    def crop_for_sheet(self, img, rec: dict, anime: str):
+        # expand 必传（与嵌入侧同源用 face_expand）：脸部框不外扩会把头发这些身份信息裁掉
+        return crop(img, tuple(rec["box"]), face_expand(anime))
+
+    def differences(self, feats: np.ndarray) -> np.ndarray:
+        return differences(feats)
+
+    def cross_differences(self, a: np.ndarray, b: np.ndarray) -> np.ndarray:
+        return cross_differences(a, b)
+
+    def thresholds(self, anime: str) -> tuple[float, float]:
+        return ccip_same(anime), ccip_margin(anime)
+
+    def cluster_threshold_meta(self, anime: str) -> float | None:
+        return ccip_same(anime)
+
+    def faces_meta_extra(self, anime: str) -> dict:
+        return {"conf": FACE_CONF, "iou": FACE_IOU, "expand": face_expand(anime)}
+
+    def presence_meta_extra(self, anime: str, same: float, margin: float,
+                            named: dict[str, str], tags: list[str]) -> dict:
+        return {
+            "detector": self.detector_id,
+            "model_id": self.embedder_id,
+            "revision": self.embedder_revision(),
+            "expand": face_expand(anime),
+            "distance_threshold": same,
+            "author_threshold": CCIP_AUTHOR_THRESHOLD,
+            "margin": margin,
+            # 落盘的分数是 1 − 距离，所以判定阈值也要换算成同一个量纲。
+            # 全部落盘的条目都已经过了这道线，这里写下来是为了让加载端不必知道
+            # 「ccip 的分数是怎么来的」——量纲跟着文件走。
+            "decision_threshold": round(1.0 - same, 6),
+            "keep_threshold": round(1.0 - same, 6),
+            "clusters": {cid: named[cid] for cid in named},
+            "characters": tags,
+        }
+
+
+class ArcFaceBackend(FaceBackend):
+    name = "arcface"
+    detector_id = ARCFACE_DET_ID
+    embedder_id = ARCFACE_MODEL_ID
+    dim = ARCFACE_DIM
+    distance_metric = "cosine"
+    max_eps = ARCFACE_MAX_EPS
+    min_samples = ARCFACE_MIN_SAMPLES
+
+    def detector_revision(self) -> str | None:
+        return arcface_revision()
+
+    def embedder_revision(self) -> str | None:
+        return arcface_revision()
+
+    def detect_and_embed(self, img, anime: str, shot_idx: int) -> tuple[list[dict], np.ndarray | None]:
+        hits = detect_arcface(img)
+        if not hits:
+            return [], None
+        aligned = [align_face(img, kps, ARCFACE_SIZE) for _, _, kps in hits]
+        feats = embed_arcface(aligned)
+        recs = [
+            {
+                "shot": shot_idx,
+                "box": list(b),
+                "kps": [[round(float(x), 2), round(float(y), 2)] for x, y in kps],
+                "score": round(sc, 4),
+            }
+            for b, sc, kps in hits
+        ]
+        return recs, feats
+
+    def crop_for_sheet(self, img, rec: dict, anime: str):
+        # 实拍联系表直接展示 5 点仿射对齐后的 112×112 脸（不走动漫 face_expand=1.6）
+        if rec.get("kps"):
+            return align_face(img, rec["kps"], ARCFACE_SIZE)
+        return crop(img, tuple(rec["box"]), 1.15)
+
+    def differences(self, feats: np.ndarray) -> np.ndarray:
+        return cosine_distance_matrix(feats, feats)
+
+    def cross_differences(self, a: np.ndarray, b: np.ndarray) -> np.ndarray:
+        return cosine_distance_matrix(a, b)
+
+    def thresholds(self, anime: str) -> tuple[float, float]:
+        return arcface_same(anime), arcface_margin(anime)
+
+    def cluster_threshold_meta(self, anime: str) -> float | None:
+        # 实拍标定顺序为 detect → cluster → name → vprobe arcface(留一法) → calibration set → presence；
+        # cluster 阶段允许尚未标定阈值（写 None），真正归队（presence）时由 thresholds() 硬校验。
+        table = paths.conf("visual.arcface_same")
+        v = table.get(anime) if isinstance(table, dict) else None
+        return float(v) if v is not None else None
+
+    def faces_meta_extra(self, anime: str) -> dict:
+        return {"conf": ARCFACE_DET_CONF, "iou": ARCFACE_DET_IOU, "align_size": ARCFACE_SIZE}
+
+    def presence_meta_extra(self, anime: str, same: float, margin: float,
+                            named: dict[str, str], tags: list[str]) -> dict:
+        return {
+            "detector": self.detector_id,
+            "model_id": self.embedder_id,
+            "revision": self.embedder_revision(),
+            "align_size": ARCFACE_SIZE,
+            "distance_metric": self.distance_metric,
+            "distance_threshold": same,
+            "margin": margin,
+            "decision_threshold": round(1.0 - same, 6),
+            "keep_threshold": round(1.0 - same, 6),
+            "clusters": {cid: named[cid] for cid in named},
+            "characters": tags,
+        }
+
+
+CCIP_BACKEND = CcipBackend()
+ARCFACE_BACKEND = ArcFaceBackend()
+BACKENDS: dict[str, FaceBackend] = {
+    "ccip": CCIP_BACKEND,
+    "arcface": ARCFACE_BACKEND,
+}
+
+
+def get_backend(anime: str) -> FaceBackend:
+    """按素材池配置返回人脸后端（`ccip` 或 `arcface`）；`none` / `tagger` 当场报错指引。"""
+    prod = vindex.presence_producer(anime)
+    if prod in BACKENDS:
+        return BACKENDS[prod]
+    if prod == "none":
+        raise SystemExit(
+            f"FAIL 素材池《{anime}》的通道 1 已配置为 none（visual.presence_producer_by_pool.{anime}=none），\n"
+            f"     不运行人脸检测/聚类/在场索引；如需人物识别请改配 arcface（实拍）或 ccip（动漫）"
+        )
+    raise SystemExit(
+        f"FAIL 素材池《{anime}》的通道 1 配置为 {prod!r}，不走 pipeline.faces。\n"
+        f"     tagger 通道请跑：python -m pipeline.vindex presence {anime} <集号>"
+    )
+
+
 # ---------------------------------------------------------------- ① 检测 + 嵌入
 
 
 def build_faces(anime: str, key: str, progress=None) -> int:
+    backend = get_backend(anime)
     d = shots.load(anime, key)
     from PIL import Image
 
@@ -304,26 +875,25 @@ def build_faces(anime: str, key: str, progress=None) -> int:
             raise SystemExit(
                 f"FAIL 缺代表帧 {f}，先跑 `python -m pipeline.shots frames {anime} {key}`")
         img = Image.open(f).convert("RGB")
-        hits = detect(img)
-        if hits:
-            feats.append(embed([crop(img, b, face_expand(anime)) for b, _ in hits]))
-            recs += [{"shot": s["i"], "box": list(b), "score": round(sc, 4)}
-                     for b, sc in hits]
+        shot_recs, shot_feats = backend.detect_and_embed(img, anime, s["i"])
+        if shot_recs and shot_feats is not None:
+            feats.append(shot_feats)
+            recs += shot_recs
         if progress:
             progress(s["i"] + 1, len(d["shots"]))
 
-    vec = np.vstack(feats) if feats else np.zeros((0, 768), dtype=np.float32)
+    vec = np.vstack(feats) if feats else np.zeros((0, backend.dim), dtype=np.float32)
     vindex.VINDEX_DIR.mkdir(parents=True, exist_ok=True)
     vindex._atomic_save(vindex.VINDEX_DIR / f"{anime}_{key}.faces.npy", vec)
     vindex._atomic_write(faces_path(anime, key), json.dumps({
         "meta": {
-            "kind": "faces", "anime": anime, "episode": key,
-            "detector": FACE_REPO + "/" + FACE_MODEL,
-            "detector_revision": paths.model_revision(FACE_REPO),
-            "conf": FACE_CONF, "iou": FACE_IOU, "expand": face_expand(anime),
-            "embedder": CCIP_REPO + "/" + CCIP_MODEL,
-            "embedder_revision": paths.model_revision(CCIP_REPO),
-            "dim": int(vec.shape[1]) if vec.size else 768,
+            "kind": "faces", "producer": backend.name, "anime": anime, "episode": key,
+            "detector": backend.detector_id,
+            "detector_revision": backend.detector_revision(),
+            **backend.faces_meta_extra(anime),
+            "embedder": backend.embedder_id,
+            "embedder_revision": backend.embedder_revision(),
+            "dim": int(vec.shape[1]) if vec.size else backend.dim,
             "shots": vindex._shots_fingerprint(d["meta"]),
             "built_at": date.today().isoformat(),
         },
@@ -333,23 +903,36 @@ def build_faces(anime: str, key: str, progress=None) -> int:
 
 
 def load_faces(anime: str, key: str) -> tuple[list[dict], np.ndarray]:
+    backend = get_backend(anime)
     p = faces_path(anime, key)
     if not p.exists():
         raise SystemExit(f"FAIL 没有 {p.name}，先跑 `python -m pipeline.faces detect {anime} {key}`")
     d = json.loads(p.read_text(encoding="utf-8"))
-    vindex._check_meta_shots(d["meta"], p)
+    meta = d["meta"]
+    file_prod = meta.get("producer") or "ccip"
+    if file_prod != backend.name:
+        raise SystemExit(
+            f"FAIL {p.name} 是 {file_prod} 建的，当前《{anime}》配置为 {backend.name}。\n"
+            f"     不同人脸后端的嵌入空间不可混用，请重跑 `python -m pipeline.faces detect {anime} {key}`")
+    vindex._check_meta_shots(meta, p)
     v = np.load(p.with_suffix(".npy"))
     if v.shape[0] != len(d["faces"]):
         # 多半是重建时在 .npy 与 .json 两步写之间被打断：两份文件都在、成对判据放行，而下标从这一集起整体错位，检索命中会静默指向别的台词 / 镜头
         raise SystemExit(
             f"FAIL {p.with_suffix('.npy').name} 有 {v.shape[0]} 条嵌入，{p.name} 有 {len(d['faces'])} 张脸，对不上。\n"
             f"     多半是重跑时在两步写之间被打断。重跑：`python -m pipeline.faces detect {anime} {key}`")
+    if v.ndim != 2 or (v.shape[0] > 0 and v.shape[1] != backend.dim):
+        raise SystemExit(
+            f"FAIL {p.with_suffix('.npy').name} 的向量形状是 {v.shape}，{backend.name} 期望维度 {backend.dim}。\n"
+            f"     不同后端特征不可混用，重跑：`python -m pipeline.faces detect {anime} {key}`")
     return d["faces"], v
 
 
 def episodes(anime: str) -> list[str]:
+    import glob
+
     return sorted(p.name[len(anime) + 1:-len(".faces.json")]
-                  for p in vindex.VINDEX_DIR.glob(f"{anime}_*.faces.json"))
+                  for p in vindex.VINDEX_DIR.glob(f"{glob.escape(anime)}_*.faces.json"))
 
 
 # ---------------------------------------------------------------- ② 聚类
@@ -381,6 +964,7 @@ def cluster(anime: str, sample: int = CLUSTER_SAMPLE, seed: int = 0) -> dict:
                 f"     只补几集检测/在场时不必重跑 cluster：detect 只会新增各集的"
                 f" faces 索引，presence 归队用的是已贴名簇的代表脸。")
 
+    backend = get_backend(anime)
     keys = episodes(anime)
     if not keys:
         raise SystemExit(f"FAIL 没有《{anime}》的人脸数据，先跑 `faces detect`")
@@ -390,7 +974,9 @@ def cluster(anime: str, sample: int = CLUSTER_SAMPLE, seed: int = 0) -> dict:
         recs, vec = load_faces(anime, k)
         allv.append(vec)
         src += [(k, i) for i in range(len(recs))]
-    allv = np.vstack(allv)
+    allv = np.vstack(allv) if allv else np.zeros((0, backend.dim), dtype=np.float32)
+    if len(allv) == 0:
+        raise SystemExit(f"FAIL 《{anime}》的人脸数据为空（0 张脸），无法聚类")
 
     rng = np.random.default_rng(seed)
     idx = (rng.choice(len(allv), sample, replace=False)
@@ -398,8 +984,8 @@ def cluster(anime: str, sample: int = CLUSTER_SAMPLE, seed: int = 0) -> dict:
     idx.sort()
     sub = allv[idx]
 
-    diff = differences(sub)
-    labels = OPTICS(max_eps=CCIP_MAX_EPS, min_samples=CCIP_MIN_SAMPLES,
+    diff = backend.differences(sub)
+    labels = OPTICS(max_eps=backend.max_eps, min_samples=backend.min_samples,
                     metric="precomputed").fit_predict(diff)
 
     clusters = {}
@@ -417,11 +1003,12 @@ def cluster(anime: str, sample: int = CLUSTER_SAMPLE, seed: int = 0) -> dict:
 
     out = {
         "meta": {
-            "kind": "clusters", "anime": anime,
-            "embedder": CCIP_REPO + "/" + CCIP_MODEL,
-            "embedder_revision": paths.model_revision(CCIP_REPO),
-            "cluster": "optics", "max_eps": CCIP_MAX_EPS, "min_samples": CCIP_MIN_SAMPLES,
-            "threshold": ccip_same(anime),
+            "kind": "clusters", "producer": backend.name, "anime": anime,
+            "embedder": backend.embedder_id,
+            "embedder_revision": backend.embedder_revision(),
+            "distance_metric": backend.distance_metric,
+            "cluster": "optics", "max_eps": backend.max_eps, "min_samples": backend.min_samples,
+            "threshold": backend.cluster_threshold_meta(anime),
             "sample": int(len(idx)), "total_faces": int(len(allv)),
             "episodes": keys, "built_at": date.today().isoformat(),
         },
@@ -437,13 +1024,21 @@ def load_clusters(anime: str) -> dict:
     p = clusters_path(anime)
     if not p.exists():
         raise SystemExit(f"FAIL 没有 {p.name}，先跑 `python -m pipeline.faces cluster {anime}`")
-    return json.loads(p.read_text(encoding="utf-8"))
+    db = json.loads(p.read_text(encoding="utf-8"))
+    backend = get_backend(anime)
+    file_prod = db.get("meta", {}).get("producer") or "ccip"
+    if file_prod != backend.name:
+        raise SystemExit(
+            f"FAIL {p.name} 是 {file_prod} 聚类的，当前《{anime}》配置为 {backend.name}。\n"
+            f"     不同人脸后端的簇表不可混用，请迁移旧贴名后按当前后端重跑 detect 与 cluster")
+    return db
 
 
 def proto_vectors(anime: str, cid: str, db: dict | None = None) -> np.ndarray:
     # 已知可优化（2026-08-16 审计 2-34，未动）：cache 是函数局部的，build_presence
     # 逐簇调用会重复加载各集 npy（10 簇 × 41 集数百次）。只在有性能实测问题时
     # 再提为模块级缓存——凭感觉改性能不属于本仓库的改动纪律。
+    backend = get_backend(anime)
     db = db or load_clusters(anime)
     cache: dict[str, np.ndarray] = {}
     out = []
@@ -451,13 +1046,14 @@ def proto_vectors(anime: str, cid: str, db: dict | None = None) -> np.ndarray:
         if p["episode"] not in cache:
             cache[p["episode"]] = load_faces(anime, p["episode"])[1]
         out.append(cache[p["episode"]][p["face"]])
-    return np.stack(out) if out else np.zeros((0, 768), dtype=np.float32)
+    return np.stack(out) if out else np.zeros((0, backend.dim), dtype=np.float32)
 
 
 def _crops(anime: str, cid: str, db: dict, limit: int,
            tmp: Path) -> list[tuple[Path, str]]:
     from PIL import Image
 
+    backend = get_backend(anime)
     tmp.mkdir(parents=True, exist_ok=True)
     cells = []
     for n, p in enumerate(db["clusters"][cid]["protos"][:limit]):
@@ -465,9 +1061,7 @@ def _crops(anime: str, cid: str, db: dict, limit: int,
         r = recs[p["face"]]
         img = Image.open(shots.frame_path(anime, p["episode"], r["shot"])).convert("RGB")
         dest = tmp / f"{anime}-c{cid}-{n:02d}.jpg"
-        # expand 必传（与嵌入侧 L309 同源用 face_expand）：脸部框不外扩会把头发
-        # 这些身份信息裁掉；漏传时这里是裸 TypeError，簇联系表整页崩掉
-        crop(img, tuple(r["box"]), face_expand(anime)).save(dest, quality=90)
+        backend.crop_for_sheet(img, r, anime).save(dest, quality=90)
         cells.append((dest, f'{p["episode"]} 镜{r["shot"]}'))
     return cells
 
@@ -522,10 +1116,10 @@ def name_cluster(anime: str, cid: str, name: str) -> dict:
 def build_presence(anime: str, progress=None) -> dict[str, int]:
     """把「每张脸属于哪个已贴名的簇」变成「每个镜头里有谁」。
 
-    **判据两条，缺一不可**（依据见 `ccip_margin` 上方的实测表）：
+    **判据两条，缺一不可**（依据见 `ccip_margin` 上方的实测表；`arcface` 同构但逐池独立标定）：
 
-    1. 到最近角色的距离 < `ccip_same`——像不像某个已登记角色
-    2. 比第二近的角色近至少 `ccip_margin`——**像谁**
+    1. 到最近角色的距离 < `same`（`ccip_same` 或 `arcface_same`）——像不像某个已登记角色
+    2. 比第二近的角色近至少 `margin`（`ccip_margin` 或 `arcface_margin`）——**像谁**
 
     到某个角色的距离取到他所有**代表脸**的最小值（不是平均值）：同一个角色在不同集、
     不同角度下差异很大，平均会把「和其中一张几乎一样」这个强证据稀释掉。
@@ -536,6 +1130,7 @@ def build_presence(anime: str, progress=None) -> dict[str, int]:
     只是少一个候选，而排片那一侧本来就设计成过滤为空则退回
     （ADR-0003「检测的不对称」）。
     """
+    backend = get_backend(anime)
     db = load_clusters(anime)
     named = {cid: c["name"] for cid, c in db["clusters"].items() if c.get("name")}
     if not named:
@@ -550,7 +1145,7 @@ def build_presence(anime: str, progress=None) -> dict[str, int]:
         v = proto_vectors(anime, cid, db)
         protos[tag] = np.vstack([protos[tag], v]) if tag in protos else v
     tags = sorted(protos)
-    same, margin = ccip_same(anime), ccip_margin(anime)
+    same, margin = backend.thresholds(anime)
     out = {}
     for n, key in enumerate(db["meta"]["episodes"], 1):
         recs, vec = load_faces(anime, key)
@@ -558,40 +1153,26 @@ def build_presence(anime: str, progress=None) -> dict[str, int]:
         ambiguous = 0
         if len(vec):
             # [脸数, 角色数]：每张脸到每个角色全部代表脸的最小距离
-            dist = np.stack([cross_differences(vec, protos[t]).min(axis=1)
+            dist = np.stack([backend.cross_differences(vec, protos[t]).min(axis=1)
                              for t in tags], axis=1)
-            order = np.argsort(dist, axis=1)
-            for r, row, od in zip(recs, dist, order):
-                best = row[od[0]]
-                second = row[od[1]] if len(tags) > 1 else np.inf
-                if best >= same:                  # 谁都不像
-                    continue
-                if second - best < margin:        # 像不止一个人，说不准
+            for r, (hit_tag, sim, is_amb) in zip(recs, assign_faces(dist, tags, same, margin)):
+                if is_amb:
                     ambiguous += 1
+                    continue
+                if hit_tag is None or sim is None:
                     continue
                 cur = per_shot.setdefault(r["shot"], {})
                 # 存「相似度」= 1 − 距离，只为了让落盘的数与 tagger 通道同向；
                 # **对外仍然只有布尔**，见 vindex.Presence
-                cur[tags[od[0]]] = max(cur.get(tags[od[0]], 0.0),
-                                       round(1.0 - float(best), 4))
+                cur[hit_tag] = max(cur.get(hit_tag, 0.0), sim)
         sh = shots.load(anime, key)["shots"]
-        vindex.write_presence(anime, key, [
-            {"i": s["i"], "char": per_shot.get(s["i"], {})} for s in sh],
-            producer="ccip", extra={
-                "detector": FACE_REPO + "/" + FACE_MODEL,
-                "model_id": CCIP_REPO + "/" + CCIP_MODEL,
-                "revision": paths.model_revision(CCIP_REPO),
-                "expand": face_expand(anime), "distance_threshold": same,
-                "author_threshold": CCIP_AUTHOR_THRESHOLD,
-                "margin": margin,
-                # 落盘的分数是 1 − 距离，所以判定阈值也要换算成同一个量纲。
-                # 全部落盘的条目都已经过了这道线，这里写下来是为了让加载端不必知道
-                # 「ccip 的分数是怎么来的」——量纲跟着文件走。
-                "decision_threshold": round(1.0 - same, 6),
-                "keep_threshold": round(1.0 - same, 6),
-                "clusters": {cid: named[cid] for cid in named},
-                "characters": tags,
-            })
+        vindex.write_presence(
+            anime, key,
+            [{"i": s["i"], "char": per_shot.get(s["i"], {})} for s in sh],
+            producer=backend.name,
+            extra=backend.presence_meta_extra(anime, same, margin, named, tags),
+            out_dir=vindex.VINDEX_DIR,
+        )
         out[key] = {"镜头": len(sh), "认出角色的镜头": sum(1 for s in sh if per_shot.get(s["i"])),
                     "脸": len(recs), "说不准而放弃": ambiguous}
         if progress:
@@ -644,8 +1225,8 @@ def main() -> int:
     if a.cmd == "cluster":
         out = cluster(a.anime, a.sample)
         cs = out["clusters"]
-        print(f"OK {out['meta']['total_faces']} 张脸，采样 {out['meta']['sample']} 聚出 "
-              f"{len(cs)} 簇")
+        print(f"OK [{out['meta'].get('producer', 'ccip')}] {out['meta']['total_faces']} 张脸，"
+              f"采样 {out['meta']['sample']} 聚出 {len(cs)} 簇")
         for cid, c in list(cs.items())[:20]:
             print(f"   簇 {cid:>3}  {c['n']:5d} 张")
         print(f"\n下一步：python -m pipeline.faces sheet {a.anime}   然后逐簇贴名")
@@ -668,6 +1249,8 @@ def main() -> int:
         db = name_cluster(a.anime, a.cluster, a.name)
         done = [f"{cid}={c['name']}" for cid, c in db["clusters"].items() if c.get("name")]
         print(f"OK 已贴名 {len(done)} 簇：{'、'.join(done)}")
+        if db.get("meta", {}).get("producer") == "arcface":
+            print(f"   贴完后跑留一法标定：python -m pipeline.vprobe arcface {a.anime}")
         return 0
 
     got = build_presence(a.anime)
@@ -675,7 +1258,8 @@ def main() -> int:
     n_hit = sum(v["认出角色的镜头"] for v in got.values())
     n_face = sum(v["脸"] for v in got.values())
     n_amb = sum(v["说不准而放弃"] for v in got.values())
-    print(f"OK {len(got)} 集 / {n_shot} 个镜头，其中 {n_hit} 个认出了角色（{n_hit / n_shot:.0%}）")
+    ratio = (n_hit / n_shot) if n_shot else 0.0
+    print(f"OK {len(got)} 集 / {n_shot} 个镜头，其中 {n_hit} 个认出了角色（{ratio:.0%}）")
     print(f"   {n_face} 张脸，{n_amb} 张同时落进多个角色的半径而放弃"
           f"（侧脸/背影/糊帧，判成没认出来而不是认错）")
     return 0

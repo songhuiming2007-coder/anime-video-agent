@@ -932,10 +932,20 @@ def run(episode: Path, index_dir: Path = INDEX_DIR,
     if any(s["person"] for s in shots):
         if multi:
             # 在场索引按番建（Phase 0 产物），跨番按命中单元的 anime 分派；
-            # 某部番没建在场索引不该炸掉整期——跳过该池并明说（S9 精神：
-            # 「我不知道」要显式可见，不装死）。
+            # 若某池显式关闭通道 1（none），绝不静默伪装成漏检：全部池为 none 时当场硬失败，
+            # 部分池为 none 时显式告知，其余池缺失仍按 S9 显式打印。
+            disabled = [a for a in animes if vindex.presence_producer(a) == "none"]
+            if len(disabled) == len(animes):
+                raise SystemExit(
+                    f"FAIL 素材池 {'、'.join(f'《{a}》' for a in disabled)} 均不启用通道 1（presence_producer=none）。\n"
+                    f"     稿件写了 `人物:` 查询，绝不静默返回空集伪装成漏检。\n"
+                    f"     请改用 `锚点:`、`查询:` 或 `场景:`"
+                )
             pres = {}
             for a in animes:
+                if a in disabled:
+                    print(f"  注意  《{a}》未启用通道 1（presence_producer=none），该池不参与 `人物:` 过滤", flush=True)
+                    continue
                 try:
                     pres[a] = vindex.load_presence(a)
                 except SystemExit as e:

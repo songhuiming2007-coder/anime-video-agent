@@ -757,3 +757,143 @@ class TestExtractHelpers:
         assert not stale.exists()
 
 
+class TestTransNetV2AndDetectorReconciliation:
+    """M3：TransNetV2 候选切点过滤、滑窗计划、超集 rebuild 与 load/rebuild detector 一致性对账。"""
+
+    def test_shot_detector默认scdet且支持按池配置并拒非法值(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(shots.paths, "CONFIG", tmp_path)
+        monkeypatch.setattr(shots.paths, "_CONF", None)
+        (tmp_path / "project.json").write_text(json.dumps({
+            "visual": {
+                "shot_detector": {"奥本海默": "transnetv2", "非法池": "pyscenedetect"}
+            }
+        }), encoding="utf-8")
+        assert shots.shot_detector("春物") == "scdet"
+        assert shots.shot_detector("奥本海默") == "transnetv2"
+        with pytest.raises(SystemExit, match="不认识"):
+            shots.shot_detector("非法池")
+
+    def test_transnetv2峰值提取保留叠化单峰双峰与超集性质(self):
+        # 24fps：硬切（帧 23，prob=0.92）+ 叠化（帧 70–74 峰在帧 72，prob=0.65）+ 低谷双峰（帧 120=0.45 / 122=0.80）
+        probs = [0.01] * 160
+        probs[23] = 0.92
+        probs[70], probs[71], probs[72], probs[73], probs[74] = 0.18, 0.42, 0.65, 0.35, 0.14
+        probs[120], probs[121], probs[122] = 0.45, 0.15, 0.80
+        probs[159] = 0.99  # 末帧不构成新镜头起点，应忽略
+
+        cuts = shots.transnetv2_probs_to_cuts(probs, fps=24.0, scan_threshold=0.1)
+        assert cuts == [
+            (1.0, 0.92),
+            (round(73 / 24.0, 4), 0.65),
+            (round(121 / 24.0, 4), 0.45),
+            (round(123 / 24.0, 4), 0.8),
+        ]
+        # 超集不变式：在同一份 cuts 上按不同阈值 cut，高阈值严格是低阈值的子集
+        sh_low = shots.cut(cuts, 0.4, duration=160 / 24.0, floor=0.5)
+        sh_high = shots.cut(cuts, 0.7, duration=160 / 24.0, floor=0.5)
+        assert len(sh_low) > len(sh_high) >= 2
+        assert {s["start"] for s in sh_high} <= {s["start"] for s in sh_low}
+
+    def test_transnetv2平顶平台与滑窗计划覆盖全部帧(self):
+        probs = [0.0, 0.2, 0.75, 0.75, 0.2, 0.0]
+        cuts = shots.transnetv2_probs_to_cuts(probs, fps=10.0)
+        assert cuts == [(0.3, 0.75)]  # 平台 [2, 3] 中点 peak=2 → (2+1)/10 = 0.3s
+
+        assert shots.transnetv2_windows(0) == []
+        for n_frames in (1, 25, 50, 100, 123):
+            wins = shots.transnetv2_windows(n_frames)
+            covered: list[int] = []
+            for idxs, cs, ce in wins:
+                assert len(idxs) == shots.TRANSNET_WINDOW
+                assert min(idxs) >= 0 and max(idxs) <= n_frames - 1
+                covered.extend(range(cs, ce))
+            assert covered == list(range(n_frames))
+
+    def test_meta写入transnetv2且load与rebuild硬校验detector一致性(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(shots.paths, "CONFIG", tmp_path / "cfg")
+        monkeypatch.setattr(shots.paths, "DATA", tmp_path / "data")
+        monkeypatch.setattr(shots.paths, "_CONF", None)
+        (tmp_path / "cfg").mkdir()
+        vid = tmp_path / "data" / "library" / "raw" / "电影" / "film.mkv"
+        vid.parent.mkdir(parents=True)
+        vid.touch()
+        (tmp_path / "cfg" / "project.json").write_text(json.dumps({
+            "visual": {
+                "shot_detector": {"电影": "transnetv2"},
+                "scene_threshold": {"电影": 0.5},
+            }
+        }), encoding="utf-8")
+
+        m = shots.meta("电影", 1, 1, {"path": str(vid), "duration": 120.0, "fps": "24000/1001"})
+        assert m["detector"] == "transnetv2"
+        assert m["scan_threshold"] == shots.TRANSNET_SCAN_THRESHOLD
+
+        # 误填 scdet 量纲阈值（10.0）给 transnetv2 → 当场硬失败
+        (tmp_path / "cfg" / "project.json").write_text(json.dumps({
+            "visual": {"shot_detector": {"电影": "transnetv2"}, "scene_threshold": {"电影": 10.0}}
+        }), encoding="utf-8")
+        shots.paths._CONF = None
+        with pytest.raises(SystemExit, match="概率值"):
+            shots.meta("电影", 1, 1, {"path": str(vid), "duration": 120.0, "fps": "24000/1001"})
+
+        # 落盘一份 transnetv2 镜头表并验证同后端 rebuild 可免解码调阈值
+        (tmp_path / "cfg" / "project.json").write_text(json.dumps({
+            "visual": {"shot_detector": {"电影": "transnetv2"}, "scene_threshold": {"电影": 0.5}}
+        }), encoding="utf-8")
+        shots.paths._CONF = None
+        shots_dir = tmp_path / "shots"
+        shots_dir.mkdir()
+        table = {
+            "meta": m,
+            "cuts": [[20.0, 0.35], [50.0, 0.85], [90.0, 0.60]],
+            "shots": shots.cut([(20.0, 0.35), (50.0, 0.85), (90.0, 0.60)], 0.5, 120.0, 0.5),
+        }
+        (shots_dir / "电影_S01E01.json").write_text(json.dumps(table), encoding="utf-8")
+        assert len(shots.load("电影", "S01E01", out_dir=shots_dir)["shots"]) == 3
+
+        # 调低 transnetv2 阈值到 0.3 → 免解码 rebuild 生效，切出 4 个镜头
+        (tmp_path / "cfg" / "project.json").write_text(json.dumps({
+            "visual": {"shot_detector": {"电影": "transnetv2"}, "scene_threshold": {"电影": 0.3}}
+        }), encoding="utf-8")
+        shots.paths._CONF = None
+        res = shots.rebuild("电影", "S01E01", out_dir=shots_dir)
+        assert res["shots"] == 4
+
+        # 把配置切回 scdet → load() 和 rebuild() 必须同时硬拒（切镜后端不一致）
+        (tmp_path / "cfg" / "project.json").write_text(json.dumps({
+            "visual": {"shot_detector": {"电影": "scdet"}, "scene_threshold": {"电影": 10.0}}
+        }), encoding="utf-8")
+        shots.paths._CONF = None
+        with pytest.raises(SystemExit, match="切镜后端"):
+            shots.load("电影", "S01E01", out_dir=shots_dir)
+        with pytest.raises(SystemExit, match="切镜后端"):
+            shots.rebuild("电影", "S01E01", out_dir=shots_dir)
+
+
+class TestAdaptiveCaptionSampling:
+    """M3：>20s 超长实拍镜头自适应等距采样（每 10s 采 1 帧，上限 8 帧）与 v1 回退。"""
+
+    def test_20秒边界仍是三帧_超过20秒切入自适应等距采样(self):
+        assert len(shots.caption_points(0.0, 20.0)) == 3
+        assert len(shots.caption_points(0.0, 20.001)) == 4
+        assert shots.caption_points(0.0, 40.0) == [8.0, 16.0, 24.0, 32.0]
+        # 50s → 5 帧，奇数帧的中帧严格等于 rep=(start+end)/2
+        pts50 = shots.caption_points(10.0, 60.0)
+        assert len(pts50) == 5
+        assert pts50[2] == 35.0
+        # 严格等距（千分之一秒舍入误差内）且全落在开区间 (start, end) 内
+        gaps = [round(b - a, 3) for a, b in zip(pts50, pts50[1:])]
+        assert max(gaps) - min(gaps) <= 0.002
+        assert pts50[0] > 10.0 and pts50[-1] < 60.0
+
+    def test_超长镜头严格封顶8帧(self):
+        assert len(shots.caption_points(0.0, 60.0)) == 6
+        assert len(shots.caption_points(0.0, 70.0)) == 7
+        assert len(shots.caption_points(0.0, 80.0)) == 8
+        assert len(shots.caption_points(0.0, 120.0)) == 8
+        assert len(shots.caption_points(0.0, 600.0)) == 8
+
+    def test_v1兼容关闭自适应时保持三帧(self):
+        assert shots.caption_points(0.0, 120.0, adaptive=False) == [30.0, 60.0, 90.0]
+
+

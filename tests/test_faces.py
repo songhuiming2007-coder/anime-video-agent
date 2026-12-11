@@ -252,3 +252,252 @@ def test_load_faces_嵌入与人脸条数对不上当场失败(tmp_path, monkeyp
     np.save(p.with_suffix(".npy"), np.zeros((1, 768), dtype=np.float32))
     recs, v = faces.load_faces("番", "S01E01")
     assert len(recs) == 1 and v.shape == (1, 768)
+
+
+class TestArcFaceGeometryAndAlignment:
+    """M3：ArcFace 5 点关键点相似变换与 112×112 仿射对齐纯函数几何验证（零模型）。"""
+
+    def test_相似变换精确还原旋转缩放平移(self):
+        theta = np.deg2rad(25.0)
+        rot = np.array([[np.cos(theta), -np.sin(theta)], [np.sin(theta), np.cos(theta)]], dtype=np.float64)
+        src = (faces.ARCFACE_DST.astype(np.float64) @ rot.T) * 1.8 + np.array([140.0, 90.0])
+        m = faces.estimate_similarity_transform(src, faces.ARCFACE_DST)
+        assert m.shape == (2, 3)
+        pred = (m[:, :2] @ src.T).T + m[:, 2]
+        assert np.max(np.abs(pred - faces.ARCFACE_DST)) < 1e-5
+        # 相似变换无剪切：两列正交且模长相等
+        c0, c1 = m[:, 0], m[:, 1]
+        assert abs(float(c0 @ c1)) < 1e-10
+        assert abs(float(np.linalg.norm(c0) - np.linalg.norm(c1))) < 1e-10
+        assert float(np.linalg.det(m[:, :2])) > 0
+
+    def test_5点仿射对齐把原图关键点落回标准模板像素(self):
+        from PIL import Image
+
+        theta = np.deg2rad(-18.0)
+        rot = np.array([[np.cos(theta), -np.sin(theta)], [np.sin(theta), np.cos(theta)]], dtype=np.float64)
+        src = (faces.ARCFACE_DST.astype(np.float64) @ rot.T) * 1.5 + np.array([120.0, 80.0])
+        arr = np.zeros((360, 360, 3), dtype=np.uint8)
+        for x, y in src:
+            ix, iy = int(round(x)), int(round(y))
+            arr[iy - 1 : iy + 2, ix - 1 : ix + 2, :] = 255
+        out = faces.align_face(Image.fromarray(arr), src, size=faces.ARCFACE_SIZE)
+        assert out.size == (112, 112)
+        gray = np.asarray(out, dtype=np.float64).mean(axis=2)
+        for dx, dy in faces.ARCFACE_DST:
+            x0, y0 = int(round(float(dx))), int(round(float(dy)))
+            patch = gray[y0 - 3 : y0 + 4, x0 - 3 : x0 + 4]
+            assert patch.sum() > 0, f"目标关键点 ({dx}, {dy}) 处未落入像素"
+            yy, xx = np.mgrid[y0 - 3 : y0 + 4, x0 - 3 : x0 + 4]
+            cx = float((patch * xx).sum() / patch.sum())
+            cy = float((patch * yy).sum() / patch.sum())
+            assert np.hypot(cx - float(dx), cy - float(dy)) < 1.0
+
+    def test_退化关键点与非法形状直接报错(self):
+        with pytest.raises(ValueError, match="形状"):
+            faces.estimate_similarity_transform(np.zeros((4, 2)), faces.ARCFACE_DST)
+        with pytest.raises(ValueError, match="方差"):
+            faces.estimate_similarity_transform(np.ones((5, 2)) * 50.0, faces.ARCFACE_DST)
+        bad = faces.ARCFACE_DST.copy()
+        bad[0, 0] = np.nan
+        with pytest.raises(ValueError, match="NaN"):
+            faces.estimate_similarity_transform(bad, faces.ARCFACE_DST)
+
+    def test_SCRFD多尺度解码与NMS还原原图坐标(self):
+        # 构造 640×640 的 3 尺度 (8,16,32) 输出，仅在 stride=32 的 (5, 4) 锚点放一张高置信度脸
+        outputs: list[np.ndarray] = []
+        shapes = [(80 * 80 * 2), (40 * 40 * 2), (20 * 20 * 2)]
+        scores = [np.zeros((n, 1), dtype=np.float32) for n in shapes]
+        bboxes = [np.zeros((n, 4), dtype=np.float32) for n in shapes]
+        kps = [np.zeros((n, 10), dtype=np.float32) for n in shapes]
+
+        # stride=32 网格 (y=4, x=5) 对应中心 (160, 128)，num_anchors=2 下索引 (4*20 + 5)*2 = 170
+        idx = (4 * 20 + 5) * 2
+        scores[2][idx, 0] = 0.92
+        bboxes[2][idx] = [1.0, 1.5, 2.0, 2.5]  # *32 => x1=128, y1=80, x2=224, y2=208
+        kps[2][idx] = [-0.5, -0.5, 0.5, -0.5, 0.0, 0.0, -0.4, 0.6, 0.4, 0.6]
+        # 同一位置第二个锚点略低分，应被 NMS 合并
+        scores[2][idx + 1, 0] = 0.70
+        bboxes[2][idx + 1] = [1.0, 1.5, 2.0, 2.5]
+        kps[2][idx + 1] = kps[2][idx]
+
+        outputs = scores + bboxes + kps
+        hits = faces._scrfd_decode(outputs, (640, 640), det_scale=0.5, orig_size=(1280, 720))
+        assert len(hits) == 1
+        box, sc, lm = hits[0]
+        assert box == (256, 160, 448, 416)
+        assert sc == pytest.approx(0.92, abs=1e-5)
+        assert lm.shape == (5, 2)
+        # 鼻尖 (0, 0) 偏移应正好落回 (160 / 0.5, 128 / 0.5) = (320, 256)
+        assert lm[2].tolist() == pytest.approx([320.0, 256.0], abs=1e-3)
+
+
+class TestArcFaceDistanceAndAssignment:
+    """M3：余弦距离归队、margin 裁决、缺键硬失败与不碰动漫 face_expand。"""
+
+    def test_余弦距离矩阵尺度不变且范围准确(self):
+        a = np.array([[3.0, 0.0], [0.0, 2.0], [-1.0, 0.0]], dtype=np.float32)
+        b = np.array([[5.0, 0.0], [0.0, 4.0]], dtype=np.float32)
+        d = faces.cosine_distance_matrix(a, b)
+        assert d.shape == (3, 2)
+        assert d[0, 0] == pytest.approx(0.0, abs=1e-6)
+        assert d[0, 1] == pytest.approx(1.0, abs=1e-6)
+        assert d[1, 1] == pytest.approx(0.0, abs=1e-6)
+        assert d[2, 0] == pytest.approx(2.0, abs=1e-6)
+
+        # 全零向量不产 NaN
+        z = np.zeros((1, 2), dtype=np.float32)
+        dz = faces.cosine_distance_matrix(z, b)
+        assert np.all(np.isfinite(dz))
+
+        with pytest.raises(ValueError, match="维度"):
+            faces.cosine_distance_matrix(np.ones((1, 512), dtype=np.float32),
+                                         np.ones((1, 768), dtype=np.float32))
+
+    def test_归队与margin边界裁决(self):
+        # 4 张脸面对两个角色 [A, B]，阈值 same=0.45, margin=0.125（二进制精确边界）
+        dist = np.array([
+            [0.20, 0.55],    # 明确命中 A（0.20 < 0.45，领先 0.35 >= 0.125）
+            [0.30, 0.40],    # 落入模糊带（0.30 < 0.45，但领先 0.10 < 0.125 → 模糊放弃）
+            [0.45, 0.90],    # 恰好等于 same（非严格小于 → 未知，非模糊）
+            [0.375, 0.25],   # 明确命中 B（0.25 < 0.45，领先 0.125 == margin 边界放行）
+        ], dtype=np.float64)
+        out = faces.assign_faces(dist, ["A", "B"], same=0.45, margin=0.125)
+        assert out == [
+            ("A", 0.8, False),
+            (None, None, True),
+            (None, None, False),
+            ("B", 0.75, False),
+        ]
+
+    def test_arcface阈值缺键硬失败且拒绝跨池抄数与全局标量(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(faces.paths, "CONFIG", tmp_path)
+        monkeypatch.setattr(faces.paths, "_CONF", None)
+        (tmp_path / "project.json").write_text(json.dumps({
+            "visual": {
+                "arcface_same": {"奥本海默": 0.48},
+                "arcface_margin": {"奥本海默": 0.12},
+            }
+        }), encoding="utf-8")
+        assert faces.arcface_same("奥本海默") == 0.48
+        assert faces.arcface_margin("奥本海默") == 0.12
+
+        # 换一部电影没有键 → 当场硬失败，绝不抄别片阈值
+        with pytest.raises(SystemExit, match="visual.arcface_same"):
+            faces.arcface_same("星际穿越")
+        with pytest.raises(SystemExit, match="visual.arcface_margin"):
+            faces.arcface_margin("星际穿越")
+
+        # 全局标量也拒绝
+        (tmp_path / "project.json").write_text(json.dumps({
+            "visual": {"arcface_same": 0.48, "arcface_margin": 0.12}
+        }), encoding="utf-8")
+        faces.paths._CONF = None
+        with pytest.raises(SystemExit):
+            faces.arcface_same("奥本海默")
+
+    def test_arcface端到端聚类与presence写盘不碰face_expand且缺阈值硬失败(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(faces.paths, "CONFIG", tmp_path)
+        monkeypatch.setattr(faces.paths, "_CONF", None)
+        monkeypatch.setattr(faces.vindex, "VINDEX_DIR", tmp_path / "vindex")
+        monkeypatch.setattr(faces.vindex, "_check_meta_shots", lambda m, p: None)
+        fp = {"detector": "transnetv2", "scene_threshold": 0.5, "min_shot": 0.5, "duration": 60.0}
+        shot_doc = {
+            "meta": fp,
+            "shots": [{"i": 0, "start": 0.0, "end": 10.0}, {"i": 1, "start": 10.0, "end": 20.0}],
+        }
+        monkeypatch.setattr(faces.shots, "load", lambda a, k, **kw: shot_doc)
+        # 故意把 face_expand 设成爆炸函数：证明 arcface 全程绝不碰动漫 face_expand
+        monkeypatch.setattr(faces, "face_expand", lambda a: pytest.fail("arcface 不得调用动漫 face_expand"))
+
+        # 1. 配置为 arcface，但尚未标定 arcface_same/margin
+        (tmp_path / "project.json").write_text(json.dumps({
+            "visual": {"presence_producer_by_pool": {"奥本海默": "arcface"}}
+        }), encoding="utf-8")
+        assert faces.get_backend("奥本海默").name == "arcface"
+
+        # 写入真实 512 维单位向量（两个正交演员，各 6 张脸 → OPTICS 稳定聚出 2 簇）
+        vdir = tmp_path / "vindex"
+        vdir.mkdir()
+        rng = np.random.default_rng(7)
+        base_a = np.zeros(512, dtype=np.float32); base_a[0] = 1.0
+        base_b = np.zeros(512, dtype=np.float32); base_b[1] = 1.0
+        vecs = faces.l2_normalize(np.vstack([
+            base_a + rng.normal(0, 0.02, (6, 512)),
+            base_b + rng.normal(0, 0.02, (6, 512)),
+        ]))
+        recs = (
+            [{"shot": 0, "box": [10, 10, 80, 80], "kps": faces.ARCFACE_DST.tolist(), "score": 0.95} for _ in range(6)]
+            + [{"shot": 1, "box": [20, 20, 90, 90], "kps": faces.ARCFACE_DST.tolist(), "score": 0.93} for _ in range(6)]
+        )
+        np.save(vdir / "奥本海默_S01E01.faces.npy", vecs)
+        (vdir / "奥本海默_S01E01.faces.json").write_text(json.dumps({
+            "meta": {"kind": "faces", "producer": "arcface", "anime": "奥本海默",
+                     "episode": "S01E01", "dim": 512, "shots": fp},
+            "faces": recs,
+        }, ensure_ascii=False), encoding="utf-8")
+
+        # 2. cluster 可在标定阈值之前跑通（用于先人工贴名再跑留一法）
+        cdb = faces.cluster("奥本海默", sample=100, seed=0)
+        assert cdb["meta"]["producer"] == "arcface"
+        assert cdb["meta"]["distance_metric"] == "cosine"
+        assert cdb["meta"]["threshold"] is None
+        assert len(cdb["clusters"]) == 2
+
+        # 贴名两个演员
+        cids = sorted(cdb["clusters"])
+        cdb["clusters"][cids[0]]["name"] = "oppenheimer"
+        cdb["clusters"][cids[1]]["name"] = "strauss"
+        faces.clusters_path("奥本海默").write_text(json.dumps(cdb, ensure_ascii=False), encoding="utf-8")
+
+        # 3. 缺少 arcface_same 时 build_presence 必须当场硬失败
+        with pytest.raises(SystemExit, match="visual.arcface_same"):
+            faces.build_presence("奥本海默")
+
+        # 4. 补齐标定阈值后，build_presence 写出完整 arcface presence.json
+        (tmp_path / "project.json").write_text(json.dumps({
+            "visual": {
+                "presence_producer_by_pool": {"奥本海默": "arcface"},
+                "arcface_same": {"奥本海默": 0.45},
+                "arcface_margin": {"奥本海默": 0.15},
+            }
+        }), encoding="utf-8")
+        faces.paths._CONF = None
+        summary = faces.build_presence("奥本海默")
+        assert summary["S01E01"]["认出角色的镜头"] == 2
+
+        pdoc = json.loads((vdir / "奥本海默_S01E01.presence.json").read_text(encoding="utf-8"))
+        assert pdoc["meta"]["producer"] == "arcface"
+        assert pdoc["meta"]["model_id"] == faces.ARCFACE_MODEL_ID
+        assert pdoc["meta"]["decision_threshold"] == pytest.approx(0.55)
+        assert pdoc["meta"]["distance_metric"] == "cosine"
+        assert "expand" not in pdoc["meta"]
+        assert "revision" in pdoc["meta"]
+        assert set(pdoc["shots"][0]["char"]) | set(pdoc["shots"][1]["char"]) == {"oppenheimer", "strauss"}
+
+    def test_跨后端faces与clusters拒绝混用且none拒绝进faces(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(faces.paths, "CONFIG", tmp_path)
+        monkeypatch.setattr(faces.paths, "_CONF", None)
+        monkeypatch.setattr(faces.vindex, "VINDEX_DIR", tmp_path)
+        monkeypatch.setattr(faces.vindex, "_check_meta_shots", lambda m, p: None)
+
+        (tmp_path / "project.json").write_text(json.dumps({
+            "visual": {"presence_producer_by_pool": {"纪录片": "none", "电影": "arcface"}}
+        }), encoding="utf-8")
+
+        with pytest.raises(SystemExit, match="none"):
+            faces.get_backend("纪录片")
+
+        # 盘上是 ccip 的 faces.json，池切到 arcface 后必须硬拒
+        p = faces.faces_path("电影", "S01E01")
+        p.write_text(json.dumps({"meta": {"producer": "ccip"}, "faces": [{"shot": 0}]}), encoding="utf-8")
+        np.save(p.with_suffix(".npy"), np.zeros((1, 768), dtype=np.float32))
+        with pytest.raises(SystemExit, match="不可混用"):
+            faces.load_faces("电影", "S01E01")
+
+        # 盘上是 ccip 的 clusters.json，池切到 arcface 后必须硬拒
+        faces.clusters_path("电影").write_text(
+            json.dumps({"meta": {"producer": "ccip"}, "clusters": {}}), encoding="utf-8"
+        )
+        with pytest.raises(SystemExit, match="不可混用"):
+            faces.load_clusters("电影")

@@ -1845,3 +1845,44 @@ def test_parse_shots_原声段与缩进角标头衔不串进段落(tmp_path):
     assert shots[0]["anchor"]["raw"] == "S01E01 01:00"
     assert shots[1]["query"] == "关键对白"
 
+
+def test_clips_单池与多池配置producer为none时写人物查询当场硬失败(tmp_path, monkeypatch):
+    """M3：池配置 presence_producer=none 时，稿件写 `人物:` 绝不静默返回空集伪装成漏检。"""
+    monkeypatch.setattr(c.paths, "CONFIG", tmp_path / "cfg")
+    monkeypatch.setattr(c.paths, "_CONF", None)
+    (tmp_path / "cfg").mkdir()
+    (tmp_path / "cfg" / "project.json").write_text(json.dumps({
+        "visual": {"presence_producer_by_pool": {"纪录片A": "none", "纪录片B": "none"}}
+    }), encoding="utf-8")
+
+    # 1. 单池
+    ep1 = tmp_path / "ep1"
+    (ep1 / "03-audio").mkdir(parents=True)
+    (ep1 / "02-script.md").write_text(
+        "## 段落 1\n\n配音：测试。\n\n画面：\n  查询: 关键对白\n  人物: 某人\n", encoding="utf-8"
+    )
+    (ep1 / "03-audio" / "manifest.json").write_text('{"segments": [{"duration": 5.0}]}', encoding="utf-8")
+    monkeypatch.setattr(c, "load_sources", lambda a: {"S01E01": {"path": "/x.mkv", "duration": 100.0}})
+    monkeypatch.setattr(c, "load_all", lambda idx, a: (None, None))
+    monkeypatch.setattr(c._subindex_mod, "_resolve_load_model", lambda a, m: c._subindex_mod.MODEL_NAME)
+    monkeypatch.setattr(c._subindex_mod, "no_match_threshold", lambda a, model_name=None: 0.45)
+
+    with pytest.raises(SystemExit) as exc1:
+        c.run(ep1, tmp_path, "纪录片A")
+    msg1 = str(exc1.value)
+    assert "不启用通道 1" in msg1 and "锚点:" in msg1 and "查询:" in msg1 and "场景:" in msg1
+
+    # 2. 多池全为 none：不得被 except SystemExit 吞掉退回漏检
+    ep2 = tmp_path / "ep2"
+    (ep2 / "03-audio").mkdir(parents=True)
+    (ep2 / "01-topic.md").write_text("番: 纪录片A、纪录片B\n", encoding="utf-8")
+    (ep2 / "02-script.md").write_text(
+        "## 段落 1\n\n配音：测试。\n\n画面：\n  查询: 关键对白\n  人物: 某人\n", encoding="utf-8"
+    )
+    (ep2 / "03-audio" / "manifest.json").write_text('{"segments": [{"duration": 5.0}]}', encoding="utf-8")
+    monkeypatch.setattr(c, "load_sources_multi", lambda ps: {("纪录片A", "S01E01"): {"path": "/x.mkv", "duration": 100.0}})
+    with pytest.raises(SystemExit) as exc2:
+        c.run(ep2, tmp_path)
+    msg2 = str(exc2.value)
+    assert "不启用通道 1" in msg2 and "锚点:" in msg2 and "查询:" in msg2 and "场景:" in msg2
+

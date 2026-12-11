@@ -38,6 +38,8 @@ HF_ML_PACKAGES = frozenset({
     "mlx_whisper",
     "mlx_lm",
     "diffusers",
+    "insightface",
+    "transnetv2_pytorch",
 })
 
 # 远端 Colab 无头工作脚本运行在云端临时盘，不走本机 pipeline.paths
@@ -276,6 +278,26 @@ def test_hf_modules_import_paths_before_ml_libs() -> None:
                 continue
             violations.extend(find_hf_import_order_violations(py.read_text(encoding="utf-8"), rel))
     assert not violations, "HF/ML 导入前未先导入 paths（模型可能静默落入系统盘）：\n" + "\n".join(violations)
+
+
+def test_m3_visual_modules_defer_heavy_inference_imports() -> None:
+    """M3 守卫：`faces.py` / `shots.py` / `vindex.py` 顶层不得静态导入重推理库（全部延迟到函数内）。"""
+    heavy = frozenset({
+        "onnxruntime", "huggingface_hub", "torch", "transformers",
+        "sentence_transformers", "sklearn", "insightface", "transnetv2_pytorch",
+    })
+    violations: list[str] = []
+    for rel in ("pipeline/faces.py", "pipeline/shots.py", "pipeline/vindex.py", "pipeline/vprobe.py"):
+        tree = ast.parse((REPO / rel).read_text(encoding="utf-8"), filename=rel)
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name.split(".")[0] in heavy:
+                        violations.append(f"{rel}:{node.lineno}: top-level import {alias.name}")
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                if node.module.split(".")[0] in heavy:
+                    violations.append(f"{rel}:{node.lineno}: top-level from {node.module}")
+    assert not violations, "推理库必须在函数内延迟导入：\n" + "\n".join(violations)
 
 
 # ---------------------------------------------------------------------------
