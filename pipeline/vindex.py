@@ -665,7 +665,6 @@ def load_scene(anime: str, out_dir: Path | None = None,
     ea = glob.escape(anime)
     pattern = f"{ea}_{glob.escape(episode)}.scene.json" if episode else f"{ea}_*.scene.json"
     vecs, units, keys = [], [], []
-    seen_spec: tuple[str, str | None] | None = None
     for p in sorted(out_dir.glob(pattern)):
         npy = p.with_suffix(".npy")
         if not npy.exists():
@@ -689,14 +688,6 @@ def load_scene(anime: str, out_dir: Path | None = None,
                 f"     不同 prompt 版本或模板产出的向量不可混在同一检索空间，"
                 f"请核对 visual.caption_prompt_version / visual.caption_prompt_profile 或重跑 "
                 f"`vindex captions` + `vindex embed {anime}`"
-            )
-        spec = (file_ver, file_prof)
-        if seen_spec is None:
-            seen_spec = spec
-        elif spec != seen_spec:
-            raise SystemExit(
-                f"FAIL {p.name} 的打标口径 {spec} 与同池其他集 {seen_spec} 不一致，禁止混库。"
-                f"统一配置后重跑 `vindex embed {anime}`"
             )
         v = np.load(npy)
         if v.shape[0] != len(d["shots"]):

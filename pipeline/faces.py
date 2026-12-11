@@ -217,12 +217,26 @@ def arcface_margin(anime: str) -> float:
     return _calibrated("arcface_margin", anime)
 
 
+_SHA256_CACHE: dict[tuple[str, int, int, int, int, int], str] = {}
+_SHA256_CACHE_MIN_BYTES = 1 << 20  # 仅缓存 >=1MB 真实权重文件；小文件直算避免同毫秒覆写失敏
+
+
 def _file_sha256_prefix(path: Path, n_hex: int = 16) -> str:
+    st = path.stat()
+    cache_key: tuple[str, int, int, int, int, int] | None = None
+    if st.st_size >= _SHA256_CACHE_MIN_BYTES:
+        cache_key = (str(path.resolve()), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, n_hex)
+        cached = _SHA256_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
     h = hashlib.sha256()
     with path.open("rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
-    return h.hexdigest()[:n_hex]
+    digest = h.hexdigest()[:n_hex]
+    if cache_key is not None:
+        _SHA256_CACHE[cache_key] = digest
+    return digest
 
 
 def arcface_revision(local_name: str = "w600k_r50.onnx") -> str | None:
@@ -944,7 +958,34 @@ def build_faces(anime: str, key: str, progress=None) -> int:
     return len(recs)
 
 
-def load_faces(anime: str, key: str) -> tuple[list[dict], np.ndarray]:
+_UNSET = object()
+
+
+def _check_embedder_meta(
+    meta: dict,
+    path: Path,
+    backend: FaceBackend,
+    cur_rev: str | None,
+    *,
+    rebuild_cmd: str,
+) -> None:
+    """硬校验 `.faces.json` / `.clusters.json` 的嵌入模型与权重指纹，防止同维换权重静默混算。"""
+    file_emb = meta.get("embedder")
+    if file_emb is not None and file_emb != backend.embedder_id:
+        raise SystemExit(
+            f"FAIL {path.name} 的嵌入模型是 {file_emb}，当前 {backend.name} 期望 {backend.embedder_id}。\n"
+            f"     不同嵌入模型的特征空间不可混用，请重跑 `{rebuild_cmd}`"
+        )
+    file_rev = meta.get("embedder_revision")
+    if cur_rev and file_rev and file_rev != cur_rev:
+        raise SystemExit(
+            f"FAIL {path.name} 的嵌入模型版本是 {file_rev[:22]}，当前本机权重版本是 {cur_rev[:22]}。\n"
+            f"     同维度替换权重不会在距离计算时报错，却会静默混算两个嵌入空间。\n"
+            f"     请重跑 `{rebuild_cmd}`"
+        )
+
+
+def load_faces(anime: str, key: str, *, expected_revision=_UNSET) -> tuple[list[dict], np.ndarray]:
     backend = get_backend(anime)
     p = faces_path(anime, key)
     if not p.exists():
@@ -956,6 +997,11 @@ def load_faces(anime: str, key: str) -> tuple[list[dict], np.ndarray]:
         raise SystemExit(
             f"FAIL {p.name} 是 {file_prod} 建的，当前《{anime}》配置为 {backend.name}。\n"
             f"     不同人脸后端的嵌入空间不可混用，请重跑 `python -m pipeline.faces detect {anime} {key}`")
+    cur_rev = backend.embedder_revision() if expected_revision is _UNSET else expected_revision
+    _check_embedder_meta(
+        meta, p, backend, cur_rev,
+        rebuild_cmd=f"python -m pipeline.faces detect {anime} {key}",
+    )
     vindex._check_meta_shots(meta, p)
     v = np.load(p.with_suffix(".npy"))
     if v.shape[0] != len(d["faces"]):
@@ -1007,13 +1053,14 @@ def cluster(anime: str, sample: int = CLUSTER_SAMPLE, seed: int = 0) -> dict:
                 f" faces 索引，presence 归队用的是已贴名簇的代表脸。")
 
     backend = get_backend(anime)
+    cur_rev = backend.embedder_revision()
     keys = episodes(anime)
     if not keys:
         raise SystemExit(f"FAIL 没有《{anime}》的人脸数据，先跑 `faces detect`")
 
     allv, src = [], []
     for k in keys:
-        recs, vec = load_faces(anime, k)
+        recs, vec = load_faces(anime, k, expected_revision=cur_rev)
         allv.append(vec)
         src += [(k, i) for i in range(len(recs))]
     allv = np.vstack(allv) if allv else np.zeros((0, backend.dim), dtype=np.float32)
@@ -1047,7 +1094,7 @@ def cluster(anime: str, sample: int = CLUSTER_SAMPLE, seed: int = 0) -> dict:
         "meta": {
             "kind": "clusters", "producer": backend.name, "anime": anime,
             "embedder": backend.embedder_id,
-            "embedder_revision": backend.embedder_revision(),
+            "embedder_revision": cur_rev,
             "distance_metric": backend.distance_metric,
             "cluster": "optics", "max_eps": backend.max_eps, "min_samples": backend.min_samples,
             "threshold": backend.cluster_threshold_meta(anime),
@@ -1062,31 +1109,38 @@ def cluster(anime: str, sample: int = CLUSTER_SAMPLE, seed: int = 0) -> dict:
     return out
 
 
-def load_clusters(anime: str) -> dict:
+def load_clusters(anime: str, *, expected_revision=_UNSET) -> dict:
     p = clusters_path(anime)
     if not p.exists():
         raise SystemExit(f"FAIL 没有 {p.name}，先跑 `python -m pipeline.faces cluster {anime}`")
     db = json.loads(p.read_text(encoding="utf-8"))
     backend = get_backend(anime)
-    file_prod = db.get("meta", {}).get("producer") or "ccip"
+    meta = db.get("meta", {})
+    file_prod = meta.get("producer") or "ccip"
     if file_prod != backend.name:
         raise SystemExit(
             f"FAIL {p.name} 是 {file_prod} 聚类的，当前《{anime}》配置为 {backend.name}。\n"
             f"     不同人脸后端的簇表不可混用，请迁移旧贴名后按当前后端重跑 detect 与 cluster")
+    cur_rev = backend.embedder_revision() if expected_revision is _UNSET else expected_revision
+    _check_embedder_meta(
+        meta, p, backend, cur_rev,
+        rebuild_cmd=f"python -m pipeline.faces detect {anime} <集号> && python -m pipeline.faces cluster {anime}",
+    )
     return db
 
 
-def proto_vectors(anime: str, cid: str, db: dict | None = None) -> np.ndarray:
+def proto_vectors(anime: str, cid: str, db: dict | None = None, *, expected_revision=_UNSET) -> np.ndarray:
     # 已知可优化（2026-08-16 审计 2-34，未动）：cache 是函数局部的，build_presence
     # 逐簇调用会重复加载各集 npy（10 簇 × 41 集数百次）。只在有性能实测问题时
     # 再提为模块级缓存——凭感觉改性能不属于本仓库的改动纪律。
     backend = get_backend(anime)
-    db = db or load_clusters(anime)
+    cur_rev = backend.embedder_revision() if expected_revision is _UNSET else expected_revision
+    db = db or load_clusters(anime, expected_revision=cur_rev)
     cache: dict[str, np.ndarray] = {}
     out = []
     for p in db["clusters"][cid]["protos"]:
         if p["episode"] not in cache:
-            cache[p["episode"]] = load_faces(anime, p["episode"])[1]
+            cache[p["episode"]] = load_faces(anime, p["episode"], expected_revision=cur_rev)[1]
         out.append(cache[p["episode"]][p["face"]])
     return np.stack(out) if out else np.zeros((0, backend.dim), dtype=np.float32)
 
@@ -1173,7 +1227,8 @@ def build_presence(anime: str, progress=None) -> dict[str, int]:
     （ADR-0003「检测的不对称」）。
     """
     backend = get_backend(anime)
-    db = load_clusters(anime)
+    cur_rev = backend.embedder_revision()
+    db = load_clusters(anime, expected_revision=cur_rev)
     named = {cid: c["name"] for cid, c in db["clusters"].items() if c.get("name")}
     if not named:
         raise SystemExit(
@@ -1184,13 +1239,15 @@ def build_presence(anime: str, progress=None) -> dict[str, int]:
     # 同一个角色可能有好几个簇（正脸一簇、侧脸一簇），按名字合并代表脸
     protos: dict[str, np.ndarray] = {}
     for cid, tag in named.items():
-        v = proto_vectors(anime, cid, db)
+        v = proto_vectors(anime, cid, db, expected_revision=cur_rev)
         protos[tag] = np.vstack([protos[tag], v]) if tag in protos else v
     tags = sorted(protos)
     same, margin = backend.thresholds(anime)
+    # 整池共用同一份 presence 元信息：提到循环外，避免多集循环反复计算 174MB 权重 sha256
+    extra_meta = backend.presence_meta_extra(anime, same, margin, named, tags)
     out = {}
     for n, key in enumerate(db["meta"]["episodes"], 1):
-        recs, vec = load_faces(anime, key)
+        recs, vec = load_faces(anime, key, expected_revision=cur_rev)
         per_shot: dict[int, dict[str, float]] = {}
         ambiguous = 0
         if len(vec):
@@ -1212,7 +1269,7 @@ def build_presence(anime: str, progress=None) -> dict[str, int]:
             anime, key,
             [{"i": s["i"], "char": per_shot.get(s["i"], {})} for s in sh],
             producer=backend.name,
-            extra=backend.presence_meta_extra(anime, same, margin, named, tags),
+            extra=extra_meta,
             out_dir=vindex.VINDEX_DIR,
         )
         out[key] = {"镜头": len(sh), "认出角色的镜头": sum(1 for s in sh if per_shot.get(s["i"])),

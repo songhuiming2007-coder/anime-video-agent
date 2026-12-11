@@ -376,11 +376,11 @@ def effective_scan_fps(
     *,
     field_order: str | None = None,
 ) -> float:
-    """计算流式逐帧解码的实际帧率（纯函数）。
+    """计算流式逐帧解码的实际帧率（纯函数，与 `_transnetv2_ffmpeg_cmd` 的 `-fps_mode passthrough` 配对）。
 
     广电/DVD 1080i 隔行源常报场率 `r_frame_rate=60000/1001` 而 `avg_frame_rate=30000/1001`
-    （`r ≈ 2 × avg`）。ffmpeg rawvideo 管道未去隔行时按帧率（30000/1001）吐帧，
-    若误用场率 `r_frame_rate` 会把所有切点时间码静默折半。
+    （`r ≈ 2 × avg`）。配合 `-fps_mode passthrough` 原样吐编码帧（不按 `r_frame_rate` 复制帧）时，
+    应以帧率 `avg_frame_rate`（30000/1001）换算时间码，避免 0.5× 压缩或 CFR 复制导致 2× 翻倍。
     """
     r = _parse_fps_ratio(r_fps)
     avg = _parse_fps_ratio(avg_fps)
@@ -393,10 +393,29 @@ def effective_scan_fps(
     return fps
 
 
+def _transnetv2_ffmpeg_cmd(video: Path, duration: float | None = None) -> list[str]:
+    """构造 TransNetV2 流式解码 ffmpeg 命令（纯函数）。
+
+    必须显式传 `-fps_mode passthrough`（与 `_extract_cmd` 同源）：`-f rawvideo` 默认走 `-fps_mode cfr`，
+    遇 1080i 隔行源（`r_frame_rate ≈ 2 × avg_frame_rate`）会把每帧复制成 2 帧补到场率，
+    再除以 `effective_scan_fps` 会把全部切点时间码静默翻倍（2×）并截断后半片。
+    """
+    cmd = ["ffmpeg", "-nostdin", "-v", "error"]
+    if duration is not None:
+        cmd += ["-t", f"{duration:.3f}"]
+    cmd += [
+        "-i", str(video), "-an", "-sn", "-dn",
+        "-vf", f"scale={TRANSNET_FRAME_W}:{TRANSNET_FRAME_H}:flags=bilinear",
+        "-fps_mode", "passthrough",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+    ]
+    return cmd
+
+
 def scan_transnetv2(video: Path, duration: float | None = None) -> list[tuple[float, float]]:
     """使用 TransNetV2 扫描实拍片源，返回同构候选切点 `[(时刻, 概率分数)]`。
 
-    通过 ffmpeg 管道按 48×27 RGB24 流式解码（不依赖 OpenCV、原生支持 10-bit HEVC/HDR/MKV），
+    通过 ffmpeg 管道按 48×27 RGB24 + `-fps_mode passthrough` 流式解码（不依赖 OpenCV、原生支持 10-bit HEVC/HDR/MKV），
     `stderr` 重定向到临时文件杜绝长片告警写满 64KB 管道死锁；
     每次仅驻留 100 帧窗口（< 1 MB 内存），输出全部 `>= TRANSNET_SCAN_THRESHOLD` 的峰值候选供免解码 `rebuild`。
     """
@@ -406,14 +425,7 @@ def scan_transnetv2(video: Path, duration: float | None = None) -> list[tuple[fl
     fps = effective_scan_fps(r_fps, avg_fps, field_order=field_order)
 
     sess = _transnetv2_session()
-    cmd = ["ffmpeg", "-nostdin", "-v", "error"]
-    if duration is not None:
-        cmd += ["-t", f"{duration:.3f}"]
-    cmd += [
-        "-i", str(video), "-an", "-sn", "-dn",
-        "-vf", f"scale={TRANSNET_FRAME_W}:{TRANSNET_FRAME_H}:flags=bilinear",
-        "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
-    ]
+    cmd = _transnetv2_ffmpeg_cmd(video, duration)
     frame_bytes = TRANSNET_FRAME_W * TRANSNET_FRAME_H * 3
 
     probs: list[float] = []
@@ -670,6 +682,22 @@ def build(video: Path, anime: str, season: int | None, episode: int,
     return {"path": dest, "shots": len(shots), "cuts": len(cuts), "sec": elapsed}
 
 
+def _validate_detector_threshold(anime: str, det: str, thr: float) -> None:
+    """按切镜后端对称校验阈值量纲与扫描下限（`meta` 与 `rebuild` 唯一真源）。"""
+    if det == "transnetv2":
+        if not (TRANSNET_SCAN_THRESHOLD <= thr <= 1.0):
+            raise SystemExit(
+                f"FAIL 《{anime}》使用 transnetv2 切镜，阈值必须是 [{TRANSNET_SCAN_THRESHOLD}, 1.0] 概率值，"
+                f"收到 {thr}（低于扫描下限 {TRANSNET_SCAN_THRESHOLD} 会破坏免解码 rebuild 超集不变式，或疑似误填 scdet 阈值）"
+            )
+    elif det == "scdet":
+        if thr < SCAN_THRESHOLD:
+            raise SystemExit(
+                f"FAIL 《{anime}》使用 scdet 切镜，阈值必须 >= 扫描下限 {SCAN_THRESHOLD}，"
+                f"收到 {thr}（疑似从 transnetv2 切回 scdet 后遗留了概率阈值，会把片源切碎）"
+            )
+
+
 def rebuild(anime: str, key: str, out_dir: Path = SHOTS_DIR,
             also_cut: list[float] | None = None) -> dict:
     """阈值改了之后，在已存的候选切点上重算镜头表，不重新解码。
@@ -693,11 +721,7 @@ def rebuild(anime: str, key: str, out_dir: Path = SHOTS_DIR,
             f"     不同切镜后端的候选分数量纲不可比，无法免解码 rebuild，请重跑 `python -m pipeline.shots build`"
         )
     thr = threshold(anime, key)
-    if want_det == "transnetv2" and not (TRANSNET_SCAN_THRESHOLD <= thr <= 1.0):
-        raise SystemExit(
-            f"FAIL 《{anime}》使用 transnetv2 切镜，阈值必须是 [{TRANSNET_SCAN_THRESHOLD}, 1.0] 概率值，"
-            f"收到 {thr}（低于扫描下限 {TRANSNET_SCAN_THRESHOLD} 会破坏免解码 rebuild 超集不变式，或疑似误填 scdet 阈值）"
-        )
+    _validate_detector_threshold(anime, want_det, thr)
     manual = sorted(set(d["meta"].get("manual_cuts", [])) | set(also_cut or ()))
     for t in manual:
         if not 0.0 < t < d["meta"]["duration"]:
@@ -780,11 +804,7 @@ def meta(anime: str, season: int | None, episode: int, src: dict,
     key = _key(season, episode)
     det = detector if detector is not None else shot_detector(anime, key)
     thr = threshold(anime, key)
-    if det == "transnetv2" and not (TRANSNET_SCAN_THRESHOLD <= thr <= 1.0):
-        raise SystemExit(
-            f"FAIL 《{anime}》使用 transnetv2 切镜，阈值必须是 [{TRANSNET_SCAN_THRESHOLD}, 1.0] 概率值，"
-            f"收到 {thr}（低于扫描下限 {TRANSNET_SCAN_THRESHOLD} 会破坏免解码 rebuild 超集不变式，或疑似误填 scdet 阈值）"
-        )
+    _validate_detector_threshold(anime, det, thr)
     return {
         "kind": "shots",
         "anime": anime, "season": season, "episode": episode,
@@ -1545,7 +1565,7 @@ def main() -> int:
                   f"{r_['p10']:7.2f} {r_['median']:7.2f} {r_['p90']:7.2f} {r_['max']:8.1f}")
         print("-" * 60)
         if a.detector == "transnetv2":
-            print("TransNetV2 阈值为转场概率 (0, 1]（常见 0.3–0.6）。\n"
+            print(f"TransNetV2 阈值为转场概率 [{TRANSNET_SCAN_THRESHOLD}, 1.0]（常见 0.3–0.6）。\n"
                   "先写切镜后端再写阈值：calibration set visual.shot_detector.<池名> transnetv2 --evidence \"<实录>\"，\n"
                   "再写 calibration set visual.scene_threshold.<池名> <值> --evidence \"<实录>\"，然后跑 build。")
         else:

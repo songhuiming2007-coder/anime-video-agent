@@ -58,7 +58,8 @@ def test_白名单外的键拒(cfg: Path, key: str):
 
 
 @pytest.mark.parametrize("key,value", [
-    ("visual.scene_threshold.新番", "0.5"), ("visual.ccip_same.新番", "1.5"),
+    ("visual.scene_threshold.新番", "0.5"), ("visual.scene_threshold.新番", "2.9"),
+    ("visual.ccip_same.新番", "1.5"),
     ("visual.face_expand.新番", "5"), ("script.cpm", "100"), ("script.cpm", "250.5"),
     ("scenes.罪恶王冠.no_match", "-0.1"), ("titles.My Dearest", "40"),
 ])

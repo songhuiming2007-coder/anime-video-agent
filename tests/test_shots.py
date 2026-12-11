@@ -870,6 +870,7 @@ class TestTransNetV2AndDetectorReconciliation:
             shots.rebuild("电影", "S01E01", out_dir=shots_dir)
 
     def test_transnetv2_ONNX契约_输出形状_值域与隔行帧率守卫(self):
+        from pathlib import Path
         import numpy as np
 
         # 1. 标准输出 [1, 100, 1] 与兼容格式正常提取，长度严格 100
@@ -906,9 +907,13 @@ class TestTransNetV2AndDetectorReconciliation:
         with pytest.raises(SystemExit, match="输入形状"):
             shots._prepare_transnetv2_input(raw, [1, 100, 99, 99, 3], "tensor(float)")
 
-        # 5. 1080i 隔行片源使用帧率 avg_frame_rate（30000/1001）而非场率 r_frame_rate（60000/1001）
+        # 5. 1080i 隔行片源使用帧率 avg_frame_rate（30000/1001）而非场率 r_frame_rate（60000/1001），
+        # 且 ffmpeg 管道必须显式带 -fps_mode passthrough（防止 rawvideo 默认 CFR 复制帧致时间码翻倍 2×）
         assert shots.effective_scan_fps("60000/1001", "30000/1001", field_order="tt") == pytest.approx(30000 / 1001)
         assert shots.effective_scan_fps("24000/1001", "24000/1001", field_order="progressive") == pytest.approx(24000 / 1001)
+        cmd = shots._transnetv2_ffmpeg_cmd(Path("/tmp/interlaced.mkv"), duration=12.0)
+        assert "-fps_mode" in cmd and cmd[cmd.index("-fps_mode") + 1] == "passthrough"
+        assert cmd.index("-t") < cmd.index("-i")
 
     def test_build与rebuild_also_cut走transnetv2并拦截低于扫描下限阈值(self, tmp_path, monkeypatch):
         from pipeline import ingest
@@ -927,6 +932,22 @@ class TestTransNetV2AndDetectorReconciliation:
         }), encoding="utf-8")
         with pytest.raises(SystemExit, match="扫描下限"):
             shots.meta("电影", 1, 1, {"path": str(vid), "duration": 120.0, "fps": "24000/1001"})
+
+        # 切回 scdet 但遗留 0.5 概率阈值（< SCAN_THRESHOLD=3.0）→ meta 与 rebuild 对称硬拒
+        (tmp_path / "cfg" / "project.json").write_text(json.dumps({
+            "visual": {"shot_detector": {"电影": "scdet"}, "scene_threshold": {"电影": 0.5}}
+        }), encoding="utf-8")
+        shots.paths._CONF = None
+        with pytest.raises(SystemExit, match="扫描下限"):
+            shots.meta("电影", 1, 1, {"path": str(vid), "duration": 120.0, "fps": "24000/1001"})
+        sc_dir = tmp_path / "scdet_shots"
+        sc_dir.mkdir()
+        (sc_dir / "电影_S01E01.json").write_text(json.dumps({
+            "meta": {"detector": "ffmpeg-scdet", "scene_threshold": 8.0, "min_shot": 0.5, "duration": 120.0},
+            "cuts": [[10.0, 3.2], [50.0, 12.0]], "shots": [],
+        }), encoding="utf-8")
+        with pytest.raises(SystemExit, match="扫描下限"):
+            shots.rebuild("电影", "S01E01", out_dir=sc_dir)
 
         # build() 经 scan(video, detector="transnetv2") 落盘，随后 rebuild(also_cut=...) 注入手动补刀并留痕
         (tmp_path / "cfg" / "project.json").write_text(json.dumps({

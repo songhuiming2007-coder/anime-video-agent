@@ -11,7 +11,7 @@ AGENTS.md Code Freeze 的第二个窄口子（第一个是读音表，D51）：�
 
 | 键路径 | 文件 | 取值域 |
 |---|---|---|
-| `visual.scene_threshold.<番>`、`visual.scene_threshold.<番>/SPxx` | project.json | `scdet` 1–50；`transnetv2` 0.1–0.99 |
+| `visual.scene_threshold.<番>`、`visual.scene_threshold.<番>/SPxx` | project.json | `scdet` 3–50；`transnetv2` 0.1–0.99 |
 | `visual.shot_detector.<池>`、`visual.shot_detector.<池>/SPxx` | project.json | `scdet` / `transnetv2` |
 | `visual.presence_producer_by_pool.<池>` | project.json | `ccip` / `arcface` / `tagger` / `none` |
 | `visual.caption_prompt_version.<池>` | project.json | `v1` / `v2` |
@@ -67,7 +67,7 @@ class Rule:
 
 RULES: tuple[Rule, ...] = (
     Rule("project.json", "visual.scene_threshold.", "", ("visual", "scene_threshold"),
-         ("visual", "_scene_threshold_note"), None, 1, 50, allow_sp=True),
+         ("visual", "_scene_threshold_note"), None, 3, 50, allow_sp=True),
     Rule("project.json", "visual.shot_detector.", "", ("visual", "shot_detector"),
          ("visual", "_shot_detector_note"), None, allow_sp=True, choices=("scdet", "transnetv2")),
     Rule("project.json", "visual.presence_producer_by_pool.", "", ("visual", "presence_producer_by_pool"),
@@ -150,8 +150,9 @@ def _fmt_value(v) -> str:
 def _scene_threshold_bounds(target: Target, cfg: dict | None) -> tuple[float, float]:
     """根据该池已配置的 `shot_detector` 决定 `scene_threshold` 合法量纲。
 
-    `scdet` 为 [1, 50]；`transnetv2` 下界与扫描下限 `shots.TRANSNET_SCAN_THRESHOLD`（0.1）齐平，
-    为 [0.1, 0.99]，防止低阈值落入扫描截断区或与 scdet 量纲互相误填。
+    `scdet` 下界与扫描下限 `shots.SCAN_THRESHOLD`（3.0）齐平，为 [3, 50]；
+    `transnetv2` 下界与扫描下限 `shots.TRANSNET_SCAN_THRESHOLD`（0.1）齐平，为 [0.1, 0.99]，
+    防止低阈值落入扫描截断区或两套量纲互相误填。
     """
     assert target.rule.lo is not None and target.rule.hi is not None
     if cfg is not None and target.rule.prefix == "visual.scene_threshold.":

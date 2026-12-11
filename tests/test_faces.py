@@ -588,9 +588,53 @@ class TestArcFaceDistanceAndAssignment:
         }), encoding="utf-8")
         assert vindex.load_presence("奥本海默", out_dir=vdir).producer == "arcface"
 
-        # 替换同路径权重内容 → 指纹变化，load_presence 拒绝加载旧产物
+        # 替换同路径权重内容 → 指纹变化，load_presence / load_faces / load_clusters / build_presence 全部硬拒
         wfile.write_bytes(b"arcface-weights-v2-different-backbone")
         rev2 = faces.arcface_revision()
         assert rev2 != rev1 and rev2.startswith("local:")
         with pytest.raises(SystemExit, match="模型版本"):
             vindex.load_presence("奥本海默", out_dir=vdir)
+
+        # 同时拦截 faces / clusters 增量流程跨权重混算（防 build_presence 洗白新指纹）
+        monkeypatch.setattr(vindex, "VINDEX_DIR", vdir)
+        monkeypatch.setattr(vindex, "_check_meta_shots", lambda m, p, **kw: None)
+        (tmp_path / "cfg" / "project.json").write_text(json.dumps({
+            "visual": {
+                "presence_producer_by_pool": {"奥本海默": "arcface"},
+                "arcface_same": {"奥本海默": 0.45},
+                "arcface_margin": {"奥本海默": 0.12},
+            }
+        }), encoding="utf-8")
+        faces.paths._CONF = None
+        np.save(vdir / "奥本海默_S01E01.faces.npy", np.eye(1, 512, dtype=np.float32))
+        (vdir / "奥本海默_S01E01.faces.json").write_text(json.dumps({
+            "meta": {
+                "kind": "faces", "producer": "arcface", "anime": "奥本海默", "episode": "S01E01",
+                "embedder": faces.ARCFACE_MODEL_ID, "embedder_revision": rev1, "dim": 512, "shots": fp,
+            },
+            "faces": [{"shot": 0, "box": [0, 0, 10, 10], "score": 0.9}],
+        }), encoding="utf-8")
+        (vdir / "奥本海默.clusters.json").write_text(json.dumps({
+            "meta": {
+                "kind": "clusters", "producer": "arcface", "anime": "奥本海默",
+                "embedder": faces.ARCFACE_MODEL_ID, "embedder_revision": rev1, "episodes": ["S01E01"],
+            },
+            "clusters": {"0": {"name": "opp", "n": 1, "protos": [{"episode": "S01E01", "face": 0}]}},
+        }), encoding="utf-8")
+        with pytest.raises(SystemExit, match="嵌入模型版本"):
+            faces.load_faces("奥本海默", "S01E01")
+        with pytest.raises(SystemExit, match="嵌入模型版本"):
+            faces.load_clusters("奥本海默")
+        with pytest.raises(SystemExit, match="嵌入模型版本"):
+            faces.build_presence("奥本海默")
+
+        # 若 faces.json 写错 embedder 标识，同样硬拒
+        (vdir / "奥本海默_S01E01.faces.json").write_text(json.dumps({
+            "meta": {
+                "kind": "faces", "producer": "arcface", "anime": "奥本海默", "episode": "S01E01",
+                "embedder": "other/backbone", "embedder_revision": rev2, "dim": 512, "shots": fp,
+            },
+            "faces": [{"shot": 0, "box": [0, 0, 10, 10], "score": 0.9}],
+        }), encoding="utf-8")
+        with pytest.raises(SystemExit, match="嵌入模型"):
+            faces.load_faces("奥本海默", "S01E01")
