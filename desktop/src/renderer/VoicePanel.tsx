@@ -1217,7 +1217,7 @@ function FixCard({
       {method === "homophone" && (
         <>
           <span />
-          <span className="muted">同音字只写全局表（所有番、所有期）</span>
+          <span className="muted">同音字只写全局表（所有作品、所有期）</span>
         </>
       )}
       {method === "latin" && (

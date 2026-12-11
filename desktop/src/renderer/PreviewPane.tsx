@@ -37,6 +37,10 @@ const md = new MarkdownIt({ html: false, linkify: false });
  *  输出里不可能出现 <a> 与 <img>（不可点、不加载外部资源），这是放开 Spec 10 H-3 的前提（RF-13）。 */
 const chatMd = new MarkdownIt({ html: false, linkify: false }).disable(["link", "autolink", "reference", "image"]);
 
+export function renderMarkdown(text: string): string {
+  return md.render(text);
+}
+
 export function renderChatMarkdown(text: string): string {
   return chatMd.render(text);
 }
@@ -1133,7 +1137,7 @@ function ImagePreview({
 // ---- markdown 渲染（html:false，链接不导航）：PreviewPane 是唯一持有 markdown-it 的文件（TG-13）。
 // Spec 11 的编辑器预览也复用本组件（同一渲染参数），避免第二份 markdown 实现。
 export const MarkdownBody = memo(function MarkdownBody({ text }: { text: string }) {
-  const html = useMemo(() => md.render(text), [text]);
+  const html = useMemo(() => renderMarkdown(text), [text]);
   return (
     <div
       className="markdown"

@@ -90,6 +90,12 @@
       "docs": ["skills/write-script/genres/纪录片.md"]
     },
     {
+      "scopes": ["creative"],
+      "step": "02",
+      "when": {"topic_genre": "拉片视听"},
+      "docs": ["skills/write-script/genres/拉片视听.md"]
+    },
+    {
       "scopes": ["creative", "pipeline", "asset"],
       "step": "03",
       "when": {"tts_backend": "autodl"},

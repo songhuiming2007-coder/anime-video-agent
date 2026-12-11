@@ -34,9 +34,9 @@ from .script_fields import (
 CPM = paths.conf("script.cpm", 380)
 MIN_ANCHOR = paths.conf("script.min_anchors", 3)   # 剧情锚点下限：带画面集号字段的段落数
 
-# 六种题材（见 skills/write-script 第 4 节）。`类型` 行允许带括号备注
-# （「人物志（经历+点评，编年体）」），按关键词匹配主词，不在六种里就返回空串。
-GENRES = ("人物志", "剧情回顾", "杂谈", "盘点", "共鸣", "纪录片")
+# 七种题材（见 skills/write-script §0）。`类型` 行允许带括号备注
+# （「人物志（经历+点评，编年体）」），按关键词匹配主词，不在七种里就返回空串。
+GENRES = ("人物志", "剧情回顾", "杂谈", "盘点", "共鸣", "纪录片", "拉片视听")
 TOPIC_FIELDS = re.compile(r"^[ \t]*(类型|模式)[ \t]*[:：][ \t]*(.+)", re.M)
 
 
@@ -83,6 +83,8 @@ def subjective_hint(genre: str, mode: str) -> str:
         return f"有没有归纳道理、情感是否靠形容词堆、结尾落没落具体东西；{common}。"
     if genre == "纪录片":
         return f"实证段是否死死咬住 01-hero-shots 物证、思辨段是否留出意象留白、是否有为了凑镜头而强行错配画面的妥协段落（无物证必须停下来调 acquire 补料）；{common}。"
+    if genre == "拉片视听":
+        return f"视听与调度术语是否落回具体镜头与叙事功能（而非剧情复述或术语堆砌）、分析段是否落准时间码锚点、声画/对白拆解是否恰当使用原声段与跨片角标；{common}。"
     return f"{common}、篇幅有没有平均分配。"
 
 LONG_SENT_LEN = 45

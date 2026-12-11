@@ -38,11 +38,11 @@ const REJECT_PLACEHOLDER: Record<StopType, string> = {
   "09": "例如 封面或标题",
 };
 
-const TOOL_TITLES: Readonly<Record<string, string>> = {
+export const TOOL_TITLES: Readonly<Record<string, string>> = {
   bash: "执行终端命令",
   write_episode_file: "写入本期文件",
   write_project_file: "写入企划文件",
-  write_note: "写入番剧笔记",
+  write_note: "写入作品/资料笔记",
   write_memory: "写入项目记忆",
   run_pipeline: "运行流水线",
   acquire_propose: "素材获取方案",

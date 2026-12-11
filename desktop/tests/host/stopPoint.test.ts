@@ -288,6 +288,8 @@ describe("D50-A S6：读音核对 / 全局读音表 / 按全局表重配", () =>
     expect(r.ok).toBe(true);
     expect(calls.find((c) => c.t === "VOICE_GLOBAL")?.a).toMatchObject({ word: "ETERNAL WIND", latin: "Eternal Wind", supersede: false });
     expect(asked[0]).toContain("英文改写 ETERNAL WIND → Eternal Wind");
+    expect(asked[0]).toContain("影响所有作品、所有期");
+    expect(asked[0]).not.toContain("所有番");
   });
 
   it("voice.retts：不弹原生确认框，直接 spawn RUN_TTS", async () => {

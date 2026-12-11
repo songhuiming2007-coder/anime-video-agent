@@ -30,8 +30,8 @@ export function composeEpisodeName(raw: string, withDatePrefix: boolean, datePre
   return `${datePrefix}${trimmed}`;
 }
 
-function todayPlaceholder(prefix: string): string {
-  return `例如 番名-标题（或 ${prefix}番名-…）`;
+export function todayPlaceholder(prefix: string): string {
+  return `例如 作品名-标题（或 ${prefix}作品名-…）`;
 }
 
 export function NewEpisodeForm({

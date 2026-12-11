@@ -245,3 +245,30 @@ def test_resident_token_budget_missing_key_fails(tmp_path):
     cfg.write_text("{}", encoding="utf-8")
     with pytest.raises(ValueError, match="resident_budget"):
         resident_token_budget("creative", config_path=cfg, root=tmp_path)
+
+
+def test_topic_genre_lapian_routes_and_matches_check_script_genres(tmp_path: Path):
+    """M4：新增「拉片视听」题材在 assembly.json / assembly.py / check_script.py 三处口径对齐且路由生效。"""
+    from pipeline import check_script
+    from pipeline.agent import assembly as asm_mod
+
+    ep = tmp_path / "ep-lapian"
+    ep.mkdir()
+    (ep / "01-topic.md").write_text("番: 奥本海默\n类型: 拉片视听（诺兰剪辑节奏）\n", encoding="utf-8")
+    docs = resolve_step_docs("creative", "02", ep_dir=ep)
+    assert Path("skills/write-script/genres/拉片视听.md") in docs
+    assert Path("skills/write-script/genres/纪录片.md") not in docs
+
+    # 全部已注册题材在三处保持一致（check_script.GENRES ↔ assembly._TOPIC_GENRES ↔ assembly.json conditional_routes）
+    repo = Path(__file__).resolve().parents[1]
+    cfg = json.loads((repo / "config" / "agent" / "assembly.json").read_text(encoding="utf-8"))
+    routed_genres = {
+        rule["when"]["topic_genre"]: rule["docs"]
+        for rule in cfg.get("conditional_routes", [])
+        if isinstance(rule, dict) and isinstance(rule.get("when"), dict) and "topic_genre" in rule["when"]
+    }
+    assert set(check_script.GENRES) == set(asm_mod._TOPIC_GENRES)
+    for g in check_script.GENRES:
+        assert g in routed_genres, f"assembly.json 缺少题材路由：{g}"
+        for rel in routed_genres[g]:
+            assert (repo / rel).is_file(), f"题材路由文档不存在：{rel}"

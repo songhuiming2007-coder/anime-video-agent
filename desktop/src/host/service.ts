@@ -2062,11 +2062,11 @@ export class HostService {
     return { ok: r.code === 0, lines: linesOf(r.stdoutTail, r.stderrTail) };
   }
 
-  /** D50-A S6：写全局读音表一个键。人点了「记下」还要过一道原生确认框：它影响所有番、所有期 */
+  /** D50-A S6：写全局读音表一个键。人点了「记下」还要过一道原生确认框：它影响所有作品、所有期 */
   private async voiceGlobal(e: EpisodeEntry, a: VoiceReadingArgs, supersede: boolean): Promise<VoiceCheckJson> {
     const what =
       a.pinyin !== undefined ? `拼音直注 ${a.word} → ${a.pinyin}` : a.latin !== undefined ? `英文改写 ${a.word} → ${a.latin}` : `同音字 ${a.word} → ${a.homophone ?? ""}`;
-    if (!(await this.deps.confirm("写入全局读音表？", `config/voice.json：${what}${supersede ? "（并删除另一张表的同名条目）" : ""}。影响所有番、所有期。`, { kind: "warning", confirmLabel: "写入全局表" }))) {
+    if (!(await this.deps.confirm("写入全局读音表？", `config/voice.json：${what}${supersede ? "（并删除另一张表的同名条目）" : ""}。影响所有作品、所有期。`, { kind: "warning", confirmLabel: "写入全局表" }))) {
       return { ok: false, lines: ["已取消，未写入"] };
     }
     const r = await this.core("VOICE_GLOBAL", { ...a, ep: e.abs, supersede });

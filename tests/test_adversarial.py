@@ -84,16 +84,19 @@ def test_evidence_window_and_sources(ep: Path, presence_calls: list[tuple]):
     assert ev.gaps == []
 
 
-# D81 PR-3：普通期的审查输入（system + user 提示）与改动前逐字节相同。基准值用改动前的实现（提交 fee56c3）在本夹具上跑出
-PLAIN_PROMPT_SHA256 = "6136017376ce244e87955608c846007eeadda5ae972732426df2267e4385dfec"
+# D81 PR-3 / M4：无前卷、无 facts.jsonl 的普通期审查输入（system + user 提示）保持确定性基准（不注入前卷或事实库区块）。
+# M4 更新：中性化「番剧笔记」→「作品/资料笔记」并在 SYSTEM_PROMPT 补充「事实库」引用规范。
+PLAIN_PROMPT_SHA256 = "10f03ed7d751ca3d316570fa40ffec43649612653a952fb05910869d046af1f2"
 
 
 def test_plain_episode_prompt_unchanged_by_project_layer(ep: Path):
     import hashlib
 
     ev = adv.gather_evidence(ep, "02-script.draft.md")
-    assert ev.prior == []
-    blob = json.dumps([adv.SYSTEM_PROMPT, adv.build_user_prompt(ev)], ensure_ascii=False)
+    assert ev.prior == [] and ev.facts == [] and ev.unverified_facts == []
+    user = adv.build_user_prompt(ev)
+    assert "已核验事实库" not in user and "前卷定稿" not in user
+    blob = json.dumps([adv.SYSTEM_PROMPT, user], ensure_ascii=False)
     assert hashlib.sha256(blob.encode()).hexdigest() == PLAIN_PROMPT_SHA256
 
 
@@ -106,7 +109,7 @@ def test_evidence_gaps_are_reported(ep: Path, monkeypatch):
 
     monkeypatch.setattr(adv, "presence_lines", no_presence)
     ev = adv.gather_evidence(ep, "02-script.draft.md")
-    assert ev.gaps == ["没有《东京喰种》的番剧笔记", "在场索引不可用：FAIL 没有《东京喰种》的角色在场索引"]
+    assert ev.gaps == ["没有《东京喰种》的作品/资料笔记", "在场索引不可用：FAIL 没有《东京喰种》的角色在场索引"]
     assert ev.segments[0].gaps == ["没有《东京喰种》S02E07 的字幕索引"]
 
 
@@ -142,7 +145,7 @@ def test_anime_presence_gap_reported_once_across_many_segments(ep: Path, monkeyp
 def test_prompt_carries_script_notes_and_per_segment_evidence(ep: Path):
     user = adv.build_user_prompt(adv.gather_evidence(ep, "02-script.draft.md"))
     assert "## 稿件（02-script.draft.md）" in user and "刚见面就动手" in user
-    assert "## 番剧笔记《东京喰种》" in user and "董香在房间里对雏实说起金木" in user
+    assert "## 作品/资料笔记《东京喰种》" in user and "董香在房间里对雏实说起金木" in user
     assert "### 段 1（锚点：东京喰种 S02E07 19:48）" in user
     assert "S02E07 19:54 他会不好意思回来的吧" in user
     assert "  19:49.06-19:54.07  董香" in user and "没列出不等于不在场" in user
@@ -304,3 +307,219 @@ def test_status_hints_until_report_exists(ep: Path):
     (ep / "03-audio").mkdir()
     (ep / "03-audio" / "manifest.json").write_text("{}", encoding="utf-8")
     assert hint not in status._detect_advisories(ep), "已经配音的期不再提示"
+
+
+# ---- M4：facts.jsonl 已核验条目注入、未核实隔离与事实库引用机械回查 ----
+
+
+def _write_jsonl(path: Path, rows: list[dict]) -> None:
+    path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
+
+
+def _sample_facts() -> list[dict]:
+    return [
+        {
+            "id": "F001",
+            "claim": "影片于1969年7月在伦敦首映",
+            "url": "https://example.org/bbc-1969",
+            "excerpts": ["Premiered in London in July 1969."],
+            "level": "一手",
+            "level_by": "human",
+            "topic": "首映记录",
+        },
+        {
+            "id": "F002",
+            "claim": "影评人称该片拍摄周期历时十四周",
+            "url": "https://example.org/review",
+            "excerpts": ["The shoot lasted fourteen weeks on location."],
+            "level": "二手",
+            "level_by": "human",
+            "topic": "制作背景",
+        },
+        {
+            "id": "F003",
+            "claim": "待核条目的未确认预算数字一千万美元",
+            "url": "https://example.org/pending",
+            "excerpts": ["Unpromoted pending excerpt ten million."],
+            "level": "待核",
+            "level_by": "system",
+            "topic": "预算",
+        },
+        {
+            "id": "F004",
+            "claim": "未核实条目的网传编造轶事",
+            "url": "https://example.org/unverified",
+            "excerpts": ["Unverified rumor excerpt."],
+            "level": "未核实",
+            "level_by": "system",
+            "topic": "轶事",
+        },
+        {
+            "id": "F005",
+            "claim": "手改伪造的一手条目绝不能入库",
+            "url": "https://example.org/tampered",
+            "excerpts": ["Tampered non-human promoted excerpt."],
+            "level": "一手",
+            "level_by": "system",
+            "topic": "越权",
+        },
+    ]
+
+
+def test_facts_jsonl_only_injects_human_verified_entries(ep: Path):
+    _write_jsonl(ep / "facts.jsonl", _sample_facts())
+    ev = adv.gather_evidence(ep, "02-script.draft.md")
+
+    assert [(f.source, f.id, f.level) for f in ev.facts] == [
+        ("本期", "F001", "一手"),
+        ("本期", "F002", "二手"),
+    ]
+    assert ev.unverified_facts == [
+        ("本期", "F003", "待核"),
+        ("本期", "F004", "未核实"),
+        ("本期", "F005", "非人定级"),
+    ]
+    assert any("本期事实库有 3 条未核验条目" in g for g in ev.gaps)
+
+    user = adv.build_user_prompt(ev)
+    assert "## 已核验事实库（本期，仅含一手/二手，可作事实比对依据）" in user
+    assert "**F001**［一手］" in user and "影片于1969年7月在伦敦首映" in user
+    assert "**F002**［二手］" in user and "The shoot lasted fourteen weeks on location." in user
+    # 未核实 / 待核 / 非人定级条目绝不能进入已核验上下文
+    for forbidden in (
+        "F003", "待核条目的未确认预算数字", "Unpromoted pending excerpt",
+        "F004", "未核实条目的网传编造轶事", "Unverified rumor excerpt",
+        "F005", "手改伪造的一手条目", "Tampered non-human promoted excerpt",
+    ):
+        assert forbidden not in user
+    assert "另有 3 条待核/未核实条目未列在此处" in user
+
+
+def test_facts_jsonl_only_unverified_entries_never_pollute_prompt(ep: Path):
+    _write_jsonl(ep / "facts.jsonl", _sample_facts()[2:])
+    ev = adv.gather_evidence(ep, "02-script.draft.md")
+    assert ev.facts == []
+    assert len(ev.unverified_facts) == 3
+    user = adv.build_user_prompt(ev)
+    assert "## 已核验事实库" not in user
+    assert "## 事实库说明" in user
+    assert "待核条目的未确认预算数字" not in user
+    assert "未核实条目的网传编造轶事" not in user
+
+
+def test_facts_jsonl_corrupted_file_recorded_as_gap(ep: Path):
+    (ep / "facts.jsonl").write_text('{"id": "F001"}\n{坏json\n', encoding="utf-8")
+    ev = adv.gather_evidence(ep, "02-script.draft.md")
+    assert ev.facts == []
+    assert any("本期事实库（facts.jsonl）读取失败" in g for g in ev.gaps)
+
+
+def test_facts_jsonl_merges_episode_and_project_with_source_disambiguation(tmp_path: Path, monkeypatch):
+    from pipeline import paths
+
+    repo = tmp_path / "repo"
+    proj = repo / "data" / "episodes" / "阿波罗纪录片"
+    vol = proj / "01-登月前夜"
+    vol.mkdir(parents=True)
+    monkeypatch.setattr(paths, "ROOT", repo)
+    monkeypatch.setattr(paths, "DATA", repo / "data")
+    (proj / "00-project.md").write_text(
+        "企划: 阿波罗纪录片\n\n## 卷表\n\n| 卷序 | 目录 | 年份 | 时长预算 | 片尾 |\n|---|---|---|---|---|\n"
+        "| 1 | 01-登月前夜 | 1969 | 12-15分钟 | 完整保留 |\n",
+        encoding="utf-8",
+    )
+    (vol / "01-topic.md").write_text("# 选题\n类型: 纪录片\n", encoding="utf-8")
+    (vol / "02-script.draft.md").write_text(SCRIPT, encoding="utf-8")
+    _write_jsonl(vol / "facts.jsonl", [
+        {"id": "F001", "claim": "本卷核验：发射窗口在上午九点三十二分", "excerpts": ["Launch at 09:32 EDT."],
+         "level": "一手", "level_by": "human"},
+    ])
+    _write_jsonl(proj / "facts.jsonl", [
+        {"id": "F001", "claim": "企划核验：土星五号总高一百一十米", "excerpts": ["Saturn V stood 110.6 meters tall."],
+         "level": "二手", "level_by": "human"},
+        {"id": "F002", "claim": "企划待核：未确认的备用着陆点", "excerpts": ["Unverified backup site."],
+         "level": "待核", "level_by": "system"},
+    ])
+
+    ev = adv.gather_evidence(vol, "02-script.draft.md")
+    assert [(f.source, f.id, f.level) for f in ev.facts] == [
+        ("本期", "F001", "一手"),
+        ("企划", "F001", "二手"),
+    ]
+    assert ev.unverified_facts == [("企划", "F002", "待核")]
+
+    user = adv.build_user_prompt(ev)
+    assert "### 本期事实库" in user and "**本期/F001**" in user
+    assert "### 企划事实库" in user and "**企划/F001**" in user
+    assert "Unverified backup site." not in user
+
+    # 跨来源同名 F001 精确区分
+    ok_proj = adv.verify_item(_fact(出处={"类型": "事实库", "引用": "企划/F001 Saturn V stood 110.6 meters tall."}), ev)
+    assert ok_proj["核对"] == ""
+    ok_vol = adv.verify_item(_fact(出处={"类型": "事实库", "引用": "本期/F001 发射窗口在上午九点三十二分"}), ev)
+    assert ok_vol["核对"] == ""
+    ok_bare = adv.verify_item(_fact(出处={"类型": "事实库", "引用": "F001 土星五号总高一百一十米"}), ev)
+    assert ok_bare["核对"] == ""
+    wrong_src = adv.verify_item(_fact(出处={"类型": "事实库", "引用": "企划/F001 发射窗口在上午九点三十二分"}), ev)
+    assert "企划/F001 中没有摘录" in wrong_src["核对"]
+    unv_proj = adv.verify_item(_fact(出处={"类型": "事实库", "引用": "企划/F002 未确认的备用着陆点"}), ev)
+    assert "属于未核验条目" in unv_proj["核对"]
+
+
+@pytest.mark.parametrize("ref, expected", [
+    ("F001 影片于1969年7月在伦敦首映", ""),
+    ("F001 Premiered in London in July 1969.", ""),
+    ("F002：The shoot lasted fourteen weeks", ""),
+    ("本期/F001 **Premiered in London**", ""),
+    ("F001 影片于1970年在巴黎首映", "事实条目 F001 中没有摘录"),
+    ("F001", "缺少摘录"),
+    ("F001 一", "摘录过短"),
+    ("F003 待核条目的未确认预算数字", "事实条目 F003 属于未核验条目（待核）"),
+    ("F004 未核实条目的网传编造轶事", "事实条目 F004 属于未核验条目（未核实）"),
+    ("F005 手改伪造的一手条目", "事实条目 F005 属于未核验条目（非人定级）"),
+    ("F999 编造的编号与摘录", "证据里没有已核验事实条目 F999"),
+    ("随便乱写的出处", "不是「F编号 摘录」"),
+])
+def test_verify_fact_bank_citations(ep: Path, ref: str, expected: str):
+    _write_jsonl(ep / "facts.jsonl", _sample_facts())
+    ev = adv.gather_evidence(ep, "02-script.draft.md")
+    got = adv.verify_item(_fact(出处={"类型": "事实库", "引用": ref}), ev)["核对"]
+    if expected == "":
+        assert got == ""
+    else:
+        assert expected in got
+
+
+def test_facts_jsonl_counted_in_max_input_chars_budget(ep: Path, monkeypatch, capsys):
+    _write_jsonl(ep / "facts.jsonl", [
+        {
+            "id": "F001",
+            "claim": "超长已核验条目" + ("甲" * 2000),
+            "excerpts": ["乙" * 2000],
+            "level": "一手",
+            "level_by": "human",
+        }
+    ])
+    sent = _fake_llm(monkeypatch, '{"items": []}')
+    # 上限设在不含事实库时可过、含 4000+ 字事实库时必超的区间
+    monkeypatch.setattr(adv, "MAX_INPUT_CHARS", 3500)
+    assert adv.main([str(ep)]) == 1
+    assert sent == [] and "超过上限 3500" in capsys.readouterr().err
+
+
+def test_end_to_end_report_with_facts_and_hallucinated_fact_citation(ep: Path, monkeypatch):
+    _write_jsonl(ep / "facts.jsonl", _sample_facts())
+    reply = json.dumps({"items": [
+        _fact(出处={"类型": "事实库", "引用": "F001 影片于1969年7月在伦敦首映"}),
+        _fact(原文="喃喃自语", 出处={"类型": "事实库", "引用": "F003 待核条目的未确认预算数字"}),
+        _fact(原文="刚见面就动手", 出处={"类型": "事实库", "引用": "F001 捏造的错误摘录"}),
+    ]}, ensure_ascii=False)
+    _fake_llm(monkeypatch, reply)
+    assert adv.main([str(ep)]) == 0
+    report = (ep / adv.REPORT).read_text(encoding="utf-8")
+    assert "作品/资料笔记《东京喰种》、已核验事实库 2 条、" in report
+    assert "审查者引用核不上 2 条" in report
+    assert "| F1 | 1 | 刚见面就动手 | 说话人存疑 | 与证据矛盾 | 事实库 F001 影片于1969年7月在伦敦首映 |" in report
+    assert "⚠ 审查者引用不存在（事实条目 F003 属于未核验条目（待核），不在已核验事实库里）" in report
+    assert "⚠ 审查者引用不存在（事实条目 F001 中没有摘录「捏造的错误摘录」）" in report
+    assert "本期事实库有 3 条未核验条目" in report

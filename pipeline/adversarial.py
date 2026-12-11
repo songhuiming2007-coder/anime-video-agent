@@ -1,11 +1,11 @@
 """02.8 零上下文对抗审查（D48 ②，`docs/dev/plans/2026-10-09-adversarial-review-spec.md`）。
 
-审查者是**一次** LLM 调用，不给工具、看不到写稿对话：只拿稿件、番剧笔记、逐段锚点窗口内的
-字幕与在场索引（全部机械预取），按三类挑问题——事实（错误与模糊）、衔接（转折不畅）、
+审查者是**一次** LLM 调用，不给工具、看不到写稿对话：只拿稿件、作品/资料笔记、已核验事实库（若有）、
+逐段锚点窗口内的字幕与在场索引（全部机械预取），按三类挑问题——事实（错误与模糊）、衔接（转折不畅）、
 语言（AI 味太浓、语病）。它不能自己去查，也就没有「查到一半开始编」的余地。
 
 审查者也会编：渲染前逐条机械核对它的引用（原文必须逐字在稿件里；事实类的字幕时间码、
-在场镜头、笔记摘句必须在喂给它的那批证据里），核不上的标「审查者引用不存在」，不静默放过。
+在场镜头、笔记摘句、事实库编号与摘录必须在喂给它的那批证据里），核不上的标「审查者引用不存在」，不静默放过。
 
 衔接与语言只诊断、不给改写句（语感归人判断）；事实类由写稿会话查证后改稿，并在报告的
 终审表里逐条填「采纳 / 驳回 + 理由」。
@@ -47,8 +47,12 @@ PRIOR_CATEGORIES = ("前卷冲突", "前卷重复")
 # 且远低于 MAX_INPUT_CHARS。超了报错停、不截断：截掉的那部分恰好可能是冲突所在（判据 5 的同一类问题）
 PRIOR_NARRATION_MAX_CHARS = 40000
 FACT_VERDICTS = ("与证据矛盾", "无出处", "表述模糊")
-SOURCE_TYPES = ("字幕", "在场索引", "笔记", "无")
+SOURCE_TYPES = ("字幕", "在场索引", "笔记", "事实库", "无")
 NOTES_EXCERPT_MIN = 6
+VERIFIED_FACT_LEVELS = ("一手", "二手")
+# 事实库引用已锁定到单条 Fxxx（说法+摘录通常 30–300 字），下限取 2 字（与 _verify_prior 同口径），
+# 防止单字巧合通过，同时不误伤年份/机构缩写（如 1969、BBC）。
+FACTS_EXCERPT_MIN = 2
 _PRESENCE_GAP_PREFIX = "在场索引不可用："
 
 
@@ -75,6 +79,18 @@ class PriorVolume:
 
 
 @dataclass
+class FactEntry:
+    """已核验（一手 / 二手）的事实库条目（D99 `facts.jsonl`），供 02.8 审查与机械引用回查。"""
+    id: str
+    source: str                      # "本期" | "企划"
+    level: str                       # "一手" | "二手"
+    claim: str
+    excerpts: list[str] = field(default_factory=list)
+    url: str = ""
+    topic: str = ""
+
+
+@dataclass
 class Evidence:
     script_name: str
     script_text: str
@@ -82,6 +98,8 @@ class Evidence:
     notes: dict[str, str]
     gaps: list[str]
     prior: list[PriorVolume] = field(default_factory=list)
+    facts: list[FactEntry] = field(default_factory=list)
+    unverified_facts: list[tuple[str, str, str]] = field(default_factory=list)  # (source, id, level)
 
 
 # ---------------------------------------------------------------- 证据预取
@@ -134,8 +152,12 @@ def gather_evidence(ep: Path, script_name: str) -> Evidence:
     anchors = dict(check_script.parse_anchors(text))
     animes = animes_of(ep)
     gaps: list[str] = []
+    fact_entries, unverified_facts = gather_facts(ep, gaps)
     if not animes:
-        gaps.append("01-topic.md 没写「番:」：没有笔记、字幕与在场索引可给审查者，只能审语言与衔接")
+        if fact_entries:
+            gaps.insert(0, "01-topic.md 没写「番:」：没有作品/资料笔记、字幕与在场索引可给审查者（仅提供已核验事实库）")
+        else:
+            gaps.insert(0, "01-topic.md 没写「番:」：没有笔记、字幕与在场索引可给审查者，只能审语言与衔接")
 
     notes: dict[str, str] = {}
     for anime in animes:
@@ -143,7 +165,7 @@ def gather_evidence(ep: Path, script_name: str) -> Evidence:
         if p.exists():
             notes[anime] = p.read_text(encoding="utf-8")
         else:
-            gaps.append(f"没有《{anime}》的番剧笔记")
+            gaps.append(f"没有《{anime}》的作品/资料笔记")
 
     sub_cache: dict = {}
     pres_cache: dict = {}
@@ -182,7 +204,92 @@ def gather_evidence(ep: Path, script_name: str) -> Evidence:
                         gaps.append(f"{_PRESENCE_GAP_PREFIX}{exc}")
         out.append(se)
     prior = prior_volumes(ep, gaps)
-    return Evidence(script_name=script_name, script_text=text, segments=out, notes=notes, gaps=gaps, prior=prior)
+    return Evidence(
+        script_name=script_name,
+        script_text=text,
+        segments=out,
+        notes=notes,
+        gaps=gaps,
+        prior=prior,
+        facts=fact_entries,
+        unverified_facts=unverified_facts,
+    )
+
+
+def _is_verified_fact(entry: dict) -> bool:
+    """只放行已核验（「一手 / 二手」）且未被系统/审查降级或越权伪造的条目。"""
+    level = str(entry.get("level") or "").strip()
+    if level not in VERIFIED_FACT_LEVELS:
+        return False
+    level_by = entry.get("level_by")
+    if level_by is not None and str(level_by).strip() != "human":
+        return False
+    return True
+
+
+def gather_facts(ep: Path, gaps: list[str]) -> tuple[list[FactEntry], list[tuple[str, str, str]]]:
+    """自动检查本期目录及所属企划目录（若有）的 `facts.jsonl`，只提取已核验（一手/二手）条目。
+
+    未核实 / 待核 / 非人定级条目绝不作为已证实真值喂给审查者，仅在 gaps 中汇总提示数量，
+    并把它们的编号记入 `unverified_facts` 供引用回查时给出更准确的诊断。
+    """
+    from . import facts as facts_mod
+    from . import project as project_mod
+
+    targets: list[tuple[str, Path]] = [("本期", ep)]
+    proj = project_mod.project_of(ep)
+    if proj is not None:
+        try:
+            same = proj.resolve() == ep.resolve()
+        except OSError:
+            same = proj == ep
+        if not same:
+            targets.append(("企划", proj))
+
+    verified: list[FactEntry] = []
+    skipped: list[tuple[str, str, str]] = []
+    for source, target_dir in targets:
+        fp = facts_mod.facts_path(target_dir)
+        if not fp.is_file():
+            continue
+        try:
+            raw_entries = facts_mod.load(target_dir)
+        except (ValueError, OSError) as exc:
+            gaps.append(f"{source}事实库（{fp.name}）读取失败（{exc}）：未提供给审查者")
+            continue
+        counts: dict[str, int] = {}
+        for e in raw_entries:
+            if not isinstance(e, dict):
+                continue
+            fid = str(e.get("id") or "").strip()
+            level = str(e.get("level") or "").strip()
+            if _is_verified_fact(e) and fid:
+                claim = str(e.get("claim") or "").strip()
+                excerpts = [
+                    str(x).strip()
+                    for x in (e.get("excerpts") or [])
+                    if isinstance(x, str) and x.strip()
+                ]
+                verified.append(
+                    FactEntry(
+                        id=fid,
+                        source=source,
+                        level=level,
+                        claim=claim,
+                        excerpts=excerpts,
+                        url=str(e.get("url") or "").strip(),
+                        topic=str(e.get("topic") or "").strip(),
+                    )
+                )
+            else:
+                reason = "非人定级" if level in VERIFIED_FACT_LEVELS else (level or "未知")
+                skipped.append((source, fid or "?", reason))
+                counts[reason] = counts.get(reason, 0) + 1
+        if counts:
+            n_skip = sum(counts.values())
+            detail = "、".join(f"{k} {v} 条" for k, v in counts.items())
+            gaps.append(f"{source}事实库有 {n_skip} 条未核验条目（{detail}），未作为已证实真值提供给审查者")
+    return verified, skipped
 
 
 def prior_volumes(ep: Path, gaps: list[str]) -> list[PriorVolume]:
@@ -225,16 +332,17 @@ def prior_volumes(ep: Path, gaps: list[str]) -> list[PriorVolume]:
 # ---------------------------------------------------------------- 提示词
 
 
-SYSTEM_PROMPT = """你是零上下文的稿件审查者。你没看过写稿过程，只拿到下面的稿件、番剧笔记与逐段证据。
+SYSTEM_PROMPT = """你是零上下文的稿件审查者。你没看过写稿过程，只拿到下面的稿件、作品/资料笔记、已核验事实库（若有）与逐段证据。
 任务：挑出稿件里的问题，只列问题，不列没问题的地方。三类：
 
-1. 事实：剧情事实的错误或模糊。谁说的、谁在场、在哪、做了什么、什么神态、发生在哪集，都是剧情事实。
+1. 事实：剧情事实或现实资料事实的错误与模糊。谁说的、谁在场、在哪、做了什么、什么神态、发生在哪集，以及人名、年份、机构、引语与数据，都是事实。
    判定只能是三选一：
-   - 与证据矛盾：给出的字幕、在场索引或笔记与稿件说法冲突；
+   - 与证据矛盾：给出的字幕、在场索引、笔记或已核验事实库与稿件说法冲突；
    - 无出处：稿件断言了具体事实，但给你的证据里找不到支撑（字幕不带说话人，说话人与在场人物只能靠在场索引或笔记）；
    - 表述模糊：说法含糊到看不出指的是哪件事、哪个人。
    在场索引只认得已贴名、脸被检出的角色：没列出不等于不在场，不能据此判「与证据矛盾」。
-2. 衔接：上下段之间转折不畅、因果断开、没看过剧的人不知道为什么会这样。
+   事实库仅列出已经人工核验的一手/二手条目；未核实或待核条目不作为已证实真值。
+2. 衔接：上下段之间转折不畅、因果断开、没看过作品的人不知道为什么会这样。
 3. 语言：明显不正常的表达，如 AI 味太浓（空泛排比、套话、翻译腔）、语病、指代不清。只挑明显的，句式风格不算。
 
 规则：
@@ -243,6 +351,7 @@ SYSTEM_PROMPT = """你是零上下文的稿件审查者。你没看过写稿过�
   字幕 → 引用写「集号 mm:ss」，如「S02E07 19:54」，只能引用证据里列出的字幕行；
   在场索引 → 引用写该镜头的起点「mm:ss」，只能引用证据里列出的在场行；
   笔记 → 引用从笔记里逐字摘一句（至少 6 个字）；
+  事实库 → 引用写「编号 摘录」，如「F001 <从该条说法或摘录逐字复制的片段>」（本期与企划均有事实库时可写「本期/F001 ...」或「企划/F001 ...」），只能引用证据里列出的已核验条目；
   无 → 只用于「无出处」「表述模糊」。
 - 衔接与语言只写问题在哪、为什么不通，不给改写句。
 - 只输出一个 JSON 对象，不要任何别的文字：
@@ -250,11 +359,46 @@ SYSTEM_PROMPT = """你是零上下文的稿件审查者。你没看过写稿过�
 衔接与语言的条目省略「判定」与「出处」。没有问题就输出 {"items": []}。"""
 
 
+def _facts_block(fact_entries: list[FactEntry], unverified_facts: list[tuple[str, str, str]]) -> str:
+    sources = list(dict.fromkeys(f.source for f in fact_entries))
+    multi = len(sources) > 1
+    lines = [
+        "## 已核验事实库（仅含一手/二手，可作事实比对依据）"
+        if multi
+        else f"## 已核验事实库（{sources[0]}，仅含一手/二手，可作事实比对依据）"
+    ]
+    for src in sources:
+        if multi:
+            lines.extend(["", f"### {src}事实库"])
+        lines.append("")
+        for f in fact_entries:
+            if f.source != src:
+                continue
+            code = f"{f.source}/{f.id}" if multi else f.id
+            topic = f"（{f.topic}）" if f.topic else ""
+            lines.append(f"- **{code}**［{f.level}］{topic}{f.claim}")
+            if f.url:
+                lines.append(f"  出处：{f.url}")
+            for ex in f.excerpts:
+                lines.append(f"  摘录：{ex}")
+    if unverified_facts:
+        lines.extend(["", f"> 注：另有 {len(unverified_facts)} 条待核/未核实条目未列在此处，绝不当作已证实真值。"])
+    return "\n".join(lines)
+
+
 def build_user_prompt(ev: Evidence) -> str:
     parts = [f"## 稿件（{ev.script_name}）\n\n{ev.script_text.strip()}"]
     for anime, text in ev.notes.items():
-        parts.append(f"## 番剧笔记《{anime}》\n\n{text.strip()}")
+        parts.append(f"## 作品/资料笔记《{anime}》\n\n{text.strip()}")
+    if ev.facts:
+        parts.append(_facts_block(ev.facts, ev.unverified_facts))
+    elif ev.unverified_facts:
+        parts.append(
+            f"## 事实库说明\n\n事实库仅有 {len(ev.unverified_facts)} 条未核验条目（待核/未核实），"
+            "均未作为已证实真值提供，不得当作「与证据矛盾」依据。"
+        )
     seg_parts = []
+    empty_seg_note = "\n（只有稿件、笔记与已核验事实库）" if ev.facts else "\n（只有稿件与笔记）"
     for s in ev.segments:
         head = f"### 段 {s.label}" + (f"（锚点：{'；'.join(s.anchors)}）" if s.anchors else "（无锚点）")
         body = []
@@ -264,7 +408,7 @@ def build_user_prompt(ev: Evidence) -> str:
             body.append("在场索引：\n" + "\n".join(s.presence))
         if s.gaps:
             body.append("证据缺口：" + "；".join(s.gaps))
-        seg_parts.append(head + ("\n" + "\n".join(body) if body else "\n（只有稿件与笔记）"))
+        seg_parts.append(head + ("\n" + "\n".join(body) if body else empty_seg_note))
     pres_gaps = [g for g in ev.gaps if g.startswith(_PRESENCE_GAP_PREFIX)]
     seg_head = "## 逐段证据" + ("\n\n全局证据缺口：" + "；".join(pres_gaps) if pres_gaps else "")
     parts.append(seg_head + "\n\n" + "\n\n".join(seg_parts))
@@ -312,6 +456,10 @@ def parse_reply(content: str) -> list[dict]:
 _PRESENCE_LINE = re.compile(r"^\s*(\d+):(\d+(?:\.\d+)?)-")
 _CITE_SUBS = re.compile(r"^\s*(S\d+E\d+)\s+(\d+):(\d+(?:\.\d+)?)\s*$", re.I)
 _CITE_TIME = re.compile(r"^\s*(\d+):(\d+(?:\.\d+)?)\s*$")
+_CITE_FACT = re.compile(
+    r"^\s*(?:(?P<source>本期|企划)\s*[/／:：·]\s*)?(?P<id>F\d+)(?:(?:\s+[-—–·]\s+|\s*[:：·]\s*|\s+)(?P<excerpt>.+))?\s*$",
+    re.I | re.S,
+)
 _SPACE = re.compile(r"\s+")
 
 
@@ -382,6 +530,8 @@ def _verify_fact(out: dict, seg: SegEvidence | None, ev: Evidence) -> list[str]:
         if len(_squash(ref)) < NOTES_EXCERPT_MIN or not any(_squash(ref) in _squash(t) for t in ev.notes.values()):
             return ["笔记摘句不在笔记里"]
         return []
+    if kind == "事实库":
+        return _verify_fact_bank_ref(ref, ev)
     if seg is None:
         return []
     if kind == "字幕":
@@ -403,6 +553,44 @@ def _verify_fact(out: dict, seg: SegEvidence | None, ev: Evidence) -> list[str]:
             starts.append(int(pm.group(1)) * 60 + float(pm.group(2)))
     if not any(abs(st - t) <= CITE_TOL_S for st in starts):
         return [f"证据里没有 {ref} 起的在场镜头"]
+    return []
+
+
+def _verify_fact_bank_ref(ref: str, ev: Evidence) -> list[str]:
+    """机械回查「出处.类型 = 事实库」：编号须在已核验条目中，且摘录逐字（L4q）落在该条说法或摘录里。"""
+    from . import facts as facts_mod
+
+    m = _CITE_FACT.match(ref)
+    if not m:
+        return [f"事实库引用「{ref}」不是「F编号 摘录」"]
+    src = m.group("source")
+    fid = m.group("id").upper()
+    excerpt = (m.group("excerpt") or "").strip()
+    code = f"{src}/{fid}" if src else fid
+
+    cands = [f for f in ev.facts if f.id.upper() == fid and (src is None or f.source == src)]
+    if not cands:
+        unv = [
+            lvl
+            for u_src, u_id, lvl in ev.unverified_facts
+            if u_id.upper() == fid and (src is None or u_src == src)
+        ]
+        if unv:
+            return [f"事实条目 {code} 属于未核验条目（{unv[0]}），不在已核验事实库里"]
+        return [f"证据里没有已核验事实条目 {code}"]
+    if not excerpt:
+        return [f"事实库引用「{ref}」缺少摘录（应写「{code} <该条说法或摘录>」）"]
+    norm_ex = facts_mod.norm_exact(excerpt)
+    if len(norm_ex) < FACTS_EXCERPT_MIN:
+        return [f"事实库引用「{ref}」摘录过短（至少 {FACTS_EXCERPT_MIN} 字）"]
+    matched = any(
+        norm_ex in facts_mod.norm_exact(piece)
+        for f in cands
+        for piece in (f.claim, *f.excerpts)
+        if piece
+    )
+    if not matched:
+        return [f"事实条目 {code} 中没有摘录「{excerpt}」"]
     return []
 
 
@@ -430,8 +618,9 @@ def render_report(ev: Evidence, items: list[dict], model: str, now: datetime) ->
         "# 02.8 零上下文对抗审查",
         "",
         f"审查对象：`{ev.script_name}`（{now.strftime('%Y-%m-%d %H:%M')}，模型 {model}）  ",
-        f"审查者看到的：稿件、番剧笔记{'《' + '》《'.join(ev.notes) + '》' if ev.notes else '（无）'}、"
-        f"{anchored} 个锚点段窗口内的字幕与在场索引"
+        f"审查者看到的：稿件、作品/资料笔记{'《' + '》《'.join(ev.notes) + '》' if ev.notes else '（无）'}、"
+        + (f"已核验事实库 {len(ev.facts)} 条、" if ev.facts else "")
+        + f"{anchored} 个锚点段窗口内的字幕与在场索引"
         + (f"、前卷定稿旁白（{'、'.join(f'第 {p.seq} 卷 {p.name}' for p in ev.prior)}）" if ev.prior else "")
         + "；**看不到写稿对话**。  ",
         f"结果：事实 {len(facts)} 条、衔接 {len(flows)} 条、语言 {len(langs)} 条"
@@ -484,7 +673,7 @@ def render_report(ev: Evidence, items: list[dict], model: str, now: datetime) ->
         "",
         "## 终审裁决",
         "",
-        "事实类由写稿会话查证（字幕 → 在场索引 → 笔记）后逐条填「采纳 / 驳回 + 理由」，采纳的改进稿件；"
+        "事实类由写稿会话查证（字幕 → 在场索引 → 笔记 / 事实库）后逐条填「采纳 / 驳回 + 理由」，采纳的改进稿件；"
         "衔接与语言类只诊断不改写，交人在 02.5 定（「人定」）。",
         "",
         "| 编号 | 裁决 | 理由 |",
@@ -520,7 +709,7 @@ def review(ep: Path, script_name: str, *, now: datetime | None = None, out_dir: 
     user = build_user_prompt(ev)
     if len(SYSTEM_PROMPT) + len(user) > MAX_INPUT_CHARS:
         raise AdversarialError(
-            f"审查输入 {len(SYSTEM_PROMPT) + len(user)} 字，超过上限 {MAX_INPUT_CHARS}（多半是笔记太长）；未调用模型")
+            f"审查输入 {len(SYSTEM_PROMPT) + len(user)} 字，超过上限 {MAX_INPUT_CHARS}（多半是笔记或事实库太长）；未调用模型")
     cfg = load_llm_config()
     if cfg is None:
         raise AdversarialError("缺少 LLM 配置（config/agent.json 与密钥环境变量）")

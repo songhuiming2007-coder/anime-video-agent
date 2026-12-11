@@ -252,6 +252,14 @@ class TestSubjectiveHint:
     def test_无类型文件不报错(self, tmp_path):
         assert cs.episode_genre(tmp_path / "02-script.md") == ("", "")
 
+    def test_拉片视听识别与主观项提示(self, tmp_path):
+        s = self._topic(tmp_path, "类型: 拉片视听（场面调度分析）")
+        genre, mode = cs.episode_genre(s)
+        assert genre == "拉片视听" and mode == ""
+        hint = cs.subjective_hint(genre, mode)
+        assert "视听" in hint and "锚点" in hint and "原声段" in hint and "角标" in hint
+        assert "公道话" not in hint and "01-hero-shots" not in hint
+
 
 class TestParseEpisodes:
     """`集:` 字段（ADR-0004）：**必须按块切**，引用核对区不误抓。"""

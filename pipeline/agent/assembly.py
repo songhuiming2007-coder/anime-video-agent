@@ -15,7 +15,7 @@ from typing import Any
 
 from pipeline import paths
 
-_TOPIC_GENRES: tuple[str, ...] = ("人物志", "剧情回顾", "杂谈", "盘点", "共鸣", "纪录片")
+_TOPIC_GENRES: tuple[str, ...] = ("人物志", "剧情回顾", "杂谈", "盘点", "共鸣", "纪录片", "拉片视听")
 _TOPIC_FIELD_RE = re.compile(r"^[ \t]*(类型|配音)[ \t]*[:：][ \t]*(.+)", re.M)
 _TRAILING_NOTE_RE = re.compile(r"\s*(?:[（(#].*)$")
 

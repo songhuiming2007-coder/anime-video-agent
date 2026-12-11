@@ -1,10 +1,19 @@
 import { describe, expect, it } from "vitest";
-import { composeEpisodeName, todayDatePrefix } from "../../src/renderer/NewEpisodeForm";
+import { composeEpisodeName, todayDatePrefix, todayPlaceholder } from "../../src/renderer/NewEpisodeForm";
 
 describe("NewEpisodeForm 日期前缀组合", () => {
-  it("todayDatePrefix 按本地 YYYY-MM-DD- 补零", () => {
+  it("todayDatePrefix 按本地 YYYY-MM-DD- 补零，占位文案中性化不限于番剧", () => {
     expect(todayDatePrefix(new Date(2026, 0, 5))).toBe("2026-01-05-");
     expect(todayDatePrefix(new Date(2026, 11, 5))).toBe("2026-12-05-");
+    const ph = todayPlaceholder("2026-12-05-");
+    expect(ph).toContain("作品名-标题");
+    expect(ph).not.toContain("番名");
+  });
+
+  it("兼容电影、多季美剧三位集号与纪录片期名", () => {
+    expect(composeEpisodeName("奥本海默-视听拉片", true, "2026-12-11-")).toBe("2026-12-11-奥本海默-视听拉片");
+    expect(composeEpisodeName("长篇剧集-S01E105拆解", true, "2026-12-11-")).toBe("2026-12-11-长篇剧集-S01E105拆解");
+    expect(composeEpisodeName("BBC-1969登月档案", false, "2026-12-11-")).toBe("BBC-1969登月档案");
   });
 
   it("开启前缀时自动补齐，已有日期（含单数字月日）不重复拼，关闭时不补", () => {

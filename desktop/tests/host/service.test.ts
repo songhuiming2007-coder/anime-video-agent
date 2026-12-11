@@ -358,14 +358,28 @@ describe("S22 第 7 条 载入（activate/subscribe/refresh/resnapshot/重新挂
 });
 
 describe("shots.list（S21 修订 §3.2）", () => {
-  it("只列 shots 根顶层的 html 文件，自然序；子目录、非 html、点前缀不列；带参数即拒", async () => {
+  it("只列 shots 根顶层的 html 文件，自然序（兼容三位 S01E100 与 SP100）；子目录、非 html、点前缀不列；带参数即拒", async () => {
     const shots = join(repo, "data/library/shots");
     mkdirSync(join(shots, "frames/sub"), { recursive: true });
-    for (const f of ["B_S01E10_gallery.html", "B_S01E02_gallery.html", "B_S01E02.json", ".hidden.html", "frames/sub/x.html"]) writeFileSync(join(shots, f), "<p>x</p>");
+    for (const f of [
+      "B_S01E100_gallery.html",
+      "B_S01E10_gallery.html",
+      "B_S01E02_gallery.html",
+      "B_SP100_gallery.html",
+      "B_S01E02.json",
+      ".hidden.html",
+      "frames/sub/x.html",
+    ])
+      writeFileSync(join(shots, f), "<p>x</p>");
     mkdirSync(join(shots, "dir.html"));
     const { svc } = await startService({ fetchStatus: fakeStatus(() => "03") });
     const list = (await svc.dispatch("shots.list", {})) as { name: string }[];
-    expect(list.map((g) => g.name)).toEqual(["B_S01E02_gallery.html", "B_S01E10_gallery.html"]);
+    expect(list.map((g) => g.name)).toEqual([
+      "B_S01E02_gallery.html",
+      "B_S01E10_gallery.html",
+      "B_S01E100_gallery.html",
+      "B_SP100_gallery.html",
+    ]);
     await expect(svc.dispatch("shots.list", { dir: "frames" })).rejects.toMatchObject({ code: "E_BAD_REQUEST" });
   });
 });

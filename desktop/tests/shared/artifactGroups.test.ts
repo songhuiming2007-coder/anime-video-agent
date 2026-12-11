@@ -39,4 +39,18 @@ describe("groupArtifacts", () => {
     const g = groupArtifacts([e("03-audio")], ["tts"]);
     expect(g[1].items[0].generating).toBe(true);
   });
+
+  it("纪录片与事实库产物（01-hero-shots.md / 02-adversarial.md / facts.jsonl / facts.md）正常分组", () => {
+    const g = groupArtifacts([
+      e("01-topic.md"),
+      e("01-hero-shots.md"),
+      e("02-script.md"),
+      e("02-adversarial.md"),
+      e("facts.jsonl"),
+      e("facts.md"),
+    ]);
+    expect(g[0].items.map((i) => i.name)).toEqual(["01-hero-shots.md", "01-topic.md", "02-adversarial.md", "02-script.md"]);
+    const other = g.find((x) => x.title === "其他");
+    expect(other?.items.map((i) => i.name)).toEqual(["facts.jsonl", "facts.md"]);
+  });
 });

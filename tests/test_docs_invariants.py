@@ -262,4 +262,26 @@ def test_issues_readme_invariants():
     assert rep.errors == (), "docs/dev/issues/README.md 违反结构/瘦身/隐私守卫：\n" + "\n".join(rep.errors)
 
 
+def test_m4_phase0_and_write_script_live_action_invariants():
+    """M4 守卫：Phase 0 手册含实拍 6 桶与实拍标定量；write-script SKILL 索引涵盖拉片视听与多语种上屏约定。"""
+    p0 = (REPO_ROOT / "docs/runbook/00-phase0-calibration.md").read_text(encoding="utf-8")
+    for bucket in (
+        "正片-Film/",
+        "访谈-Interview/",
+        "档案-Archive/",
+        "空镜-BRoll/",
+        "剧照海报-Stills/",
+        "文献截图-Docs/",
+    ):
+        assert bucket in p0, f"00-phase0-calibration.md 缺少实拍分桶：{bucket}"
+    for key in ("arcface_same", "shot_detector", "vt_quality_by_pool", "bge-m3", "NO_MATCH"):
+        assert key in p0, f"00-phase0-calibration.md 换条件重测清单缺少：{key}"
+
+    skill = (REPO_ROOT / "skills/write-script/SKILL.md").read_text(encoding="utf-8")
+    assert "[拉片视听](genres/拉片视听.md)" in skill
+    assert "02-subtitles.json" in skill
+    assert "## 原声段" in skill
+    assert (REPO_ROOT / "skills/write-script/genres/拉片视听.md").is_file()
+
+
 
