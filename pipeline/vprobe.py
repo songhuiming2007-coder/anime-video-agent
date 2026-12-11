@@ -255,6 +255,12 @@ def arcface_probe(anime: str, out_dir: Path = PROBE_DIR) -> tuple[Path, dict]:
     from . import faces
 
     backend = faces.get_backend(anime)
+    if backend.name != "arcface":
+        raise SystemExit(
+            f"FAIL 《{anime}》当前通道 1 为 {backend.name}，不是 arcface。\n"
+            f"     `vprobe arcface` 仅用于实拍 ArcFace 留一法标定（防将 {backend.name} 距离误写入 visual.arcface_*）。\n"
+            f"     若本池应走实拍人脸，先配置：python -m pipeline.calibration set visual.presence_producer_by_pool.{anime} arcface --evidence \"...\""
+        )
     db = faces.load_clusters(anime)
     named = {cid: c["name"] for cid, c in db["clusters"].items() if c.get("name")}
     if not named:

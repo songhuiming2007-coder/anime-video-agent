@@ -28,6 +28,7 @@ import tempfile
 import time
 import urllib.parse
 from pathlib import Path
+from typing import Iterator
 
 from . import paths, sheet
 from .keys import format_key
@@ -188,41 +189,90 @@ def _transnetv2_session():
     return _TRANSNET_SESS
 
 
-def transnetv2_windows(n_frames: int) -> list[tuple[list[int], int, int]]:
-    """TransNetV2 100 帧滑窗计划（纯函数）：`[(长度 100 的源帧下标, 核心起点, 核心终点)]`。
+def iter_transnetv2_windows(chunks) -> Iterator[tuple[list, int]]:
+    """TransNetV2 流式 100 帧滑窗生成器（纯函数，`scan_transnetv2` 唯一真源）。
 
-    每窗步长 50 帧、左右各 25 帧上下文（片首复制第 0 帧、片尾复制末帧），
-    取输出 `[25 : 25 + (core_end - core_start)]` 拼接后与源片帧数严格相等。
+    接收每次 `<= TRANSNET_STRIDE`（50）帧的块迭代器，按「左 25 帧上下文 + 当前核心（≤50）+
+    右 25 帧上下文」产出 `(长度为 100 的窗口帧列表, 当前核心帧数)`；
+    片首复制第 0 帧补左上下文，片尾复制末帧补齐至 100 帧，保证拼接后与源片帧数严格相等。
     """
+    it = iter(chunks)
+    cur = list(next(it, ()))
+    if not cur:
+        return
+    prev_tail = [cur[0]] * TRANSNET_PAD
+    nxt = list(next(it, ()))
+    while cur:
+        last_frame = nxt[-1] if nxt else cur[-1]
+        right = nxt[:TRANSNET_PAD]
+        win = prev_tail + cur + right
+        if len(win) < TRANSNET_WINDOW:
+            win = win + [last_frame] * (TRANSNET_WINDOW - len(win))
+        else:
+            win = win[:TRANSNET_WINDOW]
+        yield win, len(cur)
+        if not nxt:
+            break
+        combined = prev_tail + cur
+        prev_tail = combined[-TRANSNET_PAD:]
+        cur = nxt
+        nxt = list(next(it, ()))
+
+
+def transnetv2_windows(n_frames: int) -> list[tuple[list[int], int, int]]:
+    """基于 `iter_transnetv2_windows` 生成 `n_frames` 帧的 100 帧滑窗计划：`[(长度 100 源帧下标, 核心起点, 核心终点)]`。"""
     if n_frames <= 0:
         return []
+    chunks = [
+        list(range(s, min(n_frames, s + TRANSNET_STRIDE)))
+        for s in range(0, n_frames, TRANSNET_STRIDE)
+    ]
     out: list[tuple[list[int], int, int]] = []
-    n_win = math.ceil(n_frames / TRANSNET_STRIDE)
-    for w in range(n_win):
-        core_start = w * TRANSNET_STRIDE
-        core_end = min(n_frames, core_start + TRANSNET_STRIDE)
-        win_start = core_start - TRANSNET_PAD
-        idxs = [min(max(0, t), n_frames - 1) for t in range(win_start, win_start + TRANSNET_WINDOW)]
-        out.append((idxs, core_start, core_end))
+    cursor = 0
+    for win, core_len in iter_transnetv2_windows(chunks):
+        out.append((win, cursor, cursor + core_len))
+        cursor += core_len
     return out
 
 
-def _extract_transnetv2_single_probs(raw_outputs) -> list[float]:
-    """从 TransNetV2 ONNX 输出张量提取单帧转场概率序列（纯函数，兼容多导出格式）。"""
+def _extract_transnetv2_single_probs(raw_outputs, *, expected_len: int = TRANSNET_WINDOW) -> list[float]:
+    """从 TransNetV2 ONNX 输出张量提取单帧转场概率序列（纯函数，硬校验形状与 `[0, 1]` 概率契约）。
+
+    实测 `elya5/transnetv2/transnetv2.onnx`（2026-12-11）：
+    - 输入 `input`：`[1, 100, 27, 48, 3]` `float32`，值域 `[0, 255]`（图内自带归一化，绝不提前 `/255`）；
+    - 输出 `534`（single_frame_pred）与 `535`（all_frames_pred）：均为 `[1, 100, 1]` `float32`，
+      图内已过 sigmoid，直接输出 `[0, 1]` 概率。
+    这里不做逐窗启发式 sigmoid（防止 logits 模型在局部窗口落进 `[0, 1]` 时量纲漂移），
+    形状或值域不符当场硬失败，杜绝静默长度折叠成空切片。
+    """
     import numpy as np
 
+    if not raw_outputs:
+        raise SystemExit("FAIL TransNetV2 ONNX 未返回任何输出张量")
     arr = np.asarray(raw_outputs[0], dtype=np.float32)
-    if arr.ndim == 3:
-        # [B, T, C]（如 [1, 100, 1] 或 [1, 100, 3]）：第 0 通道为单帧切镜分数
-        arr = arr[0, :, 0]
-    elif arr.ndim == 2:
-        # [T, C] 或 [1, T]
-        arr = arr[0] if arr.shape[0] == 1 else arr[:, 0]
+    if arr.ndim == 3 and arr.shape[0] == 1 and arr.shape[1] == expected_len and arr.shape[2] >= 1:
+        vec = arr[0, :, 0]
+    elif arr.ndim == 2 and arr.shape[0] == 1 and arr.shape[1] == expected_len:
+        vec = arr[0, :]
+    elif arr.ndim == 2 and arr.shape[0] == expected_len and arr.shape[1] >= 1:
+        vec = arr[:, 0]
+    elif arr.ndim == 1 and arr.shape[0] == expected_len:
+        vec = arr
     else:
-        arr = arr.reshape(-1)
-    if arr.size and (float(arr.min()) < -1e-5 or float(arr.max()) > 1.0 + 1e-5):
-        arr = 1.0 / (1.0 + np.exp(-np.clip(arr, -40.0, 40.0)))
-    return [float(x) for x in arr]
+        raise SystemExit(
+            f"FAIL TransNetV2 输出形状 {tuple(arr.shape)} 不符合契约"
+            f"（期望 [1, {expected_len}, 1] 等时间维 T={expected_len} 的单帧概率张量）"
+        )
+    if not bool(np.all(np.isfinite(vec))):
+        raise SystemExit("FAIL TransNetV2 输出包含 NaN/Inf，拒绝使用")
+    lo, hi = float(vec.min()), float(vec.max())
+    if lo < -1e-4 or hi > 1.0 + 1e-4:
+        raise SystemExit(
+            f"FAIL TransNetV2 输出值域 [{lo:.4f}, {hi:.4f}] 超出概率区间 [0, 1]"
+            f"（疑似未经 sigmoid 的 logits 模型，与默认契约不符）"
+        )
+    vec = np.clip(vec, 0.0, 1.0)
+    return [float(x) for x in vec]
 
 
 def transnetv2_probs_to_cuts(
@@ -264,42 +314,96 @@ def transnetv2_probs_to_cuts(
     return cuts
 
 
-def _run_transnetv2_window(sess, window_rgb) -> list[float]:
-    """执行单窗（100 帧 27×48×3 RGB）ONNX 推理，按模型输入契约自动适配维度与 dtype。"""
+def _prepare_transnetv2_input(window_rgb, inp_shape, inp_type: str):
+    """按 ONNX 输入契约整理单窗 `[100, 27, 48, 3]` RGB 张量（纯函数，保留 `[0, 255]` 值域）。
+
+    支持并校验标准 `[1, 100, 27, 48, 3]`（`elya5/transnetv2` 实测契约）及常见转置变体
+    （`[1, 100, 3, 27, 48]`、`[1, 3, 100, 27, 48]`、`[1, 100, 48, 27, 3]`、`[100, 27, 48, 3]`）；
+    不认识的维度当场硬失败，不静默喂错轴。
+    """
     import numpy as np
 
-    inp = sess.get_inputs()[0]
-    x = np.asarray(window_rgb)  # [100, 27, 48, 3] uint8
-    shape = inp.shape
+    x = np.asarray(window_rgb)
+    if x.shape != (TRANSNET_WINDOW, TRANSNET_FRAME_H, TRANSNET_FRAME_W, 3):
+        raise SystemExit(
+            f"FAIL TransNetV2 单窗帧形状为 {x.shape}，期望 "
+            f"({TRANSNET_WINDOW}, {TRANSNET_FRAME_H}, {TRANSNET_FRAME_W}, 3)"
+        )
+    shape = tuple(inp_shape)
     if len(shape) == 5:
-        if shape[2] == 3 and shape[4] != 3:
+        if shape[1] == 3 and shape[4] != 3:
+            # [B, C, T, H, W]
+            x = x.transpose(3, 0, 1, 2)
+        elif shape[2] == 3 and shape[4] != 3:
+            # [B, T, C, H, W]
             x = x.transpose(0, 3, 1, 2)
-        elif shape[2] == TRANSNET_FRAME_W and shape[3] == TRANSNET_FRAME_H:
+        elif shape[2] == TRANSNET_FRAME_W and shape[3] == TRANSNET_FRAME_H and shape[4] == 3:
+            # [B, T, W, H, C]
             x = x.transpose(0, 2, 1, 3)
+        elif shape[2] in (TRANSNET_FRAME_H, None) or isinstance(shape[2], str):
+            # 标准 [B, T, H, W, C]（含动态符号维）
+            pass
+        else:
+            raise SystemExit(f"FAIL 不认识的 TransNetV2 5D 输入形状：{shape}")
         x = x[None]
     elif len(shape) == 4:
-        if shape[1] == TRANSNET_FRAME_W and shape[2] == TRANSNET_FRAME_H:
+        if shape[1] == TRANSNET_FRAME_W and shape[2] == TRANSNET_FRAME_H and shape[3] == 3:
             x = x.transpose(0, 2, 1, 3)
-    if "uint8" in inp.type:
-        x = x.astype(np.uint8)
+        elif shape[1] in (TRANSNET_FRAME_H, None) or isinstance(shape[1], str):
+            pass
+        else:
+            raise SystemExit(f"FAIL 不认识的 TransNetV2 4D 输入形状：{shape}")
     else:
-        x = x.astype(np.float32)
+        raise SystemExit(f"FAIL 不认识的 TransNetV2 输入维数：{shape}")
+
+    if "uint8" in inp_type:
+        return x.astype(np.uint8)
+    # 实测 elya5/transnetv2/transnetv2.onnx 吃 float32 [0, 255]（图内已含归一化；除以 255 会令切点峰值由 0.99 塌缩到 0.01）
+    return x.astype(np.float32)
+
+
+def _run_transnetv2_window(sess, window_rgb) -> list[float]:
+    """执行单窗（100 帧 27×48×3 RGB）ONNX 推理并校验输出长度与概率值域。"""
+    inp = sess.get_inputs()[0]
+    x = _prepare_transnetv2_input(window_rgb, inp.shape, inp.type)
     outs = sess.run(None, {inp.name: x})
-    return _extract_transnetv2_single_probs(outs)
+    return _extract_transnetv2_single_probs(outs, expected_len=TRANSNET_WINDOW)
+
+
+def effective_scan_fps(
+    r_fps: str | None,
+    avg_fps: str | None = None,
+    *,
+    field_order: str | None = None,
+) -> float:
+    """计算流式逐帧解码的实际帧率（纯函数）。
+
+    广电/DVD 1080i 隔行源常报场率 `r_frame_rate=60000/1001` 而 `avg_frame_rate=30000/1001`
+    （`r ≈ 2 × avg`）。ffmpeg rawvideo 管道未去隔行时按帧率（30000/1001）吐帧，
+    若误用场率 `r_frame_rate` 会把所有切点时间码静默折半。
+    """
+    r = _parse_fps_ratio(r_fps)
+    avg = _parse_fps_ratio(avg_fps)
+    if r is not None and avg is not None and str(field_order or "").strip().lower() in INTERLACED_ORDERS:
+        if abs(r - 2.0 * avg) / (2.0 * avg) <= VFR_TOL:
+            return avg
+    fps = r if r is not None else avg
+    if fps is None:
+        raise SystemExit(f"FAIL 无法解析片源帧率（r={r_fps!r}, avg={avg_fps!r}）")
+    return fps
 
 
 def scan_transnetv2(video: Path, duration: float | None = None) -> list[tuple[float, float]]:
     """使用 TransNetV2 扫描实拍片源，返回同构候选切点 `[(时刻, 概率分数)]`。
 
     通过 ffmpeg 管道按 48×27 RGB24 流式解码（不依赖 OpenCV、原生支持 10-bit HEVC/HDR/MKV），
+    `stderr` 重定向到临时文件杜绝长片告警写满 64KB 管道死锁；
     每次仅驻留 100 帧窗口（< 1 MB 内存），输出全部 `>= TRANSNET_SCAN_THRESHOLD` 的峰值候选供免解码 `rebuild`。
     """
     import numpy as np
 
-    _dur, fps_str = _probe(video)
-    fps = _parse_fps_ratio(fps_str)
-    if fps is None:
-        raise SystemExit(f"FAIL 无法解析片源帧率 {fps_str!r}：{video}")
+    r_fps, avg_fps, field_order = _probe_vfr(video)
+    fps = effective_scan_fps(r_fps, avg_fps, field_order=field_order)
 
     sess = _transnetv2_session()
     cmd = ["ffmpeg", "-nostdin", "-v", "error"]
@@ -311,62 +415,49 @@ def scan_transnetv2(video: Path, duration: float | None = None) -> list[tuple[fl
         "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
     ]
     frame_bytes = TRANSNET_FRAME_W * TRANSNET_FRAME_H * 3
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    assert proc.stdout is not None and proc.stderr is not None
-
-    def _read_chunk(max_frames: int) -> list[np.ndarray]:
-        need = frame_bytes * max_frames
-        parts: list[bytes] = []
-        got = 0
-        while got < need:
-            piece = proc.stdout.read(need - got)
-            if not piece:
-                break
-            parts.append(piece)
-            got += len(piece)
-        buf = b"".join(parts)
-        n_got = len(buf) // frame_bytes
-        if n_got == 0:
-            return []
-        arr = np.frombuffer(buf[: n_got * frame_bytes], dtype=np.uint8).reshape(
-            n_got, TRANSNET_FRAME_H, TRANSNET_FRAME_W, 3
-        )
-        return [arr[k] for k in range(n_got)]
 
     probs: list[float] = []
-    prev_tail: list[np.ndarray] = []
-    try:
-        cur = _read_chunk(TRANSNET_STRIDE)
-        if cur:
-            first_frame = cur[0]
-            prev_tail = [first_frame] * TRANSNET_PAD
-            nxt = _read_chunk(TRANSNET_STRIDE)
-            while cur:
-                last_frame = nxt[-1] if nxt else cur[-1]
-                # 构造 100 帧窗口：前 25 帧上下文 + 当前核心（≤50）+ 右侧上下文补齐至 100
-                right = nxt[:TRANSNET_PAD]
-                win = prev_tail + cur + right
-                if len(win) < TRANSNET_WINDOW:
-                    win = win + [last_frame] * (TRANSNET_WINDOW - len(win))
-                else:
-                    win = win[:TRANSNET_WINDOW]
+    with tempfile.TemporaryFile() as err_f:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err_f)
+        assert proc.stdout is not None
+
+        def _iter_chunks() -> Iterator[list[np.ndarray]]:
+            need = frame_bytes * TRANSNET_STRIDE
+            while True:
+                parts: list[bytes] = []
+                got = 0
+                while got < need:
+                    piece = proc.stdout.read(need - got)
+                    if not piece:
+                        break
+                    parts.append(piece)
+                    got += len(piece)
+                buf = b"".join(parts)
+                n_got = len(buf) // frame_bytes
+                if n_got == 0:
+                    return
+                arr = np.frombuffer(buf[: n_got * frame_bytes], dtype=np.uint8).reshape(
+                    n_got, TRANSNET_FRAME_H, TRANSNET_FRAME_W, 3
+                )
+                yield [arr[k] for k in range(n_got)]
+
+        try:
+            for win, core_len in iter_transnetv2_windows(_iter_chunks()):
                 win_probs = _run_transnetv2_window(sess, np.stack(win, axis=0))
-                probs.extend(win_probs[TRANSNET_PAD : TRANSNET_PAD + len(cur)])
-                if not nxt:
-                    break
-                combined = prev_tail + cur
-                prev_tail = combined[-TRANSNET_PAD:]
-                cur = nxt
-                nxt = _read_chunk(TRANSNET_STRIDE)
-        stderr_txt = proc.stderr.read().decode("utf-8", errors="replace")
-        rc = proc.wait()
-    except BaseException:
-        proc.kill()
-        proc.wait()
-        raise
-    finally:
-        proc.stdout.close()
-        proc.stderr.close()
+                if len(win_probs) != TRANSNET_WINDOW:
+                    raise SystemExit(
+                        f"FAIL TransNetV2 单窗输出 {len(win_probs)} 帧，期望 {TRANSNET_WINDOW}"
+                    )
+                probs.extend(win_probs[TRANSNET_PAD : TRANSNET_PAD + core_len])
+            rc = proc.wait()
+        except BaseException:
+            proc.kill()
+            proc.wait()
+            raise
+        finally:
+            proc.stdout.close()
+        err_f.seek(0)
+        stderr_txt = err_f.read().decode("utf-8", errors="replace")
     if rc != 0:
         raise SystemExit(f"FAIL ffmpeg 解码失败（transnetv2 扫描）：{video}\n{stderr_txt[-800:]}")
     return transnetv2_probs_to_cuts(probs, fps)
@@ -564,7 +655,7 @@ def build(video: Path, anime: str, season: int | None, episode: int,
     # （2026-09-07 SP04 踩过）——meta 是唯一的取值点，同时在解码前就校验阈值合法性。
     det = shot_detector(anime, _key(season, episode))
     m = meta(anime, season, episode, src, detector=det)
-    cuts = scan(video) if det == "scdet" else scan_transnetv2(video)
+    cuts = scan(video) if det == "scdet" else scan(video, detector=det)
     shots = cut(cuts, m["scene_threshold"], src["duration"], min_shot())
     elapsed = time.perf_counter() - t0
 
@@ -602,10 +693,10 @@ def rebuild(anime: str, key: str, out_dir: Path = SHOTS_DIR,
             f"     不同切镜后端的候选分数量纲不可比，无法免解码 rebuild，请重跑 `python -m pipeline.shots build`"
         )
     thr = threshold(anime, key)
-    if want_det == "transnetv2" and not (0.0 < thr <= 1.0):
+    if want_det == "transnetv2" and not (TRANSNET_SCAN_THRESHOLD <= thr <= 1.0):
         raise SystemExit(
-            f"FAIL 《{anime}》使用 transnetv2 切镜，阈值必须是 (0, 1] 概率值，收到 {thr}"
-            f"（疑似误填了 scdet 阈值）"
+            f"FAIL 《{anime}》使用 transnetv2 切镜，阈值必须是 [{TRANSNET_SCAN_THRESHOLD}, 1.0] 概率值，"
+            f"收到 {thr}（低于扫描下限 {TRANSNET_SCAN_THRESHOLD} 会破坏免解码 rebuild 超集不变式，或疑似误填 scdet 阈值）"
         )
     manual = sorted(set(d["meta"].get("manual_cuts", [])) | set(also_cut or ()))
     for t in manual:
@@ -689,10 +780,10 @@ def meta(anime: str, season: int | None, episode: int, src: dict,
     key = _key(season, episode)
     det = detector if detector is not None else shot_detector(anime, key)
     thr = threshold(anime, key)
-    if det == "transnetv2" and not (0.0 < thr <= 1.0):
+    if det == "transnetv2" and not (TRANSNET_SCAN_THRESHOLD <= thr <= 1.0):
         raise SystemExit(
-            f"FAIL 《{anime}》使用 transnetv2 切镜，阈值必须是 (0, 1] 概率值，收到 {thr}"
-            f"（疑似误填了 scdet 的 1–50 阈值）"
+            f"FAIL 《{anime}》使用 transnetv2 切镜，阈值必须是 [{TRANSNET_SCAN_THRESHOLD}, 1.0] 概率值，"
+            f"收到 {thr}（低于扫描下限 {TRANSNET_SCAN_THRESHOLD} 会破坏免解码 rebuild 超集不变式，或疑似误填 scdet 阈值）"
         )
     return {
         "kind": "shots",
@@ -857,12 +948,61 @@ CAPTION_MAX_FRAMES = 8
 CAPTION_FRAME_W = 896
 
 
+# VLM 打标口径常量与解析（shots 与 vindex 唯一真源：两端绝不各自写一份解析逻辑导致帧数与读帧分叉）
+CAPTION_PROMPT_VERSION_V1 = "v1"
+CAPTION_PROMPT_VERSION = "v2"
+VALID_PROMPT_VERSIONS = (CAPTION_PROMPT_VERSION_V1, CAPTION_PROMPT_VERSION)
+
+CAPTION_PROFILE_ANIME = "anime"
+CAPTION_PROFILE_LIVE = "live_action"
+VALID_PROMPT_PROFILES = (CAPTION_PROFILE_ANIME, CAPTION_PROFILE_LIVE)
+
+
+def resolve_caption_policy(anime: str | None = None) -> tuple[str, str]:
+    """解析素材池的 VLM 打标口径 `(prompt_version, prompt_profile)`（纯配置读取，shots / vindex 共用）。
+
+    规则：
+    1. `visual.caption_prompt_version.<池>` 与 `visual.caption_prompt_profile.<池>` 均做 `.strip()` 与合法枚举校验；
+    2. 显式配了 `prompt_version` 时遵循显式值（禁止 `v1 + live_action` 矛盾组合）；
+    3. 未显式配 `prompt_version` 时：`live_action` 自动走 `v2`，默认/存量 `anime` 池保持 `v1` 不判死存量库。
+    """
+    raw_ver = None
+    raw_prof = None
+    if anime:
+        vtab = paths.conf("visual.caption_prompt_version")
+        if isinstance(vtab, dict) and vtab.get(anime) is not None:
+            raw_ver = str(vtab[anime]).strip()
+        ptab = paths.conf("visual.caption_prompt_profile")
+        if isinstance(ptab, dict) and ptab.get(anime) is not None:
+            raw_prof = str(ptab[anime]).strip()
+    prof = CAPTION_PROFILE_ANIME if raw_prof is None else raw_prof
+    if prof not in VALID_PROMPT_PROFILES:
+        raise SystemExit(
+            f"FAIL visual.caption_prompt_profile[{anime!r}] = {prof!r} 不认识，"
+            f"可选：{'、'.join(VALID_PROMPT_PROFILES)}"
+        )
+    if raw_ver is not None:
+        ver = raw_ver
+    elif prof == CAPTION_PROFILE_LIVE:
+        ver = CAPTION_PROMPT_VERSION
+    else:
+        ver = CAPTION_PROMPT_VERSION_V1
+    if ver not in VALID_PROMPT_VERSIONS:
+        raise SystemExit(
+            f"FAIL visual.caption_prompt_version[{anime!r}] = {ver!r} 不认识，"
+            f"可选：{'、'.join(VALID_PROMPT_VERSIONS)}"
+        )
+    if ver == CAPTION_PROMPT_VERSION_V1 and prof != CAPTION_PROFILE_ANIME:
+        raise SystemExit(
+            f"FAIL 《{anime}》同时配置了 prompt_version=v1 与 prompt_profile={prof}："
+            f"live_action 模板仅在 v2 可用"
+        )
+    return ver, prof
+
+
 def _caption_adaptive(anime: str) -> bool:
-    """判断该素材池是否启用超长镜头自适应采样（显式锁 v1 的旧池维持 3 帧规格）。"""
-    table = paths.conf("visual.caption_prompt_version")
-    if isinstance(table, dict) and table.get(anime) == "v1":
-        return False
-    return True
+    """判断该素材池是否启用超长镜头自适应采样（与 `vindex.caption_prompt_version` 严格同源）。"""
+    return resolve_caption_policy(anime)[0] != CAPTION_PROMPT_VERSION_V1
 
 
 def caption_points(start: float, end: float, *, adaptive: bool = True) -> list[float]:

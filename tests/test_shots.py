@@ -869,6 +869,100 @@ class TestTransNetV2AndDetectorReconciliation:
         with pytest.raises(SystemExit, match="切镜后端"):
             shots.rebuild("电影", "S01E01", out_dir=shots_dir)
 
+    def test_transnetv2_ONNX契约_输出形状_值域与隔行帧率守卫(self):
+        import numpy as np
+
+        # 1. 标准输出 [1, 100, 1] 与兼容格式正常提取，长度严格 100
+        good = np.linspace(0.0, 0.99, shots.TRANSNET_WINDOW, dtype=np.float32).reshape(1, 100, 1)
+        probs = shots._extract_transnetv2_single_probs([good])
+        assert len(probs) == shots.TRANSNET_WINDOW and probs[-1] == pytest.approx(0.99, abs=1e-5)
+        assert len(shots._extract_transnetv2_single_probs([good[0]])) == shots.TRANSNET_WINDOW
+        assert len(shots._extract_transnetv2_single_probs([good.reshape(1, 100)])) == shots.TRANSNET_WINDOW
+
+        # 2. 错误形状 [1, 1, 100] / [1, 50, 1] 必须硬拒，绝不静默折叠为 len=1
+        with pytest.raises(SystemExit, match="不符合契约"):
+            shots._extract_transnetv2_single_probs([np.full((1, 1, 100), 0.8, dtype=np.float32)])
+        with pytest.raises(SystemExit, match="不符合契约"):
+            shots._extract_transnetv2_single_probs([np.full((1, 50, 1), 0.2, dtype=np.float32)])
+
+        # 3. 未经 sigmoid 的 logits 或 NaN 必须硬拒，不做逐窗启发式转换
+        with pytest.raises(SystemExit, match="概率区间"):
+            shots._extract_transnetv2_single_probs([np.full((1, 100, 1), -3.5, dtype=np.float32)])
+        with pytest.raises(SystemExit, match="概率区间"):
+            shots._extract_transnetv2_single_probs([np.full((1, 100, 1), 2.5, dtype=np.float32)])
+        bad_nan = np.zeros((1, 100, 1), dtype=np.float32)
+        bad_nan[0, 10, 0] = np.nan
+        with pytest.raises(SystemExit, match="NaN"):
+            shots._extract_transnetv2_single_probs([bad_nan])
+
+        # 4. 输入张量整理：保留 [0, 255] 值域（不提前 /255）并支持 5D 轴重排，未知形状硬拒
+        raw = np.full((100, 27, 48, 3), 200, dtype=np.uint8)
+        x_std = shots._prepare_transnetv2_input(raw, [1, 100, 27, 48, 3], "tensor(float)")
+        assert x_std.shape == (1, 100, 27, 48, 3) and x_std.dtype == np.float32 and float(x_std.max()) == 200.0
+        x_bcthw = shots._prepare_transnetv2_input(raw, [1, 3, 100, 27, 48], "tensor(float)")
+        assert x_bcthw.shape == (1, 3, 100, 27, 48)
+        x_btchw = shots._prepare_transnetv2_input(raw, [1, 100, 3, 27, 48], "tensor(uint8)")
+        assert x_btchw.shape == (1, 100, 3, 27, 48) and x_btchw.dtype == np.uint8
+        with pytest.raises(SystemExit, match="输入形状"):
+            shots._prepare_transnetv2_input(raw, [1, 100, 99, 99, 3], "tensor(float)")
+
+        # 5. 1080i 隔行片源使用帧率 avg_frame_rate（30000/1001）而非场率 r_frame_rate（60000/1001）
+        assert shots.effective_scan_fps("60000/1001", "30000/1001", field_order="tt") == pytest.approx(30000 / 1001)
+        assert shots.effective_scan_fps("24000/1001", "24000/1001", field_order="progressive") == pytest.approx(24000 / 1001)
+
+    def test_build与rebuild_also_cut走transnetv2并拦截低于扫描下限阈值(self, tmp_path, monkeypatch):
+        from pipeline import ingest
+
+        monkeypatch.setattr(shots.paths, "CONFIG", tmp_path / "cfg")
+        monkeypatch.setattr(shots.paths, "DATA", tmp_path / "data")
+        monkeypatch.setattr(shots.paths, "_CONF", None)
+        (tmp_path / "cfg").mkdir()
+        vid = tmp_path / "data" / "library" / "raw" / "电影" / "film.mkv"
+        vid.parent.mkdir(parents=True)
+        vid.touch()
+
+        # 阈值 0.05 < TRANSNET_SCAN_THRESHOLD(0.1) → meta 拒绝
+        (tmp_path / "cfg" / "project.json").write_text(json.dumps({
+            "visual": {"shot_detector": {"电影": "transnetv2"}, "scene_threshold": {"电影": 0.05}}
+        }), encoding="utf-8")
+        with pytest.raises(SystemExit, match="扫描下限"):
+            shots.meta("电影", 1, 1, {"path": str(vid), "duration": 120.0, "fps": "24000/1001"})
+
+        # build() 经 scan(video, detector="transnetv2") 落盘，随后 rebuild(also_cut=...) 注入手动补刀并留痕
+        (tmp_path / "cfg" / "project.json").write_text(json.dumps({
+            "visual": {"shot_detector": {"电影": "transnetv2"}, "scene_threshold": {"电影": 0.5}}
+        }), encoding="utf-8")
+        shots.paths._CONF = None
+        seen_det: list[str] = []
+
+        def fake_scan(video, duration=None, *, detector="scdet"):
+            seen_det.append(detector)
+            return [(30.0, 0.85), (70.0, 0.35)]
+
+        monkeypatch.setattr(shots, "scan", fake_scan)
+        monkeypatch.setattr(ingest, "load_sources", lambda a: {
+            "S01E01": {"path": str(vid), "duration": 120.0, "fps": "24000/1001", "is_vfr": False}
+        })
+        shots_dir = tmp_path / "shots"
+        res = shots.build(vid, "电影", 1, 1, out_dir=shots_dir)
+        assert seen_det == ["transnetv2"]
+        assert res["shots"] == 2
+        doc = shots.load("电影", "S01E01", out_dir=shots_dir)
+        assert doc["meta"]["detector"] == "transnetv2"
+
+        # rebuild --also-cut 注入 90s 手动切点并在后续降阈值时自动重放
+        res2 = shots.rebuild("电影", "S01E01", out_dir=shots_dir, also_cut=[90.0])
+        assert res2["shots"] == 3
+        doc2 = shots.load("电影", "S01E01", out_dir=shots_dir)
+        assert doc2["meta"]["manual_cuts"] == [90.0]
+
+        (tmp_path / "cfg" / "project.json").write_text(json.dumps({
+            "visual": {"shot_detector": {"电影": "transnetv2"}, "scene_threshold": {"电影": 0.3}}
+        }), encoding="utf-8")
+        shots.paths._CONF = None
+        res3 = shots.rebuild("电影", "S01E01", out_dir=shots_dir)
+        assert res3["shots"] == 4  # 30s + 70s + manual 90s → 4 镜
+
 
 class TestAdaptiveCaptionSampling:
     """M3：>20s 超长实拍镜头自适应等距采样（每 10s 采 1 帧，上限 8 帧）与 v1 回退。"""

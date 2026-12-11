@@ -11,11 +11,13 @@ AGENTS.md Code Freeze 的第二个窄口子（第一个是读音表，D51）：�
 
 | 键路径 | 文件 | 取值域 |
 |---|---|---|
-| `visual.scene_threshold.<番>`、`visual.scene_threshold.<番>/SPxx` | project.json | `scdet` 1–50；`transnetv2` 0.05–0.99 |
-| `visual.shot_detector.<池>` | project.json | `scdet` / `transnetv2` |
+| `visual.scene_threshold.<番>`、`visual.scene_threshold.<番>/SPxx` | project.json | `scdet` 1–50；`transnetv2` 0.1–0.99 |
+| `visual.shot_detector.<池>`、`visual.shot_detector.<池>/SPxx` | project.json | `scdet` / `transnetv2` |
 | `visual.presence_producer_by_pool.<池>` | project.json | `ccip` / `arcface` / `tagger` / `none` |
-| `visual.ccip_same.<番>`、`visual.ccip_margin.<番>` | project.json | 0–1 |
-| `visual.arcface_same.<池>`、`visual.arcface_margin.<池>` | project.json | 0–1 |
+| `visual.caption_prompt_version.<池>` | project.json | `v1` / `v2` |
+| `visual.caption_prompt_profile.<池>` | project.json | `anime` / `live_action` |
+| `visual.ccip_same.<番>`、`visual.ccip_margin.<番>` | project.json | (0, 1] / [0, 1] |
+| `visual.arcface_same.<池>`、`visual.arcface_margin.<池>` | project.json | (0, 1] / [0, 1] |
 | `visual.face_expand.<番>` | project.json | 1–3 |
 | `script.cpm` | project.json | 150–400 |
 | `script.turn_gap` | project.json | 0–3 秒 |
@@ -56,9 +58,10 @@ class Rule:
     note_key: str | None           # scenes 的 `<番>._no_match_note`
     lo: float | None = None
     hi: float | None = None
+    strict_lo: bool = False        # True 时要求值严格大于 lo（如 same > 0，防止 assign_faces 抛 ValueError）
     integer: bool = False
     named: bool = True             # False：键路径就是完整键（script.cpm）
-    allow_sp: bool = False         # 名字可带 `/SPxx`（scene_threshold 的按集键覆盖）
+    allow_sp: bool = False         # 名字可带 `/SPxx`（scene_threshold / shot_detector 的按集键覆盖）
     choices: tuple[str, ...] = ()  # 非空时为受控枚举字符串（如 shot_detector / presence_producer_by_pool）
 
 
@@ -66,12 +69,18 @@ RULES: tuple[Rule, ...] = (
     Rule("project.json", "visual.scene_threshold.", "", ("visual", "scene_threshold"),
          ("visual", "_scene_threshold_note"), None, 1, 50, allow_sp=True),
     Rule("project.json", "visual.shot_detector.", "", ("visual", "shot_detector"),
-         ("visual", "_shot_detector_note"), None, choices=("scdet", "transnetv2")),
+         ("visual", "_shot_detector_note"), None, allow_sp=True, choices=("scdet", "transnetv2")),
     Rule("project.json", "visual.presence_producer_by_pool.", "", ("visual", "presence_producer_by_pool"),
          ("visual", "_presence_producer_note"), None, choices=("ccip", "arcface", "tagger", "none")),
-    Rule("project.json", "visual.ccip_same.", "", ("visual", "ccip_same"), ("visual", "_ccip_note"), None, 0, 1),
+    Rule("project.json", "visual.caption_prompt_version.", "", ("visual", "caption_prompt_version"),
+         ("visual", "_caption_prompt_note"), None, choices=("v1", "v2")),
+    Rule("project.json", "visual.caption_prompt_profile.", "", ("visual", "caption_prompt_profile"),
+         ("visual", "_caption_prompt_note"), None, choices=("anime", "live_action")),
+    Rule("project.json", "visual.ccip_same.", "", ("visual", "ccip_same"),
+         ("visual", "_ccip_note"), None, 0, 1, strict_lo=True),
     Rule("project.json", "visual.ccip_margin.", "", ("visual", "ccip_margin"), ("visual", "_ccip_note"), None, 0, 1),
-    Rule("project.json", "visual.arcface_same.", "", ("visual", "arcface_same"), ("visual", "_arcface_note"), None, 0, 1),
+    Rule("project.json", "visual.arcface_same.", "", ("visual", "arcface_same"),
+         ("visual", "_arcface_note"), None, 0, 1, strict_lo=True),
     Rule("project.json", "visual.arcface_margin.", "", ("visual", "arcface_margin"), ("visual", "_arcface_note"), None, 0, 1),
     Rule("project.json", "visual.face_expand.", "", ("visual", "face_expand"), ("visual", "_ccip_note"), None, 1, 3),
     Rule("project.json", "script.cpm", "", ("script",), ("script", "_cpm_note"), None, 150, 400,
@@ -141,7 +150,8 @@ def _fmt_value(v) -> str:
 def _scene_threshold_bounds(target: Target, cfg: dict | None) -> tuple[float, float]:
     """根据该池已配置的 `shot_detector` 决定 `scene_threshold` 合法量纲。
 
-    `scdet` 为 [1, 50]；`transnetv2` 为概率 [0.05, 0.99]，防止两套量纲互相误填。
+    `scdet` 为 [1, 50]；`transnetv2` 下界与扫描下限 `shots.TRANSNET_SCAN_THRESHOLD`（0.1）齐平，
+    为 [0.1, 0.99]，防止低阈值落入扫描截断区或与 scdet 量纲互相误填。
     """
     assert target.rule.lo is not None and target.rule.hi is not None
     if cfg is not None and target.rule.prefix == "visual.scene_threshold.":
@@ -150,7 +160,9 @@ def _scene_threshold_bounds(target: Target, cfg: dict | None) -> tuple[float, fl
             pool = target.name.partition("/")[0]
             det = det_table.get(target.name) or det_table.get(pool)
             if det == "transnetv2":
-                return 0.05, 0.99
+                from . import shots
+
+                return shots.TRANSNET_SCAN_THRESHOLD, 0.99
     return target.rule.lo, target.rule.hi
 
 
@@ -166,7 +178,10 @@ def parse_value(target: Target, raw: str, *, cfg: dict | None = None) -> float |
     except ValueError:
         raise CalibrationError(f"值「{raw}」不是数") from None
     lo, hi = _scene_threshold_bounds(target, cfg)
-    if not lo <= v <= hi:
+    if r.strict_lo:
+        if not (lo < v <= hi):
+            raise CalibrationError(f"值 {raw} 超出取值域 ({lo:g}, {hi:g}]（必须严格大于 {lo:g}）")
+    elif not (lo <= v <= hi):
         raise CalibrationError(f"值 {raw} 超出取值域 {lo:g}–{hi:g}")
     if r.integer:
         if v != int(v):
@@ -243,6 +258,19 @@ def plan(key: str, raw_value: str, evidence: str, *, via_card: bool = False,
         raise CalibrationError(f"标定实录太短（{len(evidence.strip())} 字，至少 {EVIDENCE_MIN_CHARS} 字）："
                                "写清测了什么、在哪集、看到什么、为什么取这个数")
     source = _source_text(via_card, approved_by)
+    if target.rule.prefix == "visual.caption_prompt_version." and value == "v1":
+        cur_prof = _get(cfg, ("visual", "caption_prompt_profile", target.name))
+        if cur_prof == "live_action":
+            raise CalibrationError(
+                f"《{target.name}》当前 prompt_profile 为 live_action，不能设为 v1（live_action 模板仅在 v2 可用）"
+            )
+    if target.rule.prefix == "visual.caption_prompt_profile." and value == "live_action":
+        cur_ver = _get(cfg, ("visual", "caption_prompt_version", target.name))
+        if cur_ver == "v1":
+            raise CalibrationError(
+                f"《{target.name}》已显式锁为 prompt_version=v1，不能切为 live_action；"
+                f"先将 visual.caption_prompt_version.{target.name} 设为 v2"
+            )
     if target.rule.prefix == "voices.":
         entry = _get(cfg, ("voices", target.name))
         if not isinstance(entry, dict):
@@ -280,9 +308,10 @@ def impact(target: Target, value) -> list[str]:
     if p == "visual.shot_detector.":
         from . import shots
 
-        anime = target.name
+        anime, _, key = target.name.partition("/")
+        pattern = f"{anime}_{key}.json" if key else f"{anime}_*.json"
         stale = []
-        for f in sorted(shots.SHOTS_DIR.glob(f"{anime}_*.json")) if shots.SHOTS_DIR.is_dir() else ():
+        for f in sorted(shots.SHOTS_DIR.glob(pattern)) if shots.SHOTS_DIR.is_dir() else ():
             try:
                 det = shots._detector_from_meta(json.loads(f.read_text(encoding="utf-8"))["meta"].get("detector"))
             except (OSError, ValueError, KeyError):
@@ -290,13 +319,18 @@ def impact(target: Target, value) -> list[str]:
             if det != value:
                 stale.append(f.stem.removeprefix(f"{anime}_"))
         if not stale:
-            return [f"设置《{anime}》切镜后端为 {value}（无冲突旧镜头表）"]
+            return [f"设置《{target.name}》切镜后端为 {value}（无冲突旧镜头表）"]
         return [f"已建镜头表里 {len(stale)} 集由旧后端生成，无法 rebuild，须重跑 shots build："
                 + "、".join(stale[:12]) + ("…" if len(stale) > 12 else "")]
     if p == "visual.presence_producer_by_pool.":
         if value == "none":
             return [f"关闭《{target.name}》通道 1：稿件写 `人物:` 会当场报错指引改用 `锚点:` / `查询:` / `场景:`"]
         return [f"《{target.name}》通道 1 切为 {value}；其他 producer 的旧 presence 索引会被 load_presence 硬拒，须重建"]
+    if p in ("visual.caption_prompt_version.", "visual.caption_prompt_profile."):
+        return [
+            f"变更《{target.name}》VLM 打标口径为 {value}：旧口径 captions / scene 索引会被硬拒，"
+            f"须重跑 shots caption-frames → vindex captions → vindex embed"
+        ]
     if p in ("visual.ccip_same.", "visual.ccip_margin.", "visual.face_expand."):
         return ["改了要从 faces detect 起重跑这部番的整条人脸链（_ccip_note）"]
     if p in ("visual.arcface_same.", "visual.arcface_margin."):

@@ -131,11 +131,19 @@ def pending_assets(episode: Path) -> list[Path]:
 
 
 def get_shot_threshold(anime: str | None) -> tuple[float, str]:
-    """获取镜头切分阈值：主番已标定用主番值，未标定用默认值（Spec §4.3）。"""
+    """获取补丁池 ffmpeg-scdet 切分阈值：主番同用 scdet 且已标定用主番值，否则回退默认值（Spec §4.3）。
+
+    补丁池固定走 `ffmpeg-scdet`（扫描下限 `shots.SCAN_THRESHOLD = 3.0`）；主池若用
+    `transnetv2`（概率量纲 `0.1–0.99`），绝不跨量纲借用其阈值，否则 `>= 3.0` 的噪声
+    会全部被当成切点把补料切碎。
+    """
     if anime:
         try:
+            if shots.shot_detector(anime) != "scdet":
+                return DEFAULT_PATCH_THRESHOLD, "patch-default"
             val = shots.threshold(anime)
-            return val, anime
+            if val >= shots.SCAN_THRESHOLD:
+                return val, anime
         except SystemExit:
             pass
     return DEFAULT_PATCH_THRESHOLD, "patch-default"

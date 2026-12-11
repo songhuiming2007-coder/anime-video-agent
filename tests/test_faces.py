@@ -501,3 +501,96 @@ class TestArcFaceDistanceAndAssignment:
         )
         with pytest.raises(SystemExit, match="不可混用"):
             faces.load_clusters("电影")
+
+    def test_退化关键点单脸跳过不中断整集(self, monkeypatch, capsys):
+        from PIL import Image
+
+        # detect_and_embed 遇到 1 张全共点退化脸 + 1 张正常脸：跳过坏脸、保留好脸并打印 WARN
+        img = Image.new("RGB", (160, 160), (120, 130, 140))
+        bad_kps = np.ones((5, 2), dtype=np.float32) * 50.0
+        good_kps = faces.ARCFACE_DST.copy()
+        monkeypatch.setattr(faces, "detect_arcface", lambda im: [
+            ((10, 10, 80, 80), 0.91, bad_kps),
+            ((20, 20, 130, 130), 0.96, good_kps),
+        ])
+        seen_n: list[int] = []
+        monkeypatch.setattr(faces, "embed_arcface", lambda crops: (
+            seen_n.append(len(crops)) or np.ones((len(crops), faces.ARCFACE_DIM), dtype=np.float32)
+        ))
+        recs, feats = faces.ArcFaceBackend().detect_and_embed(img, "奥本海默", shot_idx=7)
+        assert seen_n == [1] and len(recs) == 1 and feats.shape == (1, faces.ARCFACE_DIM)
+        assert recs[0]["box"] == [20, 20, 130, 130]
+        assert "WARN shot 7 跳过退化人脸关键点" in capsys.readouterr().err
+
+    def test_静态batch1会话多人同框逐张推理不崩(self, monkeypatch):
+        from PIL import Image
+
+        class _FakeInp:
+            name = "input.1"
+            shape = [1, 3, 112, 112]
+
+        class _StaticBatch1Sess:
+            def __init__(self):
+                self.calls = 0
+
+            def get_inputs(self):
+                return [_FakeInp()]
+
+            def run(self, _out, feed):
+                x = feed["input.1"]
+                assert x.shape == (1, 3, 112, 112)
+                self.calls += 1
+                v = np.zeros((1, faces.ARCFACE_DIM), dtype=np.float32)
+                v[0, self.calls] = 3.0
+                return [v]
+
+        fake_sess = _StaticBatch1Sess()
+        monkeypatch.setattr(faces, "_arcface_session", lambda hf, loc: fake_sess)
+        embs = faces.embed_arcface([
+            Image.new("RGB", (112, 112), (10, 20, 30)),
+            Image.new("RGB", (112, 112), (40, 50, 60)),
+        ])
+        assert fake_sess.calls == 2 and embs.shape == (2, faces.ARCFACE_DIM)
+        assert np.allclose(np.linalg.norm(embs, axis=1), 1.0, atol=1e-5)
+
+    def test_本地平铺ONNX指纹随文件内容变化且load_presence拒载旧产物(self, tmp_path, monkeypatch):
+        from pipeline import vindex
+
+        model_dir = tmp_path / "models" / "insightface" / "buffalo_l"
+        model_dir.mkdir(parents=True)
+        wfile = model_dir / "w600k_r50.onnx"
+        wfile.write_bytes(b"arcface-weights-v1")
+        monkeypatch.setattr(faces.paths, "MODELS", tmp_path / "models")
+        monkeypatch.setattr(faces.paths, "CONFIG", tmp_path / "cfg")
+        monkeypatch.setattr(faces.paths, "_CONF", None)
+        (tmp_path / "cfg").mkdir()
+        (tmp_path / "cfg" / "project.json").write_text(json.dumps({
+            "visual": {"presence_producer_by_pool": {"奥本海默": "arcface"}}
+        }), encoding="utf-8")
+
+        rev1 = faces.arcface_revision()
+        assert rev1 is not None and rev1.startswith("local:")
+
+        fp = {"detector": "transnetv2", "scene_threshold": 0.5, "min_shot": 0.5, "duration": 10.0}
+        monkeypatch.setattr(vindex, "alias_map", lambda a: {"奥本海默": "opp"})
+        monkeypatch.setattr(vindex.shots, "load", lambda a, k, **kw: {
+            "meta": fp, "shots": [{"i": 0, "start": 0.0, "end": 10.0}],
+        })
+        vdir = tmp_path / "vindex"
+        vdir.mkdir()
+        (vdir / "奥本海默_S01E01.presence.json").write_text(json.dumps({
+            "meta": {
+                "kind": "presence", "producer": "arcface", "anime": "奥本海默",
+                "episode": "S01E01", "model_id": faces.ARCFACE_MODEL_ID, "revision": rev1,
+                "decision_threshold": 0.55, "keep_threshold": 0.55, "shots": fp,
+            },
+            "shots": [{"i": 0, "char": {"opp": 0.80}}],
+        }), encoding="utf-8")
+        assert vindex.load_presence("奥本海默", out_dir=vdir).producer == "arcface"
+
+        # 替换同路径权重内容 → 指纹变化，load_presence 拒绝加载旧产物
+        wfile.write_bytes(b"arcface-weights-v2-different-backbone")
+        rev2 = faces.arcface_revision()
+        assert rev2 != rev1 and rev2.startswith("local:")
+        with pytest.raises(SystemExit, match="模型版本"):
+            vindex.load_presence("奥本海默", out_dir=vdir)

@@ -387,7 +387,7 @@ ASSET_COMMANDS: dict[str, set[str]] = {
     "shots": {"build", "frames", "caption-frames", "calibrate", "rebuild", "gallery"},
     "vindex": {"captions", "embed", "who", "presence", "search", "status"},
     "subindex": {"build", "search"},
-    "vprobe": {"tagger", "presence", "scene", "captions"},
+    "vprobe": {"tagger", "presence", "scene", "captions", "arcface"},
     "faces": {"detect", "cluster", "sheet", "name", "presence"},
     # D60：标定值写入 config（AGENTS.md Code Freeze 第二个例外）；set 弹卡前预检，show 只读
     "calibration": {"set", "show"},

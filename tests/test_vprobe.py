@@ -362,6 +362,17 @@ class TestArcFaceLooProbe:
         assert ev["n_faces"] == 4
         assert ev["per_character"]["C"]["skipped_singleton"] is True
 
+    def test_arcface_probe拒绝非arcface池防止误填阈值(self, tmp_path, monkeypatch):
+        from pipeline import faces
+
+        monkeypatch.setattr(faces.paths, "CONFIG", tmp_path)
+        monkeypatch.setattr(faces.paths, "_CONF", None)
+        (tmp_path / "project.json").write_text(json.dumps({
+            "visual": {"presence_producer": "ccip"}
+        }), encoding="utf-8")
+        with pytest.raises(SystemExit, match="不是 arcface"):
+            vprobe.arcface_probe("春物", out_dir=tmp_path)
+
 
 class TestCaptionsProbeV2LiveAction:
     """M3：v2 live_action caption 抽验输出包含模板、60 字上限、实拍核查点与多帧网格。"""

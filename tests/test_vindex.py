@@ -438,8 +438,8 @@ class TestCaptionMeta:
     def test_正常元信息带全四个自描述维度(self):
         m = self._meta()
         assert m["model_id"] == vindex.CAPTIONS_REPO
-        assert m["prompt_version"] == vindex.CAPTION_PROMPT_VERSION
-        assert m["frames"] == vindex.caption_input_spec()
+        assert m["prompt_version"] == vindex.caption_prompt_version("春物")
+        assert m["frames"] == vindex.caption_input_spec(m["prompt_version"])
         assert m["max_chars"] == vindex.CAPTION_MAX_CHARS
 
     def test_kind_不对就失败(self, tmp_path):
@@ -1226,17 +1226,27 @@ class TestCaptionV2AndLiveActionProfile:
         monkeypatch.setattr(vindex, "_check_meta_shots", lambda m, p, **kw: None)
         (tmp_path / "project.json").write_text(json.dumps({
             "visual": {
-                "caption_prompt_version": {"旧番": "v1"},
+                "caption_prompt_version": {"旧番": "v1", "新番v2": "v2"},
                 "caption_prompt_profile": {"纪录片": "live_action"},
             }
         }), encoding="utf-8")
 
-        # 1. 旧 v1 产物在默认 v2 池下必须硬拒
-        m_v1 = vindex.caption_meta("春物", "S01E01", self.FP, prompt_version="v1", prompt_profile="anime")
-        with pytest.raises(SystemExit, match="prompt"):
-            vindex.check_caption_meta(m_v1, tmp_path / "x.json")
+        # 1. 未显式配置的存量 anime 池保持 v1，存量 v1 产物无损加载；v2 产物会被硬拒不混用
+        m_v1 = vindex.caption_meta("春物", "S01E01", self.FP)
+        assert m_v1["prompt_version"] == "v1"
+        assert m_v1["prompt_profile"] == "anime"
+        assert m_v1["frames"] == vindex.caption_input_spec("v1")
+        vindex.check_caption_meta(m_v1, tmp_path / "legacy_ok.json")
 
-        # 2. 显式锁 v1 的旧池可加载 v1 产物，但拒绝 v2 产物
+        m_v2_on_v1 = vindex.caption_meta("春物", "S01E01", self.FP, prompt_version="v2", prompt_profile="anime")
+        with pytest.raises(SystemExit, match="prompt"):
+            vindex.check_caption_meta(m_v2_on_v1, tmp_path / "v2_on_v1.json")
+
+        # 2. 显式切到 v2 的池拒绝旧 v1 产物；显式锁 v1 的池拒绝 v2 产物
+        m_v1_on_v2 = vindex.caption_meta("新番v2", "S01E01", self.FP, prompt_version="v1", prompt_profile="anime")
+        with pytest.raises(SystemExit, match="prompt"):
+            vindex.check_caption_meta(m_v1_on_v2, tmp_path / "v1_on_v2.json")
+
         m_old = vindex.caption_meta("旧番", "S01E01", self.FP)
         assert m_old["prompt_version"] == "v1" and m_old["frames"] == vindex.caption_input_spec("v1")
         vindex.check_caption_meta(m_old, tmp_path / "old.json")
@@ -1245,7 +1255,7 @@ class TestCaptionV2AndLiveActionProfile:
         with pytest.raises(SystemExit, match="prompt"):
             vindex.check_caption_meta(m_old_v2, tmp_path / "mix.json")
 
-        # 3. 篡改 v2 的超长镜头采样上限（如 max_frames=6）→ 取样规格硬拒
+        # 3. live_action 模板自动升级为 v2，篡改超长镜头采样上限（如 max_frames=6）→ 硬拒
         m_doc = vindex.caption_meta("纪录片", "S01E01", self.FP)
         assert m_doc["prompt_version"] == "v2"
         assert m_doc["prompt_profile"] == "live_action"
@@ -1260,6 +1270,106 @@ class TestCaptionV2AndLiveActionProfile:
         m_wrong_prof = dict(m_doc, prompt_profile="anime", max_chars=30)
         with pytest.raises(SystemExit, match="prompt_profile"):
             vindex.check_caption_meta(m_wrong_prof, tmp_path / "wrong_prof.json")
+
+    def test_load_scene硬校验prompt_version与prompt_profile杜绝混库(self, tmp_path, monkeypatch):
+        import numpy as np
+
+        cfg_dir = tmp_path / "cfg"
+        cfg_dir.mkdir()
+        (cfg_dir / "project.json").write_text(json.dumps({"visual": {}}), encoding="utf-8")
+        monkeypatch.setattr(vindex.paths, "CONFIG", cfg_dir)
+        monkeypatch.setattr(vindex.paths, "_CONF", None)
+        fp = {"detector": "ffmpeg-scdet", "scene_threshold": 8.0, "min_shot": 0.5, "duration": 10.0}
+        monkeypatch.setattr(vindex.shots, "load",
+                            lambda a, k, **kw: {"meta": fp, "shots": [{"i": 0, "start": 0.0, "end": 10.0}]})
+
+        # 存量 v1 无 prompt_profile 字段的 .scene.json 照常加载
+        vdir = tmp_path / "v_ok"
+        vdir.mkdir()
+        np.save(vdir / "存量_S01E01.scene.npy", np.ones((1, vindex.EMBED_DIM), dtype=np.float32))
+        (vdir / "存量_S01E01.scene.json").write_text(json.dumps({
+            "meta": {
+                "kind": "scene", "producer": "captions", "anime": "存量", "episode": "S01E01",
+                "model_id": vindex.EMBED_REPO, "revision": None, "dim": vindex.EMBED_DIM,
+                "prompt_version": "v1", "shots": fp,
+            },
+            "shots": [{"i": 0, "start": 0.0, "end": 10.0, "label": "夜景"}],
+        }, ensure_ascii=False), encoding="utf-8")
+        vecs, units = vindex.load_scene("存量", out_dir=vdir, require_full=False)
+        assert vecs.shape == (1, vindex.EMBED_DIM) and len(units) == 1
+
+        # 同池混入 v1/anime 与 v2/live_action → 当场硬拒
+        vdir_mix = tmp_path / "v_mix"
+        vdir_mix.mkdir()
+        for ep, pv, pp in (("S01E01", "v1", "anime"), ("S01E02", "v2", "live_action")):
+            np.save(vdir_mix / f"混库_{ep}.scene.npy", np.ones((1, vindex.EMBED_DIM), dtype=np.float32))
+            (vdir_mix / f"混库_{ep}.scene.json").write_text(json.dumps({
+                "meta": {
+                    "kind": "scene", "producer": "captions", "anime": "混库", "episode": ep,
+                    "model_id": vindex.EMBED_REPO, "revision": None, "dim": vindex.EMBED_DIM,
+                    "prompt_version": pv, "prompt_profile": pp, "shots": fp,
+                },
+                "shots": [{"i": 0, "start": 0.0, "end": 10.0, "label": pv}],
+            }, ensure_ascii=False), encoding="utf-8")
+        with pytest.raises(SystemExit, match="打标口径"):
+            vindex.load_scene("混库", out_dir=vdir_mix, require_full=False)
+
+        # 切池配置为 live_action 后，v2 缺 prompt_profile 也必须硬拒（不可静默归类）
+        (cfg_dir / "project.json").write_text(json.dumps({
+            "visual": {"caption_prompt_profile": {"混库": "live_action"}}
+        }), encoding="utf-8")
+        vindex.paths._CONF = None
+        vdir_v2_missing_prof = tmp_path / "v_v2_noprof"
+        vdir_v2_missing_prof.mkdir()
+        np.save(vdir_v2_missing_prof / "混库_S01E01.scene.npy", np.ones((1, vindex.EMBED_DIM), dtype=np.float32))
+        (vdir_v2_missing_prof / "混库_S01E01.scene.json").write_text(json.dumps({
+            "meta": {
+                "kind": "scene", "producer": "captions", "anime": "混库", "episode": "S01E01",
+                "model_id": vindex.EMBED_REPO, "revision": None, "dim": vindex.EMBED_DIM,
+                "prompt_version": "v2", "shots": fp,
+            },
+            "shots": [{"i": 0, "start": 0.0, "end": 10.0, "label": "实拍"}],
+        }, ensure_ascii=False), encoding="utf-8")
+        with pytest.raises(SystemExit, match="打标口径"):
+            vindex.load_scene("混库", out_dir=vdir_v2_missing_prof, require_full=False)
+
+    def test_build_captions拒绝v2残留多帧混入v1且校验max_new_tokens扩容(self, tmp_path, monkeypatch):
+        # 锁定 live_action 60 字模板的生成 token 上限扩容（128 vs 64）
+        assert vindex.CAPTION_MAX_NEW_TOKENS_LIVE == 128
+        assert vindex.CAPTION_PROFILES["live_action"]["max_new_tokens"] == 128
+        assert vindex.CAPTION_PROFILES["anime"]["max_new_tokens"] == 64
+        assert vindex._caption_gen_kwargs("live_action", 0.2) == {
+            "max_new_tokens": 128, "do_sample": True, "temperature": 0.2,
+        }
+        assert vindex._caption_gen_kwargs("anime", 0.0) == {
+            "max_new_tokens": 64, "do_sample": False,
+        }
+
+        cfg = tmp_path / "cfg"
+        cfg.mkdir()
+        # 带前后空格的 " v1 " 在 shots 与 vindex 两端必须同源解析为 v1
+        (cfg / "project.json").write_text(json.dumps({
+            "visual": {"caption_prompt_version": {"电影": " v1 "}}
+        }), encoding="utf-8")
+        monkeypatch.setattr(vindex.paths, "CONFIG", cfg)
+        monkeypatch.setattr(vindex.paths, "_CONF", None)
+        assert vindex.caption_prompt_version("电影") == "v1"
+        assert vindex.shots._caption_adaptive("电影") is False
+
+        frames = tmp_path / "frames"
+        (frames / "电影_S01E01_cap").mkdir(parents=True)
+        for k in range(5):  # 50s 镜头按 v2 抽出的 5 帧残留在盘上
+            vindex.shots.caption_frame_path("电影", "S01E01", 0, k, frames).write_bytes(b"x")
+        monkeypatch.setattr(vindex.shots, "FRAMES_DIR", frames)
+        monkeypatch.setattr(vindex.shots, "load", lambda a, k, **kw: {
+            "meta": self.FP,
+            "shots": [{"i": 0, "start": 0.0, "end": 50.0, "rep": 25.0}],
+        })
+        monkeypatch.setattr(vindex, "caption_model_ref", lambda: vindex.CAPTIONS_REPO)
+        monkeypatch.setattr(vindex, "_generate", lambda *a, **kw: pytest.fail("多余帧应在推理前被拦"))
+
+        with pytest.raises(SystemExit, match="多出"):
+            vindex.build_captions("电影", "S01E01", out_dir=tmp_path / "vindex")
 
     def test_build_captions实拍v2走自适应多帧与60字校验(self, tmp_path, monkeypatch):
         monkeypatch.setattr(vindex.paths, "CONFIG", tmp_path / "cfg")

@@ -440,3 +440,28 @@ def test_ingest_patch云端分支透传provider_与colab_drive支持(monkeypatch
         ("push", "colab-drive"),
         ("run", "colab-drive"),
     ]
+
+
+def test_get_shot_threshold拒绝跨量纲借用transnetv2概率阈值(tmp_path, monkeypatch):
+    from pipeline import shots
+
+    cfg = tmp_path / "cfg"
+    cfg.mkdir()
+    (cfg / "project.json").write_text(json.dumps({
+        "visual": {
+            "shot_detector": {"奥本海默": "transnetv2", "老番": "scdet"},
+            "scene_threshold": {"奥本海默": 0.5, "老番": 8.0},
+        }
+    }), encoding="utf-8")
+    monkeypatch.setattr(shots.paths, "CONFIG", cfg)
+    monkeypatch.setattr(shots.paths, "_CONF", None)
+
+    # 主池走 transnetv2（0.5 概率量纲）时，补丁池固定 scdet 必须回退 DEFAULT_PATCH_THRESHOLD 而非切碎视频
+    thr_t, src_t = ingest_patch.get_shot_threshold("奥本海默")
+    assert thr_t == ingest_patch.DEFAULT_PATCH_THRESHOLD
+    assert thr_t >= shots.SCAN_THRESHOLD
+    assert src_t == "patch-default"
+
+    # 主池同走 scdet 时照常沿用主池标定阈值
+    thr_s, src_s = ingest_patch.get_shot_threshold("老番")
+    assert thr_s == 8.0 and src_s == "老番"

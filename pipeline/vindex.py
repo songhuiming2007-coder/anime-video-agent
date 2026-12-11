@@ -642,7 +642,7 @@ class Shot:
     text: str
 
 
-def load_scene(anime: str, out_dir: Path = VINDEX_DIR,
+def load_scene(anime: str, out_dir: Path | None = None,
                episode: str | None = None,
                require_full: bool = True) -> tuple[np.ndarray, list[Shot]]:
     """加载画面语义索引（v2：captions 的 bge-m3 向量库，ADR-0015）。
@@ -656,11 +656,16 @@ def load_scene(anime: str, out_dir: Path = VINDEX_DIR,
     `require_full=False` 只给探针开：量噪声地板时「索引盖了多少就量多少」是可接受的，
     拿着半份索引去检索排片不行——这两件事不能共用一个口子（不报错的那件才要卡）。
 
-    只认 `producer=captions` 的产物：旧 CLIP 索引（若盘上还有）在这里按 model_id 硬拒。
+    只认 `producer=captions` 的产物：旧 CLIP 索引（若盘上还有）在这里按 model_id 硬拒；
+    同时硬校验 `prompt_version` / `prompt_profile` 与当前池配置及跨集一致，杜绝 v1/v2 或动漫/实拍向量静默混库。
     """
+    out_dir = VINDEX_DIR if out_dir is None else out_dir
+    want_ver = caption_prompt_version(anime)
+    want_prof = caption_prompt_profile(anime)
     ea = glob.escape(anime)
     pattern = f"{ea}_{glob.escape(episode)}.scene.json" if episode else f"{ea}_*.scene.json"
     vecs, units, keys = [], [], []
+    seen_spec: tuple[str, str | None] | None = None
     for p in sorted(out_dir.glob(pattern)):
         npy = p.with_suffix(".npy")
         if not npy.exists():
@@ -672,6 +677,27 @@ def load_scene(anime: str, out_dir: Path = VINDEX_DIR,
                 f"FAIL {p.name} 的 producer 是 {m.get('producer')!r}，当前画面通道要 captions。\n"
                 f"     旧的 CLIP 图文索引不可用（ADR-0015）：重建走 "
                 f"`vindex embed {anime}`")
+        raw_ver = m.get("prompt_version")
+        file_ver = CAPTION_PROMPT_VERSION_V1 if raw_ver is None else raw_ver
+        file_prof = m.get("prompt_profile")
+        if file_prof is None and file_ver == CAPTION_PROMPT_VERSION_V1:
+            file_prof = CAPTION_PROFILE_ANIME
+        if file_ver != want_ver or file_prof != want_prof:
+            raise SystemExit(
+                f"FAIL {p.name} 的打标口径是 ({file_ver!r}, {file_prof!r})，"
+                f"当前池配置要求 ({want_ver!r}, {want_prof!r})。\n"
+                f"     不同 prompt 版本或模板产出的向量不可混在同一检索空间，"
+                f"请核对 visual.caption_prompt_version / visual.caption_prompt_profile 或重跑 "
+                f"`vindex captions` + `vindex embed {anime}`"
+            )
+        spec = (file_ver, file_prof)
+        if seen_spec is None:
+            seen_spec = spec
+        elif spec != seen_spec:
+            raise SystemExit(
+                f"FAIL {p.name} 的打标口径 {spec} 与同池其他集 {seen_spec} 不一致，禁止混库。"
+                f"统一配置后重跑 `vindex embed {anime}`"
+            )
         v = np.load(npy)
         if v.shape[0] != len(d["shots"]):
             # 多半是重建时在 .npy 与 .json 两步写之间被打断：两份文件都在、成对判据放行，而下标从这一集起整体错位，检索命中会静默指向别的台词 / 镜头
@@ -799,16 +825,17 @@ EMBED_REPO = "BAAI/bge-m3"           # ADR-0015 指定的 captions 向量模型
 EMBED_DIM = 1024                     # bge-m3 密集向量维度；换模型必须连它一起改
 
 # **改 prompt 等于换模型**（ADR-0015）：版本不一致加载硬失败。
-# M3 升级默认口径为 v2（支持 anime / live_action 模板与超长镜头自适应采样）；
-# 保留 v1 常量与显式按池切换（`visual.caption_prompt_version.<池> = "v1"`），
-# 让已有 v1 索引的加载行为清晰可控、绝不静默混用。
-CAPTION_PROMPT_VERSION_V1 = "v1"
-CAPTION_PROMPT_VERSION = "v2"
-VALID_PROMPT_VERSIONS = (CAPTION_PROMPT_VERSION_V1, CAPTION_PROMPT_VERSION)
+# M3 新增实拍打标 v2（`live_action` 60 字模板 + 超长镜头自适应多帧采样）；
+# 未显式配置且仍用 `anime` 模板的存量池默认保持 `v1` 以兼容既有库，
+# 配置 `visual.caption_prompt_profile.<池> = "live_action"` 或 `visual.caption_prompt_version.<池> = "v2"` 时切入 `v2`。
+# 口径解析与 `shots.resolve_caption_policy` 严格同源，绝不静默混用。
+CAPTION_PROMPT_VERSION_V1 = shots.CAPTION_PROMPT_VERSION_V1
+CAPTION_PROMPT_VERSION = shots.CAPTION_PROMPT_VERSION
+VALID_PROMPT_VERSIONS = shots.VALID_PROMPT_VERSIONS
 
-CAPTION_PROFILE_ANIME = "anime"
-CAPTION_PROFILE_LIVE = "live_action"
-VALID_PROMPT_PROFILES = (CAPTION_PROFILE_ANIME, CAPTION_PROFILE_LIVE)
+CAPTION_PROFILE_ANIME = shots.CAPTION_PROFILE_ANIME
+CAPTION_PROFILE_LIVE = shots.CAPTION_PROFILE_LIVE
+VALID_PROMPT_PROFILES = shots.VALID_PROMPT_PROFILES
 
 CAPTION_MAX_CHARS = 30               # ADR-0015：anime 模板 ≤30 字结构化意象
 CAPTION_MAX_CHARS_LIVE = 60          # M3 实拍 v2：额外覆盖景别、运镜/构图、年代质感与画面内文字，上限 60 字
@@ -859,42 +886,17 @@ CAPTION_SECONDS_PER_SHOT = 1.5
 
 
 def caption_prompt_version(anime: str | None = None) -> str:
-    """该池期望的 caption prompt 版本（`visual.caption_prompt_version.<池>`，默认 `v2`）。"""
-    ver = None
-    if anime:
-        table = paths.conf("visual.caption_prompt_version")
-        if isinstance(table, dict) and table.get(anime) is not None:
-            ver = str(table[anime]).strip()
-    if ver is None:
-        ver = CAPTION_PROMPT_VERSION
-    if ver not in VALID_PROMPT_VERSIONS:
-        raise SystemExit(
-            f"FAIL visual.caption_prompt_version[{anime!r}] = {ver!r} 不认识，"
-            f"可选：{'、'.join(VALID_PROMPT_VERSIONS)}"
-        )
-    return ver
+    """该池期望的 caption prompt 版本（与 `shots.resolve_caption_policy` 同源）。
+
+    - 显式配置 `visual.caption_prompt_version.<池>` 时按配置值；
+    - 未显式配置时：`live_action` 池自动走 `v2`，存量/默认 `anime` 池保持 `v1` 不判死既有库。
+    """
+    return shots.resolve_caption_policy(anime)[0]
 
 
 def caption_prompt_profile(anime: str | None = None) -> str:
-    """该池的 caption prompt 模板（`visual.caption_prompt_profile.<池>`，`anime` 或 `live_action`，默认 `anime`）。"""
-    prof = None
-    if anime:
-        table = paths.conf("visual.caption_prompt_profile")
-        if isinstance(table, dict) and table.get(anime) is not None:
-            prof = str(table[anime]).strip()
-    if prof is None:
-        prof = CAPTION_PROFILE_ANIME
-    if prof not in CAPTION_PROFILES:
-        raise SystemExit(
-            f"FAIL visual.caption_prompt_profile[{anime!r}] = {prof!r} 不认识，"
-            f"可选：{'、'.join(VALID_PROMPT_PROFILES)}"
-        )
-    if anime and prof != CAPTION_PROFILE_ANIME and caption_prompt_version(anime) == CAPTION_PROMPT_VERSION_V1:
-        raise SystemExit(
-            f"FAIL 《{anime}》同时配置了 prompt_version=v1 与 prompt_profile={prof}："
-            f"live_action 模板仅在 v2 可用"
-        )
-    return prof
+    """该池的 caption prompt 模板（`anime` 或 `live_action`，与 `shots.resolve_caption_policy` 同源）。"""
+    return shots.resolve_caption_policy(anime)[1]
 
 
 def caption_chars(text: str) -> int:
@@ -1106,12 +1108,18 @@ def check_caption_meta(m: dict, path: Path, shots_dir: Path | None = None, check
     want_prof = caption_prompt_profile(anime)
     file_ver = m.get("prompt_version")
     if file_ver != want_ver:
-        hint = (
-            f"若确需继续使用存量 v1 索引，可在 config/project.json 的 "
-            f"visual.caption_prompt_version.{anime} 显式设为 \"v1\"；否则重建 captions"
-            if file_ver == CAPTION_PROMPT_VERSION_V1 and anime
-            else "重建 captions"
-        )
+        if file_ver == CAPTION_PROMPT_VERSION_V1 and anime:
+            hint = (
+                f"若确需继续使用存量 v1 索引，请用 `calibration set visual.caption_prompt_version.{anime} v1` "
+                f"锁回 v1（需同时保持 anime 模板）；否则重建 captions"
+            )
+        elif file_ver == CAPTION_PROMPT_VERSION and anime:
+            hint = (
+                f"若该池应走 v2，先用 `calibration set visual.caption_prompt_version.{anime} v2` "
+                f"（实拍池设 `visual.caption_prompt_profile.{anime} live_action`）；否则重建 captions"
+            )
+        else:
+            hint = "重建 captions"
         raise SystemExit(
             f"FAIL {path.name} 的 prompt 版本是 {file_ver}，"
             f"当前是 {want_ver}。\n"
@@ -1230,25 +1238,33 @@ def caption_messages(frames: list[Path],
             {"role": "user", "content": content}]
 
 
-def _generate(requests: list[list[Path]], temperature: float,
-              seed: int, *, profile: str = CAPTION_PROFILE_ANIME) -> list[str]:
-    """一批镜头 → 每个镜头一条原文输出。**请求数 ≠ 返回数当场失败**（不许静默错位）。"""
+def _caption_gen_kwargs(profile: str, temperature: float) -> dict:
+    """按打标模板与采样温度构造 `model.generate` 参数（纯函数，锁定 `live_action` 128 token 扩容）。"""
     if profile not in CAPTION_PROFILES:
         raise SystemExit(
             f"FAIL 不认识的 prompt_profile = {profile!r}，可选：{'、'.join(VALID_PROMPT_PROFILES)}"
         )
+    kw: dict = {"max_new_tokens": CAPTION_PROFILES[profile]["max_new_tokens"]}
+    if temperature > 0:
+        kw.update({"do_sample": True, "temperature": temperature})
+    else:
+        kw["do_sample"] = False
+    return kw
+
+
+def _generate(requests: list[list[Path]], temperature: float,
+              seed: int, *, profile: str = CAPTION_PROFILE_ANIME) -> list[str]:
+    """一批镜头 → 每个镜头一条原文输出。**请求数 ≠ 返回数当场失败**（不许静默错位）。"""
+    gen_kw = _caption_gen_kwargs(profile, temperature)
     proc, model, torch = vlm()
     convs = [caption_messages(frames, profile=profile) for frames in requests]
     inputs = proc.apply_chat_template(
         convs, add_generation_prompt=True, tokenize=True, return_dict=True,
         return_tensors="pt", padding=True).to(model.device)
-    kwargs = ({"do_sample": True, "temperature": temperature} if temperature > 0
-              else {"do_sample": False})
     # 固定种子：同一次批量组成下重跑能得到同一批输出（审计要的是可复查，不是随机性）
     torch.manual_seed(seed)
-    max_new = CAPTION_PROFILES[profile]["max_new_tokens"]
     with torch.no_grad():
-        out = model.generate(**inputs, max_new_tokens=max_new, **kwargs)
+        out = model.generate(**inputs, **gen_kw)
     texts = proc.batch_decode(out[:, inputs["input_ids"].shape[1]:],
                               skip_special_tokens=True)
     if len(texts) != len(requests):
@@ -1325,8 +1341,9 @@ def build_captions(anime: str, key: str, out_dir: Path = VINDEX_DIR,
     # **帧目录从模块属性现取**（不靠 `caption_frame_path` 的默认参数）：默认参数在 def
     # 时就绑死了，测试换不掉它，而「帧从哪儿取」正是这一层最该被测到的那句
     # （同 clips.scene_no_match 显式传 vindex.SCENES 的理由）。
+    target_fdir = frames_dir if frames_dir is not None else shots.FRAMES_DIR
+
     def _frame(i: int, k: int) -> Path:
-        target_fdir = frames_dir if frames_dir is not None else shots.FRAMES_DIR
         return shots.caption_frame_path(anime, key, i, k, target_fdir)
 
     need = [_frame(i, k) for i in todo for k in range(n_frames[i])]
@@ -1335,6 +1352,24 @@ def build_captions(anime: str, key: str, out_dir: Path = VINDEX_DIR,
         raise SystemExit(
             f"FAIL {key} 缺 {len(missing)} 张 caption 帧（第一张：{missing[0].name}）。\n"
             f"     先跑：python -m pipeline.shots caption-frames {anime} {key}")
+    if todo:
+        cap_dir = shots.caption_frame_dir(anime, key, target_fdir)
+        all_expected = {
+            shots.caption_frame_path(anime, key, s["i"], k, target_fdir).name
+            for s in d["shots"]
+            for k in range(n_frames[s["i"]])
+        }
+        extra = sorted(
+            p for p in (cap_dir.glob("*.jpg") if cap_dir.is_dir() else ())
+            if p.name not in all_expected
+        )
+        if extra:
+            raise SystemExit(
+                f"FAIL {key} 的 caption 帧目录多出 {len(extra)} 张不匹配当前取样规格（{ver}）的帧"
+                f"（第一张：{extra[0].name}）。\n"
+                f"     多出的帧通常来自切换 v1/v2 后未重抽——继续打标只会喂错半个镜头。\n"
+                f"     清理 {cap_dir} 后重跑：python -m pipeline.shots caption-frames {anime} {key}"
+            )
 
     def save() -> None:
         _atomic_write(dest, json.dumps({"meta": meta, "captions": rows},

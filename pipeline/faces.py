@@ -32,7 +32,9 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import sys
 from datetime import date
 from pathlib import Path
 
@@ -215,8 +217,23 @@ def arcface_margin(anime: str) -> float:
     return _calibrated("arcface_margin", anime)
 
 
-def arcface_revision() -> str | None:
-    """ArcFace 模型版本标识（从 HF 缓存读，不走网络；本地平铺文件未进 hub 缓存时返回 None）。"""
+def _file_sha256_prefix(path: Path, n_hex: int = 16) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()[:n_hex]
+
+
+def arcface_revision(local_name: str = "w600k_r50.onnx") -> str | None:
+    """ArcFace 模型版本标识：本地平铺 ONNX 取内容指纹 `local:<sha256前16位>`，否则读 HF 缓存 revision。
+
+    不给本地平铺文件算指纹时，替换同维度（512 维）本地权重不会触发 `_check_meta` 报错，
+    导致新旧嵌入空间静默混用（ADR-0003）。
+    """
+    local = _local_arcface_path(local_name)
+    if local is not None:
+        return f"local:{_file_sha256_prefix(local)}"
     return paths.model_revision(ARCFACE_REPO)
 
 
@@ -590,6 +607,7 @@ def embed_arcface(aligned_crops: list) -> np.ndarray:
     if not aligned_crops:
         return np.zeros((0, ARCFACE_DIM), dtype=np.float32)
     sess = _arcface_session(ARCFACE_REC_FILE, "w600k_r50.onnx")
+    inp = sess.get_inputs()[0]
     batch = []
     for im in aligned_crops:
         rgb = im.convert("RGB")
@@ -597,7 +615,15 @@ def embed_arcface(aligned_crops: list) -> np.ndarray:
             rgb = rgb.resize((ARCFACE_SIZE, ARCFACE_SIZE))
         a = (np.asarray(rgb, dtype=np.float32) - ARCFACE_REC_MEAN) / ARCFACE_REC_STD
         batch.append(a.transpose(2, 0, 1))
-    out = sess.run(None, {sess.get_inputs()[0].name: np.stack(batch)})[0]
+    arr = np.stack(batch)
+    # 兼容静态 batch=1 导出的 w600k_r50.onnx，避免多人同框推理时报维度不匹配
+    if len(batch) > 1 and inp.shape and inp.shape[0] == 1:
+        out = np.concatenate(
+            [sess.run(None, {inp.name: arr[i : i + 1]})[0] for i in range(len(batch))],
+            axis=0,
+        )
+    else:
+        out = sess.run(None, {inp.name: arr})[0]
     return l2_normalize(out)
 
 
@@ -772,16 +798,29 @@ class ArcFaceBackend(FaceBackend):
     min_samples = ARCFACE_MIN_SAMPLES
 
     def detector_revision(self) -> str | None:
-        return arcface_revision()
+        return arcface_revision("det_10g.onnx")
 
     def embedder_revision(self) -> str | None:
-        return arcface_revision()
+        return arcface_revision("w600k_r50.onnx")
 
     def detect_and_embed(self, img, anime: str, shot_idx: int) -> tuple[list[dict], np.ndarray | None]:
         hits = detect_arcface(img)
         if not hits:
             return [], None
-        aligned = [align_face(img, kps, ARCFACE_SIZE) for _, _, kps in hits]
+        aligned = []
+        valid_hits = []
+        for b, sc, kps in hits:
+            try:
+                aligned.append(align_face(img, kps, ARCFACE_SIZE))
+            except ValueError as exc:
+                print(
+                    f"WARN shot {shot_idx} 跳过退化人脸关键点（box={list(b)}）：{exc}",
+                    file=sys.stderr,
+                )
+                continue
+            valid_hits.append((b, sc, kps))
+        if not valid_hits:
+            return [], None
         feats = embed_arcface(aligned)
         recs = [
             {
@@ -790,14 +829,17 @@ class ArcFaceBackend(FaceBackend):
                 "kps": [[round(float(x), 2), round(float(y), 2)] for x, y in kps],
                 "score": round(sc, 4),
             }
-            for b, sc, kps in hits
+            for b, sc, kps in valid_hits
         ]
         return recs, feats
 
     def crop_for_sheet(self, img, rec: dict, anime: str):
         # 实拍联系表直接展示 5 点仿射对齐后的 112×112 脸（不走动漫 face_expand=1.6）
         if rec.get("kps"):
-            return align_face(img, rec["kps"], ARCFACE_SIZE)
+            try:
+                return align_face(img, rec["kps"], ARCFACE_SIZE)
+            except ValueError:
+                pass
         return crop(img, tuple(rec["box"]), 1.15)
 
     def differences(self, feats: np.ndarray) -> np.ndarray:
