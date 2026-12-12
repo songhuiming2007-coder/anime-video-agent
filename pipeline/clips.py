@@ -905,7 +905,10 @@ def run(episode: Path, index_dir: Path = INDEX_DIR,
     # 单番保持走 load_sources（既有测试的 monkeypatch 缝就在这）；多番才联合加载
     sources = load_sources_multi(pools) if multi else load_sources(anime)
     if patch:
-        sources.update(patch["sources"])
+        # 补丁池片源统一以复合键 `(patch_pool, SPxx)` 并入，绝不覆盖单企划卷
+        # load_sources 返回的平面键 `SP01..SPxx`（避免企划池与补丁池撞号偷换片源）。
+        for k, v in patch["sources"].items():
+            sources[k if isinstance(k, tuple) else (patch["pool"], k)] = v
         allow = set(animes) | {patch["pool"]}
     else:
         allow = set(animes)

@@ -1966,4 +1966,51 @@ def test_parse_shots_project_volume_bare_sp_not_hijacked_by_patch_pool(tmp_path)
     assert shots[1]["anchor"]["anime"] == "Aimer"
 
 
+def test_run_patch_pool_sp01_does_not_overwrite_main_pool_sp01(tmp_path, monkeypatch):
+    """企划卷主池与当期补丁池同时存在 SP01 时，补丁池平面键不得覆盖主池 SP01 片源。"""
+    ep = tmp_path / "03-vol"
+    (ep / "03-audio").mkdir(parents=True)
+    (ep / "01-topic.md").write_text("番: Aimer\n类型: 纪录片\n", encoding="utf-8")
+    (ep / "02-script.md").write_text(
+        "## 段落 1\n\n配音：补丁动效段。\n\n画面：\n  锚点: 03-patch SP01 0:00\n\n"
+        "## 段落 2\n\n配音：企划池原片。\n\n画面：\n  锚点: SP01 0:00\n",
+        encoding="utf-8",
+    )
+    (ep / "03-audio" / "manifest.json").write_text(
+        json.dumps({"segments": [{"index": 1, "duration": 6.0}, {"index": 2, "duration": 6.0}]}),
+        encoding="utf-8",
+    )
+    patch = ep / "04-patch"
+    (patch / "shots").mkdir(parents=True)
+    (patch / "vindex").mkdir()
+    patch_file = ep / "patch_assets" / "seg1-motion.mp4"
+    patch_file.parent.mkdir(exist_ok=True)
+    patch_file.write_bytes(b"p")
+    (patch / "shots" / "03-patch_SP01.json").write_text(
+        json.dumps({"shots": [{"i": 0, "start": 0.0, "end": 6.0, "rep": 3.0}]}), encoding="utf-8"
+    )
+    (patch / "pool.json").write_text(
+        json.dumps({
+            "pool": "03-patch", "no_match_source": "anchor-only",
+            "assets": {"SP01": {"path": str(patch_file), "duration": 6.0, "size": 1,
+                                "mtime": patch_file.stat().st_mtime, "fps": 24.0, "indexed": False}},
+        }),
+        encoding="utf-8",
+    )
+    main_file = tmp_path / "aimer_sp01_live.mp4"
+    main_file.write_bytes(b"m")
+    monkeypatch.setattr(c, "load_sources", lambda anime: {"SP01": {"path": str(main_file), "duration": 100.0}})
+    monkeypatch.setattr(c, "load_all", lambda d, a: (None, None))
+    from pipeline import shots as shots_mod
+    monkeypatch.setattr(shots_mod, "load", lambda anime, key: {"shots": [{"i": 0, "start": 0.0, "end": 100.0}]})
+
+    out = json.loads(c.run(ep, anime="Aimer").read_text(encoding="utf-8"))
+    seg1, seg2 = out["segments"]
+    assert seg1["clips"][0]["anime"] == "03-patch"
+    assert seg1["clips"][0]["source"] == str(patch_file)
+    assert seg2["clips"][0]["anime"] == "Aimer"
+    assert seg2["clips"][0]["source"] == str(main_file), "补丁池平面键覆盖了企划池同名 SP01"
+
+
+
 
