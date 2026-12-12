@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait as _futures_wait
 from dataclasses import dataclass
 import functools
 import hashlib
@@ -502,20 +502,54 @@ def _verify_cached_clip(path: Path, frames: int) -> bool:
     return got_n == frames and abs(got - frames * out_ft) <= out_ft / 2
 
 
-def _verify_cached_video(path: Path, frames: int, total: float) -> bool:
-    """复核缓存整轨 video.mp4 存在、非空且帧数与时长符合计划（与 check_video_track 同口径）。"""
-    try:
-        if not path.is_file() or path.stat().st_size <= 0:
-            return False
-        ft = _fps_to_frame_time(FPS)
-        if frame_count is _DEFAULT_FRAME_COUNT and duration is _DEFAULT_DURATION:
-            got_n, got = _probe_cut_result(path)
-        else:
-            got_n = frame_count(path)
-            got = duration(path)
-    except (OSError, SystemExit, subprocess.SubprocessError, ValueError):
+def _format_video_sig(sig: str, stat: tuple[int, int]) -> str:
+    """序列化整轨 video.mp4 拼接签名与落盘 `(size, mtime_ns)` 锚点（纯函数）。"""
+    return f"{sig} {int(stat[0])} {int(stat[1])}\n"
+
+
+def _match_video_sig(raw: str, sig: str, stat: tuple[int, int] | None) -> bool:
+    """校验 video.sig 同时匹配拼接指纹与当前 video.mp4 的 `(size, mtime_ns)`（纯函数）。"""
+    if stat is None or stat[0] <= 0:
         return False
-    return got_n == frames and abs(got - total) <= ft + 1e-6
+    parts = raw.strip().split()
+    if len(parts) != 3:
+        return False
+    return parts[0] == sig and parts[1] == str(int(stat[0])) and parts[2] == str(int(stat[1]))
+
+
+_STALE_TMP_RE = re.compile(r"^\.[^.]+\.(\d+)\.\d+(?:\.\d+)?\.tmp\.mp4$")
+
+
+def _pid_is_dead(pid: int) -> bool:
+    """判断给定 PID 是否已退出；无权限探测（PermissionError）或当前进程均按存活保守处理。"""
+    if pid <= 0 or pid == os.getpid():
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    return False
+
+
+def _cleanup_stale_tmps(directory: Path) -> list[Path]:
+    """清理此前被 SIGKILL 遗留的死进程 `.tmp.mp4` 残留，不碰活跃进程或无 PID 临时文件。"""
+    if not directory.is_dir():
+        return []
+    removed: list[Path] = []
+    for p in directory.iterdir():
+        if not p.is_file():
+            continue
+        m = _STALE_TMP_RE.match(p.name)
+        if not m or not _pid_is_dead(int(m.group(1))):
+            continue
+        try:
+            p.unlink(missing_ok=True)
+            removed.append(p)
+        except OSError:
+            pass
+    return removed
 
 
 def _atomic_cache_produce(
@@ -2406,7 +2440,7 @@ def _still_frames(
     seg_starts = sorted((s["index"], s["start"]) for s in plan["segments"])
     visual = music_visual_slots(plan)
     slots_out: list[tuple[Path, float, float, int] | None] = [None] * len(visual)
-    vis_jobs: list[tuple[int, dict, Path, int, float, float, float, float, tuple[float, float, float] | None, str | None]] = []
+    vis_jobs: list[tuple[int, dict, Path, int, float, float, float, float, tuple[float, float, float] | None, dict | None, str | None]] = []
     local_cache: dict[str, tuple[float, float, float]] = (
         {_src_cache_key(k): v for k, v in src_cache.items()} if src_cache else {}
     )
@@ -2491,7 +2525,7 @@ def _still_frames(
                         cpath.unlink(missing_ok=True)
             if cache_tracker is not None:
                 cache_tracker["all_hits"] = False
-            vis_jobs.append((k, clip, seg_path, n, slow, avail, dur, start, info, vkey))
+            vis_jobs.append((k, clip, seg_path, n, slow, avail, dur, start, info, spec, vkey))
             continue
         prev = [idx for idx, st in seg_starts if st <= start + 1e-6]
         if not prev:
@@ -2558,9 +2592,21 @@ def _still_frames(
         slots_out[k] = (out_still, dur, start, n)
 
     if vis_jobs:
-        def _run_vis(job):
-            k, clip, seg_path, n, slow, avail, dur, start, info, vkey = job
-            spec = src_specs.get(_src_cache_key(clip["source"])) if src_specs else None
+        # 同键音乐段画面单飞去重：每个唯一 vkey 仅切一次并原子落盘，结果回填全部同键槽位
+        vis_groups: list[list[tuple[int, dict, Path, int, float, float, float, float, tuple[float, float, float] | None, dict | None, str | None]]] = []
+        vis_by_key: dict[str, list[tuple[int, dict, Path, int, float, float, float, float, tuple[float, float, float] | None, dict | None, str | None]]] = {}
+        for job in vis_jobs:
+            vkey = job[10]
+            if vkey is not None and vkey in vis_by_key:
+                vis_by_key[vkey].append(job)
+            else:
+                grp = [job]
+                vis_groups.append(grp)
+                if vkey is not None:
+                    vis_by_key[vkey] = grp
+
+        def _run_vis_group(grp):
+            k, clip, seg_path, n, slow, _avail, _dur, _start, info, spec, vkey = grp[0]
             job_pb = str(clip.get("_pillarbox") or pillarbox_mode)
 
             def _do_vis_cut(dest: Path) -> None:
@@ -2579,20 +2625,21 @@ def _still_frames(
                 _do_vis_cut(seg_path)
                 out_p = seg_path
                 key_out = None
-            return k, out_p, dur, start, n, slow, avail, key_out
+            return grp, out_p, key_out
 
-        if workers > 1 and len(vis_jobs) > 1:
-            with ThreadPoolExecutor(max_workers=min(workers, len(vis_jobs))) as pool:
-                results = list(pool.map(_run_vis, vis_jobs))
+        if workers > 1 and len(vis_groups) > 1:
+            with ThreadPoolExecutor(max_workers=min(workers, len(vis_groups))) as pool:
+                group_results = list(pool.map(_run_vis_group, vis_groups))
         else:
-            results = [_run_vis(job) for job in vis_jobs]
-        for k, seg_path, dur, start, n, slow, avail, key_out in results:
-            if slow > 1.0:
-                print(f"  放慢 {slow:.2f}×（{avail:.1f}s → {dur:.1f}s）", file=sys.stderr)
+            group_results = [_run_vis_group(grp) for grp in vis_groups]
+        for grp, out_p, key_out in group_results:
             if key_out is not None and tracker_keys is not None and tracker_used is not None:
-                tracker_keys[seg_path] = key_out
-                tracker_used.add(seg_path.name)
-            slots_out[k] = (seg_path, dur, start, n)
+                tracker_keys[out_p] = key_out
+                tracker_used.add(out_p.name)
+            for k, _clip, _seg_path, n, slow, avail, dur, start, _info, _spec, _vkey in grp:
+                if slow > 1.0:
+                    print(f"  放慢 {slow:.2f}×（{avail:.1f}s → {dur:.1f}s）", file=sys.stderr)
+                slots_out[k] = (out_p, dur, start, n)
 
     return [item for item in slots_out if item is not None]
 
@@ -2738,8 +2785,9 @@ def _prepare_audio(
 ) -> tuple[Path, dict]:
     """构建人声轨 + 音乐床/BGM 侧链混音 + 试听型时长不变量核查 + loudnorm 第一遍测量。
 
-    试听型（`music_plan is not None`）时由 run() 放到独立后台线程与 `_still_frames` 并行执行，
-    并通过 `cancel` 事件在主线程异常时尽早停止后续音频子阶段；普通期在主线程顺序执行。
+    试听型（`music_plan is not None`）与需切新片段 `>= AUDIO_PARALLEL_MIN_CUTS` 的普通期
+    均由 run() 放到独立后台线程与视频切片/画面构建并行执行，并通过 `cancel` 事件在主线程
+    异常时尽早停止后续音频子阶段；其余情况在主线程顺序执行。
     """
     def _check_cancel() -> None:
         if cancel is not None and cancel.is_set():
@@ -2803,6 +2851,7 @@ def _prepare_audio(
         else:
             faded = [_fade_one(s) for s in segs]
 
+        _check_cancel()
         alst = work / "audio.txt"
         alst.write_text("".join(f"file '{p.name}'\n" for p in faded),
                         encoding="utf-8")
@@ -3072,7 +3121,7 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
         #      后台单线程预跑 _prepare_audio 与切片重叠（同时收窄切片并发留出核与 I/O 余量）；
         #    - 试听期（music_plan is not None）仍于步骤 2 启动后台音频线与 _still_frames 重叠，
         #      避免 112 段 amix 与 6 路切片同抢 P 核和外置盘带宽。
-        cache_work = episode / "05-work"
+        cache_work = (episode / "05-work").resolve()
         clip_cache_dir = cache_work / "clip_cache"
         clips_flat = [c for s in segments for c in s["clips"]]
         n = len(clips_flat)
@@ -3137,23 +3186,43 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
             })
 
         if not force:
-            candidates = [item for item in planned if item["cache_path"] is not None and item["cache_path"].is_file()]
-            if candidates:
-                def _check_hit(item: dict) -> tuple[dict, bool]:
-                    return item, _verify_cached_clip(item["cache_path"], item["frames"])
+            cand_by_path: dict[Path, list[dict]] = {}
+            for item in planned:
+                cp = item["cache_path"]
+                if cp is not None and cp.is_file():
+                    cand_by_path.setdefault(cp, []).append(item)
+            if cand_by_path:
+                uniq_cands = [(cp, grp[0]["frames"], grp) for cp, grp in cand_by_path.items()]
 
-                if len(candidates) > 1 and workers > 1:
-                    with ThreadPoolExecutor(max_workers=min(workers, len(candidates))) as vpool:
-                        checked = list(vpool.map(_check_hit, candidates))
+                def _check_hit(entry: tuple[Path, int, list[dict]]) -> tuple[Path, list[dict], bool]:
+                    cp, nf, grp = entry
+                    return cp, grp, _verify_cached_clip(cp, nf)
+
+                if len(uniq_cands) > 1 and workers > 1:
+                    with ThreadPoolExecutor(max_workers=min(workers, len(uniq_cands))) as vpool:
+                        checked = list(vpool.map(_check_hit, uniq_cands))
                 else:
-                    checked = [_check_hit(item) for item in candidates]
-                for item, ok in checked:
+                    checked = [_check_hit(entry) for entry in uniq_cands]
+                for cp, grp, ok in checked:
                     if ok:
-                        item["hit"] = True
+                        for item in grp:
+                            item["hit"] = True
                     else:
-                        item["cache_path"].unlink(missing_ok=True)
+                        cp.unlink(missing_ok=True)
 
         miss_items = [item for item in planned if not item["hit"]]
+        # 同键切片单飞去重：同一期重复引用完全相同切片时仅切一次并原子落盘，避免并发重复编码与同路径竞写
+        cut_groups: list[list[dict]] = []
+        groups_by_key: dict[str, list[dict]] = {}
+        for item in miss_items:
+            ckey = item["cache_key"]
+            if ckey is not None and ckey in groups_by_key:
+                groups_by_key[ckey].append(item)
+            else:
+                grp = [item]
+                cut_groups.append(grp)
+                if ckey is not None:
+                    groups_by_key[ckey] = grp
         hit_count = n - len(miss_items)
         all_segment_hits = (n > 0 and hit_count == n)
 
@@ -3161,7 +3230,7 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
         audio_pool: ThreadPoolExecutor | None = None
         audio_fut = None
         audio_cancel = threading.Event()
-        if _should_parallel_audio(music_plan, len(miss_items)):
+        if _should_parallel_audio(music_plan, len(cut_groups)):
             audio_pool = ThreadPoolExecutor(max_workers=1)
             audio_fut = audio_pool.submit(
                 _prepare_audio, episode, audio_dir, manifest, music_plan, bgm_plan, work,
@@ -3181,8 +3250,13 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
                     used_cache_names.add(p.name)
                     used_cache_paths.add(p)
 
-            if miss_items:
-                def _do_cut_item(item: dict) -> tuple[int, Path, str | None]:
+            if cut_groups:
+                cut_abort = threading.Event()
+
+                def _do_cut_group(group: list[dict]) -> tuple[list[dict], Path, str | None] | None:
+                    if cut_abort.is_set():
+                        return None
+                    item = group[0]
                     c = item["clip"]
                     spec = item["spec"]
                     clip_pb = item["clip_pb"]
@@ -3204,36 +3278,58 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
                             out_p = _atomic_cache_produce(
                                 clip_cache_dir, ckey, item["idx"], item["fallback_dest"], _run_cut,
                             )
-                            return item["idx"], out_p, (ckey if out_p == item["cache_path"] else None)
+                            return group, out_p, (ckey if out_p == item["cache_path"] else None)
                         _run_cut(item["fallback_dest"])
-                        return item["idx"], item["fallback_dest"], None
+                        return group, item["fallback_dest"], None
                     except BaseException:
+                        cut_abort.set()
                         audio_cancel.set()
                         raise
 
-                # 与后台音频线重叠时收窄并发留出核与外置盘带宽余量，进度仍在主线程顺序打印
-                cut_workers = max(1, min(workers - 2, 4)) if audio_pool is not None else workers
                 done_so_far = hit_count
-                if len(miss_items) > 1 and cut_workers > 1:
-                    with ThreadPoolExecutor(max_workers=min(cut_workers, len(miss_items))) as pool:
-                        for idx, dest, ckey in pool.map(_do_cut_item, miss_items):
-                            parts[idx - 1] = dest
-                            if ckey is not None:
-                                part_cache_keys[dest] = ckey
-                                used_cache_names.add(dest.name)
-                                used_cache_paths.add(dest)
-                            done_so_far += 1
-                            print(f"\r  切片 {done_so_far}/{n}", end="", flush=True)
+
+                def _record_group(res: tuple[list[dict], Path, str | None] | None) -> None:
+                    nonlocal done_so_far
+                    if res is None:
+                        return
+                    grp, dest, ckey = res
+                    for it in grp:
+                        parts[it["idx"] - 1] = dest
+                    if ckey is not None:
+                        part_cache_keys[dest] = ckey
+                        used_cache_names.add(dest.name)
+                        used_cache_paths.add(dest)
+                    done_so_far += len(grp)
+                    print(f"\r  切片 {done_so_far}/{n}", end="", flush=True)
+
+                def _check_audio_failed() -> None:
+                    if audio_fut is not None and audio_fut.done() and audio_fut.exception() is not None:
+                        cut_abort.set()
+                        audio_fut.result()
+
+                # 与后台音频线重叠时收窄并发留出核与外置盘带宽余量，进度仍在主线程顺序打印；
+                # 显式 submit + cancel_futures=True 确保首片切错或音频提前失败时立刻取消排队切片。
+                cut_workers = max(1, min(workers - 2, 4)) if audio_pool is not None else workers
+                if len(cut_groups) > 1 and cut_workers > 1:
+                    pool = ThreadPoolExecutor(max_workers=min(cut_workers, len(cut_groups)))
+                    try:
+                        futs = [pool.submit(_do_cut_group, grp) for grp in cut_groups]
+                        for fut in futs:
+                            res = fut.result()
+                            _record_group(res)
+                            _check_audio_failed()
+                    except BaseException:
+                        cut_abort.set()
+                        audio_cancel.set()
+                        pool.shutdown(wait=True, cancel_futures=True)
+                        raise
+                    else:
+                        pool.shutdown(wait=True)
                 else:
-                    for item in miss_items:
-                        idx, dest, ckey = _do_cut_item(item)
-                        parts[idx - 1] = dest
-                        if ckey is not None:
-                            part_cache_keys[dest] = ckey
-                            used_cache_names.add(dest.name)
-                            used_cache_paths.add(dest)
-                        done_so_far += 1
-                        print(f"\r  切片 {done_so_far}/{n}", end="", flush=True)
+                    for grp in cut_groups:
+                        _check_audio_failed()
+                        _record_group(_do_cut_group(grp))
+                        _check_audio_failed()
                 print()
             elif n > 0:
                 print(f"  切片缓存全命中（{hit_count}/{n}）", file=sys.stderr)
@@ -3317,13 +3413,18 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
                 and cached_video_sig.is_file()
             ):
                 try:
-                    stored_sig = cached_video_sig.read_text(encoding="utf-8").strip()
+                    stored_sig = cached_video_sig.read_text(encoding="utf-8")
                 except OSError:
                     stored_sig = ""
-                if stored_sig == concat_sig and _verify_cached_video(cached_video, video_frames, video_total):
-                    video = cached_video
-                    reused_video = True
-                    print(f"  复用画面轨（{len(concat_parts)} 段全命中）", file=sys.stderr)
+                if _match_video_sig(stored_sig, concat_sig, _source_stat(cached_video)):
+                    try:
+                        check_video_track(cached_video, video_frames, video_total)
+                    except (OSError, SystemExit, subprocess.SubprocessError, ValueError):
+                        cached_video_sig.unlink(missing_ok=True)
+                    else:
+                        video = cached_video
+                        reused_video = True
+                        print(f"  复用画面轨（{len(concat_parts)} 段全命中）", file=sys.stderr)
                 else:
                     cached_video_sig.unlink(missing_ok=True)
 
@@ -3343,8 +3444,12 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
                         )
                         check_video_track(tmp_video, video_frames, video_total)
                         if tmp_video.is_file():
+                            # 先删旧签名再原子替换视频，消灭 SIGKILL 导致的「新视频 + 旧签名」撕裂窗
+                            cached_video_sig.unlink(missing_ok=True)
                             os.replace(tmp_video, cached_video)
-                            paths.atomic_write(cached_video_sig, concat_sig)
+                            st_vid = _source_stat(cached_video)
+                            if st_vid is not None:
+                                paths.atomic_write(cached_video_sig, _format_video_sig(concat_sig, st_vid))
                             video = cached_video
                         else:
                             video = tmp_video
@@ -3358,11 +3463,11 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
                         check=True, capture_output=True, cwd=work,
                     )
                     check_video_track(video, video_frames, video_total)
-            else:
-                check_video_track(video, video_frames, video_total)
         except BaseException:
             if audio_pool is not None:
                 audio_cancel.set()
+                if audio_fut is not None:
+                    _futures_wait([audio_fut], timeout=0.1)
                 audio_pool.shutdown(wait=False, cancel_futures=True)
             raise
         if audio_pool is not None and audio_fut is not None:
@@ -3443,7 +3548,7 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
             )
             final_cmd = [
                 "ffmpeg", "-nostdin", "-y", "-loglevel", "error",
-                "-i", str(video), "-i", str(voice),
+                "-i", str(video.resolve()), "-i", str(voice.resolve()),
                 # ass 滤镜要在工作目录里跑，路径带冒号/方括号会把滤镜串解析炸掉
                 "-filter_complex", fc,
                 "-map", "[vout]", "-map", "1:a:0",
@@ -3466,7 +3571,7 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
         else:
             out_video = _write_final(episode, work, [
                 "ffmpeg", "-nostdin", "-y", "-loglevel", "error",
-                "-i", str(video), "-i", str(voice),
+                "-i", str(video.resolve()), "-i", str(voice.resolve()),
                 # ass 滤镜要在工作目录里跑，路径带冒号/方括号会把滤镜串解析炸掉
                 "-vf", vf_ass,
                 "-af", loudnorm_af,
@@ -3495,6 +3600,9 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
                 pass
         if clip_cache_dir.is_dir():
             _prune_clip_cache(clip_cache_dir, used_cache_names, CLIP_CACHE_MAX_FILES)
+            _cleanup_stale_tmps(clip_cache_dir)
+        if cache_work.is_dir():
+            _cleanup_stale_tmps(cache_work)
         return out_video
     finally:
         if keep:

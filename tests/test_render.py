@@ -2181,6 +2181,202 @@ class TestP1ClipCacheAndParallelAudio:
         assert elapsed < 1.5, f"视频切错后不应阻塞等待后台音频线程：{elapsed:.2f}s"
         assert err_cancel_seen and err_cancel_seen[0] is not None and err_cancel_seen[0].is_set()
 
+        # Case 4: 12 个新切片中第 1 片切错 → 剩余排队切片被取消且视频异常不被后台音频异常吞掉
+        ep_q = _make_ep(tmp_path / "ep_q", 12)
+        started_cuts: list[str] = []
+        cut_lock = _threading.Lock()
+
+        def audio_also_fails(*a, cancel=None, **kw):
+            if cancel is not None:
+                cancel.wait(timeout=2.0)
+            raise RuntimeError("audio secondary error must not mask video")
+
+        def fail_first_cut(clip, dest, **kw):
+            with cut_lock:
+                started_cuts.append(clip["source"])
+            if clip["source"].endswith("s0.mp4"):
+                raise SystemExit("FAIL first clip boom")
+            _time.sleep(0.05)
+            dest.write_bytes(b"c")
+
+        monkeypatch.setattr(render, "_prepare_audio", audio_also_fails)
+        monkeypatch.setattr(render, "cut", fail_first_cut)
+        with pytest.raises(SystemExit, match="FAIL first clip boom"):
+            render.run(ep_q)
+        assert len(started_cuts) < 12, f"第 1 片失败后不应继续切完全部排队切片（实跑 {len(started_cuts)}/12）"
+
+        # Case 5: 并行模式下后台音频自身报错（如缺配音/loudnorm 失败）→ 原异常完整浮出并中止剩余切片
+        ep_aerr = _make_ep(tmp_path / "ep_aerr", 12)
+        audio_failed_ev = _threading.Event()
+        cuts_on_aerr: list[str] = []
+
+        def failing_audio(*a, cancel=None, **kw):
+            audio_failed_ev.set()
+            raise SystemExit("FAIL missing wav / loudnorm boom")
+
+        def slow_ok_cut(clip, dest, **kw):
+            audio_failed_ev.wait(timeout=1.0)
+            with cut_lock:
+                cuts_on_aerr.append(clip["source"])
+            _time.sleep(0.05)
+            dest.write_bytes(b"c")
+
+        monkeypatch.setattr(render, "_prepare_audio", failing_audio)
+        monkeypatch.setattr(render, "cut", slow_ok_cut)
+        with pytest.raises(SystemExit, match="FAIL missing wav / loudnorm boom"):
+            render.run(ep_aerr)
+        assert len(cuts_on_aerr) < 12, f"音频提前报错后不应继续切完全部排队切片（实跑 {len(cuts_on_aerr)}/12）"
+
+    def test_video_sig校验与死进程残留tmp清理(self, tmp_path: Path):
+        import os as _os
+
+        raw = render._format_video_sig("sigA", (4096, 123456789))
+        assert render._match_video_sig(raw, "sigA", (4096, 123456789)) is True
+        # 任一维变化或旧格式单段签名均拒收
+        assert render._match_video_sig(raw, "sigB", (4096, 123456789)) is False
+        assert render._match_video_sig(raw, "sigA", (4097, 123456789)) is False
+        assert render._match_video_sig(raw, "sigA", (4096, 123456790)) is False
+        assert render._match_video_sig(raw, "sigA", (0, 123456789)) is False
+        assert render._match_video_sig(raw, "sigA", None) is False
+        assert render._match_video_sig("sigA\n", "sigA", (4096, 123456789)) is False
+
+        # 死进程 .tmp.mp4 清理：只删确认已退出的 PID，不碰当前进程或无 PID 临时文件
+        d = tmp_path / "05-work"
+        d.mkdir()
+        dead_pid = 99999999
+        stale_clip = d / f".abc123.{dead_pid}.1234.1.tmp.mp4"
+        stale_vid = d / f".video.{dead_pid}.1234.tmp.mp4"
+        live_clip = d / f".abc123.{_os.getpid()}.1234.1.tmp.mp4"
+        no_pid_tmp = d / ".in_progress.tmp.mp4"
+        normal_mp4 = d / "abc123.mp4"
+        for p in (stale_clip, stale_vid, live_clip, no_pid_tmp, normal_mp4):
+            p.write_bytes(b"x")
+        removed = render._cleanup_stale_tmps(d)
+        assert {p.name for p in removed} == {stale_clip.name, stale_vid.name}
+        assert not stale_clip.exists() and not stale_vid.exists()
+        assert live_clip.exists() and no_pid_tmp.exists() and normal_mp4.exists()
+
+    @needs_ffmpeg
+    def test_真实ffmpeg_相对路径_同键单飞_调序与原地覆写mtime失效_复用保留hud顶条(
+        self, tmp_path: Path, monkeypatch,
+    ):
+        """红队对抗回归（零 mock）：
+        1) 相对路径 episode 传入 run() 时 05-work/concat 与最终合成均正常（不因 cwd=work 报 ENOENT）；
+        2) 同键重复切片单飞只切 1 次；
+        3) 调换片段顺序、外部覆写 video.mp4 改 mtime、原地覆写源片改 mtime 均必然令缓存/整轨失效；
+        4) 复用 video.mp4 时仍正常生成 _agent/hud_clean_top.mp4。"""
+        import os as _os
+        from pipeline import chapters as chapters_mod
+
+        monkeypatch.setattr(render, "W", 160)
+        monkeypatch.setattr(render, "H", 90)
+        monkeypatch.setattr(render, "MARGIN_LR", 10)
+        monkeypatch.setattr(render, "MARGIN_V", 10)
+        monkeypatch.setattr(render, "FONT_SIZE", 12)
+        monkeypatch.setattr(render, "ENCODER", "libx264")
+        monkeypatch.setattr(render, "PRESET", "ultrafast")
+
+        src = tmp_path / "src.mp4"
+        _ff("-f", "lavfi", "-i", "testsrc2=size=160x90:rate=24000/1001:duration=6.0",
+            "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "ultrafast", str(src))
+        ep_abs = tmp_path / "ep_rel"
+        (ep_abs / "03-audio").mkdir(parents=True)
+        (ep_abs / "01-topic.md").write_text("类型: 杂谈\n", encoding="utf-8")
+        man = []
+        for i in (1, 2):
+            wav = ep_abs / "03-audio" / f"{i:02d}.wav"
+            _ff("-f", "lavfi", "-i", f"sine=frequency={320 + i * 40}:sample_rate=48000",
+                "-t", "1.5", "-ac", "1", str(wav))
+            d = render.duration(wav)
+            man.append({"index": i, "file": wav.name, "duration": d, "text": f"第{i}段。", "sentences": None})
+        d1, d2 = man[0]["duration"], man[1]["duration"]
+        (ep_abs / "03-audio" / "manifest.json").write_text(json.dumps({"segments": man}), encoding="utf-8")
+
+        def _write_plan(starts_pair: tuple[float, float]) -> None:
+            segs = [
+                {"index": 1, "status": "ok", "duration": d1, "text": "第1段。",
+                 "clips": [{"source": str(src), "start": starts_pair[0], "dur": d1}]},
+                {"index": 2, "status": "ok", "duration": d2, "text": "第2段。",
+                 "clips": [{"source": str(src), "start": starts_pair[1], "dur": d2}]},
+            ]
+            (ep_abs / "04-clips.approved.json").write_text(json.dumps({"segments": segs}), encoding="utf-8")
+
+        # 注入 1 条音乐顶栏 HUD，以验证复用 video.mp4 时仍落盘 _agent/hud_clean_top.mp4
+        monkeypatch.setattr(
+            chapters_mod, "collect_music_hud_spans",
+            lambda *a, **kw: (chapters_mod.MusicHudSpan(title="Test Track", start=0.0, end=d1 + d2),),
+        )
+
+        real_cut = render.cut
+        real_sub_run = render.subprocess.run
+        cut_calls: list[Path] = []
+        concat_calls: list[list[str]] = []
+
+        def spy_cut(clip, dest, *a, **kw):
+            cut_calls.append(dest)
+            return real_cut(clip, dest, *a, **kw)
+
+        def spy_sub_run(cmd, *a, **kw):
+            if isinstance(cmd, (list, tuple)) and "-f" in cmd and "concat" in cmd and any("concat.txt" in str(x) for x in cmd):
+                concat_calls.append(list(cmd))
+            return real_sub_run(cmd, *a, **kw)
+
+        monkeypatch.setattr(render, "cut", spy_cut)
+        monkeypatch.setattr(render.subprocess, "run", spy_sub_run)
+
+        # 用相对路径运行（还原真实 CLI `python -m pipeline.render data/episodes/<期>`）
+        monkeypatch.chdir(tmp_path)
+        ep_rel = Path("ep_rel")
+
+        # 1) 同键重复切片（两段用完全相同的 source/start/dur）：单飞只切 1 次，仍正确拼出 2 段
+        _write_plan((0.5, 0.5))
+        out1 = render.run(ep_rel, keep=False)
+        assert out1.is_file()
+        assert len(cut_calls) == 1, f"同键重复切片应单飞只切 1 次，实切 {len(cut_calls)} 次"
+        assert len(concat_calls) == 1
+        assert (ep_abs / "_agent" / "hud_clean_top.mp4").is_file()
+
+        # 2) 改为两段不同时间点 (0.5, 2.5)，冷切第 2 片，再热渲复用整轨且重新产出 hud_clean_top.mp4
+        _write_plan((0.5, 2.5))
+        cut_calls.clear()
+        concat_calls.clear()
+        render.run(ep_rel, keep=False)
+        assert len(cut_calls) == 1 and len(concat_calls) == 1
+
+        (ep_abs / "_agent" / "hud_clean_top.mp4").unlink()
+        cut_calls.clear()
+        concat_calls.clear()
+        render.run(ep_rel, keep=False)
+        assert len(cut_calls) == 0 and len(concat_calls) == 0
+        assert (ep_abs / "_agent" / "hud_clean_top.mp4").is_file(), "复用 video.mp4 不可绕过 hud_clean_top.mp4 生成"
+
+        # 3) 调换两段顺序 (2.5, 0.5)：总帧数/总时长不变且单片全命中，整轨指纹必失效重拼
+        _write_plan((2.5, 0.5))
+        cut_calls.clear()
+        concat_calls.clear()
+        render.run(ep_rel, keep=False)
+        assert len(cut_calls) == 0, "两段均在缓存内不应重切"
+        assert len(concat_calls) == 1, "调换片段顺序必须使整轨 video.mp4 指纹失效并重拼"
+
+        # 4) 外部原地修改 05-work/video.mp4 的 mtime_ns（同大小同帧数）：video.sig 校验必须拦截并重拼
+        cached_vid = ep_abs / "05-work" / "video.mp4"
+        st_old = cached_vid.stat()
+        _os.utime(cached_vid, ns=(st_old.st_atime_ns, st_old.st_mtime_ns + 5_000_000_000))
+        cut_calls.clear()
+        concat_calls.clear()
+        render.run(ep_rel, keep=False)
+        assert len(cut_calls) == 0
+        assert len(concat_calls) == 1, "外部改动 video.mp4 mtime_ns 必须拦截复用并重拼"
+
+        # 5) 源片原地覆写（同大小但 mtime_ns 变了）：两片缓存键均必须失效并重切 + 重拼
+        st_src = src.stat()
+        _os.utime(src, ns=(st_src.st_atime_ns, st_src.st_mtime_ns + 5_000_000_000))
+        cut_calls.clear()
+        concat_calls.clear()
+        render.run(ep_rel, keep=False)
+        assert len(cut_calls) == 2, "源片 mtime_ns 变更必须使全部切片缓存失效重切"
+        assert len(concat_calls) == 1
+
 
 
 
