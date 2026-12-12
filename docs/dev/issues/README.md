@@ -34,6 +34,7 @@
 | D181 | 待人验收（2026-12-10） | 多卡分片 `--shard k/N` 复用旧音频时须回退读取主 `manifest.json`，避免首次切分片把未改段全部重配 | `pipeline/tts.py::{_load_old_manifests_for_run,_reusable,run}`、`tests/test_tts.py` | D178, D180 | D178 分片模式下 `run()` 仅读取 `manifest.shard-k-of-N.json`，从单卡或已合并多卡期首次切分片增量重配时 `old_mf=None` 导致未改段全部重配、已审听段落作废；已新增 `_load_old_manifests_for_run` 兼顾四态（仅分片清单、仅主清单回退、主清单更新于残留分片清单时忽略过时分片清单、分片清单更新于主清单时仅对分片未记录段号回填主清单）并收紧切引擎守卫；`_reusable` 增加 `only_indices` 避免跨片噪音日志；单测与双点变异检验通过，待下次多卡增量重配实测验收。 |
 | D182 | 待人验收（2026-12-10） | 停机点 02.5 封板强依赖 `02-script.draft.md` 非空 diff，导致直接定稿或已过 03 配音的期目录必报错 | `pipeline/agent/cli.py`、`pipeline/approvals.py`、`pipeline/status.py`、`pipeline/align.py` | D104, ADR-0024 | ① `/seal-script` 拒空稿/非 UTF-8/待办标记，有差异走 `git diff --no-index`，无草稿或免改写含 `sha256` 的显式留痕；02.5 自动封板下沉为 `approve(..., before_gate=...)` 锁内钩子，失败请求不写盘；② `align.has_valid_audio_manifest`（拒损坏/空 `segments: []`）统一 `status`/`approvals`/`tools`/`status_card`，过 03 后 02.5 `PENDING` 转 `SUPERSEDED`、已对齐待确认卡同步收口 `confirmed_by="artifact"` 并清过时驳回提示。单测与变异检验全绿，待真机验收并审阅 `ADR-0024` 与 `02.5` runbook。 |
 | D183 | 待人验收（2026-12-10） | `review.py` 缩略图缓存名 `_thumb_path` 未编入片源标识，跨源替换后若起止秒数相同会误复用旧图 | `pipeline/review.py::{_source_key,_thumb_path,_frames}`、`tests/test_review.py` | — | 已在 `_thumb_path` 新增必填参数 `source` 与可选 `source_fp=(size, mtime_ns)`，经 `_source_key` 对归一化路径及文件指纹取 SHA-256 前 10 位编入 `{tag}-{src_hash}-{start:.2f}-{dur:.2f}-{n}.jpg`，`_frames` 传入 `clip["source"]` 与 stat 指纹（缺 `source` 返回空列表）；跨 SP、同名异池及原地覆写均不撞缓存，同源未改稳定命中。单测与变异检验全绿，待下次跨源换片重跑 `review` 实测验收。 |
+| D185 | 待人验收（2026-12-11） | 音乐段「铺底 → 前景」接缝跳拍与 MV 画面错位 | `pipeline/music.py`、`pipeline/music_sync.py`、`pipeline/render.py`、`pipeline/qc.py`、`tests/test_music.py`、`tests/test_music_sync.py` | ADR-0013 | 铺底起点改由前景区间反推、音量斜坡不再顺延事件终点；`MV同步: 是` 按波形定画面起点；07 新增「同曲衔接不跳拍」「MV 音画同步」两项实测门禁。单测与本期成片实测通过（10 处跳拍与 5 处 MV 错位全部检出），待下一期试听型稿件实跑验收。 |
 
 ---
 
@@ -62,7 +63,7 @@
 ## 维护规则
 
 1. **三节固定结构与受控状态**：本表固定为「一、待处理 / 复现中」「二、已施工·待人验收」「三、暂缓与长期备忘」三节；状态列前缀受控（§一：`待处理`/`复现中`/`待人审`/`待验证`；§二：`待人验收`/`待观察`；§三：`暂缓`/`备忘`/`观察`/`设计边界`）。
-2. **解决即移出，编号永不回填**：人验收通过后直接删除对应行（git 保留完整历史）。新号顺延递增，已分配高水位：`B2` / `D184` / `N58`。
+2. **解决即移出，编号永不回填**：人验收通过后直接删除对应行（git 保留完整历史）。新号顺延递增，已分配高水位：`B2` / `D185` / `N58`。
 3. **单元格瘦身上限（机检守卫）**：状态列 ≤ 60 字、单行 ≤ 800 字；正文只留根因/现行结论、锚点与下一步（验收项或重启条件），过程日志留 git commit 与本地工单。
 4. **公开隐私边界与升级门槛**：本表入 git 公开，禁写本机绝对路径（`/Users/`、`/Volumes/`）或工单现场原文；纯一次性后台小 bug 修完直接 `tickets close` 结单，仅跨期/系统性或待人验收项升级进本表。
 5. **双账本协同与机械守卫**：开发入口统一跑 `uv run python -m pipeline.tickets inbox`；ADR frontmatter `related-issues` 与 plans 正文第一节引用本表编号。本表结构、重号、受控状态、行宽与路径隐私由 `tests/test_docs_invariants.py` 自动拦截。

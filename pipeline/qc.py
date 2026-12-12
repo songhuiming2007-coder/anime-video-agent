@@ -579,6 +579,96 @@ def _music_plan(episode: Path) -> dict | None:
     return music.build_timeline(episode, manifest, block)
 
 
+def _music_join_checks(video: Path, mplan: dict) -> list[Check]:
+    """同曲「铺底 → 前景」的接缝必须无跳拍（D185）。
+
+    稿子只写歌名和「从这里起铺」，铺多长由实际配音决定，接缝要落在前景起点上。
+    旧实现按手填的整秒铺底，接缝与前景差 50–505 ms，成片在音量切换处重放或跳过
+    一小段。这里测**成片音轨**在接缝前后各自对应到曲库原曲的位置，两者差超过一帧
+    （24fps 41.7 ms）就报——稿子里的数字对不对不构成证据，只有成片算。
+    """
+    from . import music_sync as msy
+    from . import paths as paths_mod
+    joins = [(tr, ev) for tr in mplan["tracks"] for ev in tr["events"] if ev.get("join")]
+    if not joins:
+        return []
+    name = "同曲衔接不跳拍"
+    rows, bad, skipped = [], [], []
+    for tr, ev in joins:
+        seam = ev["at"] + (ev["t1"] - ev["t0"])
+        try:
+            # 整曲当参考：旁白盖着接缝时段的样本相关只有 0.3 左右，局部 12 s
+            # 参考里副歌重复段会抢峰，整曲才定得住唯一位置。
+            full = msy.audio(paths_mod.ROOT / tr["path"], 0,
+                             max(e["t1"] for e in tr["events"]))
+            jump = (msy.lag(full, msy.audio(video, seam, 6), ev["t1"], max_jump=1.0)
+                    - msy.lag(full, msy.audio(video, seam - 6, 6),
+                              ev["t1"] - 6, max_jump=1.0))
+        except (ValueError, OSError) as exc:
+            skipped.append(f"{ev['join']} {exc}")
+            continue
+        line = f"{ev['join']} {jump * 1000:+.0f}ms"
+        rows.append(line)
+        if abs(jump) > 0.042:
+            bad.append(line)
+    if bad:
+        return [Check(name, False, "接缝跳拍：" + "；".join(bad)
+                      + (f"。另有不可判定：{'；'.join(skipped[:2])}" if skipped else "")
+                      + "。铺底起点由前景区间反推，手填整秒对不上配音实测时长；"
+                        "确要断开就写「同曲衔接: 跳转」")]
+    if skipped:
+        return [Check.skip(name, f"跳过不可判定：{'；'.join(skipped[:2])}"
+                                f"（已测 {'；'.join(rows) or '无'}）")]
+    return [Check(name, True, "接缝偏移 " + "；".join(rows))]
+
+
+def _music_sync_checks(video: Path, mplan: dict) -> list[Check]:
+    """「MV同步: 是」的块：画面必须落在成片此刻正在唱的位置（D185）。
+
+    用成片音轨反查 MV 里同一段音乐的位置，再比对成片那一刻与 MV 那一点的画面。
+    整首歌错位 50 s（MV 从片头而非歌曲开头对齐）与 0.7 s（片头/爆点不同）都只有
+    这一项测得出，文字描述和手填时间码都测不出。
+    """
+    from . import music_sync as msy
+    from . import paths as paths_mod
+    from . import render as render_mod
+    blocks = [b for b in mplan["blocks"] if b.get("mv_sync")]
+    if not blocks:
+        return []
+    name = "MV 音画同步"
+    tracks = {tr["name"]: tr["path"] for tr in mplan["tracks"]}
+    rows, bad = [], []
+    for b in blocks:
+        tag, start_s = b["visual"].rsplit(None, 1)
+        try:
+            src, rec = render_mod._source_record(video.parent, tag)
+            length, _, _gap = render_mod._probe_source(src)
+            mv = msy.audio(src, 0, length, render_mod.resolve_audio_stream_spec(rec))
+            actual = msy.locate(mv, msy.audio(paths_mod.ROOT / tracks[b["title"]],
+                                              b["t0"], b["dur"]))
+            mid = b["dur"] / 2
+            scores = [s for s in (msy.frame_score(msy.frame(video, b["start"] + o),
+                                                  msy.frame(src, actual + o))
+                                  for o in (mid * .5, mid, mid * 1.5)) if s is not None]
+        except (ValueError, OSError, SystemExit) as exc:
+            bad.append(f"{b['label']}：{exc}")
+            continue
+        if not scores:
+            bad.append(f"{b['label']}：画面过平，无法比对")
+            continue
+        declared = render_mod._hhmmss_to_sec(start_s)
+        line = (f"{b['label']} 画面 {declared:.2f}s / 应为 {actual:.2f}s"
+                f"（画面相关 {min(scores):.2f}）")
+        rows.append(line)
+        if abs(declared - actual) > 0.042 or min(scores) < 0.6:
+            bad.append(line)
+    if bad:
+        return [Check(name, False, "；".join(bad)
+                      + "。同步块的画面起点由渲染按波形定，手填时间码不参与；"
+                        "MV 与曲库版不同（剪辑、现场版）时删掉这一行按手填画面走")]
+    return [Check(name, True, "；".join(rows))]
+
+
 def check(video: Path, plan: dict | None = None,
           audio: list[dict] | None = None) -> list[Check]:
     out: list[Check] = []
@@ -596,6 +686,8 @@ def check(video: Path, plan: dict | None = None,
     pkt_chk = _audio_packet_check(video, adur)
     if pkt_chk is not None:
         out.append(pkt_chk)
+    if mplan:
+        out += _music_join_checks(video, mplan) + _music_sync_checks(video, mplan)
 
     if plan or asm:
         if mplan:

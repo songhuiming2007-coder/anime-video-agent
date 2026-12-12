@@ -1898,7 +1898,7 @@ def _vol_expr(events: list[dict], lufs: float) -> str:
         parts.append(f"if(lt(t,{switch:.3f}),{g:.4f},"
                      f"if(lt(t,{switch + VOL_RAMP:.3f}),"
                      f"{g:.4f}+({ng:.4f}-{g:.4f})*(t-{switch:.3f})/{VOL_RAMP:.2f},")
-        t = switch + VOL_RAMP
+        t = switch  # 斜坡占用下一段开头，不延长时间轴
         closes += 2
     return "".join(parts) + f"{targets[-1][1]:.4f}" + ")" * closes
 
@@ -2654,6 +2654,10 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
                 f"{music_mod.describe_gaps(gaps)}\n"
                 "     在空档前加背景铺底块，或把前一个前景块的 `过渡:` 改成 `降为 BGM`"
                 "（check_script「无音乐空档」同一判据）")
+        # 同版 MV 的声画同步靠波形定，不靠人眼估时间码；定不准直接交人审（D185）
+        from . import music_sync as sync_mod
+        for line in sync_mod.align_plan(episode, music_plan):
+            print(f"  MV同步 {line}", file=sys.stderr)
     if music_plan is None:
         bgm_plan = _bgm_plan(episode, acc, starts)
     elif not has_music_blocks:

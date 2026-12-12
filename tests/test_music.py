@@ -378,6 +378,48 @@ class TestBgmOnlyBlock:
         script.write_text(body, encoding="utf-8")
         return script
 
+    def _join(self, tmp_path, start="00:12", mode="", duration=30.495, slot=""):
+        self._write(tmp_path,
+            f"## 音乐段 B1\n音乐: `测试曲甲` 完整版 {start}\n状态: 背景铺底\n{mode}\n"
+            f"## 段落 1\n配音：甲。\n{slot}\n## 段落 2\n配音：乙。\n"
+            "## 音乐段 M1\n音乐: `测试曲甲` 完整版 00:43-01:32\n过渡: 降为 BGM\n"
+            "## 段落 3\n配音：丙。\n")
+        mf = {"segments": [{"index": i, "duration": d}
+                           for i, d in enumerate((10, duration - 10, 5), 1)]}
+        return m.build_timeline(tmp_path, mf, _bgm())["tracks"][0]["events"]
+
+    @pytest.mark.parametrize("duration", [30.495, 31.455])
+    def test_同曲反推只动铺底且降音量不累加斜坡(self, tmp_path, duration):
+        from pipeline.render import _runs, _vol_expr
+        events = self._join(tmp_path, duration=duration)
+        bed, fg, tail = events
+        assert bed["t0"] == pytest.approx(43 - duration)
+        assert bed["join"] == "M1" and bed["t1"] == pytest.approx(fg["t0"])
+        assert (fg["t0"], fg["t1"], fg["at"]) == (43, 92, duration)
+        assert tail["at"] == pytest.approx(duration + 49)
+        assert len(_runs(events)) == 1
+        assert f"lt(t,{duration + 49:.3f})," in _vol_expr(events, -10)
+
+    def test_连续跨原声冻结且跳转保留(self, tmp_path):
+        from pipeline.render import _runs
+        slot = "## 原声段 C1\n来源: `SP01` 00:03-00:13\n"
+        events = self._join(tmp_path, "00:00", "同曲衔接: 连续", slot=slot)
+        assert events[0]["t0"] == pytest.approx(12.505)
+        assert events[1]["t0"] == pytest.approx(22.505)
+        assert events[2]["at"] == pytest.approx(40.495)
+        assert list(map(len, _runs(events))) == [1, 3]
+        for start, mode, want in [("00:12.125", "同曲衔接: 跳转", 12.125),
+                                  ("00:12-00:43", "", 12), ("00:01", "", 1)]:
+            bed = self._join(tmp_path, start, mode)[0]
+            assert bed["t0"] == want and "join" not in bed
+
+    def test_连续不能越过曲首或忽略显式范围(self, tmp_path):
+        with pytest.raises(SystemExit, match="曲首"):
+            self._join(tmp_path, "00:00", "同曲衔接: 连续", duration=43.2)
+        for start, mode in [("00:12-00:42", "连续"), ("00:10", "乱填")]:
+            with pytest.raises(SystemExit, match="同曲衔接"):
+                self._join(tmp_path, start, "同曲衔接: " + mode)
+
     def test_解析铺底块(self, tmp_path: Path):
         script = self._write(tmp_path,
             "## 音乐段 B1 · 前奏铺底\n\n"

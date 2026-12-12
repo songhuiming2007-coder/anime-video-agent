@@ -71,7 +71,9 @@ _SRC_SUBS = re.compile(r"^原声字幕[：:]\s*(.*?)\s*$", re.M)
 _STATUS_BGM = re.compile(r"^状态[：:]\s*背景铺底", re.M)
 # 铺底块的时间行：`音乐: `曲名` 完整版 MM:SS`（只写起点，覆盖到下一个音乐段）；
 # 也允许 `MM:SS-MM:SS` 显式封顶（封顶是明示意图，截断留空隙不算静默失败）。
-_BGM_TIME = re.compile(r"`(.+?)`.+?(\d+):(\d{2})(?:-(?:(\d+):(\d{2})|结束))?\s*$", re.M)
+_BGM_TIME = re.compile(r"`(.+?)`.+?(\d+):(\d{2}(?:\.\d+)?)(?:-(?:(\d+):(\d{2}(?:\.\d+)?)|结束))?\s*$", re.M)
+_JOIN = re.compile(r"^同曲衔接[：:][ \t]*(.*)$", re.M)
+_MV_SYNC = re.compile(r"^MV同步[：:][ \t]*(.*)$", re.M | re.I)
 # 可选展示歌名覆盖（主要用于音画同源试看块：`曲名: 六等星の夜` 或 `曲名: 无`）
 _MUSIC_DISPLAY = re.compile(r"^曲名[：:][ \t]*(.*?)[ \t]*$", re.M)
 _HEADING_WITH_TITLE = re.compile(
@@ -117,6 +119,8 @@ class MusicBlock:
     heading_title: str | None = None   # 标题 `·` 后的副题（供未写 `曲名:` 的同源音乐块兜底）
     music_display: str | None = None   # 显式 `曲名:` 覆盖（「无/关」表示隐藏右上角浮标）
     src_subs_explicit: bool = False    # 是否显式写了 `原声字幕: 开`（用于 SPxx 缺索引硬报错）
+    join: str = ""  # 空值只吸收整秒误差；连续 / 跳转明确指定意图
+    mv_sync: bool = False
 
 
 @dataclass
@@ -138,7 +142,7 @@ def _to_sec(m: int, s: str) -> float:
     return m * 60 + float(s)
 
 
-def _bed_boundary(timeline: list[dict], i: int) -> float:
+def _bed_boundary(timeline: list[dict], i: int) -> tuple[float, dict | None]:
     """下一个「真正的音乐段」开始的成片位置（铺底/降为 BGM 的覆盖终点）。
 
     **音画同源槽不算边界**——它是「让路」不是「交接」：槽前槽后是同一首床，
@@ -148,8 +152,8 @@ def _bed_boundary(timeline: list[dict], i: int) -> float:
     """
     nxt = next((x for x in timeline[i + 1:]
                 if x["kind"] == "music" and not x.get("avsync")), None)
-    return nxt["start"] if nxt else (
-        timeline[-1]["start"] + timeline[-1]["dur"])
+    end = nxt["start"] if nxt else timeline[-1]["start"] + timeline[-1]["dur"]
+    return end, nxt
 
 
 def _lets_way(film0: float, film1: float, t0: float,
@@ -206,7 +210,14 @@ def parse_script_music(path: Path) -> list[MusicBlock]:
         else:
             music_display = None
 
-        if _STATUS_BGM.search(body):
+        bed = _STATUS_BGM.search(body)
+        joins = [s.strip() for s in _JOIN.findall(body)]
+        if joins and (not bed or joins not in (["连续"], ["跳转"])):
+            raise SystemExit(f"FAIL 音乐段 {m.group(1)} 同曲衔接仅限铺底，写一次「连续」或「跳转」")
+        sync = [s.strip() for s in _MV_SYNC.findall(body)]
+        if sync and (bed or sync != ["是"] or _AVSYNC.search(body)):
+            raise SystemExit(f"FAIL 音乐段 {m.group(1)} MV同步仅限曲库前景，写一次「MV同步: 是」")
+        if bed:
             # 背景铺底块：无前景、零时长，只声明「从这里起铺哪首到哪」。
             # 不需要 `过渡:`（语义钉死：铺底到下一个音乐段）；
             # 不许带 `画面:`/`源片原声:`（不占画面槽，写了就是笔误）。
@@ -225,8 +236,12 @@ def parse_script_music(path: Path) -> list[MusicBlock]:
             if t1 is not None and t1 <= t0:
                 raise SystemExit(
                     f"FAIL 音乐段 {m.group(1)}（背景铺底）时间区间为空：{t0:.2f}-{t1:.2f}s")
+            capped = t1 is not None or tm.group().rstrip().endswith("-结束")
+            if joins == ["连续"] and capped:
+                raise SystemExit(f"FAIL 音乐段 {m.group(1)} 同曲衔接: 连续 不允许指定铺底终点")
+            join = joins[0] if joins else ("跳转" if capped else "")
             blocks.append(MusicBlock(m.group(1), tm.group(1), t0, t1, "bgm",
-                                     None, bgm_only=True,
+                                     None, bgm_only=True, join=join,
                                      heading_title=heading_title,
                                      music_display=music_display))
             continue
@@ -292,6 +307,8 @@ def parse_script_music(path: Path) -> list[MusicBlock]:
                                      src_subs_explicit=src_subs_explicit))
             continue
 
+        if sync and not _VISUAL_TC_RE.fullmatch(visual or ""):
+            raise SystemExit(f"FAIL 音乐段 {m.group(1)} MV同步需要带源片和时间码的画面行")
         title_m = _TITLE_ONLY.search(body)
         if not title_m:
             raise SystemExit(f"FAIL 音乐段 {m.group(1)} 缺 `音乐: `行")
@@ -306,7 +323,7 @@ def parse_script_music(path: Path) -> list[MusicBlock]:
         t1 = None if tm.group(4) is None else (
             _to_sec(int(tm.group(4)), tm.group(5)))
         blocks.append(MusicBlock(m.group(1), title_m.group(1), t0, t1, after,
-                                 visual, heading_title=heading_title,
+                                 visual, heading_title=heading_title, mv_sync=bool(sync),
                                  music_display=music_display))
     return blocks
 
@@ -618,8 +635,23 @@ def build_timeline(episode: Path, manifest: dict, bgm: dict, script: Path | None
             if title not in order:
                 order.append(title)
             evs = track_evs.setdefault(title, [])
-            nxt_start = _bed_boundary(timeline, i)
-            for at_, pos_, dur_ in _lets_way(it["start"], nxt_start, it["t0"], slots):
+            nxt_start, nxt = _bed_boundary(timeline, i)
+            spans = _lets_way(it["start"], nxt_start, it["t0"], slots)
+            mode = blocks[it["label"]].join
+            same = nxt and not nxt.get("bgm_only") and nxt["title"] == title
+            if mode == "连续" and (not same or not spans):
+                raise SystemExit(f"FAIL {it['label']} 同曲衔接需要有效铺底和紧随的同曲前景")
+            join = None
+            if same and spans and mode != "跳转":
+                # 旧稿只支持整秒，截断误差 <1s；更大的跳转不猜意图。
+                start = nxt["t0"] - sum(d for _, _, d in spans)
+                if mode == "连续" or abs(start - it["t0"]) < 1 - 1e-6:
+                    if start < -1e-6:
+                        raise SystemExit(f"FAIL {it['label']} 接 {nxt['label']} 反推到曲首之前，"
+                                         "请缩短铺底或明确写 同曲衔接: 跳转")
+                    spans = _lets_way(it["start"], nxt_start, max(0, start), slots)
+                    join = nxt["label"]
+            for at_, pos_, dur_ in spans:
                 if it["t1"] is not None:
                     dur_ = min(dur_, it["t1"] - pos_)
                 if dur_ <= 1e-6:
@@ -628,6 +660,8 @@ def build_timeline(episode: Path, manifest: dict, bgm: dict, script: Path | None
                                  "at": at_, "underlay": True}
                 if it.get("music_display"):
                     ev_item["music_display"] = it["music_display"]
+                if join and abs(at_ + dur_ - nxt_start) < 1e-6:
+                    ev_item["join"] = join
                 evs.append(ev_item)
             continue
         if it.get("avsync"):
@@ -645,7 +679,7 @@ def build_timeline(episode: Path, manifest: dict, bgm: dict, script: Path | None
             # BGM 从前景结束点继续，覆盖到**下一个真正的音乐段开始**
             # （BGM 是给旁白让路的铺底，旁白段落之间由下一个音乐段接管）。
             # 同源槽只让路不终止：按槽切段，槽内静音、槽后从原位接续。
-            nxt_start = _bed_boundary(timeline, i)
+            nxt_start, _ = _bed_boundary(timeline, i)
             for at_, pos_, dur_ in _lets_way(it["start"] + (t1 - t0), nxt_start,
                                              t1, slots):
                 evs.append({"t0": pos_, "t1": pos_ + dur_, "vol": "bgm",
@@ -763,6 +797,7 @@ def build_timeline(episode: Path, manifest: dict, bgm: dict, script: Path | None
                     "dur": it["dur"],
                     "vol": "foreground",
                     "visual": it["visual"],
+                    **({"mv_sync": True, "t0": it["t0"]} if blocks[it["label"]].mv_sync else {}),
                     **({"avsync": it["avsync"], "t0": it["t0"]}
                        if it.get("avsync") else {}),
                     # D86：只在关掉时带键——默认开，旧期的计划字典逐键不变
