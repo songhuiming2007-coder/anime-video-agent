@@ -70,7 +70,7 @@ import { listEpisodeTree, type EpisodeEntry, type ProjectEntry } from "./episode
 import { h5Step, HealScheduler, newH5State, type H5State, type HealExecutor, type HealTrigger } from "./heal";
 import { diagnoseDataRoot } from "./reach";
 import { loadSettings, saveSettings } from "./settings";
-import { isLongRunning, killGroup, groupAlive, pythonOf, runCore, spawnSession, type CoreResult, type SpawnTag, type Template, type TemplateArgs, type VoiceReadingArgs, REVIEW_RE } from "./spawner";
+import { disposeQueryWorker, isLongRunning, killGroup, groupAlive, pythonOf, runCore, spawnSession, type CoreResult, type SpawnTag, type Template, type TemplateArgs, type VoiceReadingArgs, REVIEW_RE } from "./spawner";
 import { resolveLlmKey, resolveWebKeys, type KeyResolution } from "./secrets";
 import { listProxyModels } from "./proxyModels";
 import { SessionError, SessionManager, type CommandName, type QuitBusy, type SessionTarget, type SessionTiming } from "./sessions";
@@ -372,6 +372,7 @@ export class HostService {
     this.humanTimers.flushAll("quit");
     for (const t of this.timers) clearInterval(t);
     this.timers = [];
+    disposeQueryWorker();
   }
 
   attach(send: (env: Envelope) => void): void {
@@ -1268,6 +1269,7 @@ export class HostService {
     const problem = validateRepoRoot(chosen); // main 已校验并由人确认；生效前按同一规则复核
     if (problem) return { changed: false, repoRoot: this.repoRoot, problem };
     // 第二段：进入切换中，代号 +1（在途只读 spawn 的结果随之作废），结束活会话并等在途 spawn 全部结束再换
+    const prevRepoRoot = this.repoRoot;
     this.switching = true;
     this.repoGen += 1;
     try {
@@ -1281,6 +1283,7 @@ export class HostService {
         await Promise.allSettled([...this.inflight]);
         if (this.inflight.size === 0) await new Promise<void>((r) => setTimeout(r, 50)); // decide 停在非 spawn 处时轮询等待
       }
+      if (prevRepoRoot) disposeQueryWorker(prevRepoRoot);
       const prevSettings = loadSettings(this.cfg.userData);
       saveSettings(this.cfg.userData, {
         version: 1,
@@ -1847,6 +1850,7 @@ export class HostService {
   /** 退出第 5 步：空闲 shutdown、忙 SIGTERM、宽限后整组 SIGKILL；此后拒绝新请求。 */
   async stopAllForQuit(): Promise<void> {
     this.sessionQuitting = true;
+    disposeQueryWorker();
     await this.sessions.stopAllForQuit();
   }
 

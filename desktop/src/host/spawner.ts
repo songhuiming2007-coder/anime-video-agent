@@ -1,6 +1,6 @@
 // spawn 闭集（Spec 8 §3.4）。desktop/ 中唯一 import node:child_process 的文件（TG-3）。
 // 全部以 argv 数组调用：shell:false、stdin ignore、detached（子进程为进程组组长）、cwd = repoRoot、环境变量白名单。
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import {
   SPAWN_KILL_GRACE_MS,
   SPAWN_LOG_MAX,
@@ -15,6 +15,8 @@ import {
   KEYCHAIN_SERVICE,
 } from "../shared/constants";
 import type { StopType } from "../shared/contracts";
+import { LineSplitter } from "../shared/jsonl";
+import { stringifyLossless } from "../shared/losslessJson";
 import { titleProblem } from "../shared/sessionTitle";
 
 export type Template =
@@ -41,6 +43,7 @@ export type Template =
   // Spec 15 §2.7：web 检索链上声明的密钥变量名（短命令，同 PROBE_KEY_ENV）
   | "PROBE_WEB_KEY_ENVS"
   // Spec 11 §3.4：02.5 编辑器 / 03.5 顺听 / 人时（S8-R13 闭集）
+  | "SCRIPT_STAT"
   | "SAVE_SCRIPT"
   | "SEAL_SCRIPT"
   | "CHECK_SCRIPT"
@@ -133,6 +136,8 @@ export interface TemplateArgs {
   PROBE_MODEL_LIST: Record<string, never>;
   PROBE_WEB_KEY_ENVS: Record<string, never>;
   // ---- Spec 11 §3.4 / Spec 12 §3.5 ----
+  /** 只读脚本指纹查询（`02-script.md` 与 `02-script.draft.md` 的 size / mtimeNs） */
+  SCRIPT_STAT: { ep: string };
   /** mtimeNs 为十进制字符串（沿用规则 8/9）；`-1/-1` 断言文件不存在（从草稿新建） */
   SAVE_SCRIPT: { ep: string; size: string; mtimeNs: string };
   SEAL_SCRIPT: { ep: string };
@@ -328,6 +333,19 @@ export function buildArgv<T extends Template>(t: T, args: TemplateArgs[T], repoR
       return { argv: [keychainExec, "find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", envName, "-w"], timeoutMs: SPAWN_TIMEOUT_SHORT_MS };
     }
     // ---- Spec 11 §3.4：停机点组件子命令（全部是 core 裸形态，不过 validate_pipeline_command） ----
+    case "SCRIPT_STAT": {
+      const { ep } = args as TemplateArgs["SCRIPT_STAT"];
+      return {
+        argv: [
+          py,
+          "-c",
+          "import sys; from pipeline.agent.query_worker import _op_script_stat; sys.exit(_op_script_stat({'ep': sys.argv[1]}))",
+          ep,
+        ],
+        timeoutMs: SPAWN_TIMEOUT_SHORT_MS,
+        stdoutMax: STATUS_STDOUT_MAX_BYTES,
+      };
+    }
     case "SAVE_SCRIPT": {
       const { ep, size, mtimeNs } = args as TemplateArgs["SAVE_SCRIPT"];
       return {
@@ -697,6 +715,322 @@ export function runArgv(
 }
 
 /**
+ * Perf v2 P3：常驻只读 Python Query Worker 硬白名单。
+ * 仅允许 6 个纯只读模板经常驻 worker 派发；所有写操作模板一律继续走独立短命子进程。
+ */
+export const QUERY_WORKER_TEMPLATES: ReadonlySet<Template> = new Set<Template>([
+  "STATUS",
+  "VOICE_INFO",
+  "AUTH_STATUS",
+  "PROBE_MODEL_LIST",
+  "PROJECT_META",
+  "SCRIPT_STAT",
+]);
+
+/** JSONL 单行上限：VOICE_INFO/AUTH_STATUS 上限 1 MiB，留 4× 余量容纳 JSON 转义与封装字段。 */
+const QUERY_WORKER_MAX_LINE_BYTES = 4 * 1024 * 1024;
+
+interface PendingQuery {
+  resolve: (r: CoreResult) => void;
+  reject: (err: Error) => void;
+  timer: NodeJS.Timeout | null;
+  stdoutMax?: number;
+}
+
+interface QueryWorkerFrame {
+  id: string;
+  ok: boolean;
+  stdout: string;
+  stderr: string;
+  returncode: number;
+  stdoutOverflow: boolean;
+}
+
+function utf8Tail(text: string, maxBytes: number): string {
+  const buf = Buffer.from(text, "utf-8");
+  if (buf.length <= maxBytes) return text;
+  let start = buf.length - maxBytes;
+  while (start < buf.length && (buf[start] & 0xc0) === 0x80) start += 1;
+  return buf.subarray(start).toString("utf-8");
+}
+
+function parseQueryWorkerFrame(line: string): QueryWorkerFrame | null {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(line);
+  } catch {
+    return null;
+  }
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const o = raw as Record<string, unknown>;
+  if (
+    typeof o.id !== "string" ||
+    typeof o.ok !== "boolean" ||
+    typeof o.stdout !== "string" ||
+    typeof o.stderr !== "string" ||
+    typeof o.returncode !== "number" ||
+    typeof o.stdoutOverflow !== "boolean"
+  ) {
+    return null;
+  }
+  return {
+    id: o.id,
+    ok: o.ok,
+    stdout: o.stdout,
+    stderr: o.stderr,
+    returncode: o.returncode,
+    stdoutOverflow: o.stdoutOverflow,
+  };
+}
+
+function setStreamRef(stream: unknown, ref: boolean): void {
+  const s = stream as { ref?: () => void; unref?: () => void } | null | undefined;
+  if (ref) s?.ref?.();
+  else s?.unref?.();
+}
+
+let querySeq = 0;
+
+class QueryWorkerHandle {
+  readonly pid: number | undefined;
+  alive = true;
+  private readonly splitter = new LineSplitter(QUERY_WORKER_MAX_LINE_BYTES);
+  private readonly pending = new Map<string, PendingQuery>();
+  private killTimer: NodeJS.Timeout | null = null;
+  private closed = false;
+
+  constructor(
+    readonly repoRoot: string,
+    readonly envKey: string,
+    private readonly child: ChildProcess,
+    private readonly onDead: () => void,
+  ) {
+    this.pid = child.pid;
+    this.updateRef();
+
+    child.stdin?.on("error", () => {
+      this.failAndDispose("query worker stdin 写入错误");
+    });
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (!this.alive) return;
+      const { lines, overflow } = this.splitter.push(chunk);
+      if (overflow) {
+        this.failAndDispose("query worker 响应行超过上限");
+        return;
+      }
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const frame = parseQueryWorkerFrame(line);
+        if (!frame) {
+          this.failAndDispose("query worker 响应协议解析失败");
+          return;
+        }
+        const entry = this.pending.get(frame.id);
+        if (!entry) {
+          this.failAndDispose(`query worker 返回未知请求 id: ${frame.id}`);
+          return;
+        }
+        this.pending.delete(frame.id);
+        if (entry.timer) clearTimeout(entry.timer);
+        this.updateRef();
+
+        const exceeded =
+          entry.stdoutMax !== undefined &&
+          !frame.stdoutOverflow &&
+          Buffer.byteLength(frame.stdout, "utf-8") > entry.stdoutMax;
+        const stdoutOverflow = frame.stdoutOverflow || exceeded;
+        entry.resolve({
+          code: frame.returncode,
+          signal: null,
+          stdoutTail: utf8Tail(frame.stdout, SPAWN_TAIL_BYTES),
+          stderrTail: utf8Tail(frame.stderr, SPAWN_TAIL_BYTES),
+          timedOut: false,
+          stdoutFull: entry.stdoutMax === undefined ? null : stdoutOverflow ? null : frame.stdout,
+          stdoutOverflow,
+        });
+      }
+    });
+
+    // stderr 仅消费防管道写满阻塞，不污染协议流
+    child.stderr?.on("data", () => undefined);
+
+    child.on("error", (err) => {
+      this.closed = true;
+      if (this.killTimer !== null) {
+        clearTimeout(this.killTimer);
+        this.killTimer = null;
+      }
+      this.failAndDispose(`query worker 启动失败: ${err.message}`);
+    });
+    child.on("close", (code, signal) => {
+      this.closed = true;
+      if (this.killTimer !== null) {
+        clearTimeout(this.killTimer);
+        this.killTimer = null;
+      }
+      this.failAndDispose(`query worker 提前退出 (code=${String(code)}, signal=${String(signal)})`);
+    });
+  }
+
+  private updateRef(): void {
+    const active = this.alive && this.pending.size > 0;
+    if (active) this.child.ref();
+    else this.child.unref();
+    setStreamRef(this.child.stdin, active);
+    setStreamRef(this.child.stdout, active);
+    setStreamRef(this.child.stderr, active);
+  }
+
+  send(op: Template, args: Record<string, unknown>, timeoutMs: number | null, stdoutMax?: number): Promise<CoreResult> {
+    if (!this.alive || !this.child.stdin || this.child.stdin.destroyed) {
+      return Promise.reject(new Error("query worker 已不可用"));
+    }
+    const id = `q${++querySeq}`;
+    const line = `${stringifyLossless({ id, op, args, ...(stdoutMax !== undefined ? { stdoutMax } : {}) })}\n`;
+    return new Promise<CoreResult>((resolve, reject) => {
+      const timer =
+        timeoutMs === null
+          ? null
+          : setTimeout(() => {
+              this.failAndDispose(`query worker 请求超时 (${op}, ${timeoutMs}ms)`);
+            }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer, stdoutMax });
+      this.updateRef();
+      try {
+        this.child.stdin!.write(line);
+      } catch (err) {
+        this.failAndDispose(`query worker 写入失败: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    });
+  }
+
+  private terminateProcessGroup(syncOnly = false): void {
+    try {
+      this.child.stdin?.end();
+    } catch {
+      /* 管道已关 */
+    }
+    if (this.closed) return;
+    const pid = this.pid;
+    if (pid === undefined) return;
+    try {
+      process.kill(-pid, "SIGTERM");
+    } catch {
+      /* 进程组已不存在 */
+    }
+    if (syncOnly) {
+      try {
+        process.kill(-pid, "SIGKILL");
+      } catch {
+        /* 进程组已不存在 */
+      }
+      return;
+    }
+    if (this.killTimer === null) {
+      this.killTimer = setTimeout(() => {
+        this.killTimer = null;
+        try {
+          process.kill(-pid, "SIGKILL");
+        } catch {
+          /* 进程组已不存在 */
+        }
+      }, SPAWN_KILL_GRACE_MS);
+      this.killTimer.unref();
+    }
+  }
+
+  failAndDispose(reason: string, syncOnly = false): void {
+    if (!this.alive) return;
+    this.alive = false;
+    this.onDead();
+    const err = new Error(reason);
+    for (const entry of this.pending.values()) {
+      if (entry.timer) clearTimeout(entry.timer);
+      entry.reject(err);
+    }
+    this.pending.clear();
+    this.terminateProcessGroup(syncOnly);
+    this.updateRef();
+  }
+}
+
+const queryWorkers = new Map<string, QueryWorkerHandle>();
+let exitHookInstalled = false;
+
+function ensureQueryWorkerExitHook(): void {
+  if (exitHookInstalled) return;
+  exitHookInstalled = true;
+  process.once("exit", () => {
+    for (const [repo, handle] of [...queryWorkers.entries()]) {
+      queryWorkers.delete(repo);
+      handle.failAndDispose("host process exit", true);
+    }
+  });
+}
+
+function getOrSpawnQueryWorker(repoRoot: string, env: Record<string, string>, envKey: string): QueryWorkerHandle {
+  ensureQueryWorkerExitHook();
+  const existing = queryWorkers.get(repoRoot);
+  if (existing && existing.alive) {
+    if (existing.envKey === envKey) return existing;
+    queryWorkers.delete(repoRoot);
+    existing.failAndDispose("query worker 环境变量变化，重建");
+  }
+  const child = spawn(pythonOf(repoRoot), ["-m", "pipeline.agent.query_worker"], {
+    shell: false,
+    stdio: ["pipe", "pipe", "pipe"],
+    detached: true,
+    cwd: repoRoot,
+    env,
+  });
+  let handle!: QueryWorkerHandle;
+  handle = new QueryWorkerHandle(repoRoot, envKey, child, () => {
+    if (queryWorkers.get(repoRoot) === handle) queryWorkers.delete(repoRoot);
+  });
+  queryWorkers.set(repoRoot, handle);
+  return handle;
+}
+
+/** 销毁指定仓库（或全部仓库）的常驻只读 query worker（切仓与 host 关闭时调用，确保零孤儿 Python 进程）。 */
+export function disposeQueryWorker(repoRoot?: string): void {
+  if (repoRoot !== undefined) {
+    const h = queryWorkers.get(repoRoot);
+    if (!h) return;
+    queryWorkers.delete(repoRoot);
+    h.failAndDispose("disposed");
+    return;
+  }
+  for (const [repo, h] of [...queryWorkers.entries()]) {
+    queryWorkers.delete(repo);
+    h.failAndDispose("disposed all");
+  }
+}
+
+/** 诊断用：返回当前仓库常驻 query worker 的 PID（无存活实例时为 null）。 */
+export function queryWorkerPid(repoRoot: string): number | null {
+  const h = queryWorkers.get(repoRoot);
+  return h && h.alive && h.pid !== undefined ? h.pid : null;
+}
+
+/** 仅允许白名单只读模板走常驻 worker；超时/崩溃/协议错误由调用方透明回退一次性 runArgv。 */
+export function queryViaWorker<T extends Template>(
+  t: T,
+  args: TemplateArgs[T],
+  repoRoot: string,
+  timeoutMs: number | null,
+  stdoutMax?: number,
+  env: Record<string, string> = childEnv(process.env, false),
+): Promise<CoreResult> {
+  if (!QUERY_WORKER_TEMPLATES.has(t)) {
+    return Promise.reject(new Error(`模板 ${t} 不在常驻只读 worker 白名单内`));
+  }
+  const envKey = stringifyLossless(env);
+  const worker = getOrSpawnQueryWorker(repoRoot, env, envKey);
+  return worker.send(t, args as Record<string, unknown>, timeoutMs, stdoutMax);
+}
+
+/**
  * 模板的长任务例外（S8-R17）：`RUN_TTS_APPLY_PATCH` **永不**向在途子进程发信号——
  * host 进程退出时该子进程是 detached 的孤儿，自行跑完（`apply_patch_lock` 的 finally 清锁）。
  * 这里只提供一个「是否长任务」的判定，宿主退出路径据此跳过收尾。
@@ -706,7 +1040,7 @@ export function isLongRunning(t: Template): boolean {
   return t === "RUN_TTS_APPLY_PATCH" || t === "RUN_TTS";
 }
 
-export function runCore<T extends Template>(
+export async function runCore<T extends Template>(
   t: T,
   args: TemplateArgs[T],
   ctx: { repoRoot: string },
@@ -715,7 +1049,20 @@ export function runCore<T extends Template>(
 ): Promise<CoreResult> {
   const { argv, timeoutMs, stdoutMax, homebrewPath } = buildArgv(t, args, ctx.repoRoot);
   recordSpawn({ template: t, argv, at: Date.now(), ...tag });
-  return runArgv(argv, timeoutMs, ctx.repoRoot, childEnv(process.env, homebrewPath === true), stdoutMax, stdinData);
+  const env = childEnv(process.env, homebrewPath === true);
+  if (
+    QUERY_WORKER_TEMPLATES.has(t) &&
+    stdinData === undefined &&
+    homebrewPath !== true &&
+    keychainExec === DEFAULT_KEYCHAIN_EXEC
+  ) {
+    try {
+      return await queryViaWorker(t, args, ctx.repoRoot, timeoutMs, stdoutMax, env);
+    } catch {
+      // worker 启动失败、协议解析出错、意外退出或单请求超时：坏 worker 已在内部 kill 并清理，透明回退一次性冷启
+    }
+  }
+  return runArgv(argv, timeoutMs, ctx.repoRoot, env, stdoutMax, stdinData);
 }
 
 /**
