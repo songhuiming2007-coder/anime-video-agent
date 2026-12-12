@@ -14,6 +14,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import functools
+import hashlib
 import json
 import math
 import os
@@ -65,6 +66,14 @@ CUT_PRESET = paths.conf("video.cut_preset", "ultrafast")
 # 音频 afade 并行线程上限：短 WAV 解码+淡入淡出极轻量，8 线程可在 M4 上把 100+ 段从 6s+ 压到 ~1s，
 # 又不会触发过多子进程调度抖动。
 AFADE_WORKERS = 8
+# 切片内容寻址缓存（Perf v2 P1，存放在期目录 05-work/clip_cache/）：
+# 显式逻辑版本号（同 SYNTH_LOGIC_VERSION 思路）：修改切片滤镜拓扑或缩放算法时递增即可整批安全失效。
+CLIP_CACHE_VERSION = "1"
+# 单期常见 60–120 切片，留 2× 余量允许同一期来回对比两版排片而不过早驱逐，同时封顶单期磁盘占用。
+CLIP_CACHE_MAX_FILES = 240
+# 普通期音频并行门槛：少于 4 个新切片时视频总耗时 <3s，起后台线程与取消同步收益低于复杂度；
+# ≥4 切片时音频准备（8–25s）可完全藏进切片时间里。
+AUDIO_PARALLEL_MIN_CUTS = 4
 
 # 字幕样式。1080p 下 54px 约等于画面高度的 5%，是竖屏解说号的常见字号；
 # MarginV 90 把字托在下方安全区内，MarginL/R 各 120 保证不顶到边——
@@ -282,10 +291,10 @@ def _spec_has_video_meta(rec: dict | None) -> bool:
 
 
 def _probe_source_spec(path: Path) -> dict:
-    """即时 probe 单个片源的色彩与扫描规格，供补丁池或老 sources.json 缺字段时回退。"""
+    """即时 probe 单个片源的分辨率、色彩与扫描规格，供补丁池或老 sources.json 缺字段时回退。"""
     out = subprocess.run(
         ["ffprobe", "-v", "error", "-select_streams", "v:0",
-         "-show_entries", "stream=color_transfer,color_primaries,color_space,field_order",
+         "-show_entries", "stream=width,height,color_transfer,color_primaries,color_space,field_order",
          "-of", "json", str(path)],
         capture_output=True, text=True, check=True,
     ).stdout
@@ -293,12 +302,17 @@ def _probe_source_spec(path: Path) -> dict:
     if not streams:
         return {}
     s = streams[0]
-    return {
+    spec: dict[str, object] = {
         "color_transfer": str(s.get("color_transfer") or "unknown"),
         "color_primaries": str(s.get("color_primaries") or "unknown"),
         "color_space": str(s.get("color_space") or "unknown"),
         "field_order": str(s.get("field_order") or "progressive"),
     }
+    if s.get("width") is not None:
+        spec["width"] = int(s["width"])
+    if s.get("height") is not None:
+        spec["height"] = int(s["height"])
+    return spec
 
 
 def _probe_cut_result(path: Path) -> tuple[int, float]:
@@ -332,6 +346,234 @@ def _probe_cut_result(path: Path) -> tuple[int, float]:
             f"FAIL {path.name} 逐包数帧非法：{streams[0]['nb_read_packets']!r}"
         ) from exc
     return n_pkts, cut_dur
+
+
+def _source_stat(path: Path) -> tuple[int, int] | None:
+    """读取源片 `(size, mtime_ns)`；不存在或无法 stat 返回 None（不启用缓存复用）。"""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return int(st.st_size), int(st.st_mtime_ns)
+
+
+def _normalize_video_spec(spec: dict | None) -> dict[str, object]:
+    """规范化影响切片像素/扫描/色彩/HDR 的片源规格字段（纯函数）。"""
+    s = spec or {}
+    w_raw = s.get("width")
+    h_raw = s.get("height")
+    return {
+        "width": int(w_raw) if w_raw is not None and not isinstance(w_raw, bool) else None,
+        "height": int(h_raw) if h_raw is not None and not isinstance(h_raw, bool) else None,
+        "color_transfer": str(s.get("color_transfer") or "unknown").strip().lower(),
+        "color_primaries": str(s.get("color_primaries") or "unknown").strip().lower(),
+        "color_space": str(s.get("color_space") or "unknown").strip().lower(),
+        "field_order": str(s.get("field_order") or "progressive").strip().lower(),
+    }
+
+
+def _clip_cache_key(
+    source: str | Path,
+    src_stat: tuple[int, int],
+    *,
+    start: float,
+    frames: int,
+    want: float,
+    ext: float = 0.0,
+    slow: float = 1.0,
+    video_spec: dict | None = None,
+    pillarbox_mode: str = "black",
+    fps: str | None = None,
+    width: int | None = None,
+    height: int | None = None,
+    cut_crf: str | int | None = None,
+    cut_preset: str | None = None,
+    version: str | None = None,
+) -> str:
+    """计算单切片内容寻址缓存键（纯函数）：完整纳入所有会影响像素或帧数的输入维度。"""
+    payload = {
+        "kind": "clip",
+        "version": str(CLIP_CACHE_VERSION if version is None else version),
+        "source": _src_cache_key(source),
+        "size": int(src_stat[0]),
+        "mtime_ns": int(src_stat[1]),
+        "start": f"{float(start) + 0.0:.6f}",
+        "frames": int(frames),
+        "want": f"{float(want) + 0.0:.6f}",
+        "ext": f"{float(ext) + 0.0:.6f}",
+        "slow": f"{float(slow) + 0.0:.6f}",
+        "video_spec": _normalize_video_spec(video_spec),
+        "pillarbox_mode": str(pillarbox_mode or "black").strip().lower(),
+        "fps": str(FPS if fps is None else fps).strip(),
+        "w": int(W if width is None else width),
+        "h": int(H if height is None else height),
+        "cut_crf": str(CUT_CRF if cut_crf is None else cut_crf).strip(),
+        "cut_preset": str(CUT_PRESET if cut_preset is None else cut_preset).strip(),
+    }
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+def _still_cache_key(
+    src_clip: str | Path,
+    src_stat: tuple[int, int],
+    *,
+    sseof: bool,
+    frames: int,
+    src_key: str | None = None,
+    fps: str | None = None,
+    width: int | None = None,
+    height: int | None = None,
+    cut_crf: str | int | None = None,
+    cut_preset: str | None = None,
+    version: str | None = None,
+) -> str:
+    """计算定格段缓存键（纯函数）：来源片段已知内容键时按内容键 + size 锚定，防 mtime 刷新造成误失配。"""
+    src_ref: dict[str, object]
+    if src_key is not None:
+        src_ref = {"src_key": src_key, "size": int(src_stat[0])}
+    else:
+        src_ref = {
+            "source": _src_cache_key(src_clip),
+            "size": int(src_stat[0]),
+            "mtime_ns": int(src_stat[1]),
+        }
+    payload = {
+        "kind": "still",
+        "version": str(CLIP_CACHE_VERSION if version is None else version),
+        "src": src_ref,
+        "sseof": bool(sseof),
+        "frames": int(frames),
+        "fps": str(FPS if fps is None else fps).strip(),
+        "w": int(W if width is None else width),
+        "h": int(H if height is None else height),
+        "cut_crf": str(CUT_CRF if cut_crf is None else cut_crf).strip(),
+        "cut_preset": str(CUT_PRESET if cut_preset is None else cut_preset).strip(),
+    }
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+def _concat_manifest_key(
+    part_keys: list[str],
+    video_frames: int,
+    video_total: float,
+    *,
+    fps: str | None = None,
+    version: str | None = None,
+) -> str:
+    """计算整轨 video.mp4 拼接清单指纹（纯函数）。"""
+    payload = {
+        "kind": "concat",
+        "version": str(CLIP_CACHE_VERSION if version is None else version),
+        "fps": str(FPS if fps is None else fps).strip(),
+        "frames": int(video_frames),
+        "total_ms": round(float(video_total) * 1000),
+        "parts": list(part_keys),
+    }
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+def _should_parallel_audio(music_plan: dict | None, new_cuts: int) -> bool:
+    """普通期（music_plan is None）且本次实际需新切片段数 >= AUDIO_PARALLEL_MIN_CUTS 时并行音频。"""
+    return music_plan is None and int(new_cuts) >= int(AUDIO_PARALLEL_MIN_CUTS)
+
+
+def _concat_entry(p: Path) -> str:
+    """生成 ffmpeg concat demuxer 文件行（支持跨目录绝对路径与单引号转义）。"""
+    escaped = str(p.resolve()).replace("'", r"'\''")
+    return f"file '{escaped}'\n"
+
+
+def _verify_cached_clip(path: Path, frames: int) -> bool:
+    """复核缓存切片存在、非空且逐包帧数与时长严丝合缝（与 cut() 守卫 2 同口径）。"""
+    try:
+        if not path.is_file() or path.stat().st_size <= 0:
+            return False
+        out_ft = _fps_to_frame_time(FPS)
+        if frame_count is _DEFAULT_FRAME_COUNT and duration is _DEFAULT_DURATION:
+            got_n, got = _probe_cut_result(path)
+        else:
+            got_n = frame_count(path)
+            got = duration(path)
+    except (OSError, SystemExit, subprocess.SubprocessError, ValueError):
+        return False
+    return got_n == frames and abs(got - frames * out_ft) <= out_ft / 2
+
+
+def _verify_cached_video(path: Path, frames: int, total: float) -> bool:
+    """复核缓存整轨 video.mp4 存在、非空且帧数与时长符合计划（与 check_video_track 同口径）。"""
+    try:
+        if not path.is_file() or path.stat().st_size <= 0:
+            return False
+        ft = _fps_to_frame_time(FPS)
+        if frame_count is _DEFAULT_FRAME_COUNT and duration is _DEFAULT_DURATION:
+            got_n, got = _probe_cut_result(path)
+        else:
+            got_n = frame_count(path)
+            got = duration(path)
+    except (OSError, SystemExit, subprocess.SubprocessError, ValueError):
+        return False
+    return got_n == frames and abs(got - total) <= ft + 1e-6
+
+
+def _atomic_cache_produce(
+    cache_dir: Path,
+    key: str,
+    seq: int,
+    fallback_dest: Path,
+    produce: Callable[[Path], None],
+) -> Path:
+    """先落同目录 `.tmp.mp4` 再 `os.replace` 原子发布 `<key>.mp4`，中断或失败绝不留半截坏文件。"""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_path = cache_dir / f"{key}.mp4"
+    tmp = cache_dir / f".{key}.{os.getpid()}.{threading.get_ident()}.{seq}.tmp.mp4"
+    try:
+        produce(tmp)
+        if tmp.is_file():
+            os.replace(tmp, cache_path)
+            return cache_path
+        return fallback_dest
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _prune_clip_cache(
+    cache_dir: Path,
+    used_names: set[str],
+    max_files: int = CLIP_CACHE_MAX_FILES,
+) -> list[Path]:
+    """按 mtime 清理超出 max_files 且本期未引用的旧孤儿缓存；本期在用切片绝不误删。"""
+    if not cache_dir.is_dir():
+        return []
+    used_existing: list[Path] = []
+    orphans: list[tuple[int, str, Path]] = []
+    for p in cache_dir.iterdir():
+        if not p.is_file() or p.suffix != ".mp4" or p.name.endswith(".tmp.mp4"):
+            continue
+        if p.name in used_names:
+            used_existing.append(p)
+            continue
+        try:
+            mtime_ns = p.stat().st_mtime_ns
+        except OSError:
+            continue
+        orphans.append((mtime_ns, p.name, p))
+    limit = max(0, int(max_files))
+    keep_orphans = max(0, limit - len(used_existing))
+    if len(orphans) <= keep_orphans:
+        return []
+    orphans.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    removed: list[Path] = []
+    for _mt, _nm, victim in orphans[keep_orphans:]:
+        try:
+            victim.unlink(missing_ok=True)
+            removed.append(victim)
+        except OSError:
+            pass
+    return removed
 
 
 def _parse_vt_quality(raw: str | int) -> str:
@@ -2149,6 +2391,9 @@ def _still_frames(
     src_cache: dict[str, tuple[float, float, float]] | None = None,
     src_specs: dict[str, dict] | None = None,
     pillarbox_mode: str = "black",
+    clip_cache_dir: Path | None = None,
+    force: bool = False,
+    cache_tracker: dict[str, object] | None = None,
 ) -> list[tuple[Path, float, float, int]]:
     """音乐段画面。
 
@@ -2161,7 +2406,7 @@ def _still_frames(
     seg_starts = sorted((s["index"], s["start"]) for s in plan["segments"])
     visual = music_visual_slots(plan)
     slots_out: list[tuple[Path, float, float, int] | None] = [None] * len(visual)
-    vis_jobs: list[tuple[int, dict, Path, int, float, float, float, float, tuple[float, float, float] | None]] = []
+    vis_jobs: list[tuple[int, dict, Path, int, float, float, float, float, tuple[float, float, float] | None, str | None]] = []
     local_cache: dict[str, tuple[float, float, float]] = (
         {_src_cache_key(k): v for k, v in src_cache.items()} if src_cache else {}
     )
@@ -2169,6 +2414,15 @@ def _still_frames(
         duration is _DEFAULT_DURATION
         and frame_time is _DEFAULT_FRAME_TIME
         and _video_tail_gap is _DEFAULT_TAIL_GAP
+    )
+    tracker_keys: dict[Path, str] | None = (
+        cache_tracker["keys"] if cache_tracker is not None else None  # type: ignore[assignment]
+    )
+    tracker_used: set[str] | None = (
+        cache_tracker["used"] if cache_tracker is not None else None  # type: ignore[assignment]
+    )
+    part_keys: dict[Path, str] = (
+        cache_tracker.get("part_keys") or {} if cache_tracker is not None else {}  # type: ignore[assignment]
     )
 
     for k, (start, dur, vis) in enumerate(visual):
@@ -2217,7 +2471,27 @@ def _still_frames(
             slot_pb = resolve_pillarbox_mode(episode, slot_pool) if slot_pool else pillarbox_mode
             clip = {"source": str(src), "start": clip_start, "dur": dur, "_pillarbox": slot_pb}
             seg_path = work / f"visual-{k:02d}.mp4"
-            vis_jobs.append((k, clip, seg_path, n, slow, avail, dur, start, info))
+            vkey: str | None = None
+            if clip_cache_dir is not None:
+                st = _source_stat(Path(src))
+                if st is not None:
+                    vkey = _clip_cache_key(
+                        src, st,
+                        start=clip_start, frames=n, want=dur, ext=0.0,
+                        slow=slow, video_spec=spec, pillarbox_mode=slot_pb,
+                    )
+                    cpath = clip_cache_dir / f"{vkey}.mp4"
+                    if not force and _verify_cached_clip(cpath, n):
+                        slots_out[k] = (cpath, dur, start, n)
+                        if tracker_keys is not None and tracker_used is not None:
+                            tracker_keys[cpath] = vkey
+                            tracker_used.add(cpath.name)
+                        continue
+                    if not force and cpath.exists():
+                        cpath.unlink(missing_ok=True)
+            if cache_tracker is not None:
+                cache_tracker["all_hits"] = False
+            vis_jobs.append((k, clip, seg_path, n, slow, avail, dur, start, info, vkey))
             continue
         prev = [idx for idx, st in seg_starts if st <= start + 1e-6]
         if not prev:
@@ -2226,6 +2500,24 @@ def _still_frames(
             src, sseof = parts_by_seg[first][0], False
         else:
             src, sseof = parts_by_seg[prev[-1]][-1], True
+        skey_still: str | None = None
+        if clip_cache_dir is not None:
+            st = _source_stat(src)
+            if st is not None:
+                skey_still = _still_cache_key(
+                    src, st, sseof=sseof, frames=n, src_key=part_keys.get(src),
+                )
+                cpath = clip_cache_dir / f"{skey_still}.mp4"
+                if not force and _verify_cached_clip(cpath, n):
+                    slots_out[k] = (cpath, dur, start, n)
+                    if tracker_keys is not None and tracker_used is not None:
+                        tracker_keys[cpath] = skey_still
+                        tracker_used.add(cpath.name)
+                    continue
+                if not force and cpath.exists():
+                    cpath.unlink(missing_ok=True)
+        if cache_tracker is not None:
+            cache_tracker["all_hits"] = False
         frame = work / f"still-{k:02d}.png"
         subprocess.run(
             ["ffmpeg", "-nostdin", "-y", "-loglevel", "error",
@@ -2239,43 +2531,73 @@ def _still_frames(
         # 黑场压扁白场溢出）；PNG 的 RGB→限幅 YUV 转换定义良好，
         # 再加 -vf format=yuv420p 显式走滤镜转换双保险。
         # 定格段用 CUT_PRESET：单帧循环帧间冗余极大，编码快且后续合成会重编。
-        subprocess.run(
-            ["ffmpeg", "-nostdin", "-y", "-loglevel", "error",
-             "-loop", "1", "-framerate", FPS, "-i", str(frame),
-             "-frames:v", str(n),
-             "-vf", "format=yuv420p",
-             "-c:v", "libx264", "-preset", CUT_PRESET, "-crf", CUT_CRF,
-             "-pix_fmt", "yuv420p", "-r", FPS, str(still)],
-            check=True, capture_output=True,
-        )
+        def _encode_still(dest: Path, _frame: Path = frame, _n: int = n) -> None:
+            subprocess.run(
+                ["ffmpeg", "-nostdin", "-y", "-loglevel", "error",
+                 "-loop", "1", "-framerate", FPS, "-i", str(_frame),
+                 "-frames:v", str(_n),
+                 "-vf", "format=yuv420p",
+                 "-c:v", "libx264", "-preset", CUT_PRESET, "-crf", CUT_CRF,
+                 "-pix_fmt", "yuv420p", "-r", FPS, str(dest)],
+                check=True, capture_output=True,
+            )
+
+        if clip_cache_dir is not None and skey_still is not None:
+            out_still = _atomic_cache_produce(clip_cache_dir, skey_still, k, still, _encode_still)
+            if (
+                tracker_keys is not None
+                and tracker_used is not None
+                and out_still == clip_cache_dir / f"{skey_still}.mp4"
+            ):
+                tracker_keys[out_still] = skey_still
+                tracker_used.add(out_still.name)
+        else:
+            _encode_still(still)
+            out_still = still
         print(f"  定格段 {k + 1}/{len(visual)}（{dur:.0f}s）", file=sys.stderr)
-        slots_out[k] = (still, dur, start, n)
+        slots_out[k] = (out_still, dur, start, n)
 
     if vis_jobs:
         def _run_vis(job):
-            k, clip, seg_path, n, slow, avail, dur, start, info = job
+            k, clip, seg_path, n, slow, avail, dur, start, info, vkey = job
             spec = src_specs.get(_src_cache_key(clip["source"])) if src_specs else None
             job_pb = str(clip.get("_pillarbox") or pillarbox_mode)
-            if spec is not None or job_pb != "black":
-                cut(
-                    clip, seg_path, slow=slow, frames=n, src_info=info,
-                    video_spec=spec, pillarbox_mode=job_pb,
-                )
+
+            def _do_vis_cut(dest: Path) -> None:
+                if spec is not None or job_pb != "black":
+                    cut(
+                        clip, dest, slow=slow, frames=n, src_info=info,
+                        video_spec=spec, pillarbox_mode=job_pb,
+                    )
+                else:
+                    cut(clip, dest, slow=slow, frames=n, src_info=info)
+
+            if clip_cache_dir is not None and vkey is not None:
+                out_p = _atomic_cache_produce(clip_cache_dir, vkey, k, seg_path, _do_vis_cut)
+                key_out = vkey if out_p == clip_cache_dir / f"{vkey}.mp4" else None
             else:
-                cut(clip, seg_path, slow=slow, frames=n, src_info=info)
-            return k, seg_path, dur, start, n, slow, avail
+                _do_vis_cut(seg_path)
+                out_p = seg_path
+                key_out = None
+            return k, out_p, dur, start, n, slow, avail, key_out
 
         if workers > 1 and len(vis_jobs) > 1:
             with ThreadPoolExecutor(max_workers=min(workers, len(vis_jobs))) as pool:
                 results = list(pool.map(_run_vis, vis_jobs))
         else:
             results = [_run_vis(job) for job in vis_jobs]
-        for k, seg_path, dur, start, n, slow, avail in results:
+        for k, seg_path, dur, start, n, slow, avail, key_out in results:
             if slow > 1.0:
                 print(f"  放慢 {slow:.2f}×（{avail:.1f}s → {dur:.1f}s）", file=sys.stderr)
+            if key_out is not None and tracker_keys is not None and tracker_used is not None:
+                tracker_keys[seg_path] = key_out
+                tracker_used.add(seg_path.name)
             slots_out[k] = (seg_path, dur, start, n)
 
     return [item for item in slots_out if item is not None]
+
+
+_DEFAULT_STILL_FRAMES = _still_frames
 
 
 def _resolve_tag(episode: Path, ep_tag: str) -> tuple[str, str]:
@@ -2462,6 +2784,7 @@ def _prepare_audio(
         )
     else:
         def _fade_one(s: dict) -> Path:
+            _check_cancel()
             src = (audio_dir / s["file"]).resolve()
             dst = work / f"v{s['index']:03d}.wav"
             subprocess.run(
@@ -2742,14 +3065,17 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
 
     work = Path(tempfile.mkdtemp(prefix="render-", dir=str(episode)))
     try:
-        # 1. 逐个切片（两道守卫在 cut 里，多线程并行加速；源文件元信息按唯一路径预探一次并缓存）
-        #    注意：不与 6 路并发 x264 切片同时启动后台音频线（2026-11 实测：同时跑会争抢 P 核与
-        #    外置 USB SSD 带宽，令 EP2 112 段 amix 从 4.6s 拖到 49.8s、切片总核时增 36%）；
-        #    改在切片完成后立即起后台音频线，与步骤 2 的音乐段画面 / concat / check_video_track 重叠。
+        # 1. 切片内容寻址缓存（05-work/clip_cache/）+ 逐个切片 + 普通期音频并行（Perf v2 P1）：
+        #    - 仅在 force=False 时复用命中且经 _probe_cut_result 复核通过的缓存切片；
+        #      坏文件或尺寸异常静默丢弃重切，写入走 .tmp.mp4 + os.replace 原子落盘；
+        #    - 普通期（music_plan is None）实际需新切片段数 >= AUDIO_PARALLEL_MIN_CUTS 时，
+        #      后台单线程预跑 _prepare_audio 与切片重叠（同时收窄切片并发留出核与 I/O 余量）；
+        #    - 试听期（music_plan is not None）仍于步骤 2 启动后台音频线与 _still_frames 重叠，
+        #      避免 112 段 amix 与 6 路切片同抢 P 核和外置盘带宽。
+        cache_work = episode / "05-work"
+        clip_cache_dir = cache_work / "clip_cache"
         clips_flat = [c for s in segments for c in s["clips"]]
         n = len(clips_flat)
-        jobs = [(c, work / f"c{i:03d}.mp4", nf)
-                for i, (c, nf) in enumerate(zip(clips_flat, clip_frames), 1)]
         workers = min(6, os.cpu_count() or 1)
         src_cache: dict[str, tuple[float, float, float]] = {}
         if (
@@ -2777,62 +3103,192 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
                 elif missing_specs:
                     src_specs[missing_specs[0]] = _probe_source_spec(Path(missing_specs[0]))
 
-        def _do_cut(j):
-            skey = _src_cache_key(j[0]["source"])
+        src_stats: dict[str, tuple[int, int] | None] = {}
+        planned: list[dict] = []
+        for idx, (c, nf) in enumerate(zip(clips_flat, clip_frames), 1):
+            skey = _src_cache_key(c["source"])
+            if skey not in src_stats:
+                src_stats[skey] = _source_stat(Path(c["source"]))
+            st = src_stats[skey]
             spec = src_specs.get(skey)
-            clip_pool = j[0].get("anime") or pool_name
+            clip_pool = c.get("anime") or pool_name
             clip_pb = resolve_pillarbox_mode(episode, clip_pool)
-            if spec is not None or clip_pb != "black":
-                cut(
-                    j[0], j[1], frames=j[2], src_info=src_cache.get(skey),
-                    video_spec=spec, pillarbox_mode=clip_pb,
+            ext = round(float(c.get("extend", 0.0)), 3)
+            ckey: str | None = None
+            cpath: Path | None = None
+            if st is not None:
+                ckey = _clip_cache_key(
+                    c["source"], st,
+                    start=c["start"], frames=nf, want=c["dur"], ext=ext,
+                    slow=1.0, video_spec=spec, pillarbox_mode=clip_pb,
                 )
-            else:
-                cut(j[0], j[1], frames=j[2], src_info=src_cache.get(skey))
-            return j[1]
+                cpath = clip_cache_dir / f"{ckey}.mp4"
+            planned.append({
+                "idx": idx,
+                "clip": c,
+                "fallback_dest": work / f"c{idx:03d}.mp4",
+                "frames": nf,
+                "skey": skey,
+                "spec": spec,
+                "clip_pb": clip_pb,
+                "cache_key": ckey,
+                "cache_path": cpath,
+                "hit": False,
+            })
 
-        # 进度在主线程打印：工作线程只干活。`done_cnt += 1` 放 worker 里是非原子
-        # 的 read-add-write，6 线程共享会丢计数（GIL 不保证连贯）。
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            parts = []
-            for i, dest in enumerate(pool.map(_do_cut, jobs), 1):
-                parts.append(dest)
-                print(f"\r  切片 {i}/{n}", end="", flush=True)
-        print()
+        if not force:
+            candidates = [item for item in planned if item["cache_path"] is not None and item["cache_path"].is_file()]
+            if candidates:
+                def _check_hit(item: dict) -> tuple[dict, bool]:
+                    return item, _verify_cached_clip(item["cache_path"], item["frames"])
 
-        # 2. 拼画面轨 + 音频轨（步骤 3–4.5 + loudnorm 测量）。
-        #
-        # 段落切片、定格段、OP 画面段全部用同一组编码参数
-        # （cut 的 -vf/-r 与定格段的 -framerate/-r 都来自同一常量），
-        # 所以统一走 concat demuxer + `-c copy`，秒级完成，不做全量重编码。
-        # - 试听型（music_plan is not None）：步骤 2 的 `_still_frames` 切片耗时数十秒，
-        #   与后台 `_prepare_audio` 重叠执行，同时把 `_still_frames` 并发收窄至 ≤4 留出核与 I/O 余量；
-        #   若视频轨前置报错则立刻 cancel + shutdown(wait=False) 不阻塞异常传播。
-        # - 普通期（music_plan is None）：步骤 2 仅 concat + 校验（<1s），无重叠收益，顺序执行更干净。
+                if len(candidates) > 1 and workers > 1:
+                    with ThreadPoolExecutor(max_workers=min(workers, len(candidates))) as vpool:
+                        checked = list(vpool.map(_check_hit, candidates))
+                else:
+                    checked = [_check_hit(item) for item in candidates]
+                for item, ok in checked:
+                    if ok:
+                        item["hit"] = True
+                    else:
+                        item["cache_path"].unlink(missing_ok=True)
+
+        miss_items = [item for item in planned if not item["hit"]]
+        hit_count = n - len(miss_items)
+        all_segment_hits = (n > 0 and hit_count == n)
+
         video = work / "video.mp4"
         audio_pool: ThreadPoolExecutor | None = None
         audio_fut = None
         audio_cancel = threading.Event()
-        if music_plan is not None:
+        if _should_parallel_audio(music_plan, len(miss_items)):
             audio_pool = ThreadPoolExecutor(max_workers=1)
             audio_fut = audio_pool.submit(
                 _prepare_audio, episode, audio_dir, manifest, music_plan, bgm_plan, work,
                 cancel=audio_cancel,
             )
+
+        part_cache_keys: dict[Path, str] = {}
+        used_cache_names: set[str] = set()
+        used_cache_paths: set[Path] = set()
         try:
+            parts: list[Path | None] = [None] * n
+            for item in planned:
+                if item["hit"]:
+                    p = item["cache_path"]
+                    parts[item["idx"] - 1] = p
+                    part_cache_keys[p] = item["cache_key"]
+                    used_cache_names.add(p.name)
+                    used_cache_paths.add(p)
+
+            if miss_items:
+                def _do_cut_item(item: dict) -> tuple[int, Path, str | None]:
+                    c = item["clip"]
+                    spec = item["spec"]
+                    clip_pb = item["clip_pb"]
+                    nf = item["frames"]
+                    sinfo = src_cache.get(item["skey"])
+
+                    def _run_cut(dest: Path) -> None:
+                        if spec is not None or clip_pb != "black":
+                            cut(
+                                c, dest, frames=nf, src_info=sinfo,
+                                video_spec=spec, pillarbox_mode=clip_pb,
+                            )
+                        else:
+                            cut(c, dest, frames=nf, src_info=sinfo)
+
+                    try:
+                        ckey = item["cache_key"]
+                        if ckey is not None:
+                            out_p = _atomic_cache_produce(
+                                clip_cache_dir, ckey, item["idx"], item["fallback_dest"], _run_cut,
+                            )
+                            return item["idx"], out_p, (ckey if out_p == item["cache_path"] else None)
+                        _run_cut(item["fallback_dest"])
+                        return item["idx"], item["fallback_dest"], None
+                    except BaseException:
+                        audio_cancel.set()
+                        raise
+
+                # 与后台音频线重叠时收窄并发留出核与外置盘带宽余量，进度仍在主线程顺序打印
+                cut_workers = max(1, min(workers - 2, 4)) if audio_pool is not None else workers
+                done_so_far = hit_count
+                if len(miss_items) > 1 and cut_workers > 1:
+                    with ThreadPoolExecutor(max_workers=min(cut_workers, len(miss_items))) as pool:
+                        for idx, dest, ckey in pool.map(_do_cut_item, miss_items):
+                            parts[idx - 1] = dest
+                            if ckey is not None:
+                                part_cache_keys[dest] = ckey
+                                used_cache_names.add(dest.name)
+                                used_cache_paths.add(dest)
+                            done_so_far += 1
+                            print(f"\r  切片 {done_so_far}/{n}", end="", flush=True)
+                else:
+                    for item in miss_items:
+                        idx, dest, ckey = _do_cut_item(item)
+                        parts[idx - 1] = dest
+                        if ckey is not None:
+                            part_cache_keys[dest] = ckey
+                            used_cache_names.add(dest.name)
+                            used_cache_paths.add(dest)
+                        done_so_far += 1
+                        print(f"\r  切片 {done_so_far}/{n}", end="", flush=True)
+                print()
+            elif n > 0:
+                print(f"  切片缓存全命中（{hit_count}/{n}）", file=sys.stderr)
+
+            parts_ready: list[Path] = [p for p in parts if p is not None]
+
+            # 2. 拼画面轨 + 音频轨（步骤 3–4.5 + loudnorm 测量）。
+            #
+            # 段落切片、定格段、OP 画面段全部用同一组编码参数
+            # （cut 的 -vf/-r 与定格段的 -framerate/-r 都来自同一常量），
+            # 所以统一走 concat demuxer + `-c copy`，秒级完成，不做全量重编码；
+            # 若全部片段 + 定格段 100% 命中且拼接清单指纹一致、已有 05-work/video.mp4
+            # 经复核通过则跳过拼接（仍跑完整 check_video_track 与最终合成）。
+            if music_plan is not None:
+                audio_pool = ThreadPoolExecutor(max_workers=1)
+                audio_fut = audio_pool.submit(
+                    _prepare_audio, episode, audio_dir, manifest, music_plan, bgm_plan, work,
+                    cancel=audio_cancel,
+                )
+
+            all_hits = all_segment_hits
             if music_plan is not None:
                 parts_by_seg: dict[int, list[Path]] = {}
                 i = 0
                 for s in segments:
-                    parts_by_seg[s["index"]] = parts[i:i + len(s["clips"])]
+                    parts_by_seg[s["index"]] = parts_ready[i:i + len(s["clips"])]
                     i += len(s["clips"])
                 # 与后台音频线重叠时留出 2 核与外置盘带宽余量，避免 6 路 x264 拖慢 amix/loudnorm
                 still_workers = max(1, min(workers - 2, 4))
-                stills = _still_frames(
-                    episode, music_plan, parts_by_seg, work,
-                    workers=still_workers, src_cache=src_cache,
-                    src_specs=src_specs, pillarbox_mode=pillarbox_mode,
-                )
+                still_cache_tracker: dict[str, object] = {
+                    "part_keys": part_cache_keys,
+                    "keys": {},
+                    "used": set(),
+                    "all_hits": True,
+                }
+                if _still_frames is _DEFAULT_STILL_FRAMES:
+                    stills = _still_frames(
+                        episode, music_plan, parts_by_seg, work,
+                        workers=still_workers, src_cache=src_cache,
+                        src_specs=src_specs, pillarbox_mode=pillarbox_mode,
+                        clip_cache_dir=clip_cache_dir, force=force,
+                        cache_tracker=still_cache_tracker,
+                    )
+                else:
+                    still_cache_tracker["all_hits"] = False
+                    stills = _still_frames(
+                        episode, music_plan, parts_by_seg, work,
+                        workers=still_workers, src_cache=src_cache,
+                        src_specs=src_specs, pillarbox_mode=pillarbox_mode,
+                    )
+                for p_s, k_s in still_cache_tracker["keys"].items():  # type: ignore[union-attr]
+                    part_cache_keys[p_s] = k_s
+                    used_cache_paths.add(p_s)
+                used_cache_names.update(still_cache_tracker["used"])  # type: ignore[arg-type]
+                all_hits = all_hits and bool(still_cache_tracker["all_hits"])
                 # 按成片时间交错：段落切片序列与定格段按起点排序后依次 concat。
                 elems: list[tuple[float, list[Path]]] = [
                     (seg_span[s["index"]][0], parts_by_seg[s["index"]])
@@ -2842,17 +3298,68 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
                 elems.sort(key=lambda e: e[0])
                 concat_parts = [f for _at, files in elems for f in files]
             else:
-                concat_parts = parts
-            lst = work / "concat.txt"
-            lst.write_text("".join(f"file '{p.name}'\n" for p in concat_parts),
-                           encoding="utf-8")
-            print(f"  拼画面轨（{len(concat_parts)} 段）…", file=sys.stderr)
-            subprocess.run(
-                ["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-f", "concat",
-                 "-safe", "0", "-i", str(lst), "-c", "copy", str(video)],
-                check=True, capture_output=True, cwd=work,
+                concat_parts = parts_ready
+
+            concat_keys = [part_cache_keys.get(p) for p in concat_parts]
+            concat_sig = (
+                _concat_manifest_key([k for k in concat_keys if k is not None], video_frames, video_total)
+                if concat_parts and all(k is not None for k in concat_keys)
+                else None
             )
-            check_video_track(video, video_frames, video_total)
+            cached_video = cache_work / "video.mp4"
+            cached_video_sig = cache_work / "video.sig"
+            reused_video = False
+            if (
+                not force
+                and all_hits
+                and concat_sig is not None
+                and cached_video.is_file()
+                and cached_video_sig.is_file()
+            ):
+                try:
+                    stored_sig = cached_video_sig.read_text(encoding="utf-8").strip()
+                except OSError:
+                    stored_sig = ""
+                if stored_sig == concat_sig and _verify_cached_video(cached_video, video_frames, video_total):
+                    video = cached_video
+                    reused_video = True
+                    print(f"  复用画面轨（{len(concat_parts)} 段全命中）", file=sys.stderr)
+                else:
+                    cached_video_sig.unlink(missing_ok=True)
+
+            if not reused_video:
+                lst = work / "concat.txt"
+                lst.write_text("".join(_concat_entry(p) for p in concat_parts),
+                               encoding="utf-8")
+                print(f"  拼画面轨（{len(concat_parts)} 段）…", file=sys.stderr)
+                if concat_sig is not None:
+                    cache_work.mkdir(parents=True, exist_ok=True)
+                    tmp_video = cache_work / f".video.{os.getpid()}.{threading.get_ident()}.tmp.mp4"
+                    try:
+                        subprocess.run(
+                            ["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-f", "concat",
+                             "-safe", "0", "-i", str(lst), "-c", "copy", str(tmp_video)],
+                            check=True, capture_output=True, cwd=work,
+                        )
+                        check_video_track(tmp_video, video_frames, video_total)
+                        if tmp_video.is_file():
+                            os.replace(tmp_video, cached_video)
+                            paths.atomic_write(cached_video_sig, concat_sig)
+                            video = cached_video
+                        else:
+                            video = tmp_video
+                    except BaseException:
+                        tmp_video.unlink(missing_ok=True)
+                        raise
+                else:
+                    subprocess.run(
+                        ["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-f", "concat",
+                         "-safe", "0", "-i", str(lst), "-c", "copy", str(video)],
+                        check=True, capture_output=True, cwd=work,
+                    )
+                    check_video_track(video, video_frames, video_total)
+            else:
+                check_video_track(video, video_frames, video_total)
         except BaseException:
             if audio_pool is not None:
                 audio_cancel.set()
@@ -2978,6 +3485,16 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
             agent_dir = episode / "_agent"
             agent_dir.mkdir(exist_ok=True)
             os.replace(clean_top_tmp, agent_dir / "hud_clean_top.mp4")
+        # 渲染完成后刷新本期在用切片的 mtime，并按上限清理超出 CLIP_CACHE_MAX_FILES 的未引用旧孤儿缓存；
+        # 无论 keep=False 或 keep=True，05-work/clip_cache/ 均随期留存并受上限约束，
+        # keep 仅控制本次临时工作目录 render-XXXXXX/ 是否保留。
+        for p in used_cache_paths:
+            try:
+                os.utime(p, None)
+            except OSError:
+                pass
+        if clip_cache_dir.is_dir():
+            _prune_clip_cache(clip_cache_dir, used_cache_names, CLIP_CACHE_MAX_FILES)
         return out_video
     finally:
         if keep:

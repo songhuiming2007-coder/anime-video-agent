@@ -1800,5 +1800,388 @@ class TestM2SoundbiteStereoAndSpSubs:
             render.run(ep)
 
 
+class TestP1ClipCacheAndParallelAudio:
+    """Perf v2 P1：切片内容寻址缓存、原子落盘与命中复核、整轨 video.mp4 复用、孤儿裁剪与普通期音频并行。"""
+
+    def test_clip_cache_key对全部输入维度逐维敏感(self, tmp_path: Path, monkeypatch):
+        src_a = tmp_path / "dir" / "ep01.mkv"
+        src_a.parent.mkdir(parents=True)
+        src_a.write_bytes(b"a")
+        src_b = tmp_path / "dir" / "ep02.mkv"
+        src_b.write_bytes(b"b")
+        base_spec = {
+            "width": 1920,
+            "height": 1080,
+            "color_transfer": "bt709",
+            "color_primaries": "bt709",
+            "color_space": "bt709",
+            "field_order": "progressive",
+        }
+        base_kwargs = dict(
+            start=12.5,
+            frames=72,
+            want=3.0,
+            ext=0.0,
+            slow=1.0,
+            video_spec=base_spec,
+            pillarbox_mode="black",
+            fps="24000/1001",
+            width=1920,
+            height=1080,
+            cut_crf="12",
+            cut_preset="ultrafast",
+            version="1",
+        )
+        base = render._clip_cache_key(src_a, (1000, 111_000), **base_kwargs)
+
+        # 等价相对路径归一化后必须命中同一键
+        monkeypatch.chdir(tmp_path)
+        same_rel = render._clip_cache_key(Path("dir/../dir/ep01.mkv"), (1000, 111_000), **base_kwargs)
+        assert same_rel == base
+        # 大小写/空白差异在 video_spec 规范化后等价
+        same_norm = render._clip_cache_key(
+            src_a, (1000, 111_000),
+            **{**base_kwargs, "video_spec": {**base_spec, "color_transfer": " BT709 ", "field_order": "PROGRESSIVE"}},
+        )
+        assert same_norm == base
+
+        # 逐维改动：每一维改变都必须产出不同键
+        mutations: list[tuple[str, str]] = [
+            ("source", render._clip_cache_key(src_b, (1000, 111_000), **base_kwargs)),
+            ("size", render._clip_cache_key(src_a, (1001, 111_000), **base_kwargs)),
+            ("mtime_ns", render._clip_cache_key(src_a, (1000, 111_001), **base_kwargs)),
+            ("start", render._clip_cache_key(src_a, (1000, 111_000), **{**base_kwargs, "start": 12.6})),
+            ("frames", render._clip_cache_key(src_a, (1000, 111_000), **{**base_kwargs, "frames": 73})),
+            ("want", render._clip_cache_key(src_a, (1000, 111_000), **{**base_kwargs, "want": 3.1})),
+            ("ext", render._clip_cache_key(src_a, (1000, 111_000), **{**base_kwargs, "ext": 0.5})),
+            ("slow", render._clip_cache_key(src_a, (1000, 111_000), **{**base_kwargs, "slow": 1.5})),
+            ("spec.width", render._clip_cache_key(
+                src_a, (1000, 111_000), **{**base_kwargs, "video_spec": {**base_spec, "width": 1280}},
+            )),
+            ("spec.height", render._clip_cache_key(
+                src_a, (1000, 111_000), **{**base_kwargs, "video_spec": {**base_spec, "height": 720}},
+            )),
+            ("spec.color_transfer(HDR)", render._clip_cache_key(
+                src_a, (1000, 111_000), **{**base_kwargs, "video_spec": {**base_spec, "color_transfer": "smpte2084"}},
+            )),
+            ("spec.color_primaries", render._clip_cache_key(
+                src_a, (1000, 111_000), **{**base_kwargs, "video_spec": {**base_spec, "color_primaries": "bt2020"}},
+            )),
+            ("spec.color_space", render._clip_cache_key(
+                src_a, (1000, 111_000), **{**base_kwargs, "video_spec": {**base_spec, "color_space": "bt2020nc"}},
+            )),
+            ("spec.field_order", render._clip_cache_key(
+                src_a, (1000, 111_000), **{**base_kwargs, "video_spec": {**base_spec, "field_order": "tt"}},
+            )),
+            ("pillarbox_mode", render._clip_cache_key(
+                src_a, (1000, 111_000), **{**base_kwargs, "pillarbox_mode": "blur"},
+            )),
+            ("fps", render._clip_cache_key(src_a, (1000, 111_000), **{**base_kwargs, "fps": "30"})),
+            ("width", render._clip_cache_key(src_a, (1000, 111_000), **{**base_kwargs, "width": 1280})),
+            ("height", render._clip_cache_key(src_a, (1000, 111_000), **{**base_kwargs, "height": 720})),
+            ("cut_crf", render._clip_cache_key(src_a, (1000, 111_000), **{**base_kwargs, "cut_crf": "15"})),
+            ("cut_preset", render._clip_cache_key(src_a, (1000, 111_000), **{**base_kwargs, "cut_preset": "fast"})),
+            ("version", render._clip_cache_key(src_a, (1000, 111_000), **{**base_kwargs, "version": "2"})),
+        ]
+        for dim, key in mutations:
+            assert key != base, f"维度 {dim} 变更后缓存键未变化"
+
+        # 默认读取模块全局常量：改模块常量同样换键
+        k_mod = render._clip_cache_key(src_a, (1000, 111_000), start=1.0, frames=24, want=1.0)
+        monkeypatch.setattr(render, "CLIP_CACHE_VERSION", "99")
+        assert render._clip_cache_key(src_a, (1000, 111_000), start=1.0, frames=24, want=1.0) != k_mod
+
+        # 定格段缓存键对来源键、size、sseof、帧数与版本敏感
+        sk0 = render._still_cache_key(src_a, (500, 111), sseof=True, frames=24, src_key="k1")
+        assert render._still_cache_key(src_a, (500, 999), sseof=True, frames=24, src_key="k1") == sk0
+        assert render._still_cache_key(src_a, (501, 111), sseof=True, frames=24, src_key="k1") != sk0
+        assert render._still_cache_key(src_a, (500, 111), sseof=True, frames=24, src_key="k2") != sk0
+        assert render._still_cache_key(src_a, (500, 111), sseof=False, frames=24, src_key="k1") != sk0
+        assert render._still_cache_key(src_a, (500, 111), sseof=True, frames=25, src_key="k1") != sk0
+        assert render._still_cache_key(src_a, (500, 111), sseof=True, frames=24, src_key="k1", version="2") != sk0
+
+        # 拼接清单指纹对顺序、帧数、总时长与版本敏感
+        ck0 = render._concat_manifest_key(["k1", "k2"], 48, 2.0)
+        assert render._concat_manifest_key(["k2", "k1"], 48, 2.0) != ck0
+        assert render._concat_manifest_key(["k1", "k2"], 49, 2.0) != ck0
+        assert render._concat_manifest_key(["k1", "k2"], 48, 2.1) != ck0
+        assert render._concat_manifest_key(["k1", "k2"], 48, 2.0, version="2") != ck0
+
+        # 普通期并行阈值纯函数边界
+        assert render._should_parallel_audio(None, render.AUDIO_PARALLEL_MIN_CUTS - 1) is False
+        assert render._should_parallel_audio(None, render.AUDIO_PARALLEL_MIN_CUTS) is True
+        assert render._should_parallel_audio({"total_duration": 10.0}, 10) is False
+
+    def test_原子落盘失败清tmp且不毁旧缓存(self, tmp_path: Path):
+        cache_dir = tmp_path / "clip_cache"
+        cache_dir.mkdir()
+        key = "abc123"
+        target = cache_dir / f"{key}.mp4"
+        target.write_bytes(b"old-good")
+
+        def fail_halfway(tmp: Path) -> None:
+            assert tmp.name.endswith(".tmp.mp4")
+            tmp.write_bytes(b"half-written")
+            raise KeyboardInterrupt("aborted")
+
+        with pytest.raises(KeyboardInterrupt):
+            render._atomic_cache_produce(cache_dir, key, 1, tmp_path / "fb.mp4", fail_halfway)
+        assert target.read_bytes() == b"old-good"
+        assert not list(cache_dir.glob("*.tmp.mp4"))
+
+        # 成功路径原子替换且无 .tmp.mp4 残留
+        out = render._atomic_cache_produce(
+            cache_dir, key, 2, tmp_path / "fb.mp4", lambda tmp: tmp.write_bytes(b"new-good"),
+        )
+        assert out == target and target.read_bytes() == b"new-good"
+        assert not list(cache_dir.glob("*.tmp.mp4"))
+
+    def test_孤儿缓存按mtime上限裁剪且绝不误删本期在用切片(self, tmp_path: Path):
+        import os as _os
+
+        cache_dir = tmp_path / "clip_cache"
+        cache_dir.mkdir()
+        used_a = cache_dir / "used_a.mp4"
+        used_b = cache_dir / "used_b.mp4"
+        orphans = [cache_dir / f"orphan_{i}.mp4" for i in range(5)]
+        tmp_active = cache_dir / ".in_progress.tmp.mp4"
+        for p in (used_a, used_b, *orphans, tmp_active):
+            p.write_bytes(b"x")
+        # 故意把在用切片设为最旧 mtime，证明在用保护优先于 mtime 排序
+        _os.utime(used_a, ns=(100, 100))
+        _os.utime(used_b, ns=(200, 200))
+        for i, p in enumerate(orphans):
+            t_ns = (i + 10) * 1_000_000_000
+            _os.utime(p, ns=(t_ns, t_ns))
+
+        # 上限 4：2 个在用 + 保留最新 2 个孤儿（orphan_3, orphan_4），删除最旧 3 个（orphan_0..2）
+        removed = render._prune_clip_cache(cache_dir, {"used_a.mp4", "used_b.mp4"}, max_files=4)
+        assert {p.name for p in removed} == {"orphan_0.mp4", "orphan_1.mp4", "orphan_2.mp4"}
+        assert used_a.exists() and used_b.exists()
+        assert (cache_dir / "orphan_3.mp4").exists() and (cache_dir / "orphan_4.mp4").exists()
+        assert tmp_active.exists()  # 进行中的 .tmp.mp4 不被误删
+
+        # 在用数本身超过上限时：全部在用保留，剩余孤儿全部清理
+        removed2 = render._prune_clip_cache(cache_dir, {"used_a.mp4", "used_b.mp4"}, max_files=1)
+        assert {p.name for p in removed2} == {"orphan_3.mp4", "orphan_4.mp4"}
+        assert used_a.exists() and used_b.exists()
+
+    @needs_ffmpeg
+    def test_真实ffmpeg_缓存命中与整轨复用_坏缓存拦截重切_force旁路_keep契约(self, tmp_path: Path, monkeypatch):
+        """端到端真实 ffmpeg（零 mock）：验证冷渲落盘、热渲 0 次重切 + 跳过拼接、
+        0 字节与错帧数坏缓存拦截自动重切、force=True 强制旁路刷新，以及 keep=False/True 契约。"""
+        monkeypatch.setattr(render, "W", 160)
+        monkeypatch.setattr(render, "H", 90)
+        monkeypatch.setattr(render, "MARGIN_LR", 10)
+        monkeypatch.setattr(render, "MARGIN_V", 10)
+        monkeypatch.setattr(render, "FONT_SIZE", 12)
+        monkeypatch.setattr(render, "ENCODER", "libx264")
+        monkeypatch.setattr(render, "PRESET", "ultrafast")
+
+        src = tmp_path / "src.mp4"
+        _ff("-f", "lavfi", "-i", "testsrc2=size=160x90:rate=24000/1001:duration=6.0",
+            "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "ultrafast", str(src))
+        ep = tmp_path / "ep"
+        (ep / "03-audio").mkdir(parents=True)
+        (ep / "01-topic.md").write_text("类型: 杂谈\n", encoding="utf-8")
+        man, segs = [], []
+        for i, st in enumerate((0.0, 2.0), 1):
+            wav = ep / "03-audio" / f"{i:02d}.wav"
+            _ff("-f", "lavfi", "-i", f"sine=frequency={300 + i * 50}:sample_rate=48000",
+                "-t", "1.5", "-ac", "1", str(wav))
+            d = render.duration(wav)
+            man.append({"index": i, "file": wav.name, "duration": d, "text": f"第{i}段。", "sentences": None})
+            segs.append({"index": i, "status": "ok", "duration": d, "text": f"第{i}段。",
+                         "clips": [{"source": str(src), "start": st, "dur": d}]})
+        (ep / "03-audio" / "manifest.json").write_text(json.dumps({"segments": man}), encoding="utf-8")
+        (ep / "04-clips.approved.json").write_text(json.dumps({"segments": segs}), encoding="utf-8")
+
+        real_cut = render.cut
+        real_sub_run = render.subprocess.run
+        real_check_vt = render.check_video_track
+
+        cut_calls: list[Path] = []
+        concat_calls: list[list[str]] = []
+        check_vt_calls: list[int] = []
+
+        def spy_cut(clip, dest, *a, **kw):
+            cut_calls.append(dest)
+            return real_cut(clip, dest, *a, **kw)
+
+        def spy_sub_run(cmd, *a, **kw):
+            if isinstance(cmd, (list, tuple)) and "-f" in cmd and "concat" in cmd and any("concat.txt" in str(x) for x in cmd):
+                concat_calls.append(list(cmd))
+            return real_sub_run(cmd, *a, **kw)
+
+        def spy_check_vt(v, f, total):
+            check_vt_calls.append(f)
+            return real_check_vt(v, f, total)
+
+        monkeypatch.setattr(render, "cut", spy_cut)
+        monkeypatch.setattr(render.subprocess, "run", spy_sub_run)
+        monkeypatch.setattr(render, "check_video_track", spy_check_vt)
+
+        # 1. 冷渲：切 2 片、拼 1 次、写入 05-work/clip_cache 与 05-work/video.mp4；keep=False 清 render-*
+        out1 = render.run(ep, keep=False)
+        assert out1.is_file()
+        assert len(cut_calls) == 2
+        assert len(concat_calls) == 1
+        assert len(check_vt_calls) == 1
+        cache_dir = ep / "05-work" / "clip_cache"
+        cached_files = sorted(p for p in cache_dir.glob("*.mp4") if not p.name.endswith(".tmp.mp4"))
+        assert len(cached_files) == 2
+        assert (ep / "05-work" / "video.mp4").is_file()
+        assert (ep / "05-work" / "video.sig").is_file()
+        assert not list(ep.glob("render-*"))
+
+        # 2. 热渲：100% 命中，0 次重切、跳过拼接，仍跑 check_video_track 与最终合成
+        cut_calls.clear()
+        concat_calls.clear()
+        check_vt_calls.clear()
+        out2 = render.run(ep, keep=False)
+        assert out2.is_file()
+        assert len(cut_calls) == 0, "全命中二次渲染不应重切任何片段"
+        assert len(concat_calls) == 0, "整轨 video.mp4 清单指纹一致且校验通过时应跳过拼接"
+        assert len(check_vt_calls) == 1, "复用 video.mp4 仍必须运行 check_video_track 守卫"
+
+        # 2.5 整轨 video.mp4 损坏但单片全命中：跳过重切，自动复核拦截并重拼 video.mp4
+        (ep / "05-work" / "video.mp4").write_bytes(b"")
+        cut_calls.clear()
+        concat_calls.clear()
+        out2b = render.run(ep, keep=False)
+        assert out2b.is_file()
+        assert len(cut_calls) == 0, "单片缓存完好时不应重切"
+        assert len(concat_calls) == 1, "损坏的 video.mp4 必须被复核拦截并重新拼接"
+        assert (ep / "05-work" / "video.mp4").stat().st_size > 0
+
+        # 3. 损坏缓存拦截：切片 1 置 0 字节，切片 2 替换为帧数不符（仅 5 帧）的真实 mp4
+        wrong_frames_mp4 = tmp_path / "wrong5.mp4"
+        _ff("-f", "lavfi", "-i", "color=c=black:s=160x90:r=24000/1001", "-frames:v", "5",
+            "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "ultrafast", str(wrong_frames_mp4))
+        cached_files[0].write_bytes(b"")
+        shutil.copyfile(wrong_frames_mp4, cached_files[1])
+        cut_calls.clear()
+        concat_calls.clear()
+        out3 = render.run(ep, keep=False)
+        assert out3.is_file()
+        assert len(cut_calls) == 2, "0 字节与错帧数缓存必须被复核拦截并自动重切"
+        assert len(concat_calls) == 1
+        for cf in cached_files:
+            assert cf.stat().st_size > 0
+            assert render.frame_count(cf) > 5
+
+        # 4. force=True 强制旁路缓存并刷新；同时验证 keep=True 保留 render-* 目录
+        cut_calls.clear()
+        concat_calls.clear()
+        out4 = render.run(ep, keep=True, force=True)
+        assert out4.is_file()
+        assert len(cut_calls) == 2, "force=True 必须强制重切并绕过缓存复用"
+        assert len(concat_calls) == 1, "force=True 必须重拼并刷新 video.mp4"
+        kept_dirs = list(ep.glob("render-*"))
+        assert len(kept_dirs) == 1 and cache_dir.is_dir()
+
+    def test_普通期大于等于4新切片走音频并行且切错立即取消传播原异常(self, tmp_path: Path, monkeypatch):
+        import threading as _threading
+        import time as _time
+        from pipeline import chapters as chapters_mod
+
+        def _make_ep(ep_dir: Path, n_clips: int) -> Path:
+            (ep_dir / "03-audio").mkdir(parents=True)
+            (ep_dir / "01-topic.md").write_text("类型: 杂谈\n", encoding="utf-8")
+            (ep_dir / "03-audio" / "01.wav").write_bytes(b"stub")
+            dur = float(n_clips)
+            man = {"segments": [{"index": 1, "file": "01.wav", "duration": dur, "text": "一句。", "sentences": None}]}
+            clips = [{"source": str(tmp_path / f"s{i}.mp4"), "start": 0.0, "dur": 1.0} for i in range(n_clips)]
+            plan = {"segments": [{"index": 1, "status": "ok", "duration": dur, "text": "一句。", "clips": clips}]}
+            (ep_dir / "03-audio" / "manifest.json").write_text(json.dumps(man), encoding="utf-8")
+            (ep_dir / "04-clips.approved.json").write_text(json.dumps(plan), encoding="utf-8")
+            return ep_dir
+
+        monkeypatch.setattr(render, "verify_subtitles", lambda *a, **kw: None)
+        monkeypatch.setattr(render, "_maybe_music_plan", lambda *a, **kw: None)
+        monkeypatch.setattr(render, "_bgm_plan", lambda *a, **kw: None)
+        monkeypatch.setattr(render, "check_video_track", lambda *a, **kw: None)
+        monkeypatch.setattr(render, "final_video_encoder_args", lambda: ["-c:v", "libx264"])
+        monkeypatch.setattr(render, "final_audio_encoder_args", lambda: ["-c:a", "aac", "-b:a", "256k", "-ar", "48000"])
+        monkeypatch.setattr(chapters_mod, "collect_music_hud_spans", lambda *a, **kw: ())
+        monkeypatch.setattr(render.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", ""))
+        monkeypatch.setattr(
+            render, "_write_final",
+            lambda e, w, cmd, *, extra_args=None: ((e / render.FINAL).write_bytes(b"ok"), e / render.FINAL)[1],
+        )
+
+        # Case 1: 4 个新切片（>= AUDIO_PARALLEL_MIN_CUTS）→ 音频线程与 cut 真实并发重叠
+        ep4 = _make_ep(tmp_path / "ep4", 4)
+        audio_started = _threading.Event()
+        overlap_observed = _threading.Event()
+        seen_cancels: list[object] = []
+
+        def parallel_audio(*a, cancel=None, **kw):
+            seen_cancels.append(cancel)
+            audio_started.set()
+            return tmp_path / "voice.wav", {
+                "input_i": "-16", "input_tp": "-2", "input_lra": "3", "input_thresh": "-26", "target_offset": "0",
+            }
+
+        def waiting_cut(clip, dest, **kw):
+            if audio_started.wait(timeout=2.0):
+                overlap_observed.set()
+            dest.write_bytes(b"c")
+
+        monkeypatch.setattr(render, "_prepare_audio", parallel_audio)
+        monkeypatch.setattr(render, "cut", waiting_cut)
+        render.run(ep4)
+        assert overlap_observed.is_set(), "普通期 >=4 新切片应与 _prepare_audio 并行重叠执行"
+        assert seen_cancels and isinstance(seen_cancels[0], _threading.Event)
+
+        # Case 2: 3 个新切片（< AUDIO_PARALLEL_MIN_CUTS）→ 不启后台音频线，主线程顺序执行（cancel is None）
+        ep3 = _make_ep(tmp_path / "ep3", 3)
+        seq_order: list[str] = []
+        seq_cancels: list[object] = []
+
+        def seq_cut(clip, dest, **kw):
+            seq_order.append("cut")
+            dest.write_bytes(b"c")
+
+        def seq_audio(*a, cancel=None, **kw):
+            seq_order.append("audio")
+            seq_cancels.append(cancel)
+            return tmp_path / "voice.wav", {
+                "input_i": "-16", "input_tp": "-2", "input_lra": "3", "input_thresh": "-26", "target_offset": "0",
+            }
+
+        monkeypatch.setattr(render, "cut", seq_cut)
+        monkeypatch.setattr(render, "_prepare_audio", seq_audio)
+        render.run(ep3)
+        assert seq_order == ["cut", "cut", "cut", "audio"]
+        assert seq_cancels == [None]
+
+        # Case 3: 4 个新切片中视频切错 → 立即设 audio_cancel 取消音频线程并传播原异常（不阻塞、不掩盖）
+        ep_err = _make_ep(tmp_path / "ep_err", 4)
+        err_cancel_seen: list[_threading.Event | None] = []
+        err_audio_started = _threading.Event()
+
+        def slow_audio(*a, cancel=None, **kw):
+            err_cancel_seen.append(cancel)
+            err_audio_started.set()
+            if cancel is not None:
+                cancel.wait(timeout=5.0)
+            return tmp_path / "voice.wav", {}
+
+        def failing_cut(clip, dest, **kw):
+            err_audio_started.wait(timeout=1.0)
+            raise SystemExit("FAIL cut boom P1")
+
+        monkeypatch.setattr(render, "_prepare_audio", slow_audio)
+        monkeypatch.setattr(render, "cut", failing_cut)
+        t0 = _time.monotonic()
+        with pytest.raises(SystemExit, match="FAIL cut boom P1"):
+            render.run(ep_err)
+        elapsed = _time.monotonic() - t0
+        assert elapsed < 1.5, f"视频切错后不应阻塞等待后台音频线程：{elapsed:.2f}s"
+        assert err_cancel_seen and err_cancel_seen[0] is not None and err_cancel_seen[0].is_set()
+
+
+
 
 
