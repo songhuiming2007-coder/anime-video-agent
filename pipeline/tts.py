@@ -47,6 +47,7 @@ from pypinyin import Style, pinyin
 from . import paths  # 必须在任何 HF 库之前，把模型缓存钉到 SSD
 from . import asr
 from . import g2p
+from . import tts_daemon
 from .align import compute_script_vo_hash
 from .align import verify_alignment   # 叶子模块，无环
 from .script_fields import (
@@ -1737,6 +1738,20 @@ class Engine:
             audio = np.concatenate(chunks)
 
         return audio, rate
+
+
+TTS_DAEMON_IDLE_S = tts_daemon.TTS_DAEMON_IDLE_S
+_REAL_ENGINE_CLS = Engine
+
+
+def _create_engine(cfg: dict):
+    """创建推理引擎：本地 MLX 路径且未禁用守护时优先走短保活守护代理，失败自动回退本地直跑。
+
+    若调用方（如单元测试）已 monkeypatch `tts.Engine`，直接尊重测试桩、不拉起外部守护进程。
+    """
+    if Engine is not _REAL_ENGINE_CLS:
+        return Engine(cfg)
+    return tts_daemon.create_engine_or_proxy(cfg, direct_factory=Engine)
 
 
 def sampling_for(attempt: int) -> tuple[float, int]:
@@ -4562,7 +4577,7 @@ def _run_loaded(
                     continue
                 if engine is None:
                     print(f"载入 {_display_model_ref(cfg)} …")
-                    engine = Engine(cfg)
+                    engine = _create_engine(cfg)
                 dest = out_dir / f"seg-{seg.index:02d}.wav"
                 prog.begin(str(seg.label))
                 seg_to_render = (
@@ -4654,7 +4669,7 @@ def probe(text: str, cfg_path: Path | None, dest: Path, ref: Path | None = None,
             "icl_anchor_text": None,
         }
     with _use_voice_cfg(cfg):
-        engine = Engine(cfg)
+        engine = _create_engine(cfg)
         t0 = time.perf_counter()
         # speakable 要按试音引擎自己的语法渲染拼音直注（SHI4JIE4 vs shìjiè），
         # 否则试音喂的文本与真实 run 不一致，比音色就比错了对象（审计 F13）
@@ -4671,9 +4686,13 @@ def probe(text: str, cfg_path: Path | None, dest: Path, ref: Path | None = None,
         print(f"  回读差 {edits} 音节（CER {err:.0%}）：{heard}")
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--daemon-status", action="store_true",
+                    help="查询本地 MLX 配音短保活守护进程状态（存活/加载模型/剩余保活）")
+    ap.add_argument("--daemon-stop", action="store_true",
+                    help="立即停止本地 MLX 配音短保活守护进程并释放模型内存")
     sub = ap.add_subparsers(dest="cmd")
 
     r = sub.add_parser("run", help="给一期稿件配音（默认命令）")
@@ -4721,10 +4740,23 @@ def main() -> int:
                    help="合成种子（默认 0）。比种子时：单句段传 1000+段号+seed_offset；"
                         "逐句段传 1000+段号*100+句序+seed_offset（段号、句序与稿件一致）")
 
-    argv = sys.argv[1:]
-    if argv and argv[0] not in {"run", "probe", "merge-shards", "-h", "--help"}:
-        argv = ["run", *argv]
-    a = ap.parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] not in {
+        "run", "probe", "merge-shards", "-h", "--help", "--daemon-status", "--daemon-stop"
+    }:
+        raw_argv = ["run", *raw_argv]
+    a = ap.parse_args(raw_argv)
+
+    if a.daemon_status or a.daemon_stop:
+        if a.daemon_status and a.daemon_stop:
+            raise SystemExit("FAIL --daemon-status 与 --daemon-stop 互斥")
+        if a.cmd is not None:
+            raise SystemExit("FAIL --daemon-status/--daemon-stop 不能与配音子命令同用")
+        if a.daemon_status:
+            print(tts_daemon.format_daemon_status(tts_daemon.daemon_status()))
+        else:
+            print(tts_daemon.format_daemon_stop(tts_daemon.daemon_stop()))
+        return 0
 
     if a.cmd == "probe":
         if a.emotion is not None:
@@ -4733,6 +4765,9 @@ def main() -> int:
             probe(a.text, a.config, a.out, a.ref, a.seed, voice=a.voice)
     elif a.cmd == "merge-shards":
         merge_shards(a.episode, expected_total=a.shards, cleanup=bool(a.cleanup))
+    elif a.cmd is None:
+        ap.print_help()
+        return 2
     elif a.clear_stale_lock:
         if a.force or a.force_all or a.review or a.redo or a.apply_patch or a.shard:
             raise SystemExit("FAIL --clear-stale-lock 只清锁，不与 --redo / --apply-patch / --review / --shard 等同用")
