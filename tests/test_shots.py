@@ -1012,3 +1012,211 @@ class TestAdaptiveCaptionSampling:
         assert shots.caption_points(0.0, 120.0, adaptive=False) == [30.0, 60.0, 90.0]
 
 
+class TestBatchScanConcurrencyAndThrottling:
+    """Perf v2 P6：shots 批量按集限流并发、scdet -threads 2、transnetv2 自动收窄为 1 与原子写无残留。"""
+
+    def test_scdet命令纯函数_单集无threads_并发带threads2且位于i之前(self, tmp_path):
+        vid = tmp_path / "ep01.mkv"
+        single = shots._scdet_ffmpeg_cmd(vid)
+        assert "-threads" not in single
+        assert single[single.index("-i") + 1] == str(vid)
+
+        batch = shots._scdet_ffmpeg_cmd(vid, threads=shots.SHOTS_SCAN_THREADS)
+        assert "-threads" in batch
+        assert batch[batch.index("-threads") + 1] == "2"
+        assert batch.index("-threads") < batch.index("-i")
+
+        both = shots._scdet_ffmpeg_cmd(vid, duration=30.0, threads=2)
+        assert both.index("-threads") < both.index("-i")
+        assert both.index("-t") < both.index("-i")
+
+        with pytest.raises(ValueError):
+            shots._scdet_ffmpeg_cmd(vid, threads=0)
+        with pytest.raises(ValueError):
+            shots._scdet_ffmpeg_cmd(vid, threads=True)
+
+    def test_resolve_batch_workers与resolve_scan_threads纯函数(self):
+        assert shots.SHOTS_SCAN_WORKERS == 3
+        assert shots.SHOTS_SCAN_THREADS == 2
+        assert shots.resolve_batch_workers(3, ["scdet", "scdet"]) == 3
+        assert shots.resolve_batch_workers(3, ["transnetv2", "transnetv2"]) == 1
+        assert shots.resolve_batch_workers(3, ["scdet", "transnetv2"]) == 1
+        assert shots.resolve_batch_workers(1, ["scdet"]) == 1
+        with pytest.raises(SystemExit, match="workers"):
+            shots.resolve_batch_workers(0, ["scdet"])
+        with pytest.raises(SystemExit, match="workers"):
+            shots.resolve_batch_workers(True, ["scdet"])
+
+        assert shots.resolve_scan_threads(3, 4) == 2
+        assert shots.resolve_scan_threads(1, 4) is None
+        assert shots.resolve_scan_threads(3, 1) is None
+
+    def _setup_batch_pool(self, tmp_path, monkeypatch, *, detector: str, thr: float, count: int = 4):
+        from pipeline import ingest
+
+        monkeypatch.setattr(shots.paths, "CONFIG", tmp_path / "cfg")
+        monkeypatch.setattr(shots.paths, "DATA", tmp_path / "data")
+        monkeypatch.setattr(shots.paths, "_CONF", None)
+        (tmp_path / "cfg").mkdir()
+        (tmp_path / "cfg" / "project.json").write_text(json.dumps({
+            "visual": {
+                "shot_detector": {"测试番": detector},
+                "scene_threshold": {"测试番": thr},
+            }
+        }), encoding="utf-8")
+
+        sources = {}
+        raw_dir = tmp_path / "data" / "library" / "raw" / "测试番"
+        raw_dir.mkdir(parents=True)
+        for ep in range(1, count + 1):
+            v = raw_dir / f"ep{ep:02d}.mkv"
+            v.write_bytes(b"mkv")
+            sources[f"S01E{ep:02d}"] = {
+                "path": str(v), "duration": 100.0, "fps": "24000/1001", "is_vfr": False,
+            }
+        monkeypatch.setattr(ingest, "load_sources", lambda a: sources)
+        return sources
+
+    def test_build_batch并发scdet透传threads2_单集失败不中断且原子写无残留(self, tmp_path, monkeypatch):
+        import threading
+        import time
+
+        self._setup_batch_pool(tmp_path, monkeypatch, detector="scdet", thr=10.0, count=5)
+        out_dir = tmp_path / "shots"
+        out_dir.mkdir()
+        # 预置 E01 已有镜头表 → SKIP
+        (out_dir / "测试番_S01E01.json").write_text(json.dumps({"meta": {}, "cuts": [], "shots": []}), encoding="utf-8")
+
+        lock = threading.Lock()
+        seen_threads: list[int | None] = []
+        active = 0
+        max_active = 0
+
+        def fake_scan(video, duration=None, *, detector="scdet", threads=None):
+            nonlocal active, max_active
+            with lock:
+                seen_threads.append(threads)
+                active += 1
+                max_active = max(max_active, active)
+            try:
+                time.sleep(0.03)
+                if "ep03" in video.name:
+                    raise SystemExit("FAIL ep03 解码损坏")
+                return [(25.0, 20.0), (60.0, 18.0)]
+            finally:
+                with lock:
+                    active -= 1
+
+        monkeypatch.setattr(shots, "scan", fake_scan)
+        rows, bad = shots.build_batch("测试番", out_dir=out_dir, workers=3)
+        assert bad == 1
+        assert [(r["key"], r["status"]) for r in rows] == [
+            ("S01E01", "SKIP"),
+            ("S01E02", "OK"),
+            ("S01E03", "FAIL"),
+            ("S01E04", "OK"),
+            ("S01E05", "OK"),
+        ]
+        # 并发批量扫描时每路 scdet 显式收到 threads=2，且确实并发运行
+        assert seen_threads == [2, 2, 2, 2]
+        assert max_active >= 2
+        # 产物 JSON 合法且无临时文件残留
+        for k in ("S01E02", "S01E04", "S01E05"):
+            doc = json.loads((out_dir / f"测试番_{k}.json").read_text(encoding="utf-8"))
+            assert len(doc["shots"]) == 3
+        assert not (out_dir / "测试番_S01E03.json").exists()
+        assert list(out_dir.glob("*.tmp")) == [] and list(out_dir.glob(".*.tmp")) == []
+
+        # workers=1 显式退回串行时不传 threads（保持单集默认行为）
+        seen_threads.clear()
+        rows_serial, bad_serial = shots.build_batch(
+            "测试番", keys=["S01E02", "S01E04"], out_dir=out_dir, workers=1, force=True
+        )
+        assert bad_serial == 0 and len(rows_serial) == 2
+        assert seen_threads == [None, None]
+
+    def test_build_batch_transnetv2自动收窄并发度至1且不静默降级(self, tmp_path, monkeypatch):
+        import threading
+        import time
+
+        self._setup_batch_pool(tmp_path, monkeypatch, detector="transnetv2", thr=0.5, count=4)
+        out_dir = tmp_path / "shots"
+        lock = threading.Lock()
+        active = 0
+        max_active = 0
+        seen_detectors: list[str] = []
+
+        def fake_scan(video, duration=None, *, detector="scdet", threads=None):
+            nonlocal active, max_active
+            with lock:
+                seen_detectors.append(detector)
+                active += 1
+                max_active = max(max_active, active)
+            try:
+                time.sleep(0.025)
+                return [(30.0, 0.85), (70.0, 0.72)]
+            finally:
+                with lock:
+                    active -= 1
+
+        monkeypatch.setattr(shots, "scan", fake_scan)
+        rows, bad = shots.build_batch("测试番", out_dir=out_dir, workers=3)
+        assert bad == 0
+        assert [r["key"] for r in rows] == ["S01E01", "S01E02", "S01E03", "S01E04"]
+        assert max_active == 1
+        assert seen_detectors == ["transnetv2"] * 4
+        for k in ("S01E01", "S01E02", "S01E03", "S01E04"):
+            doc = json.loads((out_dir / f"测试番_{k}.json").read_text(encoding="utf-8"))
+            assert doc["meta"]["detector"] == "transnetv2"
+        assert list(out_dir.glob(".*.tmp")) == []
+
+    def test_frames_batch并发保序且单集失败不中断_并保留CLI兼容(self, tmp_path, monkeypatch):
+        out_dir = tmp_path / "shots"
+        out_dir.mkdir()
+        for k in ("S01E01", "S01E02", "S01E03"):
+            (out_dir / f"测试番_{k}.json").write_text("{}", encoding="utf-8")
+
+        def fake_frames(anime, key, out_dir=shots.SHOTS_DIR, dest_dir=shots.FRAMES_DIR, check_config=True):
+            if key == "S01E02":
+                raise SystemExit("FAIL E02 VFR")
+            return dest_dir / f"{anime}_{key}"
+
+        monkeypatch.setattr(shots, "frames", fake_frames)
+        rows, bad = shots.frames_batch("测试番", out_dir=out_dir, dest_dir=tmp_path / "fr", workers=3)
+        assert bad == 1
+        assert [(r["key"], r["status"]) for r in rows] == [
+            ("S01E01", "OK"),
+            ("S01E02", "FAIL"),
+            ("S01E03", "OK"),
+        ]
+
+        # CLI：build --all --workers 2 正确路由；--all 与 --episodes 互斥；单集 build 保持兼容
+        seen_cli: list[tuple] = []
+        monkeypatch.setattr(shots.paths, "require_data", lambda: None)
+        monkeypatch.setattr(
+            shots, "build_batch",
+            lambda anime, keys=None, workers=3, force=False: (
+                seen_cli.append(("batch", anime, keys, workers, force)) or ([], 0)
+            ),
+        )
+        monkeypatch.setattr(
+            shots, "build",
+            lambda v, anime, season, ep: (
+                seen_cli.append(("single", v.name, anime, season, ep))
+                or {"path": v, "shots": 1, "cuts": 0, "sec": 0.1}
+            ),
+        )
+        monkeypatch.setattr(sys, "argv", ["shots", "build", "--anime", "测试番", "--all", "--workers", "2"])
+        assert shots.main() == 0
+        monkeypatch.setattr(sys, "argv", ["shots", "build", "ep01.mkv", "--anime", "测试番", "--season", "1", "--episode", "1"])
+        assert shots.main() == 0
+        assert seen_cli == [
+            ("batch", "测试番", None, 2, False),
+            ("single", "ep01.mkv", "测试番", 1, 1),
+        ]
+        monkeypatch.setattr(sys, "argv", ["shots", "build", "--anime", "测试番", "--all", "--episodes", "S01E01"])
+        with pytest.raises(SystemExit, match="二选一"):
+            shots.main()
+
+
+

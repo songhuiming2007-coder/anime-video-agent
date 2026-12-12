@@ -459,3 +459,224 @@ class TestMultilingualVerifyAndProbe:
         assert ("reg", 105, "en", 1) in calls
 
 
+class TestPhase0ConcurrencyAndSafety:
+    """Perf v2 P6：phase0 按集限流并发、sources.json 写安全与确定性顺序、asr_sem 单槽限流。"""
+
+    def _make_season(self, base: Path, count: int) -> list[Path]:
+        base.mkdir(parents=True, exist_ok=True)
+        vids = []
+        for ep in range(1, count + 1):
+            v = base / f"Show [{ep:02d}].mkv"
+            v.write_bytes(f"mkv-ep-{ep:02d}".encode("utf-8"))
+            (base / f"Show [{ep:02d}].Chs&Jap.ass").write_text(
+                f"[Script Info]\n; ep {ep}\n", encoding="utf-8"
+            )
+            vids.append(v)
+        return vids
+
+    def test_多集并发写入sources零丢项_顺序与字节与workers1严格一致(self, tmp_path, monkeypatch):
+        import json as _json
+        import time
+
+        vids = self._make_season(tmp_path / "raw", 8)
+        monkeypatch.setattr(ingest, "intact", lambda v: (True, "ok"))
+        monkeypatch.setattr(
+            ingest, "probe_video",
+            lambda v: {
+                "duration": 1440.0, "fps": "24000/1001",
+                "frame": 1001 / 24000, "width": 1920, "height": 1080,
+            },
+        )
+        monkeypatch.setattr(ingest, "verify", lambda v, s: (True, []))
+
+        # 让靠后的集故意先完成，反向打乱完成顺序以检验最终落盘顺序确定性
+        def slow_build(sub, anime, season, ep, index_dir):
+            time.sleep((9 - ep) * 0.005)
+            return ep * 10
+
+        monkeypatch.setattr(ingest, "build", slow_build)
+
+        # 预置一条既有记录，验证预置键位与新键位在 workers=1 与 workers=4 下完全等价
+        seed_db = {"测试番": {"S01E00": {"path": "/seed/ova.mkv", "size": 1}}}
+
+        src_serial = tmp_path / "sources_serial.json"
+        src_serial.write_text(_json.dumps(seed_db, ensure_ascii=False, indent=2), encoding="utf-8")
+        monkeypatch.setattr(ingest, "SOURCES", src_serial)
+        rows1, bad1 = ingest._phase0_run(
+            vids, "测试番", 1, index_dir=tmp_path / "idx1", workers=1
+        )
+
+        src_par = tmp_path / "sources_parallel.json"
+        src_par.write_text(_json.dumps(seed_db, ensure_ascii=False, indent=2), encoding="utf-8")
+        monkeypatch.setattr(ingest, "SOURCES", src_par)
+        rows4, bad4 = ingest._phase0_run(
+            vids, "测试番", 1, index_dir=tmp_path / "idx4", workers=4
+        )
+
+        assert bad1 == 0 and bad4 == 0
+        assert rows4 == rows1
+        raw1 = src_serial.read_text(encoding="utf-8")
+        raw4 = src_par.read_text(encoding="utf-8")
+        assert raw4 == raw1
+        parsed = _json.loads(raw4)
+        assert list(parsed["测试番"].keys()) == [f"S01E{i:02d}" for i in range(0, 9)]
+        assert list(tmp_path.glob("*.tmp")) == []
+
+    def test_多线程直接并发register受锁保护零丢项且原子无残留(self, tmp_path, monkeypatch):
+        from concurrent.futures import ThreadPoolExecutor
+        import json as _json
+        import time
+
+        src_json = tmp_path / "sources.json"
+        monkeypatch.setattr(ingest, "SOURCES", src_json)
+        monkeypatch.setattr(ingest, "intact", lambda v: (True, "ok"))
+        monkeypatch.setattr(
+            ingest, "probe_video",
+            lambda v: {"duration": 100.0, "fps": "24/1", "frame": 1 / 24, "width": 1920, "height": 1080},
+        )
+        # 在真实 atomic_write 前加微小延迟以放大无锁时的 read-modify-write 竞态（供变异检验击穿）
+        real_atomic = ingest.paths.atomic_write
+
+        def delayed_atomic(dest, data):
+            time.sleep(0.005)
+            return real_atomic(dest, data)
+
+        monkeypatch.setattr(ingest.paths, "atomic_write", delayed_atomic)
+
+        vids = []
+        for ep in range(1, 13):
+            v = tmp_path / f"ep{ep:02d}.mkv"
+            v.write_bytes(b"v")
+            vids.append((ep, v))
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            futs = [pool.submit(ingest.register, v, "并发番", 1, ep) for ep, v in vids]
+            for f in futs:
+                f.result()
+
+        db = _json.loads(src_json.read_text(encoding="utf-8"))
+        assert set(db["并发番"].keys()) == {f"S01E{ep:02d}" for ep in range(1, 13)}
+        assert list(tmp_path.glob(".*.tmp")) == []
+
+    def test_并发单集失败不中断其余集_bad计数与结果行顺序精确(self, tmp_path, monkeypatch):
+        import json as _json
+
+        vids = self._make_season(tmp_path / "raw", 6)
+        idx = tmp_path / "idx"
+        idx.mkdir()
+        # E01 已有完整成对索引 → SKIP
+        (idx / "故障番_S01E01.npy").write_bytes(b"n")
+        (idx / "故障番_S01E01.json").write_text("{}", encoding="utf-8")
+
+        src_json = tmp_path / "sources.json"
+        monkeypatch.setattr(ingest, "SOURCES", src_json)
+        monkeypatch.setattr(
+            ingest, "verify",
+            lambda v, s: (False, ["  对齐窗偏离"]) if "[02]" in v.name else (True, []),
+        )
+
+        def flaky_build(sub, anime, season, ep, index_dir):
+            if ep == 4:
+                raise SystemExit("FAIL E04 字幕为空")
+            return ep * 100
+
+        monkeypatch.setattr(ingest, "build", flaky_build)
+        monkeypatch.setattr(
+            ingest, "intact",
+            lambda v: (False, "空洞截断") if "[05]" in v.name else (True, "ok"),
+        )
+        monkeypatch.setattr(
+            ingest, "probe_video",
+            lambda v: {"duration": 100.0, "fps": "24/1", "frame": 1 / 24, "width": 1920, "height": 1080},
+        )
+
+        rows, bad = ingest._phase0_run(vids, "故障番", 1, index_dir=idx, workers=4)
+        assert bad == 3
+        assert [(st, tag) for st, tag, _ in rows] == [
+            ("SKIP", "S01E01"),
+            ("FAIL", "S01E02"),
+            ("OK", "S01E03"),
+            ("FAIL", "S01E04"),
+            ("FAIL", "S01E05"),
+            ("OK", "S01E06"),
+        ]
+        db = _json.loads(src_json.read_text(encoding="utf-8"))
+        assert list(db["故障番"].keys()) == ["S01E03", "S01E06"]
+
+    def test_asr_sem限制Whisper推理最大并发度为1且不阻塞非ASR路径(self, tmp_path, monkeypatch):
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        import time
+
+        active = 0
+        max_active = 0
+        done = 0
+        lock = threading.Lock()
+
+        class _StubWhisper:
+            def transcribe(self, path, **kwargs):
+                nonlocal active, max_active, done
+                with lock:
+                    active += 1
+                    max_active = max(max_active, active)
+                time.sleep(0.03)
+                with lock:
+                    active -= 1
+                    done += 1
+                return {"text": "ok", "segments": [{"end": 1.0, "text": "ok"}]}
+
+        stub = _StubWhisper()
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futs = [pool.submit(ingest._hear, tmp_path / f"c{i}.wav", stub, "ja") for i in range(4)]
+            assert [f.result() for f in futs] == ["ok"] * 4
+        assert done == 4
+        assert max_active == 1
+
+        # 同样校验 transcribe() 入口受 asr_sem 串行化
+        import pipeline.asr as _asr
+        t_active = 0
+        t_max = 0
+
+        def fake_asr_run(video, dest, language="zh", audio_stream=None):
+            nonlocal t_active, t_max
+            with lock:
+                t_active += 1
+                t_max = max(t_max, t_active)
+            time.sleep(0.025)
+            with lock:
+                t_active -= 1
+            return dest
+
+        monkeypatch.setattr(_asr, "run", fake_asr_run)
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            futs = [
+                pool.submit(ingest.transcribe, tmp_path / f"v{i}.mkv", tmp_path / f"o{i}.srt")
+                for i in range(3)
+            ]
+            for f in futs:
+                f.result()
+        assert t_max == 1
+
+    def test_phase0_workers参数校验与CLI透传(self, tmp_path, monkeypatch):
+        v = _mk(tmp_path, "[01].mkv")
+        with pytest.raises(SystemExit, match="workers"):
+            ingest.phase0([v], "春物", 1, index_dir=tmp_path / "idx", workers=0)
+        with pytest.raises(SystemExit, match="workers"):
+            ingest.phase0([v], "春物", 1, index_dir=tmp_path / "idx", workers=True)
+
+        seen: list[int] = []
+        monkeypatch.setattr(ingest.paths, "require_data", lambda: None)
+        monkeypatch.setattr(
+            ingest, "phase0",
+            lambda *a, **kw: seen.append(kw["workers"]) or 0,
+        )
+        monkeypatch.setattr(
+            sys, "argv",
+            ["ingest", "phase0", str(v), "--anime", "春物", "--season", "1", "--workers", "1"],
+        )
+        with pytest.raises(SystemExit) as exc:
+            ingest.main()
+        assert exc.value.code == 0 and seen == [1]
+
+
+

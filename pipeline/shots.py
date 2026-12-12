@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import html
 import json
 import math
@@ -25,13 +26,14 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 from pathlib import Path
 from typing import Iterator
 
 from . import paths, sheet
-from .keys import format_key
+from .keys import format_key, key_sort, parse_key
 
 # **`ingest` 不在模块顶层 import。** 它经 `subindex` 拖进 pysubs2 与整条字幕栈，
 # 而 `shots` 里只有 `build()` 真正要片源登记表（`load()`/`frames()`/`caption_frames()`
@@ -79,6 +81,12 @@ SCD = re.compile(r"lavfi\.scd\.score:\s*([\d.]+),\s*lavfi\.scd\.time:\s*([\d.]+)
 # 代表帧的宽度。448 是 WD-Tagger 的输入边长；画面通道的 CLIP 只要 224，
 # 取大的那个，小的自己缩——反过来就要重抽。
 FRAME_W = 448
+
+# Phase 0 批量镜头扫描/抽帧按集并发与单路 ffmpeg 线程上限（Perf v2 P6）：
+# 外置 T7 SSD 顺序读 ~1 GB/s 可轻松喂饱 3 路 1080p 蓝光流（每路 ~3–8 MB/s），
+# 每路 scdet 限 2 线程总计 6 线程，留足系统与桌面交互核余量。
+SHOTS_SCAN_WORKERS = 3
+SHOTS_SCAN_THREADS = 2
 
 
 def shot_detector(anime: str, key: str | None = None) -> str:
@@ -158,6 +166,7 @@ def min_shot() -> float:
 
 
 _TRANSNET_SESS = None
+_TRANSNET_LOCK = threading.Lock()
 
 
 def _local_transnetv2_path() -> Path | None:
@@ -175,18 +184,19 @@ def _local_transnetv2_path() -> Path | None:
 def _transnetv2_session():
     """延迟加载 TransNetV2 ONNX 推理会话（零顶层 ML 导入，HF 缓存受 paths 钉盘）。"""
     global _TRANSNET_SESS
-    if _TRANSNET_SESS is None:
-        import onnxruntime as ort
+    with _TRANSNET_LOCK:
+        if _TRANSNET_SESS is None:
+            import onnxruntime as ort
 
-        local = _local_transnetv2_path()
-        if local is not None:
-            model_path = str(local)
-        else:
-            from huggingface_hub import hf_hub_download
+            local = _local_transnetv2_path()
+            if local is not None:
+                model_path = str(local)
+            else:
+                from huggingface_hub import hf_hub_download
 
-            model_path = hf_hub_download(TRANSNET_REPO, TRANSNET_ONNX)
-        _TRANSNET_SESS = ort.InferenceSession(model_path, providers=["CPUExecutionProvider"])
-    return _TRANSNET_SESS
+                model_path = hf_hub_download(TRANSNET_REPO, TRANSNET_ONNX)
+            _TRANSNET_SESS = ort.InferenceSession(model_path, providers=["CPUExecutionProvider"])
+        return _TRANSNET_SESS
 
 
 def iter_transnetv2_windows(chunks) -> Iterator[tuple[list, int]]:
@@ -366,7 +376,8 @@ def _run_transnetv2_window(sess, window_rgb) -> list[float]:
     """执行单窗（100 帧 27×48×3 RGB）ONNX 推理并校验输出长度与概率值域。"""
     inp = sess.get_inputs()[0]
     x = _prepare_transnetv2_input(window_rgb, inp.shape, inp.type)
-    outs = sess.run(None, {inp.name: x})
+    with _TRANSNET_LOCK:
+        outs = sess.run(None, {inp.name: x})
     return _extract_transnetv2_single_probs(outs, expected_len=TRANSNET_WINDOW)
 
 
@@ -475,23 +486,71 @@ def scan_transnetv2(video: Path, duration: float | None = None) -> list[tuple[fl
     return transnetv2_probs_to_cuts(probs, fps)
 
 
-def scan(video: Path, duration: float | None = None, *, detector: str = "scdet") -> list[tuple[float, float]]:
-    """解码全片跑场景检测，返回 [(时间, 分数)]，按时间升序。
+def _scdet_ffmpeg_cmd(
+    video: Path,
+    duration: float | None = None,
+    *,
+    threads: int | None = None,
+) -> list[str]:
+    """构造 ffmpeg-scdet 场景检测命令（纯函数）。
 
-    默认走 `scdet`（一集约一分钟，实测 120 秒素材 5.06 秒挂钟）；
-    `detector="transnetv2"` 切至实拍神经切镜后端。
+    单集默认 `threads=None` 保持原行为；并发批量扫描时显式传 `-threads SHOTS_SCAN_THREADS`
+    置于 `-i` 之前，防止多路 ffmpeg 抢满全部 CPU 核。
     """
-    if detector == "transnetv2":
-        return scan_transnetv2(video, duration)
-    if detector != "scdet":
-        raise SystemExit(f"FAIL 不认识的切镜后端：{detector!r}（可选：{'、'.join(VALID_SHOT_DETECTORS)}）")
     cmd = ["ffmpeg", "-nostdin", "-v", "info", "-nostats"]
+    if threads is not None:
+        if isinstance(threads, bool) or not isinstance(threads, int) or threads < 1:
+            raise ValueError(f"threads 必须是 >= 1 的整数，实得 {threads!r}")
+        cmd += ["-threads", str(threads)]
     if duration is not None:
         # 显式拼在 `-i` 之前作为输入截断时长；此前按魔数下标 `cmd[6:6]` 插入，
         # 补加 `-nostdin` 后把 `-t` 塞进 `-i` 与视频路径之间导致 ffmpeg 直接报错。
         cmd += ["-t", f"{duration:.3f}"]
     cmd += ["-i", str(video), "-an", "-sn", "-dn",
             "-vf", f"scdet=threshold={SCAN_THRESHOLD}", "-f", "null", "-"]
+    return cmd
+
+
+def resolve_batch_workers(
+    workers: int,
+    detectors: list[str] | tuple[str, ...] | set[str],
+) -> int:
+    """解析批量镜头扫描的有效并发度（纯函数）。
+
+    - 校验 `workers` 为 >= 1 的正整数；
+    - 若本批任一集启用 `transnetv2` 神经切镜，自动把并发度收窄为 `1`
+      （避免多份模型推理并发吃爆 GPU/内存，且绝不静默降级为 scdet）。
+    """
+    if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
+        raise SystemExit(f"FAIL --workers 必须是 >= 1 的整数，实得 {workers!r}")
+    if any(d == "transnetv2" for d in detectors):
+        return 1
+    return workers
+
+
+def resolve_scan_threads(eff_workers: int, n_items: int) -> int | None:
+    """并发批量扫描时返回每路 scdet 线程上限 `SHOTS_SCAN_THREADS`，单集或串行保持原行为 `None`（纯函数）。"""
+    return SHOTS_SCAN_THREADS if (eff_workers > 1 and n_items > 1) else None
+
+
+def scan(
+    video: Path,
+    duration: float | None = None,
+    *,
+    detector: str = "scdet",
+    threads: int | None = None,
+) -> list[tuple[float, float]]:
+    """解码全片跑场景检测，返回 [(时间, 分数)]，按时间升序。
+
+    默认走 `scdet`（一集约一分钟，实测 120 秒素材 5.06 秒挂钟）；
+    `detector="transnetv2"` 切至实拍神经切镜后端。
+    并发批量扫描时传入 `threads=SHOTS_SCAN_THREADS` 限制单路 ffmpeg 线程数；单集默认 `None` 保持原行为。
+    """
+    if detector == "transnetv2":
+        return scan_transnetv2(video, duration)
+    if detector != "scdet":
+        raise SystemExit(f"FAIL 不认识的切镜后端：{detector!r}（可选：{'、'.join(VALID_SHOT_DETECTORS)}）")
+    cmd = _scdet_ffmpeg_cmd(video, duration, threads=threads)
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
         raise SystemExit(f"FAIL ffmpeg 场景检测失败：{video}\n{r.stderr[-800:]}")
@@ -643,7 +702,7 @@ _DEFAULT_SCAN = scan
 
 
 def build(video: Path, anime: str, season: int | None, episode: int,
-          out_dir: Path = SHOTS_DIR) -> dict:
+          out_dir: Path = SHOTS_DIR, *, scan_threads: int | None = None) -> dict:
     """切分一集，落 `<番>_SxxEyy.json`（SP 特典落 `<番>_SPxx.json`，season=None）。
 
     **候选切点连同分数一起存。** 判定阈值改了不必重新解码——直接在存下来的
@@ -667,7 +726,10 @@ def build(video: Path, anime: str, season: int | None, episode: int,
     # （2026-09-07 SP04 踩过）——meta 是唯一的取值点，同时在解码前就校验阈值合法性。
     det = shot_detector(anime, _key(season, episode))
     m = meta(anime, season, episode, src, detector=det)
-    cuts = scan(video) if det == "scdet" else scan(video, detector=det)
+    if det == "scdet":
+        cuts = scan(video) if scan_threads is None else scan(video, threads=scan_threads)
+    else:
+        cuts = scan(video, detector=det)
     shots = cut(cuts, m["scene_threshold"], src["duration"], min_shot())
     elapsed = time.perf_counter() - t0
 
@@ -680,6 +742,211 @@ def build(video: Path, anime: str, season: int | None, episode: int,
         "shots": shots,
     }, ensure_ascii=False))
     return {"path": dest, "shots": len(shots), "cuts": len(cuts), "sec": elapsed}
+
+
+def build_batch(
+    anime: str,
+    keys: list[str] | None = None,
+    *,
+    out_dir: Path = SHOTS_DIR,
+    workers: int = SHOTS_SCAN_WORKERS,
+    force: bool = False,
+) -> tuple[list[dict], int]:
+    """按集限流并发批量建镜头表。返回 `(按目标集键保序的结果列表, 失败集数)`。
+
+    - `scdet` 默认按 `SHOTS_SCAN_WORKERS` 并发，每路显式传入 `scan_threads=SHOTS_SCAN_THREADS`；
+    - 任一待扫集启用 `transnetv2` 时自动将并发度收窄为 `1`（避免多份模型同时吃爆 GPU/内存），不降级；
+    - 每集产物 JSON 经 `paths.atomic_write` 原子落盘，单集失败不中断其余集。
+    """
+    from .ingest import load_sources  # 延迟 import，理由见文件顶部注释
+
+    sources = load_sources(anime)
+    if keys is None:
+        target_keys = sorted(sources.keys(), key=key_sort)
+        if not target_keys:
+            raise SystemExit(f"FAIL 片源登记表里《{anime}》没有任何集")
+    else:
+        target_keys = list(dict.fromkeys(keys))
+        missing = [k for k in target_keys if k not in sources]
+        if missing:
+            raise SystemExit(
+                f"FAIL 片源登记表里没有 {anime} {', '.join(missing)}，先跑 `ingest phase0`"
+            )
+
+    parsed_items: list[tuple[int, str, int | None, int]] = []
+    for idx, k in enumerate(target_keys):
+        parsed = parse_key(k)
+        if parsed is None:
+            raise SystemExit(f"FAIL 非法集键：{k!r}（应为 SxxEyy 或 SPxx）")
+        parsed_items.append((idx, k, parsed[0], parsed[1]))
+
+    results: list[dict | None] = [None] * len(parsed_items)
+    pending: list[tuple[int, str, int | None, int, Path, str]] = []
+    for idx, k, season, ep in parsed_items:
+        dest = out_dir / f"{anime}_{k}.json"
+        if not force and dest.exists():
+            results[idx] = {"key": k, "status": "SKIP", "path": dest}
+            print(f"SKIP  {k:<12} 已存在，--force 可重建", flush=True)
+            continue
+        det = shot_detector(anime, k)
+        try:
+            src_path = _resolve_source(sources[k]["path"])
+        except SystemExit as e:
+            msg = str(e).strip()
+            results[idx] = {"key": k, "status": "FAIL", "error": msg}
+            print(f"FAIL  {k:<12} {msg}", flush=True)
+            continue
+        pending.append((idx, k, season, ep, src_path, det))
+
+    pending_detectors = [item[5] for item in pending]
+    eff_workers = resolve_batch_workers(workers, pending_detectors)
+    scan_threads = resolve_scan_threads(eff_workers, len(pending))
+    if workers > 1 and eff_workers == 1 and any(d == "transnetv2" for d in pending_detectors):
+        print("INFO  transnetv2 神经切镜自动收窄并发为 1（不降级）", flush=True)
+
+    def _run_one(item: tuple[int, str, int | None, int, Path, str]) -> tuple[int, dict]:
+        idx, k, season, ep, src_path, _det = item
+        try:
+            if scan_threads is None:
+                out = build(src_path, anime, season, ep, out_dir=out_dir)
+            else:
+                out = build(src_path, anime, season, ep, out_dir=out_dir, scan_threads=scan_threads)
+            return idx, {"key": k, "status": "OK", **out}
+        except (SystemExit, subprocess.CalledProcessError, OSError) as e:
+            return idx, {"key": k, "status": "FAIL", "error": str(e).strip() or e.__class__.__name__}
+
+    def _report(res: dict) -> None:
+        if res["status"] == "OK":
+            print(
+                f"OK    {res['key']:<12} {res['shots']} 个镜头"
+                f"（候选切点 {res['cuts']}，{res['sec']:.1f}s）→ {res['path']}",
+                flush=True,
+            )
+        else:
+            print(f"FAIL  {res['key']:<12} {res['error']}", flush=True)
+
+    if eff_workers == 1 or len(pending) <= 1:
+        for item in pending:
+            idx, res = _run_one(item)
+            results[idx] = res
+            _report(res)
+    else:
+        with ThreadPoolExecutor(max_workers=min(eff_workers, len(pending))) as pool:
+            futs = [pool.submit(_run_one, item) for item in pending]
+            for fut in as_completed(futs):
+                idx, res = fut.result()
+                results[idx] = res
+                _report(res)
+
+    ordered = [r for r in results if r is not None]
+    bad = sum(1 for r in ordered if r["status"] == "FAIL")
+    ok_n = sum(1 for r in ordered if r["status"] == "OK")
+    skip_n = sum(1 for r in ordered if r["status"] == "SKIP")
+    print("-" * 60, flush=True)
+    print(f"{ok_n} 集建表，{skip_n} 集跳过，{bad} 集失败", flush=True)
+    return ordered, bad
+
+
+def _discover_shot_keys(anime: str, out_dir: Path = SHOTS_DIR) -> list[str]:
+    """扫描 `out_dir` 中某番已建好的全部规范集键（纯目录扫描，按 `key_sort` 升序）。"""
+    prefix = f"{anime}_"
+    keys: list[str] = []
+    if out_dir.is_dir():
+        for p in out_dir.glob(f"{prefix}*.json"):
+            k = p.stem[len(prefix):]
+            if parse_key(k) is not None:
+                keys.append(k)
+    return sorted(set(keys), key=key_sort)
+
+
+def _run_frame_batch(
+    anime: str,
+    keys: list[str] | None,
+    *,
+    fn,
+    label: str,
+    out_dir: Path = SHOTS_DIR,
+    dest_dir: Path = FRAMES_DIR,
+    workers: int = SHOTS_SCAN_WORKERS,
+    check_config: bool = True,
+) -> tuple[list[dict], int]:
+    if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
+        raise SystemExit(f"FAIL --workers 必须是 >= 1 的整数，实得 {workers!r}")
+    # 主线程预热配置缓存，避免并发工作线程首次初始化 paths._CONF
+    paths.conf("visual")
+    if keys is None:
+        target_keys = _discover_shot_keys(anime, out_dir)
+        if not target_keys:
+            raise SystemExit(f"FAIL {out_dir} 里没有《{anime}》的镜头表，先跑 `shots build`")
+    else:
+        target_keys = list(dict.fromkeys(keys))
+
+    def _one(idx: int, k: str) -> tuple[int, dict]:
+        try:
+            out = fn(anime, k, out_dir=out_dir, dest_dir=dest_dir, check_config=check_config)
+            return idx, {"key": k, "status": "OK", "path": out}
+        except (SystemExit, subprocess.CalledProcessError, OSError) as e:
+            return idx, {"key": k, "status": "FAIL", "error": str(e).strip() or e.__class__.__name__}
+
+    def _report(res: dict) -> None:
+        if res["status"] == "OK":
+            print(f"OK    {res['key']:<12} {label} → {res['path']}", flush=True)
+        else:
+            print(f"FAIL  {res['key']:<12} {res['error']}", flush=True)
+
+    results: list[dict | None] = [None] * len(target_keys)
+    eff_workers = 1 if len(target_keys) <= 1 else min(workers, len(target_keys))
+    if eff_workers == 1:
+        for idx, k in enumerate(target_keys):
+            _, res = _one(idx, k)
+            results[idx] = res
+            _report(res)
+    else:
+        with ThreadPoolExecutor(max_workers=eff_workers) as pool:
+            futs = [pool.submit(_one, idx, k) for idx, k in enumerate(target_keys)]
+            for fut in as_completed(futs):
+                idx, res = fut.result()
+                results[idx] = res
+                _report(res)
+
+    ordered = [r for r in results if r is not None]
+    bad = sum(1 for r in ordered if r["status"] == "FAIL")
+    ok_n = sum(1 for r in ordered if r["status"] == "OK")
+    print("-" * 60, flush=True)
+    print(f"{ok_n} 集{label}完成，{bad} 集失败", flush=True)
+    return ordered, bad
+
+
+def frames_batch(
+    anime: str,
+    keys: list[str] | None = None,
+    *,
+    out_dir: Path = SHOTS_DIR,
+    dest_dir: Path = FRAMES_DIR,
+    workers: int = SHOTS_SCAN_WORKERS,
+    check_config: bool = True,
+) -> tuple[list[dict], int]:
+    """按集限流并发批量抽取代表帧。"""
+    return _run_frame_batch(
+        anime, keys, fn=frames, label="代表帧",
+        out_dir=out_dir, dest_dir=dest_dir, workers=workers, check_config=check_config,
+    )
+
+
+def caption_frames_batch(
+    anime: str,
+    keys: list[str] | None = None,
+    *,
+    out_dir: Path = SHOTS_DIR,
+    dest_dir: Path = FRAMES_DIR,
+    workers: int = SHOTS_SCAN_WORKERS,
+    check_config: bool = True,
+) -> tuple[list[dict], int]:
+    """按集限流并发批量抽取 VLM caption 帧。"""
+    return _run_frame_batch(
+        anime, keys, fn=caption_frames, label="caption 帧",
+        out_dir=out_dir, dest_dir=dest_dir, workers=workers, check_config=check_config,
+    )
 
 
 def _validate_detector_threshold(anime: str, det: str, thr: float) -> None:
@@ -1502,14 +1769,23 @@ def main() -> int:
     c.add_argument("--long", type=float, metavar="阈值",
                    help="出漏切抽检联系表：最长的几个镜头各出首中尾三帧（查漏切）")
 
-    b = sub.add_parser("build", help="切分一集")
-    b.add_argument("video", type=Path)
+    b = sub.add_parser("build", help="切分一集，或用 --all / --episodes 按集并发批量建表")
+    b.add_argument("video", type=Path, nargs="?", default=None,
+                   help="单集视频路径；批量建表时省略并改传 --all 或 --episodes")
     b.add_argument("--anime", default=paths.conf("anime.default"))
     b.add_argument("--season", type=int)
     b.add_argument("--episode", type=int)
     b.add_argument("--sp", type=int, metavar="N",
                    help="切分 SP 特典集 SP%%02d（MV/Live/物证，ADR-0010），"
                         "与 --season/--episode 互斥")
+    b.add_argument("--all", action="store_true",
+                   help="批量切分 sources.json 中该番全部已登记集")
+    b.add_argument("--episodes", nargs="+", metavar="集键",
+                   help="批量切分指定集键列表（如 S01E01 S01E02）")
+    b.add_argument("--workers", type=int, default=SHOTS_SCAN_WORKERS,
+                   help=f"批量并发数（默认 {SHOTS_SCAN_WORKERS}；transnetv2 自动收窄为 1）")
+    b.add_argument("--force", action="store_true",
+                   help="批量模式下强制重扫已有镜头表")
 
     r = sub.add_parser("rebuild", help="阈值改了，在已存切点上重算，不重新解码")
     r.add_argument("--anime", default=paths.conf("anime.default"))
@@ -1518,14 +1794,20 @@ def main() -> int:
                    help="手动补刀：注入人眼看准的强制切点（scdet 对黑底缓出失明时用），"
                         "写入 meta.manual_cuts 留痕，后续 rebuild 自动重放")
 
-    f = sub.add_parser("frames", help="抽代表帧，每镜头一张")
+    f = sub.add_parser("frames", help="抽代表帧，每镜头一张（支持多集键或 --all 并发）")
     f.add_argument("anime")
-    f.add_argument("episode", help="SxxEyy 或 SPxx")
+    f.add_argument("episode", nargs="*", help="SxxEyy 或 SPxx（可传多个；配合 --all 可省略）")
+    f.add_argument("--all", action="store_true", help="批量抽取该番全部已有镜头表的代表帧")
+    f.add_argument("--workers", type=int, default=SHOTS_SCAN_WORKERS,
+                   help=f"批量抽帧并发数（默认 {SHOTS_SCAN_WORKERS}；传 1 退回串行）")
 
     cf = sub.add_parser("caption-frames",
                         help="抽 VLM 打标专用帧：长镜头三帧（25/50/75%%），>20s 每 10s 等距采 1 帧上限 8 帧，其余单帧")
     cf.add_argument("anime")
-    cf.add_argument("episode", help="SxxEyy 或 SPxx")
+    cf.add_argument("episode", nargs="*", help="SxxEyy 或 SPxx（可传多个；配合 --all 可省略）")
+    cf.add_argument("--all", action="store_true", help="批量抽取该番全部已有镜头表的 caption 帧")
+    cf.add_argument("--workers", type=int, default=SHOTS_SCAN_WORKERS,
+                    help=f"批量抽帧并发数（默认 {SHOTS_SCAN_WORKERS}；传 1 退回串行）")
 
     g = sub.add_parser("gallery", help="出镜头画廊 HTML（看图选镜头，一键复制锚点）")
     g.add_argument("anime", help="番名 / 池名；带 --patch 时省略")
@@ -1575,6 +1857,20 @@ def main() -> int:
         return 0
 
     if a.cmd == "build":
+        if a.all or a.episodes:
+            if a.all and a.episodes:
+                raise SystemExit("FAIL --all 与 --episodes 二选一")
+            if a.video is not None or a.season is not None or a.episode is not None or a.sp is not None:
+                raise SystemExit("FAIL 批量建表（--all/--episodes）不可与单集参数 video/--season/--episode/--sp 同传")
+            _, bad = build_batch(
+                a.anime,
+                keys=a.episodes if a.episodes else None,
+                workers=a.workers,
+                force=a.force,
+            )
+            return 1 if bad else 0
+        if a.video is None:
+            raise SystemExit("FAIL 缺视频路径（单集给 <视频> --season N --episode N；批量给 --all 或 --episodes）")
         if (a.sp is None) == (a.episode is None or a.season is None):
             raise SystemExit("FAIL 二选一：普通集给 --season N --episode N，特典给 --sp N")
         out = build(a.video, a.anime, a.season if a.sp is None else None,
@@ -1589,19 +1885,34 @@ def main() -> int:
         return 0
 
     if a.cmd == "frames":
-        out = frames(a.anime, a.episode)
-        print(f"OK 代表帧 → {out}")
-        return 0
+        if a.all and a.episode:
+            raise SystemExit("FAIL --all 与显式集键不可同传")
+        if not a.all and not a.episode:
+            raise SystemExit("FAIL 缺集键：frames <番> <SxxEyy|SPxx>... 或 frames <番> --all")
+        if not a.all and len(a.episode) == 1:
+            out = frames(a.anime, a.episode[0])
+            print(f"OK 代表帧 → {out}")
+            return 0
+        _, bad = frames_batch(a.anime, keys=None if a.all else a.episode, workers=a.workers)
+        return 1 if bad else 0
 
     if a.cmd == "caption-frames":
-        d = load(a.anime, a.episode)
-        plan = caption_plan(d["shots"], adaptive=_caption_adaptive(a.anime))
-        out = caption_frames(a.anime, a.episode)
-        print(f"OK caption 帧 {len(plan)} 张（{len(d['shots'])} 个镜头，"
-              f"其中 {len(plan) - len(d['shots'])} 张来自 >{CAPTION_LONG_SHOT:g}s 的长镜头）"
-              f" → {out}")
-        print(f"   云端打标：vindex captions 按同一套计划取帧，别手动改文件名")
-        return 0
+        if a.all and a.episode:
+            raise SystemExit("FAIL --all 与显式集键不可同传")
+        if not a.all and not a.episode:
+            raise SystemExit("FAIL 缺集键：caption-frames <番> <SxxEyy|SPxx>... 或 caption-frames <番> --all")
+        if not a.all and len(a.episode) == 1:
+            ep_key_str = a.episode[0]
+            d = load(a.anime, ep_key_str)
+            plan = caption_plan(d["shots"], adaptive=_caption_adaptive(a.anime))
+            out = caption_frames(a.anime, ep_key_str)
+            print(f"OK caption 帧 {len(plan)} 张（{len(d['shots'])} 个镜头，"
+                  f"其中 {len(plan) - len(d['shots'])} 张来自 >{CAPTION_LONG_SHOT:g}s 的长镜头）"
+                  f" → {out}")
+            print(f"   云端打标：vindex captions 按同一套计划取帧，别手动改文件名")
+            return 0
+        _, bad = caption_frames_batch(a.anime, keys=None if a.all else a.episode, workers=a.workers)
+        return 1 if bad else 0
 
     if a.patch is not None:
         if a.episode is not None:

@@ -26,6 +26,7 @@ from __future__ import annotations
 from . import paths  # 必须在任何 HF 库之前：把模型缓存钉到 SSD
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
 import random
@@ -33,6 +34,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -71,6 +73,19 @@ COMMENTARY_AUDIO = re.compile(
 )
 LATIN = re.compile(r"[A-Za-z]")
 VERIFY_LANGS = ("ja", "zh", "en", "auto")
+
+# Phase 0 整季入库按集限流并发常量（Perf v2 P6）：
+# 外置 T7 SSD 顺序读 ~1 GB/s 可喂饱 3–4 路 1080p 蓝光解封装/字幕提取，同时留足系统交互核余量。
+INGEST_WORKERS = 4
+# 共享 sources.json 读写锁：保护并发 register / phase0 落盘零丢项、不写坏 JSON。
+_SOURCES_LOCK = threading.Lock()
+# 本地 Whisper ASR 单槽信号量：串行化 Apple Silicon GPU/ANE 推理防多路 OOM，
+# 不阻塞其余集的 ffmpeg 解封装、音频切片与字幕提取。
+asr_sem = threading.Semaphore(1)
+# subindex.build 内部懒加载 SentenceTransformer 单例并走 MPS/CPU 编码，无内置锁；
+# 对默认真实 build 串行化以防多线程重复加载模型权重或 MPS 并发崩溃，不阻塞其余集的 ffmpeg/探针工作。
+_EMBED_LOCK = threading.Lock()
+_DEFAULT_BUILD = build
 
 
 @dataclass
@@ -185,7 +200,8 @@ def transcribe(
     """无内封字幕时的兜底：对这个文件本身做 ASR。"""
     from .asr import run as asr_run  # 延迟导入，未装 ASR 依赖时不影响提取路径
 
-    return asr_run(video, dest, language=language, audio_stream=audio_stream)
+    with asr_sem:
+        return asr_run(video, dest, language=language, audio_stream=audio_stream)
 
 
 # ---------- 外挂字幕对轴校验 ----------
@@ -391,10 +407,11 @@ def _hear(clip_path: Path, mlx_whisper, language: str = "ja") -> str:
     """
     from .asr import REPO  # 与 verify() 一样延迟导入：模型库很重，不进 import 时开销
 
-    res = mlx_whisper.transcribe(
-        str(clip_path), path_or_hf_repo=REPO, language=language, verbose=None,
-        condition_on_previous_text=False,
-    )
+    with asr_sem:
+        res = mlx_whisper.transcribe(
+            str(clip_path), path_or_hf_repo=REPO, language=language, verbose=None,
+            condition_on_previous_text=False,
+        )
     kept = [s["text"] for s in res.get("segments", [])
             if s.get("end", 0.0) <= VERIFY_WINDOW + 1.0]   # +1s 容忍边界上的取整
     return "".join(kept).strip() if kept else res["text"].strip()
@@ -641,6 +658,83 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _prepare_source_entry(
+    video: Path,
+    *,
+    sub_path: Path | None = None,
+    title: str | None = None,
+    still: bool = False,
+    bucket: str | None = None,
+    prefer_lang: str | None = None,
+    audio_stream: int | None = None,
+) -> dict:
+    """单集片源完整性校验 + 视频规格探测 + 指纹计算（无共享写点，可安全并发执行）。"""
+    ok, detail = intact(video)
+    if not ok:
+        raise SystemExit(f"FAIL 片源不完整，不予登记：{detail}\n     {video}")
+    meta_info = (
+        probe_video(video)
+        if prefer_lang is None and audio_stream is None
+        else probe_video(video, prefer_lang=prefer_lang, audio_stream=audio_stream)
+    )
+    entry = {
+        "path": str(video),
+        "size": video.stat().st_size if video.exists() else 0,
+        **meta_info,
+    }
+    if sub_path is not None and sub_path.exists():
+        entry["sub_sha256"] = _sha256(sub_path)
+    if title:
+        entry["title"] = title
+    if still:
+        entry["still"] = True
+    if bucket:
+        entry["bucket"] = bucket
+    return entry
+
+
+def _reorder_anime_entries(
+    anime_db: dict[str, dict],
+    pre_existing_keys: tuple[str, ...],
+    batch_key_order: tuple[str, ...],
+) -> dict[str, dict]:
+    """按既有键优先 + 本批排序键顺序重排单番片源表，使并发落盘顺序与 workers=1 严格一致（纯函数）。"""
+    ordered: dict[str, dict] = {}
+    for k in pre_existing_keys:
+        if k in anime_db:
+            ordered[k] = anime_db[k]
+    for k in batch_key_order:
+        if k in anime_db and k not in ordered:
+            ordered[k] = anime_db[k]
+    for k, v in anime_db.items():
+        if k not in ordered:
+            ordered[k] = v
+    return ordered
+
+
+def _commit_source_entry(
+    path: Path,
+    anime: str,
+    key: str,
+    entry: dict,
+    *,
+    pre_existing_keys: tuple[str, ...] | None = None,
+    batch_key_order: tuple[str, ...] | None = None,
+) -> dict:
+    """受单锁保护 + 临时文件 os.replace 原子写入 sources.json（共享写点唯一收口）。"""
+    with _SOURCES_LOCK:
+        db = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        anime_db = db.setdefault(anime, {})
+        anime_db[key] = entry
+        if batch_key_order is not None:
+            db[anime] = _reorder_anime_entries(
+                anime_db, pre_existing_keys or (), batch_key_order
+            )
+        path.parent.mkdir(parents=True, exist_ok=True)
+        paths.atomic_write(path, json.dumps(db, ensure_ascii=False, indent=2))
+    return entry
+
+
 def register(video: Path, anime: str, season: int, episode: int,
              path: Path | None = None, sp: int | None = None,
              title: str | None = None,
@@ -668,33 +762,15 @@ def register(video: Path, anime: str, season: int, episode: int,
     合并写入，不覆盖其他集。
     """
     path = path if path is not None else SOURCES
-    ok, detail = intact(video)
-    if not ok:
-        raise SystemExit(f"FAIL 片源不完整，不予登记：{detail}\n     {video}")
-    db = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    key = format_key(None if sp is not None else season, sp if sp is not None else episode)
-    meta_info = (
-        probe_video(video)
-        if prefer_lang is None and audio_stream is None
-        else probe_video(video, prefer_lang=prefer_lang, audio_stream=audio_stream)
+    entry = _prepare_source_entry(
+        video, sub_path=sub_path, title=title, still=still, bucket=bucket,
+        prefer_lang=prefer_lang, audio_stream=audio_stream,
     )
-    entry = {
-        "path": str(video),
-        "size": video.stat().st_size if video.exists() else 0,
-        **meta_info,
-    }
-    if sub_path is not None and sub_path.exists():
-        entry["sub_sha256"] = _sha256(sub_path)
-    if title:
-        entry["title"] = title
-    if still:
-        entry["still"] = True
-    if bucket:
-        entry["bucket"] = bucket
-    db.setdefault(anime, {})[key] = entry
-    path.parent.mkdir(parents=True, exist_ok=True)
-    paths.atomic_write(path, json.dumps(db, ensure_ascii=False, indent=2))
-    return entry
+    key = format_key(None if sp is not None else season, sp if sp is not None else episode)
+    return _commit_source_entry(path, anime, key, entry)
+
+
+_DEFAULT_REGISTER = register
 
 
 def load_sources(anime: str, path: Path | None = None) -> dict[str, dict]:
@@ -802,11 +878,269 @@ def _find_sub(video: Path, glob: str) -> Path | None:
     return hits[0] if len(hits) == 1 else None
 
 
+@dataclass
+class _Phase0Outcome:
+    index: int
+    status: str  # "OK" | "SKIP" | "FAIL"
+    tag: str
+    detail: str
+    extra_lines: list[str]
+    video: Path
+    ep: int | None = None
+    sub_path: Path | None = None
+    source_entry: dict | None = None
+    needs_custom_register: bool = False
+
+
+def _phase0_one(
+    index: int,
+    video: Path,
+    *,
+    anime: str,
+    season: int,
+    pattern: str,
+    glob: str,
+    index_dir: Path,
+    force: bool,
+    reindex: bool,
+    episode: int | None,
+    lang: str,
+    audio_stream: int | None,
+    existing_entry: dict | None,
+    use_default_register: bool,
+) -> _Phase0Outcome:
+    """单集入库纯任务函数：集号解析 → 跳过判据 → 字幕定位 → 对轴核验 → 建索引 → 完整性与规格探测。
+
+    不直接读写 sources.json 也不直接 print，供主线程收口落盘与实时输出。
+    """
+    if episode is not None:
+        # 剧场版/电影单文件：文件名没有 [NN] 通例可循（N26），集号由人显式给
+        ep = episode
+    else:
+        m = re.search(pattern, video.name, re.I)
+        if not m:
+            return _Phase0Outcome(
+                index, "FAIL", video.name,
+                "文件名里找不到集号（剧场版/电影用 --episode 或 --preset movie，"
+                "美剧/国产剧用 --preset series）",
+                [], video,
+            )
+        raw = m.group("episode")
+        ep = int(raw) if raw.isdigit() else 0
+    tag = ep_key(season, ep)
+
+    if not (force or reindex) and has_index(index_dir, anime, season, ep):
+        return _Phase0Outcome(index, "SKIP", tag, "已索引，--force 可重建", [], video, ep=ep)
+
+    sub_path = _find_sub(video, glob)
+    if sub_path is None:
+        return _Phase0Outcome(
+            index, "FAIL", tag, f"同名字幕不唯一或缺失（{glob}）", [], video, ep=ep
+        )
+
+    # --reindex 免跑 verify，但**只对已登记且片源/字幕指纹未变的集生效**（N5）。
+    # 登记过 = 当初过了 verify（register 是 phase0 里 verify 之后才做的），
+    # 而 verify 判的是「这个字幕的轴对不对得上这个视频」——解析器改了不影响这个结论，
+    # 但若片源 .mkv 或外挂 .ass 被同名替换（或换了文件）而仍只看集号 tag 在不在表里，
+    # 就会把没对过轴的新片源/新字幕静默塞进索引。因此必须同时核对 path + size + sub_sha256。
+    try:
+        registered = bool(
+            existing_entry
+            and existing_entry.get("path") == str(video)
+            and existing_entry.get("size") == video.stat().st_size
+            and existing_entry.get("sub_sha256") == _sha256(sub_path)
+        )
+    except OSError as e:
+        return _Phase0Outcome(
+            index, "FAIL", tag, str(e).strip() or e.__class__.__name__,
+            [], video, ep=ep, sub_path=sub_path,
+        )
+    reverified = bool(existing_entry and not registered)
+    if not registered:
+        try:
+            if lang == "ja" and audio_stream is None:
+                ok, detail = verify(video, sub_path)
+            else:
+                ok, detail = verify(video, sub_path, lang=lang, audio_stream=audio_stream)
+        except (SystemExit, subprocess.CalledProcessError, OSError) as e:
+            return _Phase0Outcome(
+                index, "FAIL", tag, str(e).strip() or e.__class__.__name__,
+                [], video, ep=ep, sub_path=sub_path,
+            )
+        if not ok:
+            # 把 verify 的采样明细一起打出来。**门禁只说「不过」不说为什么，
+            # 等于逼人重跑一遍去猜**，而重跑要花半分钟 ASR；更糟的是猜不出来的人
+            # 会直接去关掉这道门禁。
+            return _Phase0Outcome(
+                index, "FAIL", tag, "对轴校验不过，不许进索引",
+                list(detail), video, ep=ep, sub_path=sub_path,
+            )
+
+    # build/register 的失败也要逐集报 FAIL、不打断整批（E10）：verify 分支
+    # 早就是这样的，这两条曾是裸奔——一集字幕解析不出台词（build 直接
+    # SystemExit）或 intact 不过（register SystemExit），后面二十几集全停。
+    # 批量命令里单点失败停下整批，等于逼人一次次重跑前端。
+    try:
+        if build is _DEFAULT_BUILD:
+            with _EMBED_LOCK:
+                n = build(sub_path, anime, season, ep, index_dir)
+        else:
+            n = build(sub_path, anime, season, ep, index_dir)
+        source_entry: dict | None = None
+        if use_default_register:
+            if lang == "ja" and audio_stream is None:
+                source_entry = _prepare_source_entry(video, sub_path=sub_path)
+            else:
+                reg_lang = None if lang == "auto" else lang
+                source_entry = _prepare_source_entry(
+                    video, sub_path=sub_path,
+                    prefer_lang=reg_lang, audio_stream=audio_stream,
+                )
+    except (SystemExit, subprocess.CalledProcessError, OSError) as e:
+        return _Phase0Outcome(
+            index, "FAIL", tag, str(e).strip() or e.__class__.__name__,
+            [], video, ep=ep, sub_path=sub_path,
+        )
+    suffix = ("（重建，未重跑 verify）" if registered
+              else "（片源/字幕指纹变更或缺失，已重跑 verify）" if reverified else "")
+    return _Phase0Outcome(
+        index, "OK", tag, f"{n} 个检索单元{suffix}", [], video,
+        ep=ep, sub_path=sub_path,
+        source_entry=source_entry,
+        needs_custom_register=not use_default_register,
+    )
+
+
+def _phase0_run(
+    videos: list[Path],
+    anime: str,
+    season: int,
+    pattern: str = EP_PATTERN,
+    glob: str = SUB_GLOB,
+    index_dir: Path = INDEX_DIR,
+    force: bool = False,
+    reindex: bool = False,
+    episode: int | None = None,
+    lang: str = "ja",
+    audio_stream: int | None = None,
+    workers: int = INGEST_WORKERS,
+) -> tuple[list[tuple[str, str, str]], int]:
+    """整季入库核心执行：按集限流并发跑单集任务，主线程收口 sources.json 与实时输出。
+
+    返回 `(按视频排序的确定性结果行, 失败集数)`。
+    """
+    if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
+        raise SystemExit(f"FAIL --workers 必须是 >= 1 的整数，实得 {workers!r}")
+
+    ordered_videos = sorted(videos)
+    use_default_register = register is _DEFAULT_REGISTER
+    anime_snapshot: dict[str, dict] = {}
+    if reindex or use_default_register:
+        with _SOURCES_LOCK:
+            raw_db = json.loads(SOURCES.read_text(encoding="utf-8")) if SOURCES.exists() else {}
+        if isinstance(raw_db.get(anime), dict):
+            anime_snapshot = dict(raw_db[anime])
+    pre_existing_keys = tuple(anime_snapshot.keys())
+
+    batch_keys: list[str] = []
+    seen_keys: set[str] = set()
+    has_dup_tags = False
+    item_existing: list[dict | None] = []
+    for video in ordered_videos:
+        if episode is not None:
+            ep_tag: str | None = ep_key(season, episode)
+        else:
+            m = re.search(pattern, video.name, re.I)
+            if m:
+                raw_ep = m.group("episode")
+                ep_tag = ep_key(season, int(raw_ep) if raw_ep.isdigit() else 0)
+            else:
+                ep_tag = None
+        if ep_tag is not None:
+            if ep_tag in seen_keys:
+                has_dup_tags = True
+            else:
+                seen_keys.add(ep_tag)
+                batch_keys.append(ep_tag)
+        item_existing.append(anime_snapshot.get(ep_tag) if (reindex and ep_tag is not None) else None)
+    batch_key_order = tuple(batch_keys)
+
+    def _finalize(res: _Phase0Outcome) -> _Phase0Outcome:
+        if res.status == "OK":
+            if res.needs_custom_register:
+                try:
+                    assert res.ep is not None
+                    if lang == "ja" and audio_stream is None:
+                        register(res.video, anime, season, res.ep, sub_path=res.sub_path)
+                    else:
+                        reg_lang = None if lang == "auto" else lang
+                        register(
+                            res.video, anime, season, res.ep, sub_path=res.sub_path,
+                            prefer_lang=reg_lang, audio_stream=audio_stream,
+                        )
+                except (SystemExit, subprocess.CalledProcessError, OSError) as e:
+                    res = _Phase0Outcome(
+                        res.index, "FAIL", res.tag,
+                        str(e).strip() or e.__class__.__name__, [],
+                        res.video, ep=res.ep, sub_path=res.sub_path,
+                    )
+            elif res.source_entry is not None:
+                _commit_source_entry(
+                    SOURCES, anime, res.tag, res.source_entry,
+                    pre_existing_keys=pre_existing_keys,
+                    batch_key_order=batch_key_order,
+                )
+        # 逐集实时在主线程打印：不攒到最后也不互相插行乱码。
+        print(f"{res.status:<5} {res.tag:<12} {res.detail}", flush=True)
+        for ln in res.extra_lines:
+            print(ln, flush=True)
+        return res
+
+    outcomes: list[_Phase0Outcome | None] = [None] * len(ordered_videos)
+    eff_workers = 1 if (has_dup_tags or len(ordered_videos) <= 1) else min(workers, len(ordered_videos))
+    if eff_workers == 1:
+        for idx, video in enumerate(ordered_videos):
+            res = _phase0_one(
+                idx, video,
+                anime=anime, season=season, pattern=pattern, glob=glob,
+                index_dir=index_dir, force=force, reindex=reindex,
+                episode=episode, lang=lang, audio_stream=audio_stream,
+                existing_entry=item_existing[idx],
+                use_default_register=use_default_register,
+            )
+            outcomes[idx] = _finalize(res)
+    else:
+        with ThreadPoolExecutor(max_workers=eff_workers) as pool:
+            futs = [
+                pool.submit(
+                    _phase0_one, idx, video,
+                    anime=anime, season=season, pattern=pattern, glob=glob,
+                    index_dir=index_dir, force=force, reindex=reindex,
+                    episode=episode, lang=lang, audio_stream=audio_stream,
+                    existing_entry=item_existing[idx],
+                    use_default_register=use_default_register,
+                )
+                for idx, video in enumerate(ordered_videos)
+            ]
+            for fut in as_completed(futs):
+                res = _finalize(fut.result())
+                outcomes[res.index] = res
+
+    rows = [(r.status, r.tag, r.detail) for r in outcomes if r is not None]
+    bad = sum(1 for status, _, _ in rows if status == "FAIL")
+    print("-" * 60, flush=True)
+    done = sum(1 for status, _, _ in rows if status == "OK")
+    skipped = sum(1 for status, _, _ in rows if status == "SKIP")
+    print(f"{done} 集入库，{skipped} 集跳过，{bad} 集失败", flush=True)
+    return rows, bad
+
+
 def phase0(videos: list[Path], anime: str, season: int, pattern: str = EP_PATTERN,
            glob: str = SUB_GLOB, index_dir: Path = INDEX_DIR,
            force: bool = False, reindex: bool = False,
            episode: int | None = None,
-           lang: str = "ja", audio_stream: int | None = None) -> int:
+           lang: str = "ja", audio_stream: int | None = None,
+           workers: int = INGEST_WORKERS) -> int:
     """一整季入库：验对轴 → 建索引 → 登记片源。返回失败集数。
 
     **这是 Phase 0 动作，一部番跑一次。** 单独跑 verify / subindex build / sources
@@ -818,96 +1152,14 @@ def phase0(videos: list[Path], anime: str, season: int, pattern: str = EP_PATTER
     中间每一期都在 6 集的池子里挑素材，没有任何地方报错。
 
     `episode` 参数：剧场版/电影单文件跳过文件名集号正则（N26），由人显式给号。
+    `workers` 参数：按集并发数（默认 `INGEST_WORKERS = 4`，传 `1` 显式退回串行）。
     """
-    rows, bad = [], 0
-
-    def say(status: str, tag: str, detail: str) -> None:
-        # 逐集打印而不是攒到最后：整季要跑二十来分钟，攒着的话既看不到进度，
-        # 也要等到最后才发现「这个发布的字幕后缀不一样」这类系统性失败。
-        rows.append((status, tag, detail))
-        print(f"{status:<5} {tag:<12} {detail}", flush=True)
-
-    for video in sorted(videos):
-        if episode is not None:
-            # 剧场版/电影单文件：文件名没有 [NN] 通例可循（N26），集号由人显式给
-            ep = episode
-        else:
-            m = re.search(pattern, video.name, re.I)
-            if not m:
-                say("FAIL", video.name,
-                    "文件名里找不到集号（剧场版/电影用 --episode 或 --preset movie，"
-                    "美剧/国产剧用 --preset series）")
-                bad += 1
-                continue
-            raw = m.group("episode")
-            ep = int(raw) if raw.isdigit() else 0
-        tag = ep_key(season, ep)
-
-        if not (force or reindex) and has_index(index_dir, anime, season, ep):
-            say("SKIP", tag, "已索引，--force 可重建")
-            continue
-
-        sub_path = _find_sub(video, glob)
-        if sub_path is None:
-            say("FAIL", tag, f"同名字幕不唯一或缺失（{glob}）")
-            bad += 1
-            continue
-
-        # --reindex 免跑 verify，但**只对已登记且片源/字幕指纹未变的集生效**（N5）。
-        # 登记过 = 当初过了 verify（register 是 phase0 里 verify 之后才做的），
-        # 而 verify 判的是「这个字幕的轴对不对得上这个视频」——解析器改了不影响这个结论，
-        # 但若片源 .mkv 或外挂 .ass 被同名替换（或换了文件）而仍只看集号 tag 在不在表里，
-        # 就会把没对过轴的新片源/新字幕静默塞进索引。因此必须同时核对 path + size + sub_sha256。
-        entry = (json.loads(SOURCES.read_text(encoding="utf-8"))
-                 .get(anime, {}).get(tag)
-                 if reindex and SOURCES.exists() else None)
-        registered = bool(
-            entry
-            and entry.get("path") == str(video)
-            and entry.get("size") == video.stat().st_size
-            and entry.get("sub_sha256") == _sha256(sub_path)
-        )
-        reverified = bool(entry and not registered)
-        if not registered:
-            if lang == "ja" and audio_stream is None:
-                ok, detail = verify(video, sub_path)
-            else:
-                ok, detail = verify(video, sub_path, lang=lang, audio_stream=audio_stream)
-            if not ok:
-                # 把 verify 的采样明细一起打出来。**门禁只说「不过」不说为什么，
-                # 等于逼人重跑一遍去猜**，而重跑要花半分钟 ASR；更糟的是猜不出来的人
-                # 会直接去关掉这道门禁。
-                say("FAIL", tag, "对轴校验不过，不许进索引")
-                for ln in detail:
-                    print(ln, flush=True)
-                bad += 1
-                continue
-
-        # build/register 的失败也要逐集报 FAIL、不打断整批（E10）：verify 分支
-        # 早就是这样的，这两条曾是裸奔——一集字幕解析不出台词（build 直接
-        # SystemExit）或 intact 不过（register SystemExit），后面二十几集全停。
-        # 批量命令里单点失败停下整批，等于逼人一次次重跑前端。
-        try:
-            n = build(sub_path, anime, season, ep, index_dir)
-            if lang == "ja" and audio_stream is None:
-                register(video, anime, season, ep, sub_path=sub_path)
-            else:
-                reg_lang = None if lang == "auto" else lang
-                register(
-                    video, anime, season, ep, sub_path=sub_path,
-                    prefer_lang=reg_lang, audio_stream=audio_stream,
-                )
-        except (SystemExit, subprocess.CalledProcessError) as e:
-            say("FAIL", tag, str(e).strip() or e.__class__.__name__)
-            bad += 1
-            continue
-        suffix = ("（重建，未重跑 verify）" if registered
-                  else "（片源/字幕指纹变更或缺失，已重跑 verify）" if reverified else "")
-        say("OK", tag, f"{n} 个检索单元{suffix}")
-
-    print("-" * 60)
-    done = sum(r[0] == "OK" for r in rows)
-    print(f"{done} 集入库，{sum(r[0] == 'SKIP' for r in rows)} 集跳过，{bad} 集失败")
+    _, bad = _phase0_run(
+        videos, anime, season, pattern=pattern, glob=glob,
+        index_dir=index_dir, force=force, reindex=reindex,
+        episode=episode, lang=lang, audio_stream=audio_stream,
+        workers=workers,
+    )
     return bad
 
 
@@ -974,6 +1226,8 @@ def main() -> None:
                    help="verify 对轴语言（ja / zh / en / auto；默认 ja 保兼容）")
     z.add_argument("--audio-stream", type=int, default=None,
                    help="verify 对轴音轨序号 0:a:<N>（默认自动选主音轨）")
+    z.add_argument("--workers", type=int, default=INGEST_WORKERS,
+                   help=f"按集并发数（默认 {INGEST_WORKERS}；传 1 退回串行）")
 
     a = ap.parse_args()
     paths.require_data()      # 绝不自动创建 data/：register/build 都会往里写（审计 2-17）
@@ -984,7 +1238,8 @@ def main() -> None:
             raise SystemExit("FAIL --episode / --preset movie 是单文件剧场版/电影的显式集号，一次只能给一部")
         bad = phase0(a.videos, a.anime, a.season, pat, sglob,
                      a.index_dir, a.force, a.reindex, ep_num,
-                     lang=a.lang, audio_stream=a.audio_stream)
+                     lang=a.lang, audio_stream=a.audio_stream,
+                     workers=a.workers)
         raise SystemExit(1 if bad else 0)
 
     if a.cmd == "sources":
