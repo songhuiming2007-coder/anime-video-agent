@@ -2166,6 +2166,8 @@ class TestP1ClipCacheAndParallelAudio:
             err_audio_started.set()
             if cancel is not None:
                 cancel.wait(timeout=5.0)
+                if cancel.is_set():
+                    raise RuntimeError("audio preparation cancelled after video track error")
             return tmp_path / "voice.wav", {}
 
         def failing_cut(clip, dest, **kw):
@@ -2204,6 +2206,35 @@ class TestP1ClipCacheAndParallelAudio:
         with pytest.raises(SystemExit, match="FAIL first clip boom"):
             render.run(ep_q)
         assert len(started_cuts) < 12, f"第 1 片失败后不应继续切完全部排队切片（实跑 {len(started_cuts)}/12）"
+
+        # Case 4b（关键竞态）：非首片（futs[1]）先切错置 audio_cancel，后台音频按真实 _check_cancel 抛
+        # RuntimeError 并先于 futs[0] 完成；主线程收完 futs[0] 后进入 _check_audio_failed()，
+        # 绝不可被音频取消异常吞没 futs[1] 中的真实视频异常。
+        ep_q2 = _make_ep(tmp_path / "ep_q2", 8)
+        audio_cancel_raised = _threading.Event()
+        audio_ready = _threading.Event()
+
+        def cancelling_audio(*a, cancel=None, **kw):
+            audio_ready.set()
+            if cancel is not None:
+                cancel.wait(timeout=2.0)
+            audio_cancel_raised.set()
+            raise RuntimeError("audio preparation cancelled after video track error")
+
+        def fail_second_cut(clip, dest, **kw):
+            audio_ready.wait(timeout=1.0)
+            if clip["source"].endswith("s1.mp4"):
+                raise SystemExit("FAIL second clip boom")
+            if clip["source"].endswith("s0.mp4"):
+                # 确保 audio_fut 已进入 done+exception 状态后 futs[0] 才返回，精准命中 _check_audio_failed 竞态窗
+                audio_cancel_raised.wait(timeout=2.0)
+                _time.sleep(0.02)
+            dest.write_bytes(b"c")
+
+        monkeypatch.setattr(render, "_prepare_audio", cancelling_audio)
+        monkeypatch.setattr(render, "cut", fail_second_cut)
+        with pytest.raises(SystemExit, match="FAIL second clip boom"):
+            render.run(ep_q2)
 
         # Case 5: 并行模式下后台音频自身报错（如缺配音/loudnorm 失败）→ 原异常完整浮出并中止剩余切片
         ep_aerr = _make_ep(tmp_path / "ep_aerr", 12)
@@ -2376,6 +2407,126 @@ class TestP1ClipCacheAndParallelAudio:
         render.run(ep_rel, keep=False)
         assert len(cut_calls) == 2, "源片 mtime_ns 变更必须使全部切片缓存失效重切"
         assert len(concat_calls) == 1
+
+    @needs_ffmpeg
+    def test_真实ffmpeg_still_frames视觉单飞与定格段缓存命中及变更失效(self, tmp_path: Path, monkeypatch):
+        """端到端真实 ffmpeg（零 mock）覆盖 _still_frames() 缓存接线：
+        1) 两个相同 `画面:` 视觉槽单飞只切 1 次，同时定格段（visual=None）写入 clip_cache；
+        2) 二次运行全命中（all_hits=True，0 次 cut、0 次定格 ffmpeg 重编）；
+        3) 修改定格段时长后 all_hits=False，仅定格段重编且拼接清单指纹必然变化。"""
+        monkeypatch.setattr(render, "W", 160)
+        monkeypatch.setattr(render, "H", 90)
+        monkeypatch.setattr(render, "CUT_PRESET", "ultrafast")
+
+        src = tmp_path / "src.mp4"
+        _ff("-f", "lavfi", "-i", "testsrc2=size=160x90:rate=24000/1001:duration=6.0",
+            "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "ultrafast", str(src))
+        ep = tmp_path / "ep_still"
+        work = ep / "work"
+        cache_dir = ep / "05-work" / "clip_cache"
+        work.mkdir(parents=True)
+        (ep / "01-topic.md").write_text("类型: 试听\n", encoding="utf-8")
+
+        seg_clip = cache_dir / "seg_key_1.mp4"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        seg_frames = render.span_frames(0.0, 1.0)
+        render.cut({"source": str(src), "start": 0.0, "dur": 1.0}, seg_clip, frames=seg_frames)
+
+        monkeypatch.setattr(render, "_source_path", lambda _ep, _tag: src)
+        monkeypatch.setattr(render.bgm, "anime_of", lambda _ep: None)
+
+        real_cut = render.cut
+        real_sub_run = render.subprocess.run
+        cut_calls: list[Path] = []
+        still_enc_calls: list[list[str]] = []
+
+        def spy_cut(clip, dest, *a, **kw):
+            cut_calls.append(dest)
+            return real_cut(clip, dest, *a, **kw)
+
+        def spy_sub_run(cmd, *a, **kw):
+            if isinstance(cmd, (list, tuple)) and "-loop" in cmd and "1" in cmd:
+                still_enc_calls.append(list(cmd))
+            return real_sub_run(cmd, *a, **kw)
+
+        monkeypatch.setattr(render, "cut", spy_cut)
+        monkeypatch.setattr(render.subprocess, "run", spy_sub_run)
+
+        def _make_plan(still_dur: float) -> dict:
+            # 两个相同 `画面:` 槽位（起止跨度帧数完全相同）+ 1 个无 `画面:` 定格槽
+            t0 = 1.0
+            t1 = t0 + still_dur
+            t2 = t1 + 1.0
+            return {
+                "segments": [{"index": 1, "start": 0.0, "dur": 1.0}],
+                "blocks": [
+                    {"title": "s", "start": t0, "dur": still_dur, "visual": None},
+                    {"title": "v1", "start": t1, "dur": 1.0, "visual": "S01E01 0:02"},
+                    {"title": "v2", "start": t2, "dur": 1.0, "visual": "S01E01 0:02"},
+                ],
+                "tracks": [],
+            }
+
+        # 1) 冷跑：2 个相同视觉槽单飞只切 1 次，定格段编码 1 次，均落盘 clip_cache
+        tracker1: dict[str, object] = {
+            "part_keys": {seg_clip: "seg_key_1"},
+            "keys": {},
+            "used": set(),
+            "all_hits": True,
+        }
+        slots1 = render._still_frames(
+            ep, _make_plan(0.5), {1: [seg_clip]}, work,
+            workers=2, clip_cache_dir=cache_dir, force=False, cache_tracker=tracker1,
+        )
+        assert len(slots1) == 3
+        assert tracker1["all_hits"] is False
+        assert len(cut_calls) == 1, f"相同视觉槽应单飞只切 1 次，实切 {len(cut_calls)} 次"
+        assert len(still_enc_calls) == 1
+        assert slots1[1][0] == slots1[2][0] and slots1[1][0].parent == cache_dir
+        assert slots1[0][0].parent == cache_dir
+        assert render.frame_count(slots1[0][0]) == slots1[0][3]
+        keys1 = [tracker1["keys"][p] for p, *_ in slots1]  # type: ignore[index]
+
+        # 2) 热跑：全命中（all_hits=True），0 次 cut、0 次定格编码
+        cut_calls.clear()
+        still_enc_calls.clear()
+        tracker2: dict[str, object] = {
+            "part_keys": {seg_clip: "seg_key_1"},
+            "keys": {},
+            "used": set(),
+            "all_hits": True,
+        }
+        slots2 = render._still_frames(
+            ep, _make_plan(0.5), {1: [seg_clip]}, work,
+            workers=2, clip_cache_dir=cache_dir, force=False, cache_tracker=tracker2,
+        )
+        assert tracker2["all_hits"] is True
+        assert len(cut_calls) == 0
+        assert len(still_enc_calls) == 0
+        assert [p for p, *_ in slots2] == [p for p, *_ in slots1]
+
+        # 3) 定格段时长变更（0.5s → 1.0s）：仅定格段重编，视觉槽仍 0 次重切，all_hits=False 且整轨指纹必变
+        cut_calls.clear()
+        still_enc_calls.clear()
+        tracker3: dict[str, object] = {
+            "part_keys": {seg_clip: "seg_key_1"},
+            "keys": {},
+            "used": set(),
+            "all_hits": True,
+        }
+        slots3 = render._still_frames(
+            ep, _make_plan(1.0), {1: [seg_clip]}, work,
+            workers=2, clip_cache_dir=cache_dir, force=False, cache_tracker=tracker3,
+        )
+        assert tracker3["all_hits"] is False
+        assert len(cut_calls) == 0, "未改动的视觉槽仍应命中缓存"
+        assert len(still_enc_calls) == 1, "定格段时长变更必须重编"
+        assert slots3[0][0] != slots1[0][0]
+        assert render.frame_count(slots3[0][0]) == slots3[0][3]
+        keys3 = [tracker3["keys"][p] for p, *_ in slots3]  # type: ignore[index]
+        assert render._concat_manifest_key(["seg_key_1", *keys3], 100, 4.0) != render._concat_manifest_key(
+            ["seg_key_1", *keys1], 88, 3.5,
+        )
 
 
 

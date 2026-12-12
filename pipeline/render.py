@@ -3252,6 +3252,11 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
 
             if cut_groups:
                 cut_abort = threading.Event()
+                if audio_fut is not None:
+                    def _on_audio_done(fut) -> None:
+                        if not audio_cancel.is_set() and not fut.cancelled() and fut.exception() is not None:
+                            cut_abort.set()
+                    audio_fut.add_done_callback(_on_audio_done)
 
                 def _do_cut_group(group: list[dict]) -> tuple[list[dict], Path, str | None] | None:
                     if cut_abort.is_set():
@@ -3303,6 +3308,9 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
                     print(f"\r  切片 {done_so_far}/{n}", end="", flush=True)
 
                 def _check_audio_failed() -> None:
+                    # audio_cancel 专指视频侧已切错取消音频，绝不可在此抢抛取消异常吞掉后续 fut 中的视频根因
+                    if audio_cancel.is_set():
+                        return
                     if audio_fut is not None and audio_fut.done() and audio_fut.exception() is not None:
                         cut_abort.set()
                         audio_fut.result()
@@ -3468,6 +3476,10 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
                 audio_cancel.set()
                 if audio_fut is not None:
                     _futures_wait([audio_fut], timeout=0.1)
+                    # shortcut: 后台音频已启动的单个长 ffmpeg 子进程无法跨线程强杀；超时后不阻塞异常传播，
+                    # 若 keep=False 则挂回调在音频收尾后补删 work 防残余 render-*（长驻进程反复调用时再升 Popen.terminate）
+                    if not keep and not audio_fut.done():
+                        audio_fut.add_done_callback(lambda _f: shutil.rmtree(work, ignore_errors=True))
                 audio_pool.shutdown(wait=False, cancel_futures=True)
             raise
         if audio_pool is not None and audio_fut is not None:
