@@ -52,7 +52,9 @@ REVIEW_BATCH_MAX_DRIFT_S = 0.25 # 批抽实得帧 pts_time 与目标槽最大容
 REVIEW_BATCH_PAD_S = 1.0        # 批抽 -t 末点余量，确保最后一槽完整解码不被提前截断
 REVIEW_BATCH_MAX_SLOTS = 48     # 单批槽数上限，防极端密集时间戳把 select 表达式拉爆
 
-_SHOWINFO_PTS_RE = re.compile(r"Parsed_showinfo_\d+.*?\bpts_time:\s*([0-9.eE+-]+)")
+_SHOWINFO_PTS_RE = re.compile(
+    r"Parsed_showinfo_\d+.*?\bpts_time:\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)"
+)
 
 
 class ThumbSlot(NamedTuple):
@@ -265,10 +267,10 @@ def _build_single_cmd(source: str, t: float, dest: Path) -> list[str]:
     """构造单点抽帧 ffmpeg 命令（纯函数）。"""
     t_clamped = max(0.0, float(t))
     return [
-        # -ss 放在 -i 前面走关键帧快速定位；审图不需要帧级精确
+        # -ss 放在 -i 前面走关键帧快速定位；审图不需要帧级精确；-map 0:V:0 避开高分辨率 attached_pic 封面流
         "ffmpeg", "-nostdin", "-v", "error", "-y",
         "-ss", f"{t_clamped:.3f}", "-i", source,
-        "-frames:v", "1",
+        "-map", "0:V:0", "-frames:v", "1",
         "-vf", f"scale={THUMB_W}:-2", "-q:v", THUMB_Q,
         str(dest),
     ]
@@ -293,7 +295,7 @@ def _build_batch_cmd(batch: ThumbBatch, out_pattern: Path) -> list[str]:
     return [
         "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "info", "-y",
         "-ss", f"{t0:.3f}", "-t", f"{span:.3f}", "-i", batch.source,
-        "-an", "-sn",
+        "-map", "0:V:0", "-an", "-sn",
         "-vf", vf,
         "-fps_mode", "passthrough",
         "-frames:v", str(len(batch.slots)),
@@ -430,6 +432,7 @@ def _extract_thumb_batch(batch: ThumbBatch) -> None:
             res = subprocess.run(
                 _build_batch_cmd(eff_batch, out_pat),
                 check=False, capture_output=True, text=True,
+                encoding="utf-8", errors="replace",
             )
         except (subprocess.SubprocessError, OSError):
             res = None

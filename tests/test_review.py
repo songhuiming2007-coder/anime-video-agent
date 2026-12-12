@@ -610,6 +610,7 @@ class TestBatchCmdAndMatching:
         assert cmd[:4] == ["ffmpeg", "-nostdin", "-v", "error"]
         assert cmd[cmd.index("-ss") + 1] == "12.346"
         assert cmd[cmd.index("-i") + 1] == "/vid/ep01.mkv"
+        assert cmd[cmd.index("-map") + 1] == "0:V:0"
         assert cmd[cmd.index("-frames:v") + 1] == "1"
         assert cmd[cmd.index("-vf") + 1] == f"scale={THUMB_W}:-2"
         assert cmd[cmd.index("-q:v") + 1] == THUMB_Q
@@ -632,6 +633,7 @@ class TestBatchCmdAndMatching:
         assert cmd[cmd.index("-ss") + 1] == "10.000"
         assert float(cmd[cmd.index("-t") + 1]) == pytest.approx(5.0 + review.REVIEW_BATCH_PAD_S)
         assert cmd[cmd.index("-i") + 1] == "/vid/ep01.mkv"
+        assert cmd[cmd.index("-map") + 1] == "0:V:0"
         assert "-an" in cmd and "-sn" in cmd
         assert cmd[cmd.index("-fps_mode") + 1] == "passthrough"
         assert cmd[cmd.index("-frames:v") + 1] == "3"
@@ -650,6 +652,7 @@ class TestBatchCmdAndMatching:
     def test_parse_showinfo_and_match_outputs_prevents_shift(self, tmp_path):
         stderr = (
             "[Parsed_showinfo_1 @ 0x1] n:   0 pts:  500 pts_time:0.02100 fmt:yuv420p\n"
+            "[Parsed_showinfo_1 @ 0x1] malformed pts_time:+ pts_time:. fmt:yuv420p\n"
             "[Parsed_showinfo_1 @ 0x1] n:   1 pts: 4000 pts_time:4.16000 fmt:yuv420p\n"
         )
         pts = _parse_showinfo_pts(stderr)
@@ -665,10 +668,10 @@ class TestBatchCmdAndMatching:
 
 
 class TestBatchExtractionEndToEnd:
-    """真实 lavfi 合成视频端到端核对（零 mock ffmpeg）：画质、顺序、缓存与单点回退。"""
+    """真实 lavfi 合成视频端到端核对（零 mock ffmpeg）：画质、顺序、真实进程数与单点回退。"""
 
-    def test_batch_matches_single_grab_and_leaves_no_temp_files(self, tmp_path):
-        """真实视频批抽产出的 jpg 数量、尺寸、文件名、像素顺序与单点 _grab_single 完全一致且无残留。"""
+    def test_batch_matches_single_grab_and_leaves_no_temp_files(self, tmp_path, monkeypatch):
+        """真实视频批抽仅启 1 次 ffmpeg、0 次单点回退，产出数量/尺寸/像素与单点一致且无残留。"""
         vid = _make_lavfi_video(tmp_path / "src.mp4", duration=7.0)
         ts = [0.6, 1.8, 3.1, 4.4, 5.7]
 
@@ -690,7 +693,27 @@ class TestBatchExtractionEndToEnd:
         batches = _plan_thumb_batches(tasks)
         assert len(batches) == 1
         assert len(batches[0].slots) == len(ts)
+
+        # 透传 spy 真实子进程与单点回退次数，防止批抽静默失效退化为 1+N 次单点抽帧
+        run_cmds: list[list[str]] = []
+        single_calls: list[Path] = []
+        orig_run = review.subprocess.run
+        orig_single = review._grab_single
+
+        def spy_run(cmd, *a, **kw):
+            run_cmds.append(list(cmd))
+            return orig_run(cmd, *a, **kw)
+
+        def spy_single(source, t, dest):
+            single_calls.append(dest)
+            return orig_single(source, t, dest)
+
+        monkeypatch.setattr(review.subprocess, "run", spy_run)
+        monkeypatch.setattr(review, "_grab_single", spy_single)
+
         _extract_thumb_batch(batches[0])
+        assert len(run_cmds) == 1, f"5 槽同源近邻应仅启 1 次 ffmpeg，实际 {len(run_cmds)} 次"
+        assert single_calls == [], f"正常批抽不应触发任何单点回退，实际回退 {single_calls}"
 
         # 无临时目录或 .tmp 文件残留
         assert sorted(p.name for p in batch_dir.iterdir()) == sorted(
@@ -710,31 +733,43 @@ class TestBatchExtractionEndToEnd:
         assert dup_dest.exists() and dup_dest.read_bytes() == batch_paths[1].read_bytes()
 
     def test_frames_and_build_reuse_batch_and_cache_on_rerun(self, tmp_path, monkeypatch):
-        """`review._frames`（recheck 调用契约）与 `review.build` 均走合批且重跑 0 开销跳过。"""
+        """`review._frames` 与 `review.build` 均真实仅启 1 次 ffmpeg、0 次单点回退，重跑 0 开销跳过。"""
         vid = _make_lavfi_video(tmp_path / "ep01.mp4", duration=6.0)
-        # 1. 直接测 review._frames：单片段 3 帧应合并为 1 个批次调用 _extract_thumb_batch
+        run_cmds: list[list[str]] = []
+        single_calls: list[Path] = []
+        orig_run = review.subprocess.run
+        orig_single = review._grab_single
+
+        def spy_run(cmd, *a, **kw):
+            run_cmds.append(list(cmd))
+            return orig_run(cmd, *a, **kw)
+
+        def spy_single(source, t, dest):
+            single_calls.append(dest)
+            return orig_single(source, t, dest)
+
+        monkeypatch.setattr(review.subprocess, "run", spy_run)
+        monkeypatch.setattr(review, "_grab_single", spy_single)
+
+        # 1. 直接测 review._frames：单片段 3 帧真实仅启 1 次 ffmpeg、0 次单点回退
         fdir = tmp_path / "direct_frames"
         fdir.mkdir()
-        batch_calls: list[ThumbBatch] = []
-        orig_extract = review._extract_thumb_batch
-
-        def spy_extract(b: ThumbBatch) -> None:
-            batch_calls.append(b)
-            orig_extract(b)
-
-        monkeypatch.setattr(review, "_extract_thumb_batch", spy_extract)
         clip = {"source": str(vid), "start": 0.5, "dur": 4.0}
         got = review._frames(clip, fdir, "01-1")
-        assert len(batch_calls) == 1 and len(batch_calls[0].slots) == 3
+        assert len(run_cmds) == 1
+        assert single_calls == []
         assert len(got) == 3
         assert [p.name.endswith(f"-{n}.jpg") for n, p in enumerate(got)] == [True, True, True]
         assert all(Image.open(p).width == THUMB_W for p in got)
-        # 极短片段（dur=0.5 < 2*EDGE=0.8）：start+EDGE == start+max(EDGE, dur-EDGE)，仍须返回 3 张且不串帧
+        # 极短片段（dur=0.5 < 2*EDGE=0.8）：start+EDGE == start+max(EDGE, dur-EDGE)，合为 2 槽仍仅 1 次 ffmpeg
+        run_cmds.clear()
         short_got = review._frames({"source": str(vid), "start": 1.0, "dur": 0.5}, fdir, "01-2")
+        assert len(run_cmds) == 1
+        assert single_calls == []
         assert len(short_got) == 3
         assert all(p.exists() and p.stat().st_size > 0 for p in short_got)
 
-        # 2. 端到端 review.build：两段同源近邻共 6 帧合并为 1 批；二次重跑 0 次抽帧调用
+        # 2. 端到端 review.build：两段同源近邻共 6 帧仅启 1 次 ffmpeg、0 次单点回退；二次重跑 0 次进程调用
         ep = tmp_path / "ep_run"
         ep.mkdir()
         clips_doc = {
@@ -751,9 +786,10 @@ class TestBatchExtractionEndToEnd:
             ],
         }
         (ep / "04-clips.json").write_text(json.dumps(clips_doc, ensure_ascii=False), encoding="utf-8")
-        batch_calls.clear()
+        run_cmds.clear()
         html_path = review.build(ep)
-        assert len(batch_calls) == 1 and len(batch_calls[0].slots) == 6
+        assert len(run_cmds) == 1
+        assert single_calls == []
         thumbs_dir = ep / "04-thumbs"
         jpgs = sorted(thumbs_dir.glob("*.jpg"))
         assert len(jpgs) == 6
@@ -762,16 +798,18 @@ class TestBatchExtractionEndToEnd:
         assert not [p for p in thumbs_dir.iterdir() if p.name.startswith(".")]
 
         mtimes_before = {p.name: p.stat().st_mtime_ns for p in jpgs}
+        run_cmds.clear()
         monkeypatch.setattr(
             review, "_extract_thumb_batch",
             lambda b: pytest.fail("缓存已全命中，不应再触发抽帧"),
         )
         review.build(ep)
+        assert run_cmds == []
         mtimes_after = {p.name: p.stat().st_mtime_ns for p in sorted(thumbs_dir.glob("*.jpg"))}
         assert mtimes_after == mtimes_before
 
     def test_batch_failure_and_partial_missing_fallback_to_single(self, tmp_path, monkeypatch):
-        """批抽命令失败或部分缺帧时，自动回退真实单点 `_grab_single` 补齐且不串帧、无残留。"""
+        """批抽命令失败或部分缺帧时，仅对缺失槽回退真实单点 `_grab_single`，绝不重抽已落盘槽或串帧。"""
         vid = _make_lavfi_video(tmp_path / "fb.mp4", duration=5.0)
         ts = [0.5, 2.0, 3.8]
         ref_dir = tmp_path / "ref"
@@ -779,6 +817,15 @@ class TestBatchExtractionEndToEnd:
         refs = [ref_dir / f"r{i}.jpg" for i in range(len(ts))]
         for t, p in zip(ts, refs):
             assert _grab_single(str(vid), t, p)
+
+        single_calls: list[Path] = []
+        orig_single = review._grab_single
+
+        def spy_single(source, t, dest):
+            single_calls.append(dest)
+            return orig_single(source, t, dest)
+
+        monkeypatch.setattr(review, "_grab_single", spy_single)
 
         # 场景 A：批抽 ffmpeg 返回非 0（强制失败命令）→ 全部 3 槽回退真实单点补齐
         dir_a = tmp_path / "fail_all"
@@ -792,6 +839,7 @@ class TestBatchExtractionEndToEnd:
         )
         _extract_thumb_batch(batch_a)
         monkeypatch.setattr(review, "_build_batch_cmd", orig_build)
+        assert single_calls == outs_a
         assert sorted(p.name for p in dir_a.iterdir()) == sorted(p.name for p in outs_a)
         for rp, ap in zip(refs, outs_a):
             assert ap.exists() and ap.stat().st_size > 0
@@ -801,7 +849,8 @@ class TestBatchExtractionEndToEnd:
             ).mean())
             assert mad == 0.0
 
-        # 场景 B：批抽仅对齐了第 0 槽（模拟中间/尾部缺帧）→ 缺失的第 1、2 槽自动回退单点补齐
+        # 场景 B：批抽仅对齐了第 0 槽（模拟中间/尾部缺帧）→ 仅缺失的第 1、2 槽回退单点，槽 0 绝不重抽
+        single_calls.clear()
         dir_b = tmp_path / "partial"
         dir_b.mkdir()
         outs_b = [dir_b / f"b{i}.jpg" for i in range(len(ts))]
@@ -813,6 +862,7 @@ class TestBatchExtractionEndToEnd:
         )
         _extract_thumb_batch(batch_b)
         monkeypatch.setattr(review, "_match_batch_outputs", orig_match)
+        assert single_calls == [outs_b[1], outs_b[2]]
         assert sorted(p.name for p in dir_b.iterdir()) == sorted(p.name for p in outs_b)
         for rp, bp in zip(refs, outs_b):
             assert bp.exists() and bp.stat().st_size > 0
@@ -822,9 +872,24 @@ class TestBatchExtractionEndToEnd:
             ).mean())
             assert mad == 0.0
 
-    def test_near_eof_out_of_range_slot_no_shift_no_empty_file(self, tmp_path):
-        """真视频近 EOF：前 2 槽正常落盘，越界槽不报错、不错位贴前帧、不留空文件或临时目录。"""
+    def test_near_eof_out_of_range_slot_no_shift_no_empty_file(self, tmp_path, monkeypatch):
+        """真视频近 EOF：前 2 槽由批抽直接落盘（不触发单点重抽且 MAD==0），仅越界槽尝试回退且不留空文件。"""
         vid = _make_lavfi_video(tmp_path / "short.mp4", duration=1.5)
+        ref_dir = tmp_path / "ref"
+        ref_dir.mkdir()
+        ref0, ref1 = ref_dir / "r0.jpg", ref_dir / "r1.jpg"
+        assert _grab_single(str(vid), 0.3, ref0)
+        assert _grab_single(str(vid), 1.0, ref1)
+
+        single_calls: list[Path] = []
+        orig_single = review._grab_single
+
+        def spy_single(source, t, dest):
+            single_calls.append(dest)
+            return orig_single(source, t, dest)
+
+        monkeypatch.setattr(review, "_grab_single", spy_single)
+
         out_dir = tmp_path / "eof"
         out_dir.mkdir()
         p0, p1, p2 = out_dir / "0.jpg", out_dir / "1.jpg", out_dir / "2.jpg"
@@ -834,8 +899,110 @@ class TestBatchExtractionEndToEnd:
             (str(vid), 4.0, p2),   # 远超 1.5s EOF
         ])[0]
         _extract_thumb_batch(batch)
-        assert p0.exists() and p0.stat().st_size > 0
-        assert p1.exists() and p1.stat().st_size > 0
+        assert single_calls == [p2], f"前 2 槽已由批抽命中不应单点重抽，实际单点调用：{single_calls}"
+        for rp, gp in ((ref0, p0), (ref1, p1)):
+            assert gp.exists() and gp.stat().st_size > 0
+            mad = float(np.abs(
+                np.asarray(Image.open(rp).convert("RGB"), dtype=np.float32)
+                - np.asarray(Image.open(gp).convert("RGB"), dtype=np.float32)
+            ).mean())
+            assert mad == 0.0
         assert not p2.exists()
         assert not [p for p in out_dir.iterdir() if p.name.startswith(".")]
+
+    def test_non_utf8_metadata_mkv_does_not_crash_batch(self, tmp_path, monkeypatch):
+        """P1 回归：含 Shift-JIS 非 UTF-8 元数据的日番 MKV 在 -loglevel info 下不抛 UnicodeDecodeError。"""
+        if not shutil.which("ffmpeg"):
+            pytest.skip("需要 ffmpeg")
+        meta = tmp_path / "meta.txt"
+        # "アニメ" Shift-JIS 字节串，strict UTF-8 解码必抛 UnicodeDecodeError
+        meta.write_bytes(b";FFMETADATA1\ntitle=\x83A\x83j\x83\x81\n")
+        vid = tmp_path / "sjis.mkv"
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-v", "error",
+                "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=4.0",
+                "-i", str(meta), "-map_metadata", "1", "-map", "0:v:0",
+                "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "ultrafast", str(vid),
+            ],
+            check=True, capture_output=True,
+        )
+        ts = [0.5, 1.8, 3.1]
+        ref_dir, out_dir = tmp_path / "ref", tmp_path / "out"
+        ref_dir.mkdir()
+        out_dir.mkdir()
+        refs = [ref_dir / f"r{i}.jpg" for i in range(len(ts))]
+        for t, p in zip(ts, refs):
+            assert _grab_single(str(vid), t, p)
+
+        run_cmds: list[list[str]] = []
+        single_calls: list[Path] = []
+        orig_run = review.subprocess.run
+        orig_single = review._grab_single
+        monkeypatch.setattr(review.subprocess, "run", lambda cmd, *a, **kw: (run_cmds.append(list(cmd)), orig_run(cmd, *a, **kw))[1])
+        monkeypatch.setattr(review, "_grab_single", lambda s, t, d: (single_calls.append(d), orig_single(s, t, d))[1])
+
+        outs = [out_dir / f"o{i}.jpg" for i in range(len(ts))]
+        batch = _plan_thumb_batches([(str(vid), t, p) for t, p in zip(ts, outs)])[0]
+        _extract_thumb_batch(batch)
+        assert len(run_cmds) == 1
+        assert single_calls == []
+        for rp, op in zip(refs, outs):
+            assert op.exists() and op.stat().st_size > 0
+            mad = float(np.abs(
+                np.asarray(Image.open(rp).convert("RGB"), dtype=np.float32)
+                - np.asarray(Image.open(op).convert("RGB"), dtype=np.float32)
+            ).mean())
+            assert mad == 0.0
+
+    def test_high_res_attached_pic_mkv_selects_real_video_stream(self, tmp_path, monkeypatch):
+        """P2 回归：含 1080p attached_pic 封面流的 360p 正片 MKV，经 -map 0:V:0 稳定抽正片而非封面图。"""
+        if not shutil.which("ffmpeg"):
+            pytest.skip("需要 ffmpeg")
+        cover_jpg = tmp_path / "cover.jpg"
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-v", "error",
+                "-f", "lavfi", "-i", "color=c=red:s=1920x1080:d=1",
+                "-frames:v", "1", str(cover_jpg),
+            ],
+            check=True, capture_output=True,
+        )
+        vid = tmp_path / "with_cover.mkv"
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-v", "error",
+                "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=4.0",
+                "-i", str(cover_jpg),
+                "-map", "0:v:0", "-map", "1:v:0",
+                "-c:v:0", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-c:v:1", "copy", "-disposition:v:1", "attached_pic",
+                str(vid),
+            ],
+            check=True, capture_output=True,
+        )
+        ts = [0.4, 1.6, 2.8]
+        ref_dir, out_dir = tmp_path / "ref", tmp_path / "out"
+        ref_dir.mkdir()
+        out_dir.mkdir()
+        refs = [ref_dir / f"r{i}.jpg" for i in range(len(ts))]
+        for t, p in zip(ts, refs):
+            assert _grab_single(str(vid), t, p)
+
+        run_cmds: list[list[str]] = []
+        orig_run = review.subprocess.run
+        monkeypatch.setattr(review.subprocess, "run", lambda cmd, *a, **kw: (run_cmds.append(list(cmd)), orig_run(cmd, *a, **kw))[1])
+
+        outs = [out_dir / f"o{i}.jpg" for i in range(len(ts))]
+        batch = _plan_thumb_batches([(str(vid), t, p) for t, p in zip(ts, outs)])[0]
+        _extract_thumb_batch(batch)
+        assert len(run_cmds) == 1
+        for rp, op in zip(refs, outs):
+            im = Image.open(op).convert("RGB")
+            assert im.width == THUMB_W
+            arr = np.asarray(im, dtype=np.float32)
+            # testsrc2 画面含多色块，标准差远大于纯红封面图
+            assert float(arr.std()) > 20.0
+            mad = float(np.abs(np.asarray(Image.open(rp).convert("RGB"), dtype=np.float32) - arr).mean())
+            assert mad == 0.0
 
