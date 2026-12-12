@@ -416,9 +416,52 @@ class TestBgmOnlyBlock:
     def test_连续不能越过曲首或忽略显式范围(self, tmp_path):
         with pytest.raises(SystemExit, match="曲首"):
             self._join(tmp_path, "00:00", "同曲衔接: 连续", duration=43.2)
-        for start, mode in [("00:12-00:42", "连续"), ("00:10", "乱填")]:
+        for start, mode in [("00:12-00:42", "连续"), ("00:12-结束", "连续"), ("00:10", "乱填")]:
             with pytest.raises(SystemExit, match="同曲衔接"):
                 self._join(tmp_path, start, "同曲衔接: " + mode)
+
+        # 同曲衔接不能写在前景块
+        sc = self._write(tmp_path,
+            "## 音乐段 M1\n音乐: `测试曲甲` 完整版 00:00-00:10\n"
+            "状态: 前景试听，旁白停止\n过渡: 淡出\n同曲衔接: 连续\n")
+        with pytest.raises(SystemExit, match="同曲衔接仅限铺底"):
+            m.parse_script_music(sc)
+
+        # 同曲衔接: 连续 后方没有紧随的同曲前景块 → FAIL
+        self._write(tmp_path,
+            "## 音乐段 B1\n音乐: `测试曲甲` 完整版 00:00\n状态: 背景铺底\n同曲衔接: 连续\n"
+            "## 段落 1\n配音：甲。\n"
+            "## 音乐段 M1\n音乐: `测试曲乙` 完整版 00:00-00:10\n过渡: 淡出\n")
+        with pytest.raises(SystemExit, match="紧随的同曲前景"):
+            m.build_timeline(tmp_path, {"segments": [{"index": 1, "duration": 5.0}]}, _bgm())
+
+    def test_mv_sync正常产出与四条拒绝守卫(self, tmp_path):
+        self._write(tmp_path,
+            "## 音乐段 M1\n音乐: `测试曲甲` 完整版 00:43-01:32\n"
+            "状态: 前景试听，旁白停止\n过渡: 淡出\n画面: SP02 0:44\nMV同步: 是\n"
+            "## 段落 1\n配音：甲。\n")
+        (blk,) = m.parse_script_music(tmp_path / "02-script.md")
+        assert blk.mv_sync is True
+        plan = m.build_timeline(tmp_path, {"segments": [{"index": 1, "duration": 5.0}]}, _bgm())
+        assert plan["blocks"][0]["mv_sync"] is True
+        assert plan["blocks"][0]["t0"] == pytest.approx(43.0)
+
+        bad_cases = [
+            # 1) 写在铺底块
+            "## 音乐段 B1\n音乐: `测试曲甲` 完整版 00:00\n状态: 背景铺底\nMV同步: 是\n",
+            # 2) 写在音画同源块
+            "## 音乐段 M1\n源片原声: `SP01` 00:00.00-00:10.00\n音画同源: 是\n过渡: 淡出\n画面: 同源\nMV同步: 是\n",
+            # 3) 非法值或重复声明
+            "## 音乐段 M1\n音乐: `测试曲甲` 完整版 00:00-00:10\n过渡: 淡出\n画面: SP01 0:00\nMV同步: 否\n",
+            "## 音乐段 M1\n音乐: `测试曲甲` 完整版 00:00-00:10\n过渡: 淡出\n画面: SP01 0:00\nMV同步: 是\nMV同步: 是\n",
+            # 4) 缺合规带时间码的画面行
+            "## 音乐段 M1\n音乐: `测试曲甲` 完整版 00:00-00:10\n过渡: 淡出\nMV同步: 是\n",
+            "## 音乐段 M1\n音乐: `测试曲甲` 完整版 00:00-00:10\n过渡: 淡出\n画面: SP01\nMV同步: 是\n",
+        ]
+        for body in bad_cases:
+            sc = self._write(tmp_path, body)
+            with pytest.raises(SystemExit, match="MV同步"):
+                m.parse_script_music(sc)
 
     def test_解析铺底块(self, tmp_path: Path):
         script = self._write(tmp_path,

@@ -589,22 +589,45 @@ def _music_join_checks(video: Path, mplan: dict) -> list[Check]:
     """
     from . import music_sync as msy
     from . import paths as paths_mod
-    joins = [(tr, ev) for tr in mplan["tracks"] for ev in tr["events"] if ev.get("join")]
+    joins = [(tr, i, ev) for tr in (mplan.get("tracks") or [])
+             for i, ev in enumerate(tr["events"]) if ev.get("join")]
     if not joins:
         return []
     name = "同曲衔接不跳拍"
+    blocks_by_label = {b["label"]: b for b in (mplan.get("blocks") or []) if "label" in b}
+    full_cache: dict[str, object] = {}
     rows, bad, skipped = [], [], []
-    for tr, ev in joins:
+    for tr, idx, ev in joins:
         seam = ev["at"] + (ev["t1"] - ev["t0"])
+        nxt_ev = next(
+            (e for e in tr["events"][idx + 1:]
+             if e.get("vol") == "foreground" and abs(e["at"] - seam) < 1e-6),
+            None,
+        )
+        if nxt_ev is not None:
+            fg_dur = nxt_ev["t1"] - nxt_ev["t0"]
+        elif ev["join"] in blocks_by_label:
+            fg_dur = float(blocks_by_label[ev["join"]]["dur"])
+        else:
+            skipped.append(f"{ev['join']} 找不到紧接的前景段")
+            continue
+        w_pre = min(6.0, seam, ev["t1"], ev["t1"] - ev["t0"])
+        w_post = min(6.0, fg_dur)
+        if min(w_pre, w_post) < 1.5:
+            skipped.append(f"{ev['join']} 接缝可用窗不足 1.5s（前 {w_pre:.1f}s / 后 {w_post:.1f}s）")
+            continue
         try:
-            # 整曲当参考：旁白盖着接缝时段的样本相关只有 0.3 左右，局部 12 s
-            # 参考里副歌重复段会抢峰，整曲才定得住唯一位置。
-            full = msy.audio(paths_mod.ROOT / tr["path"], 0,
-                             max(e["t1"] for e in tr["events"]))
-            jump = (msy.lag(full, msy.audio(video, seam, 6), ev["t1"], max_jump=1.0)
-                    - msy.lag(full, msy.audio(video, seam - 6, 6),
-                              ev["t1"] - 6, max_jump=1.0))
-        except (ValueError, OSError) as exc:
+            # 整曲不截断：既防止旁白下局部重复段落抢峰，也给接缝正向跳拍留足搜索余量。
+            key = str(tr["path"])
+            if key not in full_cache:
+                full_cache[key] = msy.audio(paths_mod.ROOT / tr["path"], 0)
+            full = full_cache[key]
+            pre_lag = msy.lag(full, msy.audio(video, seam - w_pre, w_pre),
+                              ev["t1"] - w_pre, max_jump=1.0)
+            post_lag = msy.lag(full, msy.audio(video, seam, w_post),
+                               ev["t1"], max_jump=1.0)
+            jump = post_lag - pre_lag
+        except (ValueError, OSError, subprocess.CalledProcessError) as exc:
             skipped.append(f"{ev['join']} {exc}")
             continue
         line = f"{ev['join']} {jump * 1000:+.0f}ms"
@@ -625,42 +648,44 @@ def _music_join_checks(video: Path, mplan: dict) -> list[Check]:
 def _music_sync_checks(video: Path, mplan: dict) -> list[Check]:
     """「MV同步: 是」的块：画面必须落在成片此刻正在唱的位置（D185）。
 
-    用成片音轨反查 MV 里同一段音乐的位置，再比对成片那一刻与 MV 那一点的画面。
-    整首歌错位 50 s（MV 从片头而非歌曲开头对齐）与 0.7 s（片头/爆点不同）都只有
-    这一项测得出，文字描述和手填时间码都测不出。
+    直接解码**成片音轨**反查 MV 里同一段音乐的位置，再比对成片那一刻与 MV 那一点的画面。
+    稿件里的手填时间码只作参考、不参与成片，因此这里绝不拿手填时间码卡通过条件。
     """
     from . import music_sync as msy
-    from . import paths as paths_mod
-    from . import render as render_mod
-    blocks = [b for b in mplan["blocks"] if b.get("mv_sync")]
+    blocks = [b for b in (mplan.get("blocks") or []) if b.get("mv_sync")]
     if not blocks:
         return []
     name = "MV 音画同步"
-    tracks = {tr["name"]: tr["path"] for tr in mplan["tracks"]}
     rows, bad = [], []
     for b in blocks:
-        tag, start_s = b["visual"].rsplit(None, 1)
+        tag, _start_s = b["visual"].rsplit(None, 1)
+        trim = 0.5 if b["dur"] >= 6.0 else 0.0
+        clip_start = b["start"] + trim
+        clip_dur = b["dur"] - 2 * trim
+        fps = 5
+        win = min(14.0, max(1.0, clip_dur - 1.0))
+        off = max(0.0, (clip_dur - win) / 2)
         try:
-            src, rec = render_mod._source_record(video.parent, tag)
-            length, _, _gap = render_mod._probe_source(src)
-            mv = msy.audio(src, 0, length, render_mod.resolve_audio_stream_spec(rec))
-            actual = msy.locate(mv, msy.audio(paths_mod.ROOT / tracks[b["title"]],
-                                              b["t0"], b["dur"]))
-            mid = b["dur"] / 2
-            scores = [s for s in (msy.frame_score(msy.frame(video, b["start"] + o),
-                                                  msy.frame(src, actual + o))
-                                  for o in (mid * .5, mid, mid * 1.5)) if s is not None]
-        except (ValueError, OSError, SystemExit) as exc:
+            src, length, _gap, mv = msy.load_mv(video.parent, tag)
+            actual = msy.locate(mv, msy.audio(video, clip_start, clip_dur))
+            pad_pre = min(2.0, actual + off)
+            pad_post = min(2.0, max(0.0, length - (actual + off + win)))
+            fv = msy.frames(video, clip_start + off, win, fps)
+            fm = msy.frames(src, actual + off - pad_pre, win + pad_pre + pad_post, fps)
+            res = msy.visual_match(fm, fv, fps, pad_pre)
+        except (ValueError, OSError, subprocess.CalledProcessError, SystemExit) as exc:
             bad.append(f"{b['label']}：{exc}")
             continue
-        if not scores:
+        if res is None:
             bad.append(f"{b['label']}：画面过平，无法比对")
             continue
-        declared = render_mod._hhmmss_to_sec(start_s)
-        line = (f"{b['label']} 画面 {declared:.2f}s / 应为 {actual:.2f}s"
-                f"（画面相关 {min(scores):.2f}）")
+        r0, rb, dt = res
+        drifted = abs(dt) >= 0.2 and rb >= 0.6 and (rb - r0) > 0.05
+        mv_pos = max(0.0, actual - trim)
+        line = (f"{b['label']} MV {mv_pos:.2f}s（画面相关 {r0:.2f}"
+                + (f"，偏移 {dt:+.2f}s 处 {rb:.2f}" if drifted else "") + "）")
         rows.append(line)
-        if abs(declared - actual) > 0.042 or min(scores) < 0.6:
+        if r0 < 0.70 or drifted:
             bad.append(line)
     if bad:
         return [Check(name, False, "；".join(bad)

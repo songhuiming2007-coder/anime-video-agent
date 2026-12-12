@@ -715,4 +715,135 @@ class TestM2StereoAndSoundbiteQc:
         assert next(c for c in checks if "静音" in c.name).ok is True
 
 
+class TestMusicJoinAndSyncChecks:
+    """D185：同曲衔接不跳拍 + MV 音画同步两条成片实测门禁回归（不 mock ffmpeg）。"""
+
+    @staticmethod
+    def _write_wav(arr, path):
+        import subprocess as sp
+
+        from pipeline import music_sync as msy
+
+        sp.run(
+            ["ffmpeg", "-nostdin", "-y", "-v", "error",
+             "-f", "f32le", "-ar", str(msy.RATE), "-ac", "1", "-i", "-", str(path)],
+            input=arr.astype("<f4").tobytes(), check=True,
+        )
+
+    def test_mv_sync测成片真实音画_不受手填时间码误杀且抓音轨与画面错位(self, tmp_path, monkeypatch):
+        import shutil
+        import subprocess as sp
+
+        import numpy as np
+
+        from pipeline import music_sync as msy, render
+
+        if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
+            pytest.skip("需要 ffmpeg/ffprobe")
+
+        rng = np.random.default_rng(7)
+        song = rng.normal(scale=0.3, size=12 * msy.RATE).astype("<f4")
+        mv_aud = np.concatenate([rng.normal(scale=0.1, size=3 * msy.RATE).astype("<f4"), song])
+        bad_aud = rng.normal(scale=0.3, size=12 * msy.RATE).astype("<f4")
+        song_p, mv_aud_p, bad_aud_p = tmp_path / "song.wav", tmp_path / "mv_aud.wav", tmp_path / "bad.wav"
+        self._write_wav(song, song_p)
+        self._write_wav(mv_aud, mv_aud_p)
+        self._write_wav(bad_aud, bad_aud_p)
+
+        mv_p = tmp_path / "mv.mp4"
+        synced_p = tmp_path / "synced.mp4"
+        bad_aud_vid = tmp_path / "bad_aud.mp4"
+        drift_vid = tmp_path / "drift_vis.mp4"
+        sp.run(["ffmpeg", "-nostdin", "-y", "-v", "error",
+                "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=24:duration=16",
+                "-i", str(mv_aud_p), "-c:v", "libx264", "-preset", "ultrafast",
+                "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(mv_p)], check=True)
+        # 1) 完美同步成片（画面 3s 起，音轨匹配 MV 3s）
+        sp.run(["ffmpeg", "-nostdin", "-y", "-v", "error", "-ss", "3", "-t", "12",
+                "-i", str(mv_p), "-i", str(song_p), "-map", "0:v:0", "-map", "1:a:0",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-shortest", str(synced_p)], check=True)
+        # 2) 成片音轨换成无关白噪声
+        sp.run(["ffmpeg", "-nostdin", "-y", "-v", "error", "-ss", "3", "-t", "12",
+                "-i", str(mv_p), "-i", str(bad_aud_p), "-map", "0:v:0", "-map", "1:a:0",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-shortest", str(bad_aud_vid)], check=True)
+        # 3) 成片画面比成片音轨错位 +0.6s（画面切自 3.6s，音轨仍对应 3.0s）
+        sp.run(["ffmpeg", "-nostdin", "-y", "-v", "error", "-ss", "3.6", "-t", "12",
+                "-i", str(mv_p), "-i", str(song_p), "-map", "0:v:0", "-map", "1:a:0",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-shortest", str(drift_vid)], check=True)
+
+        monkeypatch.setattr(render, "_source_record", lambda ep, tag: (mv_p, {}))
+        block_wrong_ref = {"label": "M1", "title": "S", "start": 0.0, "dur": 12.0,
+                           "t0": 0.0, "visual": "SP01 00:00", "mv_sync": True}
+        block_right_ref = {**block_wrong_ref, "visual": "SP01 00:03"}
+
+        # P0-1：手填参考时间码差 3s，成片本身同步 → 必 PASS
+        c1 = qc._music_sync_checks(synced_p, {"tracks": [], "blocks": [block_wrong_ref]})[0]
+        assert c1.ok is True, c1.detail
+        # P0-2：手填时间码凑巧对上，成片音轨被替换 → 必 FAIL
+        c2 = qc._music_sync_checks(bad_aud_vid, {"tracks": [], "blocks": [block_right_ref]})[0]
+        assert c2.ok is False, c2.detail
+        # 画面偏移 0.6s → 必 FAIL
+        c3 = qc._music_sync_checks(drift_vid, {"tracks": [], "blocks": [block_wrong_ref]})[0]
+        assert c3.ok is False, c3.detail
+
+    def test_music_join_短前导无缝不误杀且曲尾正向跳拍不被截断(self, tmp_path):
+        import shutil
+
+        import numpy as np
+
+        from pipeline import music_sync as msy
+
+        if not shutil.which("ffmpeg"):
+            pytest.skip("需要 ffmpeg")
+
+        rng = np.random.default_rng(13)
+        song = rng.normal(scale=0.3, size=30 * msy.RATE).astype("<f4")
+        song_p = tmp_path / "song.wav"
+        self._write_wav(song, song_p)
+
+        # P1-1：seam=5.5s（<6s）的无缝成片不可因负 -ss 误报 -500ms
+        seamless_p = tmp_path / "seamless.wav"
+        self._write_wav(song[round(4.5 * msy.RATE):round(20.0 * msy.RATE)], seamless_p)
+        plan_ok = {
+            "tracks": [{"name": "S", "path": str(song_p), "events": [
+                {"t0": 4.5, "t1": 10.0, "at": 0.0, "vol": "bgm", "join": "M1"},
+                {"t0": 10.0, "t1": 20.0, "at": 5.5, "vol": "foreground"},
+            ]}],
+            "blocks": [{"label": "M1", "dur": 10.0}],
+        }
+        c_ok = qc._music_join_checks(seamless_p, plan_ok)[0]
+        assert c_ok.ok is True, c_ok.detail
+
+        # P1-1b：前景短至 6s 且为曲内最后一段，接缝后跳前 +300ms 必须检出 FAIL（不得被 full 截断成 skip）
+        jump_p = tmp_path / "jump.wav"
+        pre = song[round(4.0 * msy.RATE):round(10.0 * msy.RATE)]
+        post = song[round(10.3 * msy.RATE):round(16.3 * msy.RATE)]
+        self._write_wav(np.concatenate([pre, post]), jump_p)
+        plan_jump = {
+            "tracks": [{"name": "S", "path": str(song_p), "events": [
+                {"t0": 4.0, "t1": 10.0, "at": 0.0, "vol": "bgm", "join": "M1"},
+                {"t0": 10.0, "t1": 16.0, "at": 6.0, "vol": "foreground"},
+            ]}],
+            "blocks": [{"label": "M1", "dur": 6.0}],
+        }
+        c_jump = qc._music_join_checks(jump_p, plan_jump)[0]
+        assert c_jump.ok is False and c_jump.skipped is False, c_jump.detail
+        assert "+300ms" in c_jump.detail
+
+        # 可用窗 <1.5s → 走 Check.skip（S4/S9：不误杀也不标通过）
+        plan_short = {
+            "tracks": [{"name": "S", "path": str(song_p), "events": [
+                {"t0": 9.0, "t1": 10.0, "at": 0.0, "vol": "bgm", "join": "M1"},
+                {"t0": 10.0, "t1": 16.0, "at": 1.0, "vol": "foreground"},
+            ]}],
+            "blocks": [{"label": "M1", "dur": 6.0}],
+        }
+        c_skip = qc._music_join_checks(seamless_p, plan_short)[0]
+        assert c_skip.ok is False and c_skip.skipped is True, c_skip.detail
+
+
+
 
