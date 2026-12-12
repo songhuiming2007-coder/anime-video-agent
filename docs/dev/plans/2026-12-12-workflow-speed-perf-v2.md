@@ -1,6 +1,6 @@
 # 工作流速度与交互响应二期提速计划（Perf v2）
 
-> 状态：**P1–P2、P4 已完成施工与红队二轮复审 PASS（代码闭环，待真机验收）；P3、P5–P6 待动工**
+> 状态：**P1–P2、P4–P5 已完成施工与红队二轮复审 PASS（代码闭环，待真机验收）；P3、P6 待动工**
 
 ## 1. 目标与对应 issue / 相关 ADR
 
@@ -174,7 +174,7 @@ cd desktop && npm run typecheck && npm run test
 - [x] **P2 施工 + 审查**：`review.py` 同源合批抽帧落仓，定向单测与变异检验全绿（`4b9b691`、`3ddc891`，二轮红队复审 PASS）
 - [ ] **P3 施工 + 审查**：`desktop` 只读 Python Query Worker 落仓，Python + Desktop 单测 / TG 守卫 / E2E 全绿
 - [x] **P4 施工 + 审查**：`tts.py` 本地短保活守护进程落仓，定向单测与变异检验全绿（`b7e242b`、`24c7dd8`，二轮红队复审 PASS）
-- [ ] **P5 施工 + 审查**：`assemble.py` 编码提速 + 多卷并发落仓，定向单测与变异检验全绿
+- [x] **P5 施工 + 审查**：`assemble.py` 编码提速 + 多卷并发落仓，定向单测与变异检验全绿（`1c9571c`、`6b3c630`，二轮红队复审 PASS）
 - [ ] **P6 施工 + 审查**：`ingest.py` + `shots.py` Phase 0 按集并发落仓，定向单测与变异检验全绿
 - [ ] 全量回归：`uv run pytest -q` 与 `cd desktop && npm run typecheck && npm run test` 全部通过
 
