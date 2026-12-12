@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+import ast
+import json
 import os
 import shutil
 import socket
@@ -729,3 +731,601 @@ class TestDaemonCliAndSubprocessLifecycle:
         assert not dp.sock_path.exists()
         assert not dp.pid_path.exists()
         assert not dp.meta_path.exists()
+
+
+# ---------------------------------------------------------------------------
+# 6. 红队审查回归：P0-1 / P0-2 / P1-1 / P1-2 / P1-3 / P2-1 / P2-2
+# ---------------------------------------------------------------------------
+
+
+class TestRedTeamRegressions:
+    def test_p0_1_busy_synth_does_not_block_status_or_trigger_double_spawn(
+        self, tmp_path: Path, short_sock_dir: Path
+    ):
+        """P0-1：首句合成/冷载阻塞 > CONNECT_TIMEOUT_S（2.5s）期间：
+        - daemon_status() 在 <0.5s 内返回 running=True, busy=True；
+        - 第二路 ensure_daemon_running() 复连同一守护，spawn_fn 调用次数为 0；
+        - 原 socket inode 不变。
+        """
+        cfg = _make_cfg(tmp_path)
+        dp = td.daemon_paths(repo_root=tmp_path, base_dir=short_sock_dir)
+        entered = threading.Event()
+        release = threading.Event()
+
+        def slow_synth(eng, txt, dest: Path, att, seed, emo, voice) -> int:
+            entered.set()
+            release.wait(timeout=5.0)
+            dest.write_bytes(b"slow-done")
+            return 24000
+
+        srv, th = _start_thread_server(
+            dp,
+            idle_s=5.0,
+            repo_root=tmp_path,
+            loader=lambda c: {"m": 1},
+            synthesizer=slow_synth,
+            release_fn=lambda e: None,
+        )
+        orig_ino = os.lstat(dp.sock_path).st_ino
+        synth_res: list[dict] = []
+        synth_err: list[Exception] = []
+
+        def run_slow():
+            try:
+                synth_res.append(
+                    td.send_request(
+                        dp.sock_path,
+                        {
+                            "op": "synthesize",
+                            "cfg": cfg,
+                            "text": "长句",
+                            "dest": str(tmp_path / "slow.wav"),
+                            "attempt": 1,
+                            "seed": 7,
+                            "emo_params": None,
+                            "voice": None,
+                        },
+                        read_timeout_s=10.0,
+                    )
+                )
+            except Exception as ex:  # noqa: BLE001
+                synth_err.append(ex)
+
+        client_th = threading.Thread(target=run_slow, daemon=True)
+        client_th.start()
+        try:
+            assert entered.wait(timeout=2.0), "slow_synth 未进入执行"
+            # 持续占用超过 CONNECT_TIMEOUT_S（2.0s），期间多次探测 status 与 ensure_daemon_running
+            t_start = time.monotonic()
+            info = td.daemon_status(repo_root=tmp_path, base_dir=short_sock_dir)
+            elapsed_status = time.monotonic() - t_start
+            assert elapsed_status < 0.5, f"status 响应耗时过长：{elapsed_status:.3f}s"
+            assert info["running"] is True
+            assert info["busy"] is True
+
+            spawn_calls = 0
+
+            def forbid_spawn(*a, **k):
+                nonlocal spawn_calls
+                spawn_calls += 1
+                raise AssertionError("忙碌期间绝不允许拉起第二份守护")
+
+            ensured = td.ensure_daemon_running(
+                dp,
+                idle_s=5.0,
+                repo_root=tmp_path,
+                base_dir=short_sock_dir,
+                spawn_fn=forbid_spawn,
+            )
+            assert ensured["ok"] is True
+            assert ensured["busy"] is True
+            assert spawn_calls == 0
+
+            # 保持阻塞超过 CONNECT_TIMEOUT_S 后再复检一次
+            time.sleep(td.CONNECT_TIMEOUT_S + 0.3)
+            t_start2 = time.monotonic()
+            info2 = td.daemon_status(repo_root=tmp_path, base_dir=short_sock_dir)
+            assert (time.monotonic() - t_start2) < 0.5
+            assert info2["running"] is True
+            assert info2["busy"] is True
+            assert os.lstat(dp.sock_path).st_ino == orig_ino
+        finally:
+            release.set()
+            client_th.join(timeout=5.0)
+            srv.request_stop()
+            th.join(timeout=3.0)
+
+        assert not synth_err
+        assert synth_res and synth_res[0]["ok"] is True
+        assert (tmp_path / "slow.wav").read_bytes() == b"slow-done"
+
+    def test_p0_2_concurrent_ensure_daemon_running_spawns_strictly_once(
+        self, tmp_path: Path, short_sock_dir: Path
+    ):
+        """P0-2：6 路并发同时撞入 ensure_daemon_running，flock 严格保证 spawn_fn 只调用 1 次。"""
+        dp = td.daemon_paths(repo_root=tmp_path, base_dir=short_sock_dir)
+        spawn_count = 0
+        count_lock = threading.Lock()
+        servers: list[tuple[td.TTSDaemonServer, threading.Thread]] = []
+
+        class _FakeProc:
+            def poll(self):
+                return None
+
+        def delayed_thread_spawn(dpaths, *, idle_s, repo_root, base_dir):
+            nonlocal spawn_count
+            with count_lock:
+                spawn_count += 1
+            # 故意延时 0.15s：若无 flock 互斥，6 线程必同时冲进 spawner
+            time.sleep(0.15)
+            srv, th = _start_thread_server(
+                dpaths,
+                idle_s=idle_s,
+                repo_root=repo_root,
+                loader=lambda c: {"m": 1},
+                synthesizer=lambda eng, txt, dest, att, seed, emo, voice: 24000,
+                release_fn=lambda e: None,
+            )
+            servers.append((srv, th))
+            return _FakeProc()
+
+        n_workers = 6
+        barrier = threading.Barrier(n_workers)
+        results: list[dict] = []
+        errors: list[Exception] = []
+
+        def worker():
+            try:
+                barrier.wait(timeout=3.0)
+                resp = td.ensure_daemon_running(
+                    dp,
+                    idle_s=10.0,
+                    repo_root=tmp_path,
+                    base_dir=short_sock_dir,
+                    spawn_fn=delayed_thread_spawn,
+                )
+                results.append(resp)
+            except Exception as ex:  # noqa: BLE001
+                errors.append(ex)
+
+        threads = [threading.Thread(target=worker, daemon=True) for _ in range(n_workers)]
+        for t_w in threads:
+            t_w.start()
+        for t_w in threads:
+            t_w.join(timeout=8.0)
+
+        try:
+            assert not errors, f"并发启动出现异常：{errors}"
+            assert len(results) == n_workers
+            assert spawn_count == 1, f"spawn_fn 应严格只调用 1 次，实际 {spawn_count} 次"
+            pids = {r["pid"] for r in results}
+            assert len(pids) == 1
+        finally:
+            for srv, th in servers:
+                srv.request_stop()
+                th.join(timeout=3.0)
+
+    def test_p0_2_stale_dead_socket_self_heals_and_security_error_propagates(
+        self, tmp_path: Path, short_sock_dir: Path
+    ):
+        """P0-2：SIGKILL 遗留的死 .sock（真实 ConnectionRefusedError）+ 死 .pid 自动清理并拉起健康守护；
+        权限异常（0o644）socket 在 _prepare_socket 中绝不被吞掉。
+        """
+        dp = td.daemon_paths(repo_root=tmp_path, base_dir=short_sock_dir)
+        # 1) 造真实死 socket（bind 后 close 产生 ConnectionRefusedError）+ 不存在的 PID
+        dead_s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        dead_s.bind(str(dp.sock_path))
+        os.chmod(dp.sock_path, 0o600)
+        dead_s.close()
+        dp.pid_path.write_text("999999\n", encoding="utf-8")
+        os.chmod(dp.pid_path, 0o600)
+
+        servers: list[tuple[td.TTSDaemonServer, threading.Thread]] = []
+
+        class _FakeProc:
+            def poll(self):
+                return None
+
+        def spawn_healthy(dpaths, *, idle_s, repo_root, base_dir):
+            # 进入 spawner 前，死 socket 必须已被清理干净
+            assert not dpaths.sock_path.exists(), "死 socket 应在拉起新守护前被清理"
+            srv, th = _start_thread_server(
+                dpaths,
+                idle_s=idle_s,
+                repo_root=repo_root,
+                loader=lambda c: {"m": 1},
+                synthesizer=lambda eng, txt, dest, att, seed, emo, voice: 24000,
+                release_fn=lambda e: None,
+            )
+            servers.append((srv, th))
+            return _FakeProc()
+
+        try:
+            resp = td.ensure_daemon_running(
+                dp,
+                idle_s=10.0,
+                repo_root=tmp_path,
+                base_dir=short_sock_dir,
+                spawn_fn=spawn_healthy,
+            )
+            assert resp["ok"] is True
+        finally:
+            for srv, th in servers:
+                srv.request_stop()
+                th.join(timeout=3.0)
+
+        # 2) _prepare_socket 遇到权限过宽 socket 必须抛出 DaemonSecurityError（不得静默 unlink 吞掉）
+        bad_s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        bad_s.bind(str(dp.sock_path))
+        os.chmod(dp.sock_path, 0o644)
+        bad_s.close()
+        try:
+            srv_bad = td.TTSDaemonServer(dp, idle_s=5.0, repo_root=tmp_path)
+            with pytest.raises(td.DaemonSecurityError, match="权限过宽"):
+                srv_bad._prepare_socket()
+        finally:
+            dp.sock_path.unlink(missing_ok=True)
+
+    def test_p1_1_load_phase_error_propagates_without_fallback(
+        self, tmp_path: Path, short_sock_dir: Path, capsys
+    ):
+        """P1-1：守护在线但 loader 报错（phase == 'load'）时直接抛异常，不降级直跑、不重复冷载。"""
+        cfg = _make_cfg(tmp_path)
+        dp = td.daemon_paths(repo_root=tmp_path, base_dir=short_sock_dir)
+        direct_calls = 0
+
+        def broken_loader(c: dict):
+            raise RuntimeError("corrupted weights")
+
+        def forbid_direct(c: dict):
+            nonlocal direct_calls
+            direct_calls += 1
+            raise AssertionError("phase == load 报错不应降级调用 direct_factory")
+
+        srv, th = _start_thread_server(
+            dp,
+            idle_s=5.0,
+            repo_root=tmp_path,
+            loader=broken_loader,
+            synthesizer=lambda eng, txt, dest, att, seed, emo, voice: 24000,
+            release_fn=lambda e: None,
+        )
+        try:
+            proxy = td.DaemonEngineProxy(
+                cfg,
+                direct_factory=forbid_direct,
+                dp=dp,
+                idle_s=5.0,
+                repo_root=tmp_path,
+                base_dir=short_sock_dir,
+                auto_start=False,
+            )
+            with pytest.raises(RuntimeError, match="corrupted weights"):
+                proxy.synthesize("测试", tmp_path / "fail.wav", attempt=1, seed=7)
+            assert direct_calls == 0
+            assert proxy.fell_back is False
+            err_text = capsys.readouterr().err
+            assert "守护不可用" not in err_text
+            assert "回退" not in err_text
+        finally:
+            srv.request_stop()
+            th.join(timeout=3.0)
+
+    def test_p1_2_client_disconnect_mid_synth_aborts_commit_and_cleans_tmp(
+        self, tmp_path: Path, short_sock_dir: Path
+    ):
+        """P1-2：客户端推理中途断连后，守护跳过 os.replace、清理 .tmp，不落迟到 wav，且守护保持健康。"""
+        cfg = _make_cfg(tmp_path)
+        dp = td.daemon_paths(repo_root=tmp_path, base_dir=short_sock_dir)
+        entered = threading.Event()
+        proceed = threading.Event()
+        finished = threading.Event()
+
+        def controlled_synth(eng, txt, dest: Path, att, seed, emo, voice) -> int:
+            if txt == "ABORT_ME":
+                entered.set()
+                proceed.wait(timeout=5.0)
+                dest.write_bytes(b"late-orphan-bytes")
+                finished.set()
+                return 24000
+            dest.write_bytes(b"healthy-next")
+            return 24000
+
+        srv, th = _start_thread_server(
+            dp,
+            idle_s=5.0,
+            repo_root=tmp_path,
+            loader=lambda c: {"m": 1},
+            synthesizer=controlled_synth,
+            release_fn=lambda e: None,
+        )
+        out_dir = tmp_path / "aborted_out"
+        out_dir.mkdir()
+        aborted_dest = out_dir / "probe.wav"
+        try:
+            raw_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            raw_sock.connect(str(dp.sock_path))
+            req = {
+                "op": "synthesize",
+                "cfg": cfg,
+                "text": "ABORT_ME",
+                "dest": str(aborted_dest),
+                "attempt": 1,
+                "seed": 7,
+                "emo_params": None,
+                "voice": None,
+            }
+            raw_sock.sendall((json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8"))
+            assert entered.wait(timeout=2.0)
+            # 模拟客户端被 Ctrl-C / SIGTERM 终止而关闭连接
+            raw_sock.close()
+            time.sleep(0.05)
+            proceed.set()
+            assert finished.wait(timeout=2.0)
+            # 等待服务端完成清理并释放推理锁
+            next_dest = out_dir / "next.wav"
+            r_next = td.send_request(
+                dp.sock_path,
+                {
+                    "op": "synthesize",
+                    "cfg": cfg,
+                    "text": "OK_NEXT",
+                    "dest": str(next_dest),
+                    "attempt": 1,
+                    "seed": 8,
+                    "emo_params": None,
+                    "voice": None,
+                },
+            )
+            assert r_next == {"ok": True, "sample_rate": 24000, "cache_hit": True}
+            assert next_dest.read_bytes() == b"healthy-next"
+            assert not aborted_dest.exists(), "客户端断连后不应提交迟到的 dest 文件"
+            stray_tmps = [p.name for p in out_dir.iterdir() if ".tmp" in p.name]
+            assert stray_tmps == [], f"不应残留临时文件：{stray_tmps}"
+        finally:
+            proceed.set()
+            srv.request_stop()
+            th.join(timeout=3.0)
+
+    def test_p1_3_default_synthesizer_atomic_staging_and_direct_daemon_equivalence(
+        self, tmp_path: Path, short_sock_dir: Path
+    ):
+        """P1-3：覆盖生产桥接 `_default_synthesizer` 原子落盘/异常清理，以及守护路径与直跑路径的
+        (text, attempt, seed, emo_params, voice) 逐字段等价性与连续两句种子透传。
+        """
+        # 1) 单元级验证 _default_synthesizer：中途抛错不留半截目标文件与 .tmp
+        out_dir = tmp_path / "staging"
+        out_dir.mkdir()
+        target = out_dir / "seg-01.wav"
+
+        class HalfFailEngine:
+            def synthesize(self, text, dest: Path, attempt, seed, emo_params=None, voice=None):
+                Path(dest).write_bytes(b"HALF_CORRUPT")
+                raise RuntimeError("mid-write crash")
+
+        with pytest.raises(RuntimeError, match="mid-write crash"):
+            td._default_synthesizer(HalfFailEngine(), "测试", target, 1, 7, None, None)
+        assert not target.exists(), "合成异常不得留下半截 dest"
+        assert list(out_dir.iterdir()) == [], "合成异常不得残留 .tmp"
+
+        # 2) should_commit=False 时取消提交并清理 .tmp
+        class OkStubEngine:
+            def synthesize(self, text, dest: Path, attempt, seed, emo_params=None, voice=None):
+                Path(dest).write_bytes(b"FULL_OK")
+                return 24000
+
+        with pytest.raises(td._ClientAbortedError):
+            td._default_synthesizer(
+                OkStubEngine(), "测试", target, 1, 7, None, None, should_commit=lambda: False
+            )
+        assert not target.exists()
+        assert list(out_dir.iterdir()) == []
+
+        # 3) 端到端等价性：真实 _default_synthesizer（不传 fake_synth）+ 桩 Engine vs 直跑桩 Engine
+        cfg = _make_cfg(tmp_path)
+        dp = td.daemon_paths(repo_root=tmp_path, base_dir=short_sock_dir)
+        daemon_calls: list[tuple] = []
+        direct_calls: list[tuple] = []
+
+        class RecordingEngine:
+            def __init__(self, sink: list[tuple]):
+                self._sink = sink
+
+            def synthesize(self, text, dest: Path, attempt, seed, emo_params=None, voice=None):
+                self._sink.append((text, attempt, seed, emo_params, voice))
+                payload = json.dumps(
+                    {"t": text, "a": attempt, "s": seed, "e": emo_params, "v": voice},
+                    sort_keys=True,
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                Path(dest).write_bytes(payload)
+                return 24000
+
+        srv = td.TTSDaemonServer(
+            dp,
+            idle_s=10.0,
+            repo_root=tmp_path,
+            loader=lambda c: RecordingEngine(daemon_calls),
+            synthesizer=None,  # 强制走生产默认 _default_synthesizer！
+            release_fn=lambda e: None,
+        )
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        assert srv.wait_ready(timeout=3.0)
+        try:
+            proxy = td.DaemonEngineProxy(
+                cfg,
+                direct_factory=lambda c: (_ for _ in ()).throw(AssertionError("不应回退")),
+                dp=dp,
+                idle_s=10.0,
+                repo_root=tmp_path,
+                base_dir=short_sock_dir,
+                auto_start=False,
+            )
+            direct_eng = RecordingEngine(direct_calls)
+
+            emo_a = {"icl_anchor_audio": "anc.wav", "icl_anchor_text": "轻快锚点。"}
+            cases = [
+                ("第一句台词。", 1, 7, emo_a, None),
+                ("第二句换音色。", 2, 2007, None, "caocao"),
+                ("第三句同种子校验。", 1, 7, None, None),
+            ]
+            for idx, (text, att, seed, emo, voice) in enumerate(cases, 1):
+                d_wav = tmp_path / f"daemon-{idx}.wav"
+                l_wav = tmp_path / f"direct-{idx}.wav"
+                r_d = proxy.synthesize(text, d_wav, attempt=att, seed=seed, emo_params=emo, voice=voice)
+                if voice is not None:
+                    r_l = direct_eng.synthesize(text, l_wav, attempt=att, seed=seed, emo_params=emo, voice=voice)
+                else:
+                    r_l = direct_eng.synthesize(text, l_wav, attempt=att, seed=seed, emo_params=emo)
+                assert r_d == r_l == 24000
+                assert d_wav.read_bytes() == l_wav.read_bytes()
+
+            assert daemon_calls == direct_calls
+            assert not proxy.fell_back
+        finally:
+            srv.request_stop()
+            th.join(timeout=3.0)
+
+    def test_p1_3_and_p2_1_extra_fingerprint_sensitivity_and_path_strip(self, tmp_path: Path):
+        """P1-3 + P2-1：覆盖 extra_fingerprint 全部子维及 _file_fp 前后空白规范化。"""
+        anc = tmp_path / "anc.wav"
+        anc.write_bytes(b"RIFF_ANC_0000001")
+        v_ref = tmp_path / "caocao.wav"
+        v_ref.write_bytes(b"RIFF_CAO_0000001")
+        emo_anc = tmp_path / "emo_happy.wav"
+        emo_anc.write_bytes(b"RIFF_EMO_0000001")
+
+        cfg = _make_cfg(
+            tmp_path,
+            extra={
+                "ref_text": "参考文本一",
+                "lang_code": "zh",
+                "icl_anchor_audio": "anc.wav",
+                "icl_anchor_text": "中文锚点一",
+                "voices": {
+                    "caocao": {
+                        "ref_audio": "caocao.wav",
+                        "lang_code": "zh",
+                    }
+                },
+                "emotions": {
+                    "轻快": {
+                        "icl_anchor_audio": "emo_happy.wav",
+                        "icl_anchor_text": "轻快文本",
+                    }
+                },
+            },
+        )
+        k0 = td.build_model_cache_key(cfg, repo_root=tmp_path)
+
+        # P2-1：路径含前后空白与无空白必须同键，且改文件后仍敏感
+        cfg_ws = {
+            **cfg,
+            "ref_audio": "  ref.wav  ",
+            "icl_anchor_audio": "  anc.wav  ",
+            "voices": {"caocao": {"ref_audio": "  caocao.wav  ", "lang_code": "zh"}},
+            "emotions": {"轻快": {"icl_anchor_audio": "  emo_happy.wav  ", "icl_anchor_text": "轻快文本"}},
+        }
+        assert td.build_model_cache_key(cfg_ws, repo_root=tmp_path) == k0
+
+        # 逐维敏感度校验
+        assert td.build_model_cache_key({**cfg, "ref_text": "参考文本二"}, repo_root=tmp_path) != k0
+        assert td.build_model_cache_key({**cfg, "lang_code": "ja"}, repo_root=tmp_path) != k0
+        assert td.build_model_cache_key({**cfg, "icl_anchor_text": "中文锚点二"}, repo_root=tmp_path) != k0
+
+        # 修改 icl_anchor_audio 内容与 mtime_ns（带空白配置同样必须敏感）
+        st_anc = anc.stat()
+        anc.write_bytes(b"RIFF_ANC_0000002")
+        os.utime(anc, ns=(st_anc.st_atime_ns, st_anc.st_mtime_ns + 5_000_000))
+        k_anc_changed = td.build_model_cache_key(cfg_ws, repo_root=tmp_path)
+        assert k_anc_changed != k0
+
+        # 修改命名音色 voices[caocao].ref_audio
+        st_v = v_ref.stat()
+        v_ref.write_bytes(b"RIFF_CAO_0000002")
+        os.utime(v_ref, ns=(st_v.st_atime_ns, st_v.st_mtime_ns + 5_000_000))
+        k_voice_changed = td.build_model_cache_key(cfg_ws, repo_root=tmp_path)
+        assert k_voice_changed != k_anc_changed
+
+        # 修改情绪覆盖锚点 emotions[轻快].icl_anchor_audio
+        st_e = emo_anc.stat()
+        emo_anc.write_bytes(b"RIFF_EMO_0000002")
+        os.utime(emo_anc, ns=(st_e.st_atime_ns, st_e.st_mtime_ns + 5_000_000))
+        k_emo_changed = td.build_model_cache_key(cfg_ws, repo_root=tmp_path)
+        assert k_emo_changed != k_voice_changed
+
+    def test_p2_2_meta_json_refreshes_loaded_even_if_first_synth_fails(
+        self, tmp_path: Path, short_sock_dir: Path
+    ):
+        """P2-2：模型首次冷载成功但首句合成抛错时，盘上 .meta.json 仍须立即记录已加载模型。"""
+        cfg = _make_cfg(tmp_path)
+        dp = td.daemon_paths(repo_root=tmp_path, base_dir=short_sock_dir)
+        srv, th = _start_thread_server(
+            dp,
+            idle_s=5.0,
+            repo_root=tmp_path,
+            loader=lambda c: {"m": 1},
+            synthesizer=lambda eng, txt, dest, att, seed, emo, voice: (_ for _ in ()).throw(
+                RuntimeError("模型产出全静音")
+            ),
+            release_fn=lambda e: None,
+        )
+        try:
+            resp = td.send_request(
+                dp.sock_path,
+                {
+                    "op": "synthesize",
+                    "cfg": cfg,
+                    "text": "首句失败",
+                    "dest": str(tmp_path / "fail.wav"),
+                    "attempt": 1,
+                    "seed": 7,
+                    "emo_params": None,
+                    "voice": None,
+                },
+            )
+            assert resp["ok"] is False
+            meta = json.loads(dp.meta_path.read_text(encoding="utf-8"))
+            assert meta["loaded"] is not None
+            assert meta["loaded"]["engine"] == "qwen3_tts"
+        finally:
+            srv.request_stop()
+            th.join(timeout=3.0)
+
+    def test_p1_3_tts_daemon_imports_paths_first_and_zero_top_level_ml(self):
+        """P1-3：确认 pipeline/tts_daemon.py 顶层无 HF/ML 导入，且 `from . import paths` 排在首个非标准库导入前。"""
+        from tests.test_repo_guards import HF_ML_PACKAGES
+
+        src_path = Path(__file__).resolve().parent.parent / "pipeline" / "tts_daemon.py"
+        tree = ast.parse(src_path.read_text(encoding="utf-8"), filename="pipeline/tts_daemon.py")
+        stdlib = sys.stdlib_module_names
+        first_paths_line: int | None = None
+        first_non_stdlib_line: int | None = None
+        top_ml: list[str] = []
+
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = alias.name.split(".")[0]
+                    if top in HF_ML_PACKAGES:
+                        top_ml.append(alias.name)
+                    if top not in stdlib and first_non_stdlib_line is None:
+                        first_non_stdlib_line = node.lineno
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                top = mod.split(".")[0] if mod else ""
+                names = {a.name for a in node.names}
+                if top in HF_ML_PACKAGES:
+                    top_ml.append(mod)
+                is_paths = node.level >= 1 and mod == "" and "paths" in names
+                if is_paths and first_paths_line is None:
+                    first_paths_line = node.lineno
+                if (node.level >= 1 or (top and top not in stdlib)) and first_non_stdlib_line is None:
+                    first_non_stdlib_line = node.lineno
+
+        assert top_ml == [], f"tts_daemon.py 顶层禁止导入 HF/ML 包：{top_ml}"
+        assert first_paths_line is not None, "tts_daemon.py 必须导入 paths"
+        assert first_paths_line == first_non_stdlib_line, (
+            f"from . import paths（行 {first_paths_line}）必须排在首个非标准库导入前（行 {first_non_stdlib_line}）"
+        )

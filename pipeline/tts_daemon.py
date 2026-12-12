@@ -19,11 +19,13 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import gc
 import hashlib
 import json
 import math
 import os
+import select
 import selectors
 import signal
 import socket
@@ -35,6 +37,11 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows 无 fcntl
+    fcntl = None  # type: ignore[assignment]
 
 from . import paths  # 必须在任何 HF/ML 导入之前，把模型缓存钉到 SSD
 
@@ -71,8 +78,20 @@ class DaemonUnavailableError(RuntimeError):
     """守护不可用/连接超时/启动失败/中途断连/安全校验未通过——客户端应自动回退本地直跑。"""
 
 
+class DaemonDeadSocketError(DaemonUnavailableError):
+    """目标 socket 不存在或明确拒绝连接（无活跃监听者）。"""
+
+
+class DaemonTimeoutError(DaemonUnavailableError):
+    """连接已建立或正在排队但超过限时（严禁将其误判为死 socket 删除或双启动）。"""
+
+
 class DaemonSecurityError(DaemonUnavailableError):
     """Socket 或其父目录权限/属主/符号链接校验不通过。"""
+
+
+class _ClientAbortedError(RuntimeError):
+    """客户端在合成落盘前已断连或守护收到停机指令，放弃提交目标文件。"""
 
 
 class DaemonRemoteError(RuntimeError):
@@ -238,7 +257,7 @@ def validate_socket_file(sock_path: Path, *, expected_uid: int | None = None) ->
     try:
         lst = os.lstat(sock_path)
     except FileNotFoundError as ex:
-        raise DaemonUnavailableError(f"socket 不存在：{sock_path}") from ex
+        raise DaemonDeadSocketError(f"socket 不存在：{sock_path}") from ex
     except OSError as ex:
         raise DaemonSecurityError(f"无法检查 socket 文件 {sock_path}：{ex}") from ex
 
@@ -267,9 +286,15 @@ def resolve_model_dir_str(model_ref: str | Path, repo_root: Path | None = None) 
 
 
 def _file_fp(raw_path: str | Path | None, root: Path) -> tuple[str, int, int] | None:
-    if not raw_path:
+    if raw_path is None:
         return None
-    p = (root / str(raw_path)).resolve()
+    if isinstance(raw_path, str):
+        cleaned = raw_path.strip()
+        if not cleaned:
+            return None
+        p = (root / cleaned).resolve()
+    else:
+        p = (root / raw_path).resolve()
     try:
         st = p.stat()
     except OSError:
@@ -288,7 +313,9 @@ def build_model_cache_key(cfg: dict, repo_root: Path | None = None) -> ModelCach
     root = paths.ROOT if repo_root is None else repo_root
     engine = str(cfg.get("engine") or "").strip()
     model_dir = resolve_model_dir_str(cfg.get("model", ""), repo_root=root)
-    ref_path = (root / str(cfg["ref_audio"])).resolve()
+    ref_raw = cfg["ref_audio"]
+    ref_str = ref_raw.strip() if isinstance(ref_raw, str) else str(ref_raw)
+    ref_path = (root / ref_str).resolve()
     st = ref_path.stat()
 
     extra_payload: dict[str, object] = {
@@ -567,6 +594,33 @@ def _default_loader(cfg: dict) -> object:
     return tts.Engine(cfg)
 
 
+def _peer_disconnected(conn: socket.socket | None) -> bool:
+    """非阻塞探测对端客户端是否已关闭连接（不提前 SHUT_WR 时，对端关闭表现为可读 EOF）。"""
+    if conn is None:
+        return False
+    try:
+        if conn.fileno() < 0:
+            return True
+        ready, _, _ = select.select([conn], [], [], 0.0)
+        if not ready:
+            return False
+        peek_flags = socket.MSG_PEEK | getattr(socket, "MSG_DONTWAIT", 0)
+        prev_timeout = conn.gettimeout()
+        conn.settimeout(0.0)
+        try:
+            data = conn.recv(1, peek_flags)
+            return data == b""
+        except BlockingIOError:
+            return False
+        finally:
+            try:
+                conn.settimeout(prev_timeout)
+            except OSError:
+                pass
+    except OSError:
+        return True
+
+
 def _default_synthesizer(
     engine: object,
     text: str,
@@ -575,24 +629,44 @@ def _default_synthesizer(
     seed: int,
     emo_params: dict | None,
     voice: str | None,
+    *,
+    should_commit: Callable[[], bool] | None = None,
 ) -> int:
-    """调用本地 Engine.synthesize 写到同目录临时文件再原子替换至 dest，防中途崩溃留残片。"""
+    """调用本地 Engine.synthesize 写到同目录临时文件再原子替换至 dest。
+
+    提交前若 `should_commit()` 返回 False（客户端已中断断连或守护停机），放弃 `os.replace`
+    并清理临时文件，防止残留孤儿 wav 或事后覆写已取消的试音产物。
+    """
     dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp_wav = dest.with_name(f".{dest.name}.d{os.getpid()}.tmp")
+    tmp_wav = dest.with_name(f".{dest.name}.d{os.getpid()}_{threading.get_ident()}.tmp")
     try:
         synth = getattr(engine, "synthesize")
         if voice is not None:
             rate = synth(text, tmp_wav, attempt, seed=seed, emo_params=emo_params, voice=voice)
         else:
             rate = synth(text, tmp_wav, attempt, seed=seed, emo_params=emo_params)
+        if should_commit is not None and not should_commit():
+            raise _ClientAbortedError("客户端已断开连接，取消落盘")
         os.replace(tmp_wav, dest)
         return int(rate)
     finally:
         tmp_wav.unlink(missing_ok=True)
 
 
+def _is_confirmed_dead_daemon(dp: DaemonPaths) -> bool:
+    """确认 pid 文件对应的原守护进程确实已退出（或非 tts_daemon 的复用 PID）。"""
+    old_pid = _read_pid_file(dp.pid_path)
+    if old_pid is None:
+        return True
+    if old_pid == os.getpid():
+        return False
+    if not _pid_alive(old_pid):
+        return True
+    return not _is_tts_daemon_pid(old_pid)
+
+
 class TTSDaemonServer:
-    """单进程串行 UDS 推理守护服务（支持可注入回调与极短 idle 实测）。"""
+    """本地 UDS 推理守护服务：控制面（status/stop）与串行推理面解耦，绝不被冷载/推理阻塞。"""
 
     def __init__(
         self,
@@ -621,8 +695,11 @@ class TTSDaemonServer:
         self._started_wall = time.strftime("%Y-%m-%dT%H:%M:%S")
         self._last_activity = self._now()
         self._requests_served = 0
+        self._active_synth_count = 0
         self._stop_requested = False
+        self._state_lock = threading.Lock()
         self._synth_lock = threading.Lock()
+        self._conn_threads: set[threading.Thread] = set()
         self._ready_event = threading.Event()
         self._uid = os.getuid()
 
@@ -632,11 +709,22 @@ class TTSDaemonServer:
     def wait_ready(self, timeout: float = 5.0) -> bool:
         return self._ready_event.wait(timeout=timeout)
 
+    def _is_busy(self) -> bool:
+        with self._state_lock:
+            return self._active_synth_count > 0
+
     def _remaining_idle_s(self) -> float:
-        return max(0.0, self.idle_s - (self._now() - self._last_activity))
+        with self._state_lock:
+            if self._active_synth_count > 0:
+                return self.idle_s
+            return max(0.0, self.idle_s - (self._now() - self._last_activity))
 
     def _status_payload(self) -> dict[str, object]:
-        cur = self._cache.current_key
+        with self._state_lock:
+            cur = self._cache.current_key
+            busy = self._active_synth_count > 0
+            remaining = self.idle_s if busy else max(0.0, self.idle_s - (self._now() - self._last_activity))
+            served = self._requests_served
         return {
             "ok": True,
             "pid": os.getpid(),
@@ -644,8 +732,9 @@ class TTSDaemonServer:
             "sock_path": str(self.dp.sock_path),
             "started_at": self._started_wall,
             "idle_s": round(self.idle_s, 3),
-            "remaining_idle_s": round(self._remaining_idle_s(), 3),
-            "requests_served": self._requests_served,
+            "remaining_idle_s": round(remaining, 3),
+            "requests_served": served,
+            "busy": busy,
             "loaded": cur.to_dict() if cur is not None else None,
         }
 
@@ -655,8 +744,13 @@ class TTSDaemonServer:
             json.dumps(self._status_payload(), ensure_ascii=False, indent=2),
         )
 
-    def handle_request(self, req: dict) -> dict:
-        """处理单条 UDS 请求（串行持锁，捕获所有异常回传而不崩守护）。"""
+    def handle_request(
+        self,
+        req: dict,
+        *,
+        client_conn: socket.socket | None = None,
+    ) -> dict:
+        """处理单条 UDS 请求：status/stop 立即响应不抢推理锁；synthesize 严格串行持锁。"""
         op = req.get("op")
         if op == "status":
             return self._status_payload()
@@ -672,77 +766,165 @@ class TTSDaemonServer:
                 "is_system_exit": False,
             }
 
-        with self._synth_lock:
-            phase = "validate"
-            try:
-                cfg = req.get("cfg")
-                text = req.get("text")
-                dest_raw = req.get("dest")
-                attempt = req.get("attempt")
-                seed = req.get("seed")
-                emo_params = req.get("emo_params")
-                voice = req.get("voice")
+        def _should_commit() -> bool:
+            return not self._stop_requested and not _peer_disconnected(client_conn)
 
-                if not isinstance(cfg, dict):
-                    raise ValueError("synthesize 请求缺少合法 cfg 字典")
-                if not is_local_mlx_engine(cfg):
-                    raise ValueError(
-                        f"守护进程仅限本地 MLX 推理路径，拒绝云端/非本地引擎：{cfg.get('engine')!r}"
-                    )
-                if not isinstance(text, str):
-                    raise ValueError("synthesize 请求缺少合法 text 字符串")
-                if not isinstance(dest_raw, str) or not dest_raw:
-                    raise ValueError("synthesize 请求缺少合法 dest 路径")
-                dest = Path(dest_raw)
-                if not dest.is_absolute():
-                    raise ValueError(f"synthesize 的 dest 必须为绝对路径：{dest_raw!r}")
-                if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 1:
-                    raise ValueError(f"synthesize 的 attempt 非法：{attempt!r}")
-                if isinstance(seed, bool) or not isinstance(seed, int):
-                    raise ValueError(f"synthesize 的 seed 非法：{seed!r}")
-                if emo_params is not None and not isinstance(emo_params, dict):
-                    raise ValueError("synthesize 的 emo_params 必须为字典或 null")
-                if voice is not None and not isinstance(voice, str):
-                    raise ValueError("synthesize 的 voice 必须为字符串或 null")
+        with self._state_lock:
+            self._active_synth_count += 1
+        try:
+            with self._synth_lock:
+                phase = "validate"
+                try:
+                    if not _should_commit():
+                        raise _ClientAbortedError("客户端在排队等待期间已断开连接")
 
-                phase = "load"
-                key = build_model_cache_key(cfg, repo_root=self.repo_root)
-                engine, cache_hit = self._cache.get_or_load(cfg, key)
+                    cfg = req.get("cfg")
+                    text = req.get("text")
+                    dest_raw = req.get("dest")
+                    attempt = req.get("attempt")
+                    seed = req.get("seed")
+                    emo_params = req.get("emo_params")
+                    voice = req.get("voice")
 
-                phase = "synthesize"
-                rate = self._synthesizer(engine, text, dest, attempt, seed, emo_params, voice)
+                    if not isinstance(cfg, dict):
+                        raise ValueError("synthesize 请求缺少合法 cfg 字典")
+                    if not is_local_mlx_engine(cfg):
+                        raise ValueError(
+                            f"守护进程仅限本地 MLX 推理路径，拒绝云端/非本地引擎：{cfg.get('engine')!r}"
+                        )
+                    if not isinstance(text, str):
+                        raise ValueError("synthesize 请求缺少合法 text 字符串")
+                    if not isinstance(dest_raw, str) or not dest_raw:
+                        raise ValueError("synthesize 请求缺少合法 dest 路径")
+                    dest = Path(dest_raw)
+                    if not dest.is_absolute():
+                        raise ValueError(f"synthesize 的 dest 必须为绝对路径：{dest_raw!r}")
+                    if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 1:
+                        raise ValueError(f"synthesize 的 attempt 非法：{attempt!r}")
+                    if isinstance(seed, bool) or not isinstance(seed, int):
+                        raise ValueError(f"synthesize 的 seed 非法：{seed!r}")
+                    if emo_params is not None and not isinstance(emo_params, dict):
+                        raise ValueError("synthesize 的 emo_params 必须为字典或 null")
+                    if voice is not None and not isinstance(voice, str):
+                        raise ValueError("synthesize 的 voice 必须为字符串或 null")
 
-                self._requests_served += 1
+                    phase = "load"
+                    key = build_model_cache_key(cfg, repo_root=self.repo_root)
+                    engine, cache_hit = self._cache.get_or_load(cfg, key)
+                    if not cache_hit:
+                        # 首次冷载或切模型后立刻刷新盘上 .meta.json，即使首句合成失败也能准确反映已载权重
+                        self._write_meta()
+
+                    if not _should_commit():
+                        raise _ClientAbortedError("客户端在模型加载期间已断开连接")
+
+                    phase = "synthesize"
+                    if self._synthesizer is _default_synthesizer:
+                        rate = _default_synthesizer(
+                            engine,
+                            text,
+                            dest,
+                            attempt,
+                            seed,
+                            emo_params,
+                            voice,
+                            should_commit=_should_commit,
+                        )
+                    else:
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        tmp_wav = dest.with_name(
+                            f".{dest.name}.d{os.getpid()}_{threading.get_ident()}.tmp"
+                        )
+                        try:
+                            rate = self._synthesizer(
+                                engine, text, tmp_wav, attempt, seed, emo_params, voice
+                            )
+                            if not _should_commit():
+                                raise _ClientAbortedError("客户端已断开连接，取消落盘")
+                            if tmp_wav.exists():
+                                os.replace(tmp_wav, dest)
+                        finally:
+                            tmp_wav.unlink(missing_ok=True)
+
+                    with self._state_lock:
+                        self._requests_served += 1
+                        self._last_activity = self._now()
+                    self._write_meta()
+                    return {
+                        "ok": True,
+                        "sample_rate": int(rate),
+                        "cache_hit": cache_hit,
+                    }
+                except _ClientAbortedError as ex:
+                    with self._state_lock:
+                        self._last_activity = self._now()
+                    return {
+                        "ok": False,
+                        "phase": "aborted",
+                        "error_type": "ClientAborted",
+                        "error": str(ex),
+                        "is_system_exit": False,
+                    }
+                except SystemExit as ex:
+                    with self._state_lock:
+                        self._last_activity = self._now()
+                    return {
+                        "ok": False,
+                        "phase": phase,
+                        "error_type": "SystemExit",
+                        "error": str(ex),
+                        "is_system_exit": True,
+                    }
+                except Exception as ex:  # noqa: BLE001
+                    with self._state_lock:
+                        self._last_activity = self._now()
+                    return {
+                        "ok": False,
+                        "phase": phase,
+                        "error_type": type(ex).__name__,
+                        "error": str(ex),
+                        "is_system_exit": False,
+                    }
+        finally:
+            with self._state_lock:
+                self._active_synth_count -= 1
                 self._last_activity = self._now()
-                self._write_meta()
-                return {
-                    "ok": True,
-                    "sample_rate": int(rate),
-                    "cache_hit": cache_hit,
-                }
-            except SystemExit as ex:
-                self._last_activity = self._now()
-                return {
-                    "ok": False,
-                    "phase": phase,
-                    "error_type": "SystemExit",
-                    "error": str(ex),
-                    "is_system_exit": True,
-                }
-            except Exception as ex:  # noqa: BLE001
-                self._last_activity = self._now()
-                return {
-                    "ok": False,
-                    "phase": phase,
-                    "error_type": type(ex).__name__,
-                    "error": str(ex),
-                    "is_system_exit": False,
-                }
+
+    def _handle_connection(self, conn: socket.socket) -> None:
+        me = threading.current_thread()
+        try:
+            with conn:
+                conn.settimeout(5.0)
+                try:
+                    req = _recv_json_line(conn)
+                except Exception as ex:  # noqa: BLE001
+                    try:
+                        _send_json_line(conn, {
+                            "ok": False,
+                            "phase": "protocol",
+                            "error_type": type(ex).__name__,
+                            "error": str(ex),
+                            "is_system_exit": False,
+                        })
+                    except OSError:
+                        pass
+                    return
+                resp = self.handle_request(req, client_conn=conn)
+                try:
+                    _send_json_line(conn, resp)
+                except OSError:
+                    pass
+        finally:
+            with self._state_lock:
+                self._conn_threads.discard(me)
 
     def _prepare_socket(self) -> socket.socket:
         validate_socket_parent(self.dp.sock_path, expected_uid=self._uid)
         if self.dp.sock_path.exists():
-            # 若已有同仓活守护在监听，拒绝重复拉起
+            # 严禁静默覆盖活守护或权限异常 socket：
+            # - DaemonSecurityError 直接向上抛；
+            # - status 成功或连接超时（活守护忙碌）直接拒绝覆盖；
+            # - 仅在明确死 socket（ConnectionRefused/FileNotFound）且原守护 PID 已退出时清理旧文件。
             try:
                 resp = send_request(
                     self.dp.sock_path,
@@ -755,9 +937,21 @@ class TTSDaemonServer:
                     raise RuntimeError(
                         f"已有活跃 TTS 守护进程在监听 {self.dp.sock_path}（pid={resp.get('pid')}）"
                     )
-            except DaemonUnavailableError:
-                pass
-            _safe_unlink_owned(self.dp.sock_path, self._uid)
+                raise RuntimeError(f"目标 socket {self.dp.sock_path} 已有响应但状态异常：{resp}")
+            except DaemonSecurityError:
+                raise
+            except DaemonDeadSocketError:
+                if not _is_confirmed_dead_daemon(self.dp):
+                    raise RuntimeError(
+                        f"检测到关联守护进程仍在运行（pid={_read_pid_file(self.dp.pid_path)}），拒绝删除活 socket"
+                    )
+                _safe_unlink_owned(self.dp.sock_path, self._uid)
+                _safe_unlink_owned(self.dp.pid_path, self._uid)
+                _safe_unlink_owned(self.dp.meta_path, self._uid)
+            except DaemonUnavailableError as ex:
+                raise RuntimeError(
+                    f"目标 socket {self.dp.sock_path} 可能被活跃/忙碌守护占用（{ex}），拒绝覆盖"
+                ) from ex
 
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         old_umask = os.umask(0o177)
@@ -804,15 +998,19 @@ class TTSDaemonServer:
 
         try:
             _atomic_write_private(self.dp.pid_path, f"{os.getpid()}\n")
-            self._last_activity = self._now()
+            with self._state_lock:
+                self._last_activity = self._now()
             self._write_meta()
             self._ready_event.set()
 
             while not self._stop_requested:
-                remaining = self._remaining_idle_s()
-                if remaining <= 0.0:
-                    break
-                wait_s = min(0.25, remaining)
+                if not self._is_busy():
+                    remaining = self._remaining_idle_s()
+                    if remaining <= 0.0:
+                        break
+                    wait_s = min(0.05, remaining)
+                else:
+                    wait_s = 0.05
                 try:
                     events = sel.select(timeout=wait_s)
                 except InterruptedError:
@@ -824,37 +1022,28 @@ class TTSDaemonServer:
                         conn, _ = srv.accept()
                     except BlockingIOError:
                         continue
-                    with conn:
-                        conn.settimeout(5.0)
-                        try:
-                            req = _recv_json_line(conn)
-                        except Exception as ex:  # noqa: BLE001
-                            try:
-                                _send_json_line(conn, {
-                                    "ok": False,
-                                    "phase": "protocol",
-                                    "error_type": type(ex).__name__,
-                                    "error": str(ex),
-                                    "is_system_exit": False,
-                                })
-                            except OSError:
-                                pass
-                            continue
-                        resp = self.handle_request(req)
-                        try:
-                            _send_json_line(conn, resp)
-                        except OSError:
-                            pass
-                    if self._stop_requested:
-                        break
+                    th = threading.Thread(
+                        target=self._handle_connection,
+                        args=(conn,),
+                        daemon=True,
+                    )
+                    with self._state_lock:
+                        self._conn_threads.add(th)
+                    th.start()
         finally:
-            self._cache.clear()
             try:
                 sel.unregister(srv)
             except Exception:  # noqa: BLE001
                 pass
             sel.close()
             srv.close()
+            # 等在途请求线程有序收尾（释放锁后才清理缓存），避免释放正在使用的权重
+            with self._state_lock:
+                pending = list(self._conn_threads)
+            for th in pending:
+                th.join(timeout=5.0)
+            with self._synth_lock:
+                self._cache.clear()
             self._cleanup_files()
             if is_main:
                 for sig, prev in prev_handlers.items():
@@ -872,7 +1061,10 @@ def send_request(
     read_timeout_s: float = SYNTH_TIMEOUT_S,
     expected_uid: int | None = None,
 ) -> dict:
-    """向本机 UDS 守护发送单条 JSON 请求并读取单条响应。"""
+    """向本机 UDS 守护发送单条 JSON 请求并读取单条响应。
+
+    不提前 `shutdown(SHUT_WR)`：报文按 `\n` 定界，保留写端以便服务端实时感知客户端异常中断。
+    """
     if not daemon_supported():
         raise DaemonUnavailableError("当前平台不支持 Unix Domain Socket")
     validate_socket_parent(sock_path, expected_uid=expected_uid)
@@ -884,14 +1076,14 @@ def send_request(
         sock.connect(str(sock_path))
         sock.settimeout(read_timeout_s)
         _send_json_line(sock, payload)
-        try:
-            sock.shutdown(socket.SHUT_WR)
-        except OSError:
-            pass
         return _recv_json_line(sock)
     except DaemonUnavailableError:
         raise
-    except (OSError, TimeoutError, EOFError, ValueError, json.JSONDecodeError) as ex:
+    except (FileNotFoundError, ConnectionRefusedError) as ex:
+        raise DaemonDeadSocketError(f"UDS 无活跃监听（{type(ex).__name__}: {ex}）") from ex
+    except TimeoutError as ex:
+        raise DaemonTimeoutError(f"UDS 通信超时（{type(ex).__name__}: {ex}）") from ex
+    except (OSError, EOFError, ValueError, json.JSONDecodeError) as ex:
         raise DaemonUnavailableError(f"UDS 通信失败（{type(ex).__name__}: {ex}）") from ex
     finally:
         sock.close()
@@ -930,6 +1122,50 @@ def _spawn_daemon_process(
     )
 
 
+@contextmanager
+def _acquire_spawn_lock(lock_path: Path, *, uid: int, timeout_s: float):
+    """基于 POSIX `fcntl.flock` 的守护拉起互斥锁（不删锁文件，避免 inode 分裂与 TOCTOU）。"""
+    validate_socket_parent(lock_path, expected_uid=uid)
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(lock_path, flags, SOCKET_MODE)
+    except OSError as ex:
+        raise DaemonUnavailableError(f"无法打开守护拉起锁：{ex}") from ex
+
+    locked = False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise DaemonSecurityError(f"守护拉起锁不是常规文件：{lock_path}")
+        if st.st_uid != uid:
+            raise DaemonSecurityError(
+                f"守护拉起锁属主不匹配：{lock_path}（uid={st.st_uid}，期望 {uid}）"
+            )
+        os.fchmod(fd, SOCKET_MODE)
+        if fcntl is not None:
+            deadline = time.monotonic() + timeout_s
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise DaemonUnavailableError("等待并发启动的 TTS 守护拉起锁超时")
+                    time.sleep(0.02)
+        yield
+    finally:
+        if locked and fcntl is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
 def ensure_daemon_running(
     dp: DaemonPaths,
     *,
@@ -959,72 +1195,43 @@ def ensure_daemon_running(
                 return resp
         except DaemonSecurityError:
             raise
-        except DaemonUnavailableError:
+        except DaemonDeadSocketError:
             pass
+        except DaemonUnavailableError as ex:
+            if not _is_confirmed_dead_daemon(dp):
+                raise DaemonUnavailableError(
+                    f"已有活守护存在但探测未响应（{ex}），拒绝重复拉起双守护"
+                ) from ex
 
-    # 短暂拉起互斥锁，避免两个并发客户端同时拉起两份守护
-    lock_fd: int | None = None
-    for _ in range(2):
-        try:
-            lock_fd = os.open(
-                dp.spawn_lock_path,
-                os.O_CREAT | os.O_EXCL | os.O_WRONLY,
-                SOCKET_MODE,
-            )
-            os.write(lock_fd, f"{os.getpid()}\n".encode("utf-8"))
-            break
-        except FileExistsError:
-            holder = _read_pid_file(dp.spawn_lock_path)
-            if holder is not None and _pid_alive(holder):
-                # 另一进程正在拉起：等它完成
-                deadline = time.monotonic() + startup_timeout_s
-                while time.monotonic() < deadline:
-                    if dp.sock_path.exists():
-                        try:
-                            resp = send_request(
-                                dp.sock_path,
-                                {"op": "status"},
-                                connect_timeout_s=0.5,
-                                read_timeout_s=1.0,
-                                expected_uid=uid,
-                            )
-                            if resp.get("ok"):
-                                return resp
-                        except DaemonUnavailableError:
-                            pass
-                    if not _pid_alive(holder):
-                        break
-                    time.sleep(0.05)
-                raise DaemonUnavailableError("等待并发启动的 TTS 守护就绪超时")
-            _safe_unlink_owned(dp.spawn_lock_path, uid)
-        except OSError as ex:
-            raise DaemonUnavailableError(f"无法获取守护拉起锁：{ex}") from ex
-
-    if lock_fd is None:
-        raise DaemonUnavailableError("无法获取守护拉起锁")
-
-    try:
-        # 持锁后再探一次，防止刚被另一个进程拉起
+    with _acquire_spawn_lock(dp.spawn_lock_path, uid=uid, timeout_s=startup_timeout_s):
+        # 持锁后二次复检：并发等待者在此直接复用刚拉起的同一守护，绝不双启动
         if dp.sock_path.exists():
             try:
                 resp = send_request(
                     dp.sock_path,
                     {"op": "status"},
-                    connect_timeout_s=0.5,
-                    read_timeout_s=1.0,
+                    connect_timeout_s=CONNECT_TIMEOUT_S,
+                    read_timeout_s=CONNECT_TIMEOUT_S,
                     expected_uid=uid,
                 )
                 if resp.get("ok"):
                     return resp
             except DaemonSecurityError:
                 raise
-            except DaemonUnavailableError:
-                # 仅在旧 PID 已不存活时清理陈旧文件
-                old_pid = _read_pid_file(dp.pid_path)
-                if old_pid is None or not _pid_alive(old_pid):
-                    _safe_unlink_owned(dp.sock_path, uid)
-                    _safe_unlink_owned(dp.pid_path, uid)
-                    _safe_unlink_owned(dp.meta_path, uid)
+            except DaemonDeadSocketError:
+                if not _is_confirmed_dead_daemon(dp):
+                    raise DaemonUnavailableError(
+                        f"原守护进程仍存活（pid={_read_pid_file(dp.pid_path)}），拒绝清理活 socket 与双启动"
+                    )
+                _safe_unlink_owned(dp.sock_path, uid)
+                _safe_unlink_owned(dp.pid_path, uid)
+                _safe_unlink_owned(dp.meta_path, uid)
+            except DaemonUnavailableError as ex:
+                if not _is_confirmed_dead_daemon(dp):
+                    raise DaemonUnavailableError(
+                        f"已有活守护存在但探测超时（{ex}），拒绝覆盖或双启动"
+                    ) from ex
+                raise
 
         spawner = spawn_fn or _spawn_daemon_process
         try:
@@ -1054,25 +1261,23 @@ def ensure_daemon_running(
                     last_err = str(ex)
             time.sleep(0.05)
         raise DaemonUnavailableError(f"TTS 守护进程启动超时（{startup_timeout_s:.1f}s；{last_err}）")
-    finally:
-        try:
-            os.close(lock_fd)
-        except OSError:
-            pass
-        _safe_unlink_owned(dp.spawn_lock_path, uid)
 
 
 def _validate_cfg_files_before_daemon(cfg: dict, repo_root: Path) -> None:
     """与 `tts.Engine.__init__` 同口径做前置校验，缺干声直接早失败（不白拉守护）。"""
-    ref_audio = (repo_root / str(cfg["ref_audio"])).resolve()
+    ref_raw = cfg["ref_audio"]
+    ref_str = ref_raw.strip() if isinstance(ref_raw, str) else str(ref_raw)
+    ref_audio = (repo_root / ref_str).resolve()
     if not ref_audio.exists():
         raise SystemExit(f"FAIL 参考干声不存在：{ref_audio}")
     raw_anc_a = cfg.get("icl_anchor_audio")
     raw_anc_t = cfg.get("icl_anchor_text")
-    if bool(raw_anc_a) != bool(raw_anc_t):
+    anc_a = raw_anc_a.strip() if isinstance(raw_anc_a, str) and raw_anc_a.strip() else None
+    anc_t = raw_anc_t.strip() if isinstance(raw_anc_t, str) and raw_anc_t.strip() else None
+    if bool(anc_a) != bool(anc_t):
         raise SystemExit("FAIL icl_anchor_audio 与 icl_anchor_text 必须成对配置")
-    if raw_anc_a and raw_anc_t:
-        anc_path = (repo_root / str(raw_anc_a)).resolve()
+    if anc_a and anc_t:
+        anc_path = (repo_root / anc_a).resolve()
         if not anc_path.exists():
             raise SystemExit(f"FAIL ICL 锚点干声不存在：{anc_path}")
 
@@ -1205,7 +1410,9 @@ class DaemonEngineProxy:
             )
             if err.is_system_exit:
                 raise SystemExit(err.message)
-            if err.phase in ("load", "protocol"):
+            # 仅传输异常或协议错配才降级回本地直跑；
+            # load / validate / synthesize 属于守护健康在线但模型/输入本身报错，直接暴露原故障、绝不静默重复冷载。
+            if err.phase == "protocol":
                 return self._fallback_synthesize(
                     f"{err.error_type}: {err.message}",
                     text,
@@ -1215,7 +1422,7 @@ class DaemonEngineProxy:
                     emo_params,
                     voice,
                 )
-            raise RuntimeError(err.message)
+            raise RuntimeError(f"{err.error_type}: {err.message}")
 
         if resp.get("cache_hit") and not self._reported_hit:
             self._reported_hit = True
@@ -1300,6 +1507,7 @@ def daemon_status(
         "idle_s": configured_idle,
         "remaining_idle_s": None,
         "requests_served": None,
+        "busy": False,
         "loaded": None,
         "note": None,
     }
@@ -1333,6 +1541,7 @@ def daemon_status(
         "idle_s": resp.get("idle_s", configured_idle),
         "remaining_idle_s": resp.get("remaining_idle_s"),
         "requests_served": resp.get("requests_served"),
+        "busy": bool(resp.get("busy", False)),
         "loaded": resp.get("loaded"),
         "note": None,
     }
@@ -1429,8 +1638,9 @@ def format_daemon_status(info: dict[str, object]) -> str:
         )
     else:
         model_desc = "（尚未加载模型权重）"
+    busy_tag = " [合成中]" if info.get("busy") else ""
     return (
-        f"TTS 守护进程运行中（pid={info['pid']}，socket={info['sock_path']}）\n"
+        f"TTS 守护进程运行中{busy_tag}（pid={info['pid']}，socket={info['sock_path']}）\n"
         f"  加载模型：{model_desc}\n"
         f"  已服务请求：{info.get('requests_served', 0)} 次  "
         f"剩余保活：{info.get('remaining_idle_s')}s / {info.get('idle_s')}s"
