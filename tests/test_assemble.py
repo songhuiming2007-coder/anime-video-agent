@@ -1173,3 +1173,224 @@ class TestAssembleSoundbiteOnlyVolume:
         assert ",HUD_DOC_CORNER," in ass_176 and "《片名》2020" in ass_176
 
 
+# ---------------------------------------------------------------- Perf v2 P5：编码提速 + 多卷并发 + 自证硬解回退
+
+
+def _make_640_video(dest: Path, seconds: float, channels: int = 1) -> None:
+    """生成 640x360 High@L3.0 yuv420p 微型夹具，真实触发 h264_videotoolbox 对齐路径。"""
+    key = ("640x360", seconds, channels)
+    if key not in _CACHE:
+        tmp = dest.with_name(".gen640.mp4")
+        ffmpeg("-f", "lavfi", "-i", "testsrc=size=640x360:rate=24000/1001",
+               "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-t", str(seconds),
+               "-c:v", "libx264", "-preset", "faster", "-crf", "18", "-pix_fmt", "yuv420p", "-color_range", "tv",
+               "-c:a", "aac", "-b:a", "192k", "-ac", str(channels), "-ar", "48000", "-movflags", "+faststart",
+               "-shortest", str(tmp))
+        _CACHE[key] = tmp.read_bytes()
+        tmp.unlink()
+    dest.write_bytes(_CACHE[key])
+
+
+class TestPerfV2P5:
+    def test_编码参数选择_auto_videotoolbox_libx264与签名不可对齐回退(self) -> None:
+        base_1080 = asm.base_from(EGOIST_PROBE)
+        assert base_1080.codec_name == "h264"
+        assert base_1080.profile == "High"
+        assert base_1080.level == 40
+        assert base_1080.audio_codec == "aac"
+        assert base_1080.audio_profile == "LC"
+
+        # auto + VT 可用 → 对齐 High@4.0 硬件编码
+        vt_args = asm._part_video_enc_args(base_1080, encoder="auto", vt_available=True, vt_quality="75")
+        assert vt_args == ["-c:v", "h264_videotoolbox", "-q:v", "75", "-profile:v", "high", "-level", "4.0", "-spatial_aq", "1"]
+
+        # auto + VT 不可用 → 回退 libx264 faster
+        sw_args = asm._part_video_enc_args(base_1080, encoder="auto", vt_available=False, preset="faster", crf="18")
+        assert sw_args == ["-c:v", "libx264", "-preset", "faster", "-crf", "18"]
+
+        # 显式 libx264：即使本机有 VT 也强制软编
+        forced_sw = asm._part_video_enc_args(base_1080, encoder="libx264", vt_available=True, preset="faster", crf="18")
+        assert forced_sw == ["-c:v", "libx264", "-preset", "faster", "-crf", "18"]
+
+        # 显式 videotoolbox + 本机不可用 → 诚实报错（code=1）
+        with pytest.raises(asm.AssembleError) as exc_vt:
+            asm._part_video_enc_args(base_1080, encoder="videotoolbox", vt_available=False)
+        assert exc_vt.value.code == 1
+
+        # 非法 video.encoder → 参数错误（code=2）
+        with pytest.raises(asm.AssembleError) as exc_bad:
+            asm._part_video_enc_args(base_1080, encoder="nvenc", vt_available=True)
+        assert exc_bad.value.code == 2
+
+        # 签名无法由 VT 对齐（320x180 level=12 / 非 yuv420p / 非 h264 / High@1.3）→ 自动安全回退 libx264
+        low_lvl = asm.Base(320, 180, "24000/1001", "yuv420p", 1, "mono", "48000", "h264", "High", 12)
+        hi10 = asm.Base(1920, 1080, "24000/1001", "yuv420p10le", 2, "stereo", "48000", "h264", "High 10", 40)
+        hevc = asm.Base(1920, 1080, "24000/1001", "yuv420p", 2, "stereo", "48000", "hevc", "Main", 120)
+        high_13 = asm.Base(320, 180, "24000/1001", "yuv420p", 1, "mono", "48000", "h264", "High", 13)
+        for incompat in (low_lvl, hi10, hevc, high_13):
+            for mode in ("auto", "videotoolbox"):
+                got = asm._part_video_enc_args(incompat, encoder=mode, vt_available=True, preset="faster", crf="18")
+                assert got[:4] == ["-c:v", "libx264", "-preset", "faster"], (incompat, mode, got)
+
+        # Baseline@1.3 与 Main@3.0 对齐规则
+        base_13 = asm.Base(320, 180, "24000/1001", "yuv420p", 1, "mono", "48000", "h264", "Baseline", 13)
+        assert asm._part_video_enc_args(base_13, encoder="auto", vt_available=True, vt_quality="75") == [
+            "-c:v", "h264_videotoolbox", "-q:v", "75", "-profile:v", "baseline", "-level", "1.3", "-spatial_aq", "1",
+        ]
+        main_30 = asm.Base(640, 360, "24000/1001", "yuv420p", 1, "mono", "48000", "h264", "Main", 30)
+        assert asm._part_video_enc_args(main_30, encoder="auto", vt_available=True, vt_quality="75") == [
+            "-c:v", "h264_videotoolbox", "-q:v", "75", "-profile:v", "main", "-level", "3.0", "-spatial_aq", "1",
+        ]
+        assert asm._part_video_enc_args(main_30, encoder="libx264", vt_available=True, preset="faster", crf="18") == [
+            "-c:v", "libx264", "-preset", "faster", "-crf", "18", "-profile:v", "main",
+        ]
+
+        # 音频编码选择：macOS aac_at 优先，不可用或非 AAC-LC 回退内置 aac
+        assert asm._part_audio_enc_args(base_1080, aac_at_available=True) == ["-c:a", "aac_at", "-b:a", "192k"]
+        assert asm._part_audio_enc_args(base_1080, aac_at_available=False) == ["-c:a", "aac", "-b:a", "192k"]
+        opus = asm.Base(1920, 1080, "24000/1001", "yuv420p", 2, "stereo", "48000", audio_codec="opus")
+        assert asm._part_audio_enc_args(opus, aac_at_available=True) == ["-c:a", "aac", "-b:a", "192k"]
+
+    def test_并发度选择_VT固定2路_SW按半核封顶4路(self) -> None:
+        vt_enc = ["-c:v", "h264_videotoolbox", "-q:v", "75"]
+        sw_enc = ["-c:v", "libx264", "-preset", "faster", "-crf", "18"]
+        assert asm._assemble_workers(vt_enc, cpu_count=16) == asm.ASSEMBLE_VT_WORKERS == 2
+        assert asm._assemble_workers(vt_enc, cpu_count=2) == 2
+        assert asm._assemble_workers(sw_enc, cpu_count=1) == 1
+        assert asm._assemble_workers(sw_enc, cpu_count=2) == 1
+        assert asm._assemble_workers(sw_enc, cpu_count=4) == 2
+        assert asm._assemble_workers(sw_enc, cpu_count=8) == 4
+        assert asm._assemble_workers(sw_enc, cpu_count=16) == 4
+
+    def test_微型三卷真实夹具并发合成_严格保序_签名全匹配_零报错(self, root: Path) -> None:
+        import time
+        from pipeline import render as _render
+
+        p = root / "data" / "episodes" / "P-p5-parallel"
+        for name, sec in (("01-a", 4.0), ("02-b", 4.0), ("03-c", 3.0)):
+            v = p / name
+            (v / "03-audio").mkdir(parents=True)
+            (v / "01-topic.md").write_text("# 选题\n番: 测试番\n", encoding="utf-8")
+            (v / "02-script.md").write_text(SHORT_SCRIPT, encoding="utf-8")
+            (v / "03-audio" / "manifest.json").write_text(json.dumps(SHORT_MANIFEST), encoding="utf-8")
+            _make_640_video(v / "05-final.mp4", sec)
+            make_cover(v / "08-cover.jpg")
+
+        c = p / "00-合集"
+        c.mkdir()
+        (c / "01-topic.md").write_text("# 选题\n时长目标: 0.2-2分钟\n", encoding="utf-8")
+        (c / "cuts.json").write_text(
+            json.dumps({"volumes": {"02-b": {"remove": [[0.5, 1.0]], "tail_at": 2.5}}}),
+            encoding="utf-8",
+        )
+        (p / "00-project.md").write_text(
+            table([("01-a", "余韵1秒"), ("02-b", "完整保留"), ("03-c", "完整保留")]),
+            encoding="utf-8",
+        )
+
+        # 刻意拖慢第 1 卷过场卡，让第 2/3 卷先完成，检验最终 concat 清单与账本严格保持原卷序
+        def slow_first_card(argv: list[str]):
+            if argv[0] == "ffmpeg" and argv[-1].endswith("card_part1.mp4"):
+                time.sleep(0.25)
+            return None
+
+        rec = Rec(hook=slow_first_card)
+        assert run_main([str(p)], rec) == 0
+
+        led = json.loads((c / "04-assembly.json").read_text(encoding="utf-8"))
+        assert [x["name"] for x in led["parts"]] == [
+            "card_part1", "part1_trimmed", "card_part2", "part2_cut", "card_part3", "03-c",
+        ]
+        listing_lines = (c / "work" / "concat.txt").read_text(encoding="utf-8").splitlines()
+        assert len(listing_lines) == 6
+        expected_suffixes = ("card_part1.mp4'", "part1_trimmed.mp4'", "card_part2.mp4'",
+                             "part2_cut.mp4'", "card_part3.mp4'", "03-c/05-final.mp4'")
+        for line, suf in zip(listing_lines, expected_suffixes):
+            assert line.endswith(suf), (line, suf)
+
+        # 所有参与拼接的生成件与原卷流签名均与首卷 100% 一致
+        want_sig = asm.signature(asm.probe_streams(p / "01-a" / "05-final.mp4", asm.default_runner))
+        for rec_part in led["parts"]:
+            got_sig = asm.signature(asm.probe_streams(Path(rec_part["path"]), asm.default_runner))
+            assert got_sig == want_sig, (rec_part["name"], got_sig, want_sig)
+        got_total = asm.probe_duration(c / "05-final.mp4", asm.default_runner)
+        assert abs(got_total - sum(x["duration"] for x in led["parts"])) < asm.DURATION_TOLERANCE_S
+
+        # 本机若支持 VT / aac_at，实测确认真正走到了硬编 + 有声段 aac_at（过场卡静音轨维持 aac）
+        if _render._videotoolbox_available():
+            assert any("h264_videotoolbox" in cmd and "-level" in cmd and "3.0" in cmd for cmd in rec.ffmpeg_calls())
+        if _render._aac_at_available():
+            trim_or_cut = [cmd for cmd in rec.ffmpeg_calls()
+                           if cmd[-1].endswith(("part1_trimmed.mp4", "part2_cut.mp4"))]
+            assert trim_or_cut and all("aac_at" in cmd for cmd in trim_or_cut)
+            cards = [cmd for cmd in rec.ffmpeg_calls() if cmd[-1].endswith(("card_part1.mp4", "card_part2.mp4", "card_part3.mp4"))]
+            assert cards and all("aac_at" not in cmd for cmd in cards)
+
+    def test_单卷失败立即抛错并清理本轮临时文件_不毁旧成片(self, root: Path, capsys: pytest.CaptureFixture) -> None:
+        p = root / "data" / "episodes" / "P-p5-fail"
+        for name in ("01-a", "02-b", "03-c"):
+            make_volume(p, name, seconds=4.0)
+        c = p / "00-合集"
+        c.mkdir()
+        (c / "01-topic.md").write_text("# 选题\n时长目标: 0.2-2分钟\n", encoding="utf-8")
+        (p / "00-project.md").write_text(
+            table([("01-a", "余韵1秒"), ("02-b", "余韵1秒"), ("03-c", "完整保留")]),
+            encoding="utf-8",
+        )
+        _final(p).write_bytes(b"OLD_FINAL")
+
+        def fail_part2(argv: list[str]):
+            if argv[0] == "ffmpeg" and argv[-1].endswith("part2_trimmed.mp4"):
+                return subprocess.CompletedProcess(argv, 1, "", "simulated part2 encode failure")
+            return None
+
+        rec = Rec(hook=fail_part2)
+        assert run_main([str(p), "--replace"], rec) == 1
+        err = capsys.readouterr().err
+        assert "part2_trimmed" in err and "simulated part2 encode failure" in err
+        # 本轮新建的卡与截尾临时产物均已被清理，旧成片原样保留、不写账本
+        assert list((c / "cards").glob("card_part*.mp4")) == []
+        assert list((c / "work").glob("part*_*.mp4")) == []
+        assert not (c / "04-assembly.json").exists()
+        assert not (c / asm.TMP_FINAL).exists()
+        assert _final(p).read_bytes() == b"OLD_FINAL"
+
+    def test_自证硬解失败回退软解复核_假硬解故障放行_真坏片定罪(self, root: Path) -> None:
+        p = make_project(root, name="P-p5-hwdec")
+        valid_mp4 = p / "01-a" / "05-final.mp4"
+
+        # Case A：正常片，但硬解返回驱动 quirk 报错 → 自动回退纯软解复跑并通过
+        logs_a: list[str] = []
+
+        def quirk_hwdec(argv: list[str]):
+            if argv[0] == "ffmpeg" and "-hwaccel" in argv and "videotoolbox" in argv:
+                return subprocess.CompletedProcess(argv, 1, "", "VTDecompressionSession quirk error")
+            return None
+
+        rec_a = Rec(hook=quirk_hwdec)
+        asm._verify_decode(valid_mp4, rec_a, use_hwaccel=True, log=logs_a.append)
+        dec_calls_a = rec_a.ffmpeg_calls()
+        assert len(dec_calls_a) == 2
+        assert "-hwaccel" in dec_calls_a[0] and "videotoolbox" in dec_calls_a[0]
+        assert "-hwaccel" not in dec_calls_a[1]
+        assert any("回退软件解码复核" in m for m in logs_a)
+
+        # Case B：真损坏成片（尾部截断 300 字节）→ 硬解报错 → 回退软解同样报错 → 诚实抛 AssembleError(1)
+        broken_mp4 = p / "broken.mp4"
+        broken_mp4.write_bytes(valid_mp4.read_bytes()[:-300])
+        logs_b: list[str] = []
+        rec_b = Rec()
+        with pytest.raises(asm.AssembleError) as exc_b:
+            asm._verify_decode(broken_mp4, rec_b, use_hwaccel=True, log=logs_b.append)
+        assert exc_b.value.code == 1 and "全片解码有报错" in str(exc_b.value)
+        dec_calls_b = rec_b.ffmpeg_calls()
+        assert len(dec_calls_b) == 2
+        assert "-hwaccel" in dec_calls_b[0] and "-hwaccel" not in dec_calls_b[1]
+
+        # Case C：无硬解环境（use_hwaccel=False）→ 仅跑 1 次纯软解
+        rec_c = Rec()
+        asm._verify_decode(valid_mp4, rec_c, use_hwaccel=False)
+        assert len(rec_c.ffmpeg_calls()) == 1 and "-hwaccel" not in rec_c.ffmpeg_calls()[0]
+
+
+

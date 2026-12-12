@@ -23,7 +23,10 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
+from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
 import fcntl
+import functools
 import json
 import math
 import os
@@ -31,6 +34,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
@@ -49,6 +53,22 @@ SEAM_FADE_MAX_S = 10.0              # 形状检查上限：更长的「淡入淡
 SHORT_REMAIN_WARN_S = 30.0          # 切后剩余短于此值给警告（多半是人定刀口写错位数）
 TRIM_VIDEO_ARGS = ("-c:v", "libx264", "-preset", "medium", "-crf", "18")
 TRIM_AUDIO_BITRATE = "192k"
+TRIM_AUDIO_ARGS = ("-c:a", "aac", "-b:a", TRIM_AUDIO_BITRATE)
+# 多卷并发限流（Perf v2 P5）：render.py 实测（3d4ddff）表明 Apple Silicon 并发多路 VT 争抢单媒体引擎会反降速，
+# 限 2 路 VT 兼顾双编码通道与稳态吞吐；纯软件编码按 CPU 半核封顶 4 路，留足系统核余量。
+ASSEMBLE_VT_WORKERS = 2
+ASSEMBLE_SW_WORKERS = min(4, max(1, (os.cpu_count() or 4) // 2))
+# h264_videotoolbox 实际支持的 profile / level 集合（`ffmpeg -h encoder=h264_videotoolbox` 实测）：
+# 仅当首卷 H.264 签名落在此集合内才启用硬件编码，否则自动回退 libx264 保 signature() 100% 一致。
+_VT_PROFILE_MAP = {
+    "High": "high",
+    "Main": "main",
+    "Baseline": "baseline",
+    "Constrained Baseline": "constrained_baseline",
+    "Constrained High": "constrained_high",
+    "Extended": "extended",
+}
+_VT_LEVELS = frozenset({30, 31, 32, 40, 41, 42, 50, 51, 52})
 COLOR_RANGE = "tv"                  # `-color_range tv`（不在签名字段里，照脚本原值）
 DURATION_TOLERANCE_S = 0.1          # 自证「总长 = 部件之和」的容差（`$GOT-$SUM<0.1`），也是验收的时长差上限
 ASSEMBLE_FREE_FACTOR = 2.0          # 输出 ≈ 部件之和，截尾件 ≤ 部件之和：两者相加 ≤ 2 倍（EGOIST 实测 1.66 / 1.82 GB）
@@ -462,6 +482,11 @@ class Base:
     channels: int
     layout: str
     sample_rate: str
+    codec_name: str = "h264"
+    profile: str | None = None
+    level: int | None = None
+    audio_codec: str = "aac"
+    audio_profile: str | None = None
 
 
 def base_from(streams: list[dict]) -> Base:
@@ -473,12 +498,149 @@ def base_from(streams: list[dict]) -> Base:
     layout = a.get("channel_layout") or {1: "mono", 2: "stereo"}.get(ch)
     if not layout:
         raise AssembleError(1, f"第一卷音频 {ch} 声道且没有声道布局，过场卡的静音轨定不了")
-    return Base(int(v["width"]), int(v["height"]), v["r_frame_rate"], v["pix_fmt"], ch, layout,
-                str(a["sample_rate"]))
+    raw_lvl = v.get("level")
+    try:
+        level = int(raw_lvl) if raw_lvl is not None else None
+    except (ValueError, TypeError):
+        level = None
+    return Base(
+        int(v["width"]), int(v["height"]), v["r_frame_rate"], v["pix_fmt"], ch, layout,
+        str(a["sample_rate"]),
+        codec_name=str(v.get("codec_name") or "h264"),
+        profile=v.get("profile"),
+        level=level,
+        audio_codec=str(a.get("codec_name") or "aac"),
+        audio_profile=a.get("profile"),
+    )
 
 
-def card_argv(cover: Path, out: Path, b: Base) -> list[str]:
+def _vt_profile_level_args(b: Base) -> list[str] | None:
+    """判断基准流是否能由 h264_videotoolbox 精确对齐 signature()；不可对齐返回 None。"""
+    if b.codec_name != "h264" or b.pix_fmt != "yuv420p":
+        return None
+    vt_profile = _VT_PROFILE_MAP.get(b.profile or "")
+    if vt_profile is None or b.level is None:
+        return None
+    if b.level in _VT_LEVELS:
+        lvl_str = f"{b.level // 10}.{b.level % 10}"
+    elif b.level == 13 and vt_profile in ("baseline", "constrained_baseline"):
+        lvl_str = "1.3"
+    else:
+        return None
+    return ["-profile:v", vt_profile, "-level", lvl_str]
+
+
+def _part_video_enc_args(
+    b: Base,
+    *,
+    encoder: str | None = None,
+    vt_available: bool | None = None,
+    preset: str | None = None,
+    crf: str | None = None,
+    vt_quality: str | None = None,
+) -> list[str]:
+    """按基准流与 video.encoder 选择部件视频编码参数（纯函数，保证与首卷 signature() 对齐）。"""
+    from . import render
+
+    mode = str(encoder if encoder is not None else paths.conf("video.encoder", "auto")).strip().lower()
+    if mode not in ("auto", "videotoolbox", "libx264"):
+        raise AssembleError(2, f"video.encoder 不支持 {mode!r}（仅允许 auto / videotoolbox / libx264）")
+
+    sw_preset = str(preset if preset is not None else paths.conf("video.preset", "faster")).strip()
+    sw_crf = str(crf if crf is not None else paths.conf("video.crf", "18")).strip()
+    sw_args = ["-c:v", "libx264", "-preset", sw_preset, "-crf", sw_crf]
+    if b.codec_name == "h264" and b.profile in ("Main", "Baseline"):
+        sw_args.extend(["-profile:v", b.profile.lower()])
+
+    if mode == "libx264":
+        return sw_args
+
+    vt_ok = render._videotoolbox_available() if vt_available is None else bool(vt_available)
+    if mode == "videotoolbox" and not vt_ok:
+        raise AssembleError(
+            1,
+            "video.encoder=videotoolbox 但本机 ffmpeg 无法启用 h264_videotoolbox；请改回 auto 或 libx264",
+        )
+
+    vt_pl = _vt_profile_level_args(b)
+    if vt_ok and vt_pl is not None:
+        try:
+            vt_q = render._parse_vt_quality(vt_quality) if vt_quality is not None else render.resolve_vt_quality()
+        except SystemExit as exc:
+            raise AssembleError(2, str(exc)) from None
+        return ["-c:v", "h264_videotoolbox", "-q:v", vt_q, *vt_pl, "-spatial_aq", "1"]
+
+    return sw_args
+
+
+def _part_audio_enc_args(b: Base, *, aac_at_available: bool | None = None) -> list[str]:
+    """按基准流与本机能力选择部件音频编码参数：macOS 优先 aac_at，其余回退内置 aac。"""
+    from . import render
+
+    if b.audio_codec == "aac" and b.audio_profile in (None, "LC"):
+        at_ok = render._aac_at_available() if aac_at_available is None else bool(aac_at_available)
+        if at_ok:
+            return ["-c:a", "aac_at", "-b:a", TRIM_AUDIO_BITRATE]
+    return list(TRIM_AUDIO_ARGS)
+
+
+def _assemble_workers(video_enc: Sequence[str], *, cpu_count: int | None = None) -> int:
+    """按实际视频编码器选择多卷并发度：VT 限 2 路防单媒体引擎争抢，SW 限半核最多 4 路。"""
+    if "h264_videotoolbox" in video_enc:
+        return ASSEMBLE_VT_WORKERS
+    if cpu_count is None:
+        return ASSEMBLE_SW_WORKERS
+    return min(4, max(1, (cpu_count or 4) // 2))
+
+
+@functools.lru_cache(maxsize=1)
+def _vt_decode_available() -> bool:
+    """探测本机 macOS ffmpeg 是否支持 videotoolbox 硬件解码（进程内缓存）。"""
+    if sys.platform != "darwin":
+        return False
+    try:
+        r = subprocess.run(
+            ["ffmpeg", "-nostdin", "-hide_banner", "-hwaccels"],
+            capture_output=True, text=True, timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return r.returncode == 0 and any(line.strip() == "videotoolbox" for line in r.stdout.splitlines())
+
+
+def _verify_decode(
+    path: Path,
+    runner: Runner,
+    *,
+    use_hwaccel: bool | None = None,
+    log: Callable[[str], None] = print,
+) -> None:
+    """全片逐帧解码自证：macOS 硬解可用时先试 videotoolbox，硬解异常自动回退纯软解复跑定罪。"""
+    hw = _vt_decode_available() if use_hwaccel is None else bool(use_hwaccel)
+    if hw:
+        hw_dec = runner(["ffmpeg", "-v", "error", "-hwaccel", "videotoolbox", "-i", str(path), "-f", "null", "-"])
+        hw_detail = ((hw_dec.stdout or "") + (hw_dec.stderr or "")).strip()
+        if not hw_detail and hw_dec.returncode == 0:
+            return
+        log("  ⚠ 硬件解码自证异常，回退软件解码复核...")
+
+    dec = runner(["ffmpeg", "-v", "error", "-i", str(path), "-f", "null", "-"])
+    detail = ((dec.stdout or "") + (dec.stderr or "")).strip()
+    if detail or dec.returncode != 0:
+        raise AssembleError(1, "全片解码有报错：\n" + "\n".join(detail.splitlines()[:5]))
+
+
+def card_argv(
+    cover: Path,
+    out: Path,
+    b: Base,
+    *,
+    video_enc: Sequence[str] | None = None,
+    audio_enc: Sequence[str] | None = None,
+) -> list[str]:
     fade_out = f"{CARD_SECONDS - CARD_FADE_S:.2f}"
+    v_enc = TRIM_VIDEO_ARGS if video_enc is None else video_enc
+    a_enc = TRIM_AUDIO_ARGS if audio_enc is None else audio_enc
     return [
         "ffmpeg", "-y", "-loglevel", "error", "-loop", "1", "-t", str(CARD_SECONDS), "-i", str(cover),
         "-f", "lavfi", "-t", str(CARD_SECONDS), "-i", f"anullsrc=r={b.sample_rate}:cl={b.layout}",
@@ -486,28 +648,49 @@ def card_argv(cover: Path, out: Path, b: Base) -> list[str]:
         "-vf", (f"scale={b.width}:{b.height}:force_original_aspect_ratio=increase,crop={b.width}:{b.height},"
                 f"fps={b.fps},format={b.pix_fmt},fade=t=in:st=0:d={CARD_FADE_S},"
                 f"fade=t=out:st={fade_out}:d={CARD_FADE_S}"),
-        *TRIM_VIDEO_ARGS, "-color_range", COLOR_RANGE,
-        "-c:a", "aac", "-b:a", TRIM_AUDIO_BITRATE, "-ac", str(b.channels), "-ar", b.sample_rate, "-shortest", str(out),
+        *v_enc, "-color_range", COLOR_RANGE,
+        *a_enc, "-ac", str(b.channels), "-ar", b.sample_rate, "-shortest", str(out),
     ]
 
 
-def trim_argv(src: Path, out: Path, cut: str, b: Base) -> list[str]:
+def trim_argv(
+    src: Path,
+    out: Path,
+    cut: str,
+    b: Base,
+    *,
+    video_enc: Sequence[str] | None = None,
+    audio_enc: Sequence[str] | None = None,
+) -> list[str]:
     st = f"{float(cut) - TRIM_FADE_S:.2f}"
+    v_enc = TRIM_VIDEO_ARGS if video_enc is None else video_enc
+    a_enc = TRIM_AUDIO_ARGS if audio_enc is None else audio_enc
     return [
         "ffmpeg", "-y", "-loglevel", "error", "-ss", "0", "-to", cut, "-i", str(src),
         "-vf", f"fade=t=out:st={st}:d={TRIM_FADE_S}", "-af", f"afade=t=out:st={st}:d={TRIM_FADE_S}",
-        *TRIM_VIDEO_ARGS, "-pix_fmt", b.pix_fmt, "-color_range", COLOR_RANGE, "-r", b.fps,
-        "-c:a", "aac", "-b:a", TRIM_AUDIO_BITRATE, "-ac", str(b.channels), "-ar", b.sample_rate, str(out),
+        *v_enc, "-pix_fmt", b.pix_fmt, "-color_range", COLOR_RANGE, "-r", b.fps,
+        *a_enc, "-ac", str(b.channels), "-ar", b.sample_rate, str(out),
     ]
 
 
-def cut_argv(src: Path, out: Path, kept: list[tuple[float, float]], seam: float,
-             tail_cut: bool, b: Base) -> list[str]:
+def cut_argv(
+    src: Path,
+    out: Path,
+    kept: list[tuple[float, float]],
+    seam: float,
+    tail_cut: bool,
+    b: Base,
+    *,
+    video_enc: Sequence[str] | None = None,
+    audio_enc: Sequence[str] | None = None,
+) -> list[str]:
     """中段切除：各保留段 trim 后缝口淡出/淡入，concat 滤波一次重编码（流拷贝跨不过切口）。
 
     缝口参数 seam：切口左侧 fade out + 右侧 fade in，各 seam 秒（删减清单 `seam_fade_s`，文档常用 0.5–1s）。
     末保留段被截尾时尾部补 TRIM_FADE_S 淡出（与 trim_argv 的 1s 截尾淡出同一语义）；完整保留的末段自然收尾。
     """
+    v_enc = TRIM_VIDEO_ARGS if video_enc is None else video_enc
+    a_enc = TRIM_AUDIO_ARGS if audio_enc is None else audio_enc
     v_parts, a_parts, n = [], [], len(kept)
     for i, (a, c) in enumerate(kept):
         dur = c - a
@@ -531,8 +714,8 @@ def cut_argv(src: Path, out: Path, kept: list[tuple[float, float]], seam: float,
           + ";" + "".join(f"[a{i}]" for i in range(n)) + f"concat=n={n}:v=0:a=1[a]")
     return ["ffmpeg", "-y", "-loglevel", "error", "-i", str(src),
             "-filter_complex", fc, "-map", "[v]", "-map", "[a]",
-            *TRIM_VIDEO_ARGS, "-pix_fmt", b.pix_fmt, "-color_range", COLOR_RANGE, "-r", b.fps,
-            "-c:a", "aac", "-b:a", TRIM_AUDIO_BITRATE, "-ac", str(b.channels), "-ar", b.sample_rate, str(out)]
+            *v_enc, "-pix_fmt", b.pix_fmt, "-color_range", COLOR_RANGE, "-r", b.fps,
+            *a_enc, "-ac", str(b.channels), "-ar", b.sample_rate, str(out)]
 
 
 def concat_argv(listing: Path, out: Path) -> list[str]:
@@ -634,6 +817,9 @@ def _seek_before_frame(t: float) -> float:
 def _smart_splice_part(
     src: Path, out: Path, windows: list[tuple[float, float]],
     seam: float, tail_cut: bool, b: Base, work: Path, tag: str, runner: Runner,
+    *,
+    video_enc: Sequence[str] | None = None,
+    audio_enc: Sequence[str] | None = None,
 ) -> bool:
     """关键帧局部重编：按源帧网格量化，保留主体 `-c:v copy`，只重编切口 / 淡出前后数秒。
 
@@ -652,8 +838,10 @@ def _smart_splice_part(
 
     sp_dir = work / f"splice_{tag}"
     sp_dir.mkdir(exist_ok=True)
+    v_enc = TRIM_VIDEO_ARGS if video_enc is None else video_enc
+    a_enc = TRIM_AUDIO_ARGS if audio_enc is None else audio_enc
     enc = [
-        *TRIM_VIDEO_ARGS, "-pix_fmt", b.pix_fmt, "-color_range", COLOR_RANGE,
+        *v_enc, "-pix_fmt", b.pix_fmt, "-color_range", COLOR_RANGE,
         "-r", b.fps, "-video_track_timescale", str(timescale),
     ]
 
@@ -792,7 +980,7 @@ def _smart_splice_part(
                 *([] if a_wins[0][2] else ["-to", f"{cut_end:.6f}"]), "-i", str(src),
                 "-map", "0:v:0", "-map", "1:a:0",
                 "-c:v", "copy", "-af", af,
-                "-c:a", "aac", "-b:a", TRIM_AUDIO_BITRATE, "-ac", str(b.channels), "-ar", b.sample_rate,
+                *a_enc, "-ac", str(b.channels), "-ar", b.sample_rate,
                 str(out),
             ], runner, f"局部重编混流 {tag}")
         else:
@@ -813,7 +1001,7 @@ def _smart_splice_part(
                 "ffmpeg", "-y", "-loglevel", "error",
                 "-f", "concat", "-safe", "0", "-i", str(vlist), "-i", str(src),
                 "-filter_complex", fc, "-map", "0:v:0", "-map", "[a]",
-                "-c:v", "copy", "-c:a", "aac", "-b:a", TRIM_AUDIO_BITRATE,
+                "-c:v", "copy", *a_enc,
                 "-ac", str(b.channels), "-ar", b.sample_rate, str(out),
             ], runner, f"局部重编混流 {tag}")
         return True
@@ -1001,8 +1189,13 @@ def _hud_reburn_argv(
     b: Base,
     hud_ass: Path | None,
     fonts_dir: Path | None,
+    *,
+    video_enc: Sequence[str] | None = None,
+    audio_enc: Sequence[str] | None = None,
 ) -> list[str]:
     """还原顶部净画面并按投影后章节重烧新顶栏（保留底部既有烧录字幕）。"""
+    v_enc = TRIM_VIDEO_ARGS if video_enc is None else video_enc
+    a_enc = TRIM_AUDIO_ARGS if audio_enc is None else audio_enc
     v_parts, a_parts, n = [], [], len(windows)
     for i, (a, c) in enumerate(windows):
         dur = c - a
@@ -1050,8 +1243,8 @@ def _hud_reburn_argv(
         "-i", str(src), "-i", str(clean_top),
         "-filter_complex", ";".join(fc_parts),
         "-map", v_map, "-map", "[a]",
-        *TRIM_VIDEO_ARGS, "-pix_fmt", b.pix_fmt, "-color_range", COLOR_RANGE, "-r", b.fps,
-        "-c:a", "aac", "-b:a", TRIM_AUDIO_BITRATE, "-ac", str(b.channels), "-ar", b.sample_rate, str(out),
+        *v_enc, "-pix_fmt", b.pix_fmt, "-color_range", COLOR_RANGE, "-r", b.fps,
+        *a_enc, "-ac", str(b.channels), "-ar", b.sample_rate, str(out),
     ]
 
 
@@ -1125,6 +1318,145 @@ def _lock(out_dir: Path) -> int:
     return fd
 
 
+def _build_parts_parallel(
+    pl: Plan,
+    cards: Path,
+    work: Path,
+    base: Base,
+    video_enc: Sequence[str],
+    audio_enc: Sequence[str],
+    workers: int,
+    runner: Runner,
+    log: Callable[[str], None],
+) -> list[tuple[str, str, Path, Path | None]]:
+    """按卷并发构建过场卡与截尾/切除/顶栏重绘部件，严格按原卷序返回装配表；任一卷失败即取消并清理。"""
+    tasks = list(enumerate(pl.parts, 1))
+    cancel_ev = threading.Event()
+    state_lock = threading.Lock()
+    created_files: list[Path] = []
+    built: dict[int, list[tuple[str, str, Path, Path | None]]] = {}
+
+    def safe_log(msg: str) -> None:
+        with state_lock:
+            log(msg)
+
+    def track(path: Path) -> None:
+        with state_lock:
+            created_files.append(path)
+
+    def build_one(i: int, p: Part) -> list[tuple[str, str, Path, Path | None]]:
+        if cancel_ev.is_set():
+            return []
+        entries: list[tuple[str, str, Path, Path | None]] = []
+        card = cards / f"card_part{i}.mp4"
+        track(card)
+        # 过场卡音轨是 3s 静音 anullsrc，固定用内置 aac：macOS aac_at 的 2112-sample priming 会把音频撑到 3.008s，
+        # 超出 71 帧 23.976fps 视频（2.961s）超 1 帧间隔（46.7ms > 41.7ms），导致长片 concat -c copy 报 DTS 非单调。
+        _ffmpeg(
+            card_argv(p.cover, card, base, video_enc=video_enc, audio_enc=TRIM_AUDIO_ARGS),
+            runner,
+            f"过场卡 card_part{i}",
+        )
+        entries.append((f"card_part{i}", "card", card, None))
+        if cancel_ev.is_set():
+            return []
+
+        if p.kept is not None:
+            cut = work / f"part{i}_cut.mp4"
+            track(cut)
+            reburn = _prepare_hud_reburn(p, p.kept, p.tail_cut, work, i, safe_log, base=base, runner=runner)
+            if reburn is not None:
+                clean_top, hud_ass, fonts_dir = reburn
+                if hud_ass is not None:
+                    track(hud_ass)
+                safe_log(f"  重算并重绘 part{i}_cut 顶栏（刀口触及章节区）")
+                _ffmpeg(
+                    _hud_reburn_argv(
+                        p.final, clean_top, cut, p.kept, p.seam, p.tail_cut, base, hud_ass, fonts_dir,
+                        video_enc=video_enc, audio_enc=audio_enc,
+                    ),
+                    runner,
+                    f"重绘顶栏 part{i}_cut",
+                )
+            elif not _smart_splice_part(
+                p.final, cut, p.kept, p.seam, p.tail_cut, base, work, f"part{i}", runner,
+                video_enc=video_enc, audio_enc=audio_enc,
+            ):
+                _ffmpeg(
+                    cut_argv(
+                        p.final, cut, p.kept, p.seam, p.tail_cut, base,
+                        video_enc=video_enc, audio_enc=audio_enc,
+                    ),
+                    runner,
+                    f"切除 part{i}_cut",
+                )
+            entries.append((f"part{i}_cut", "part", cut, p.member.resolve()))
+        elif p.cut is not None:
+            trimmed = work / f"part{i}_trimmed.mp4"
+            track(trimmed)
+            win = [(0.0, float(p.cut))]
+            reburn = _prepare_hud_reburn(p, win, True, work, i, safe_log, base=base, runner=runner)
+            if reburn is not None:
+                clean_top, hud_ass, fonts_dir = reburn
+                if hud_ass is not None:
+                    track(hud_ass)
+                safe_log(f"  重算并重绘 part{i}_trimmed 顶栏（刀口触及章节区）")
+                _ffmpeg(
+                    _hud_reburn_argv(
+                        p.final, clean_top, trimmed, win, p.seam, True, base, hud_ass, fonts_dir,
+                        video_enc=video_enc, audio_enc=audio_enc,
+                    ),
+                    runner,
+                    f"重绘顶栏 part{i}_trimmed",
+                )
+            elif not _smart_splice_part(
+                p.final, trimmed, win, p.seam, True, base, work, f"part{i}", runner,
+                video_enc=video_enc, audio_enc=audio_enc,
+            ):
+                _ffmpeg(
+                    trim_argv(p.final, trimmed, p.cut, base, video_enc=video_enc, audio_enc=audio_enc),
+                    runner,
+                    f"截尾 part{i}_trimmed",
+                )
+            entries.append((f"part{i}_trimmed", "part", trimmed, p.member.resolve()))
+        else:
+            entries.append((p.name, "part", p.final, p.member.resolve()))
+        return entries
+
+    max_workers = max(1, min(workers, len(tasks)))
+    first_exc: BaseException | None = None
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        fut_to_idx = {pool.submit(build_one, i, p): i for i, p in tasks}
+        for fut in as_completed(fut_to_idx):
+            idx = fut_to_idx[fut]
+            try:
+                built[idx] = fut.result()
+            except CancelledError:
+                continue
+            except BaseException as exc:
+                if first_exc is None:
+                    first_exc = exc
+                    cancel_ev.set()
+                    for other in fut_to_idx:
+                        other.cancel()
+
+    if first_exc is not None:
+        for f in created_files:
+            try:
+                if f.exists():
+                    f.unlink()
+            except OSError:
+                pass
+        for i, _p in tasks:
+            shutil.rmtree(work / f"splice_part{i}", ignore_errors=True)
+        raise first_exc
+
+    assembly: list[tuple[str, str, Path, Path | None]] = []
+    for i, _p in tasks:
+        assembly.extend(built[i])
+    return assembly
+
+
 def run(pl: Plan, runner: Runner = default_runner, log: Callable[[str], None] = print) -> int:
     _check_space(pl)
     for p in pl.parts:   # 拼接清单的每个路径先验（任何文件创建之前）
@@ -1140,6 +1472,9 @@ def run(pl: Plan, runner: Runner = default_runner, log: Callable[[str], None] = 
         before = _fingerprint(sources)
         base_streams = probe_streams(pl.parts[0].final, runner)
         base = base_from(base_streams)
+        video_enc = _part_video_enc_args(base)
+        audio_enc = _part_audio_enc_args(base)
+        workers = _assemble_workers(video_enc)
         cards, work = pl.out_dir / "cards", pl.out_dir / "work"
         cards.mkdir(exist_ok=True)
         work.mkdir(exist_ok=True)
@@ -1156,34 +1491,7 @@ def run(pl: Plan, runner: Runner = default_runner, log: Callable[[str], None] = 
         for w in pl.warnings:
             log(f"  ⚠ {w}")
 
-        assembly: list[tuple[str, str, Path, Path | None]] = []   # (name, kind, 文件, src)
-        for i, p in enumerate(pl.parts, 1):
-            card = cards / f"card_part{i}.mp4"
-            _ffmpeg(card_argv(p.cover, card, base), runner, f"过场卡 card_part{i}")
-            assembly.append((f"card_part{i}", "card", card, None))
-            if p.kept is not None:
-                cut = work / f"part{i}_cut.mp4"
-                reburn = _prepare_hud_reburn(p, p.kept, p.tail_cut, work, i, log, base=base, runner=runner)
-                if reburn is not None:
-                    clean_top, hud_ass, fonts_dir = reburn
-                    log(f"  重算并重绘 part{i}_cut 顶栏（刀口触及章节区）")
-                    _ffmpeg(_hud_reburn_argv(p.final, clean_top, cut, p.kept, p.seam, p.tail_cut, base, hud_ass, fonts_dir), runner, f"重绘顶栏 part{i}_cut")
-                elif not _smart_splice_part(p.final, cut, p.kept, p.seam, p.tail_cut, base, work, f"part{i}", runner):
-                    _ffmpeg(cut_argv(p.final, cut, p.kept, p.seam, p.tail_cut, base), runner, f"切除 part{i}_cut")
-                assembly.append((f"part{i}_cut", "part", cut, p.member.resolve()))
-            elif p.cut is not None:
-                trimmed = work / f"part{i}_trimmed.mp4"
-                win = [(0.0, float(p.cut))]
-                reburn = _prepare_hud_reburn(p, win, True, work, i, log, base=base, runner=runner)
-                if reburn is not None:
-                    clean_top, hud_ass, fonts_dir = reburn
-                    log(f"  重算并重绘 part{i}_trimmed 顶栏（刀口触及章节区）")
-                    _ffmpeg(_hud_reburn_argv(p.final, clean_top, trimmed, win, p.seam, True, base, hud_ass, fonts_dir), runner, f"重绘顶栏 part{i}_trimmed")
-                elif not _smart_splice_part(p.final, trimmed, win, p.seam, True, base, work, f"part{i}", runner):
-                    _ffmpeg(trim_argv(p.final, trimmed, p.cut, base), runner, f"截尾 part{i}_trimmed")
-                assembly.append((f"part{i}_trimmed", "part", trimmed, p.member.resolve()))
-            else:
-                assembly.append((p.name, "part", p.final, p.member.resolve()))
+        assembly = _build_parts_parallel(pl, cards, work, base, video_enc, audio_enc, workers, runner, log)
 
         log("=== 参数一致性自检 ===")
         want = signature(base_streams)
@@ -1203,10 +1511,7 @@ def run(pl: Plan, runner: Runner = default_runner, log: Callable[[str], None] = 
         got_total = probe_duration(tmp, runner)
         if abs(got_total - sum(durs)) >= DURATION_TOLERANCE_S:
             raise AssembleError(1, f"总装时长 {got_total:.3f}s ≠ 部件之和 {sum(durs):.3f}s（容差 {DURATION_TOLERANCE_S}s）")
-        dec = runner(["ffmpeg", "-v", "error", "-i", str(tmp), "-f", "null", "-"])
-        detail = ((dec.stdout or "") + (dec.stderr or "")).strip()
-        if detail or dec.returncode != 0:
-            raise AssembleError(1, "全片解码有报错：\n" + "\n".join(detail.splitlines()[:5]))
+        _verify_decode(tmp, runner, log=log)
 
         if _fingerprint(sources) != before:
             changed = [str(f) for f, fp in before.items() if not f.exists() or _fingerprint([f])[f] != fp]
