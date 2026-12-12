@@ -1160,6 +1160,19 @@ def _invalidate_secrets_cache(path: Path | None = None) -> None:
             _SECRETS_NEG_CACHE.pop(k, None)
 
 
+def reset_process_caches() -> None:
+    """清空本模块全部进程级缓存（供常驻只读 query_worker 在每次请求前与冷启语义对齐）。"""
+    global _CACHED_MASTER_KEY
+    _invalidate_secrets_cache()
+    with _KEYCHAIN_LOCK:
+        _CACHED_MASTER_KEY = None
+    with _ENV_MODELS_LOCK:
+        _ENV_MODELS_CACHE.clear()
+        _MODELS_SYNC_FAILURES.clear()
+    with _COPILOT_ENV_LOCK:
+        _COPILOT_ENV_CACHE.clear()
+
+
 def _transform_store_secrets(store: dict[str, Any], *, encrypt: bool, key: bytes | None) -> dict[str, Any]:
     out = copy.deepcopy(store)
     providers = out.get("providers")

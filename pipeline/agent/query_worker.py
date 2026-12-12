@@ -15,8 +15,10 @@
 from __future__ import annotations
 
 import contextlib
+import importlib
 import io
 import json
+import os
 import stat as stat_mod
 import sys
 from collections.abc import Callable
@@ -108,8 +110,12 @@ class _BoundedTextBuffer(io.TextIOBase):
         return _utf8_tail(bytes(self._tail), self.tail_bytes)
 
 
+class _FallbackToColdRun(Exception):
+    """目标模块被测试夹具替换为非标准替身脚本时，通知 host 透明回退一次性冷启。"""
+
+
 def _refresh_process_caches() -> None:
-    """清掉已导入模块的进程级磁盘配置缓存，避免常驻 worker 读到旧配置。"""
+    """清掉已导入模块的进程级磁盘/认证/探测缓存，确保常驻 worker 与短命冷启结果一致。"""
     paths_mod = sys.modules.get("pipeline.paths")
     if paths_mod is not None and hasattr(paths_mod, "_CONF"):
         paths_mod._CONF = None
@@ -120,8 +126,12 @@ def _refresh_process_caches() -> None:
             if fn is not None and hasattr(fn, "cache_clear"):
                 fn.cache_clear()
     auth_mod = sys.modules.get("pipeline.agent.auth")
-    if auth_mod is not None and hasattr(auth_mod, "_invalidate_secrets_cache"):
-        auth_mod._invalidate_secrets_cache()
+    if auth_mod is not None:
+        reset_fn = getattr(auth_mod, "reset_process_caches", None)
+        if callable(reset_fn):
+            reset_fn()
+        elif hasattr(auth_mod, "_invalidate_secrets_cache"):
+            auth_mod._invalidate_secrets_cache()
 
 
 def _require_str_arg(args: dict[str, Any], key: str) -> str:
@@ -131,9 +141,19 @@ def _require_str_arg(args: dict[str, Any], key: str) -> str:
     return val
 
 
+def _load_attr_or_fallback(mod_name: str, attr_name: str) -> Any:
+    mod = importlib.import_module(mod_name)
+    fn = getattr(mod, attr_name, None)
+    if fn is None:
+        sys.modules.pop(mod_name, None)
+        raise _FallbackToColdRun(f"{mod_name} 缺少 {attr_name}，回退冷启")
+    return fn
+
+
 def _op_status(args: dict[str, Any]) -> int:
     from pipeline import paths
-    from pipeline.status import inspect_episode
+
+    inspect_episode = _load_attr_or_fallback("pipeline.status", "inspect_episode")
 
     ep = _require_str_arg(args, "ep")
     p = Path(ep)
@@ -151,7 +171,8 @@ def _op_status(args: dict[str, Any]) -> int:
 
 
 def _op_voice_info(args: dict[str, Any]) -> int:
-    from pipeline.agent.cli import _cmd_voice_info, explain_episode_target
+    _cmd_voice_info = _load_attr_or_fallback("pipeline.agent.cli", "_cmd_voice_info")
+    explain_episode_target = _load_attr_or_fallback("pipeline.agent.cli", "explain_episode_target")
 
     ep = _require_str_arg(args, "ep")
     ep_dir, why = explain_episode_target(ep)
@@ -177,7 +198,9 @@ def _op_probe_model_list(_args: dict[str, Any]) -> int:
 
 def _op_project_meta(args: dict[str, Any]) -> int:
     from pipeline import project as project_mod
-    from pipeline.agent.cli import classify_dir, project_meta_payload
+
+    classify_dir = _load_attr_or_fallback("pipeline.agent.cli", "classify_dir")
+    project_meta_payload = _load_attr_or_fallback("pipeline.agent.cli", "project_meta_payload")
 
     proj = _require_str_arg(args, "proj")
     pdir = project_mod.literal_episode_path(proj)
@@ -285,11 +308,16 @@ def handle_request(
     _refresh_process_caches()
 
     rc = 0
+    fallback = False
     orig_stdin = sys.stdin
     try:
         sys.stdin = io.StringIO("")
         with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
             rc = int(handler(args))
+    except _FallbackToColdRun as exc:
+        err_buf.write(f"{exc}\n")
+        rc = 1
+        fallback = True
     except SystemExit as exc:
         code = exc.code
         if code is None:
@@ -305,14 +333,44 @@ def handle_request(
     finally:
         sys.stdin = orig_stdin
 
-    return {
+    resp: dict[str, Any] = {
         "id": req_id,
-        "ok": rc == 0 and not out_buf.overflow,
+        "ok": rc == 0 and not out_buf.overflow and not fallback,
         "stdout": out_buf.getvalue(),
         "stderr": err_buf.getvalue(),
         "returncode": rc,
         "stdoutOverflow": out_buf.overflow,
     }
+    if fallback:
+        resp["fallback"] = True
+    return resp
+
+
+def _open_isolated_stdio() -> tuple[TextIO, TextIO]:
+    """将 JSONL 协议通道迁移到非继承的独立 OS fd，并把真实 fd 0/1 分别重定向至 /dev/null 与 stderr。
+
+    防两类 OS 层污染：
+    1. C 扩展、os.write(1, ...) 或缓存了旧 sys.stdout 的日志直接写 fd 1 打碎协议帧；
+    2. 内部子进程（如 /usr/bin/security）继承 fd 0 偷读后续排队的 JSONL 请求。
+    """
+    proto_in_fd = os.dup(0)
+    proto_out_fd = os.dup(1)
+    os.set_inheritable(proto_in_fd, False)
+    os.set_inheritable(proto_out_fd, False)
+
+    devnull_fd = os.open(os.devnull, os.O_RDWR)
+    try:
+        os.dup2(devnull_fd, 0)
+        try:
+            os.dup2(2, 1)
+        except OSError:
+            os.dup2(devnull_fd, 1)
+    finally:
+        os.close(devnull_fd)
+
+    proto_in = os.fdopen(proto_in_fd, "r", encoding="utf-8", errors="replace")
+    proto_out = os.fdopen(proto_out_fd, "w", encoding="utf-8", buffering=1)
+    return proto_in, proto_out
 
 
 def run_loop(
@@ -320,7 +378,7 @@ def run_loop(
     out_stream: TextIO | None = None,
     handlers: dict[str, Callable[[dict[str, Any]], int]] | None = None,
 ) -> int:
-    """逐行读取 stdin JSONL 并向原始协议 stdout 写出单行 JSON，EOF 干净退出（exit 0）。"""
+    """逐行读取 stdin JSONL 并向协议输出写出单行 JSON，EOF 干净退出（exit 0）。"""
     reader = sys.stdin if in_stream is None else in_stream
     writer = sys.stdout if out_stream is None else out_stream
 
@@ -346,8 +404,17 @@ def run_loop(
     return 0
 
 
-def main() -> int:
-    return run_loop()
+def main(handlers: dict[str, Callable[[dict[str, Any]], int]] | None = None) -> int:
+    proto_in, proto_out = _open_isolated_stdio()
+    try:
+        return run_loop(proto_in, proto_out, handlers=handlers)
+    finally:
+        try:
+            proto_out.flush()
+        except OSError:
+            pass
+        proto_out.close()
+        proto_in.close()
 
 
 if __name__ == "__main__":

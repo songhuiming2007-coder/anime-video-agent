@@ -136,7 +136,7 @@ export interface TemplateArgs {
   PROBE_MODEL_LIST: Record<string, never>;
   PROBE_WEB_KEY_ENVS: Record<string, never>;
   // ---- Spec 11 §3.4 / Spec 12 §3.5 ----
-  /** 只读脚本指纹查询（`02-script.md` 与 `02-script.draft.md` 的 size / mtimeNs） */
+  /** 只读脚本指纹查询（`02-script.md` 与 `02-script.draft.md` 的 size / mtimeNs；当前 HostService.scriptStat 走本地 fs.statBig 微秒级路径，此处保留兼容/直接调用口径） */
   SCRIPT_STAT: { ep: string };
   /** mtimeNs 为十进制字符串（沿用规则 8/9）；`-1/-1` 断言文件不存在（从草稿新建） */
   SAVE_SCRIPT: { ep: string; size: string; mtimeNs: string };
@@ -334,6 +334,7 @@ export function buildArgv<T extends Template>(t: T, args: TemplateArgs[T], repoR
     }
     // ---- Spec 11 §3.4：停机点组件子命令（全部是 core 裸形态，不过 validate_pipeline_command） ----
     case "SCRIPT_STAT": {
+      // 当前 HostService.scriptStat 走本地 fs.statBig（微秒级），此处保留兼容/直接调用口径以与 query_worker.py 6 项白名单对称
       const { ep } = args as TemplateArgs["SCRIPT_STAT"];
       return {
         argv: [
@@ -727,12 +728,34 @@ export const QUERY_WORKER_TEMPLATES: ReadonlySet<Template> = new Set<Template>([
   "SCRIPT_STAT",
 ]);
 
+/** 通道隔离：含外网 I/O 的 PROBE_MODEL_LIST 走独立 network lane，防止队头阻塞毫秒级 local 磁盘查询。 */
+export type QueryWorkerLane = "local" | "network";
+
+export function queryWorkerLane(t: Template): QueryWorkerLane {
+  return t === "PROBE_MODEL_LIST" ? "network" : "local";
+}
+
+function workerPoolKey(repoRoot: string, lane: QueryWorkerLane): string {
+  return `${repoRoot}\0${lane}`;
+}
+
 /** JSONL 单行上限：VOICE_INFO/AUTH_STATUS 上限 1 MiB，留 4× 余量容纳 JSON 转义与封装字段。 */
 const QUERY_WORKER_MAX_LINE_BYTES = 4 * 1024 * 1024;
 
+type QueryWorkerErrorKind = "disposed" | "timeout" | "crash" | "fallback";
+
+class QueryWorkerError extends Error {
+  constructor(
+    message: string,
+    readonly kind: QueryWorkerErrorKind,
+  ) {
+    super(message);
+  }
+}
+
 interface PendingQuery {
   resolve: (r: CoreResult) => void;
-  reject: (err: Error) => void;
+  reject: (err: QueryWorkerError) => void;
   timer: NodeJS.Timeout | null;
   stdoutMax?: number;
 }
@@ -744,6 +767,7 @@ interface QueryWorkerFrame {
   stderr: string;
   returncode: number;
   stdoutOverflow: boolean;
+  fallback: boolean;
 }
 
 function utf8Tail(text: string, maxBytes: number): string {
@@ -780,6 +804,7 @@ function parseQueryWorkerFrame(line: string): QueryWorkerFrame | null {
     stderr: o.stderr,
     returncode: o.returncode,
     stdoutOverflow: o.stdoutOverflow,
+    fallback: o.fallback === true,
   };
 }
 
@@ -801,6 +826,7 @@ class QueryWorkerHandle {
 
   constructor(
     readonly repoRoot: string,
+    readonly lane: QueryWorkerLane,
     readonly envKey: string,
     private readonly child: ChildProcess,
     private readonly onDead: () => void,
@@ -809,31 +835,36 @@ class QueryWorkerHandle {
     this.updateRef();
 
     child.stdin?.on("error", () => {
-      this.failAndDispose("query worker stdin 写入错误");
+      this.failAndDispose("query worker stdin 写入错误", "crash");
     });
 
     child.stdout?.on("data", (chunk: Buffer) => {
       if (!this.alive) return;
       const { lines, overflow } = this.splitter.push(chunk);
       if (overflow) {
-        this.failAndDispose("query worker 响应行超过上限");
+        this.failAndDispose("query worker 响应行超过上限", "crash");
         return;
       }
       for (const line of lines) {
         if (!line.trim()) continue;
         const frame = parseQueryWorkerFrame(line);
         if (!frame) {
-          this.failAndDispose("query worker 响应协议解析失败");
+          this.failAndDispose("query worker 响应协议解析失败", "crash");
           return;
         }
         const entry = this.pending.get(frame.id);
         if (!entry) {
-          this.failAndDispose(`query worker 返回未知请求 id: ${frame.id}`);
+          this.failAndDispose(`query worker 返回未知请求 id: ${frame.id}`, "crash");
           return;
         }
         this.pending.delete(frame.id);
         if (entry.timer) clearTimeout(entry.timer);
         this.updateRef();
+
+        if (frame.fallback) {
+          entry.reject(new QueryWorkerError(frame.stderr.trim() || "query worker 请求回退冷启", "fallback"));
+          continue;
+        }
 
         const exceeded =
           entry.stdoutMax !== undefined &&
@@ -861,7 +892,7 @@ class QueryWorkerHandle {
         clearTimeout(this.killTimer);
         this.killTimer = null;
       }
-      this.failAndDispose(`query worker 启动失败: ${err.message}`);
+      this.failAndDispose(`query worker 启动失败: ${err.message}`, "crash");
     });
     child.on("close", (code, signal) => {
       this.closed = true;
@@ -869,7 +900,7 @@ class QueryWorkerHandle {
         clearTimeout(this.killTimer);
         this.killTimer = null;
       }
-      this.failAndDispose(`query worker 提前退出 (code=${String(code)}, signal=${String(signal)})`);
+      this.failAndDispose(`query worker 提前退出 (code=${String(code)}, signal=${String(signal)})`, "crash");
     });
   }
 
@@ -884,7 +915,7 @@ class QueryWorkerHandle {
 
   send(op: Template, args: Record<string, unknown>, timeoutMs: number | null, stdoutMax?: number): Promise<CoreResult> {
     if (!this.alive || !this.child.stdin || this.child.stdin.destroyed) {
-      return Promise.reject(new Error("query worker 已不可用"));
+      return Promise.reject(new QueryWorkerError("query worker 已不可用", "crash"));
     }
     const id = `q${++querySeq}`;
     const line = `${stringifyLossless({ id, op, args, ...(stdoutMax !== undefined ? { stdoutMax } : {}) })}\n`;
@@ -893,16 +924,35 @@ class QueryWorkerHandle {
         timeoutMs === null
           ? null
           : setTimeout(() => {
-              this.failAndDispose(`query worker 请求超时 (${op}, ${timeoutMs}ms)`);
+              this.handleRequestTimeout(id, `query worker 请求超时 (${op}, ${timeoutMs}ms)`);
             }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer, stdoutMax });
       this.updateRef();
       try {
         this.child.stdin!.write(line);
       } catch (err) {
-        this.failAndDispose(`query worker 写入失败: ${err instanceof Error ? err.message : String(err)}`);
+        this.failAndDispose(`query worker 写入失败: ${err instanceof Error ? err.message : String(err)}`, "crash");
       }
     });
+  }
+
+  /**
+   * 单请求超时：仅对真正超时的队首请求记 kind="timeout"（不再二次冷启）；
+   * 排在后面的连坐请求记 kind="crash"（允许透明回退冷启），同时立即击杀坏 worker 进程组。
+   */
+  private handleRequestTimeout(timedOutId: string, reason: string): void {
+    if (!this.alive) return;
+    this.alive = false;
+    this.onDead();
+    const headId = this.pending.keys().next().value as string | undefined;
+    for (const [id, entry] of this.pending.entries()) {
+      if (entry.timer) clearTimeout(entry.timer);
+      const isActualTimedOut = id === timedOutId && id === headId;
+      entry.reject(new QueryWorkerError(reason, isActualTimedOut ? "timeout" : "crash"));
+    }
+    this.pending.clear();
+    this.terminateProcessGroup(false);
+    this.updateRef();
   }
 
   private terminateProcessGroup(syncOnly = false): void {
@@ -940,11 +990,11 @@ class QueryWorkerHandle {
     }
   }
 
-  failAndDispose(reason: string, syncOnly = false): void {
+  failAndDispose(reason: string, kind: QueryWorkerErrorKind, syncOnly = false): void {
     if (!this.alive) return;
     this.alive = false;
     this.onDead();
-    const err = new Error(reason);
+    const err = new QueryWorkerError(reason, kind);
     for (const entry of this.pending.values()) {
       if (entry.timer) clearTimeout(entry.timer);
       entry.reject(err);
@@ -962,20 +1012,26 @@ function ensureQueryWorkerExitHook(): void {
   if (exitHookInstalled) return;
   exitHookInstalled = true;
   process.once("exit", () => {
-    for (const [repo, handle] of [...queryWorkers.entries()]) {
-      queryWorkers.delete(repo);
-      handle.failAndDispose("host process exit", true);
+    for (const [key, handle] of [...queryWorkers.entries()]) {
+      queryWorkers.delete(key);
+      handle.failAndDispose("host process exit", "disposed", true);
     }
   });
 }
 
-function getOrSpawnQueryWorker(repoRoot: string, env: Record<string, string>, envKey: string): QueryWorkerHandle {
+function getOrSpawnQueryWorker(
+  repoRoot: string,
+  lane: QueryWorkerLane,
+  env: Record<string, string>,
+  envKey: string,
+): QueryWorkerHandle {
   ensureQueryWorkerExitHook();
-  const existing = queryWorkers.get(repoRoot);
+  const key = workerPoolKey(repoRoot, lane);
+  const existing = queryWorkers.get(key);
   if (existing && existing.alive) {
     if (existing.envKey === envKey) return existing;
-    queryWorkers.delete(repoRoot);
-    existing.failAndDispose("query worker 环境变量变化，重建");
+    queryWorkers.delete(key);
+    existing.failAndDispose("query worker 环境变量变化，重建", "crash");
   }
   const child = spawn(pythonOf(repoRoot), ["-m", "pipeline.agent.query_worker"], {
     shell: false,
@@ -985,35 +1041,38 @@ function getOrSpawnQueryWorker(repoRoot: string, env: Record<string, string>, en
     env,
   });
   let handle!: QueryWorkerHandle;
-  handle = new QueryWorkerHandle(repoRoot, envKey, child, () => {
-    if (queryWorkers.get(repoRoot) === handle) queryWorkers.delete(repoRoot);
+  handle = new QueryWorkerHandle(repoRoot, lane, envKey, child, () => {
+    if (queryWorkers.get(key) === handle) queryWorkers.delete(key);
   });
-  queryWorkers.set(repoRoot, handle);
+  queryWorkers.set(key, handle);
   return handle;
 }
 
-/** 销毁指定仓库（或全部仓库）的常驻只读 query worker（切仓与 host 关闭时调用，确保零孤儿 Python 进程）。 */
+/** 销毁指定仓库（或全部仓库）的全部 lane 常驻只读 query worker（切仓与 host 关闭时调用，确保零孤儿 Python 进程）。 */
 export function disposeQueryWorker(repoRoot?: string): void {
   if (repoRoot !== undefined) {
-    const h = queryWorkers.get(repoRoot);
-    if (!h) return;
-    queryWorkers.delete(repoRoot);
-    h.failAndDispose("disposed");
+    for (const lane of ["local", "network"] as const) {
+      const key = workerPoolKey(repoRoot, lane);
+      const h = queryWorkers.get(key);
+      if (!h) continue;
+      queryWorkers.delete(key);
+      h.failAndDispose("disposed", "disposed");
+    }
     return;
   }
-  for (const [repo, h] of [...queryWorkers.entries()]) {
-    queryWorkers.delete(repo);
-    h.failAndDispose("disposed all");
+  for (const [key, h] of [...queryWorkers.entries()]) {
+    queryWorkers.delete(key);
+    h.failAndDispose("disposed all", "disposed");
   }
 }
 
-/** 诊断用：返回当前仓库常驻 query worker 的 PID（无存活实例时为 null）。 */
-export function queryWorkerPid(repoRoot: string): number | null {
-  const h = queryWorkers.get(repoRoot);
+/** 诊断用：返回当前仓库指定 lane 常驻 query worker 的 PID（无存活实例时为 null）。 */
+export function queryWorkerPid(repoRoot: string, lane: QueryWorkerLane = "local"): number | null {
+  const h = queryWorkers.get(workerPoolKey(repoRoot, lane));
   return h && h.alive && h.pid !== undefined ? h.pid : null;
 }
 
-/** 仅允许白名单只读模板走常驻 worker；超时/崩溃/协议错误由调用方透明回退一次性 runArgv。 */
+/** 仅允许白名单只读模板走常驻 worker；崩溃/协议异常/非标准替身由调用方透明回退一次性 runArgv。 */
 export function queryViaWorker<T extends Template>(
   t: T,
   args: TemplateArgs[T],
@@ -1023,10 +1082,10 @@ export function queryViaWorker<T extends Template>(
   env: Record<string, string> = childEnv(process.env, false),
 ): Promise<CoreResult> {
   if (!QUERY_WORKER_TEMPLATES.has(t)) {
-    return Promise.reject(new Error(`模板 ${t} 不在常驻只读 worker 白名单内`));
+    return Promise.reject(new QueryWorkerError(`模板 ${t} 不在常驻只读 worker 白名单内`, "crash"));
   }
   const envKey = stringifyLossless(env);
-  const worker = getOrSpawnQueryWorker(repoRoot, env, envKey);
+  const worker = getOrSpawnQueryWorker(repoRoot, queryWorkerLane(t), env, envKey);
   return worker.send(t, args as Record<string, unknown>, timeoutMs, stdoutMax);
 }
 
@@ -1050,16 +1109,37 @@ export async function runCore<T extends Template>(
   const { argv, timeoutMs, stdoutMax, homebrewPath } = buildArgv(t, args, ctx.repoRoot);
   recordSpawn({ template: t, argv, at: Date.now(), ...tag });
   const env = childEnv(process.env, homebrewPath === true);
-  if (
-    QUERY_WORKER_TEMPLATES.has(t) &&
-    stdinData === undefined &&
-    homebrewPath !== true &&
-    keychainExec === DEFAULT_KEYCHAIN_EXEC
-  ) {
+  if (QUERY_WORKER_TEMPLATES.has(t) && stdinData === undefined && homebrewPath !== true) {
     try {
       return await queryViaWorker(t, args, ctx.repoRoot, timeoutMs, stdoutMax, env);
-    } catch {
-      // worker 启动失败、协议解析出错、意外退出或单请求超时：坏 worker 已在内部 kill 并清理，透明回退一次性冷启
+    } catch (err) {
+      if (err instanceof QueryWorkerError) {
+        // 主动销毁（关停/切仓）绝不再起新的冷启子进程，防止孤儿进程
+        if (err.kind === "disposed") {
+          return {
+            code: null,
+            signal: "SIGTERM",
+            stdoutTail: "",
+            stderrTail: err.message,
+            timedOut: false,
+            stdoutFull: null,
+            stdoutOverflow: false,
+          };
+        }
+        // 队首真实超时：直接回报 timedOut=true，绝不二次派发冷启导致 2× 超时与重复探测
+        if (err.kind === "timeout") {
+          return {
+            code: null,
+            signal: "SIGTERM",
+            stdoutTail: "",
+            stderrTail: err.message,
+            timedOut: true,
+            stdoutFull: null,
+            stdoutOverflow: false,
+          };
+        }
+      }
+      // worker 启动失败、协议解析出错、意外退出、非标准替身或被前序连坐中断：透明回退一次性冷启
     }
   }
   return runArgv(argv, timeoutMs, ctx.repoRoot, env, stdoutMax, stdinData);

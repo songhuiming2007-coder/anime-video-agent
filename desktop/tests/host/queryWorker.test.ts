@@ -1,5 +1,5 @@
-// Perf v2 P3：桌面端常驻只读 Python Query Worker 单测（并发乱序按 id 匹配、崩溃回退冷启、单请求超时清理、env 隔离、切仓/关闭销毁）。
-import { chmodSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+// Perf v2 P3：桌面端常驻只读 Python Query Worker 单测（并发乱序按 id 匹配、崩溃回退冷启、单请求超时不二次派发、disposed 不起孤儿、lane 隔离、env 隔离、切仓/关闭销毁）。
+import { chmodSync, existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { HostService } from "../../src/host/service";
@@ -10,11 +10,12 @@ import {
   groupAlive,
   keychainExecPath,
   queryViaWorker,
+  queryWorkerLane,
   queryWorkerPid,
   runCore,
   spawnLog,
 } from "../../src/host/spawner";
-import { cleanup, PY, tmp } from "../helpers";
+import { cleanup, PY, shellScript, tmp } from "../helpers";
 
 const root = tmp("qworker");
 afterEach(() => {
@@ -200,6 +201,115 @@ describe("P3 Query Worker 复用、并发乱序与故障回退", () => {
     expect(await waitDead(pid)).toBe(true);
   });
 
+  it("P1-1：查询在途时 disposeQueryWorker 绝不回退冷启起孤儿进程", async () => {
+    const marker = join(root, `dispose-fallback-${Math.random().toString(16).slice(2, 8)}.txt`);
+    const repo = makeWorkerRepo(
+      "dispose-no-fallback",
+      [
+        "import sys, time",
+        "for _ in sys.stdin:",
+        "    time.sleep(30)",
+      ].join("\n") + "\n",
+      [
+        "from pathlib import Path",
+        `Path(${JSON.stringify(marker)}).write_text("SHOULD_NOT_RUN")`,
+        'print("cold-ran")',
+      ].join("\n") + "\n",
+    );
+
+    const inflight = runCore("STATUS", { ep: "/inflight" }, { repoRoot: repo });
+    const pid = queryWorkerPid(repo)!;
+    expect(pid).toBeGreaterThan(0);
+
+    disposeQueryWorker(repo);
+    const res = await inflight;
+    expect(res.timedOut).toBe(false);
+    expect(res.code).toBeNull();
+    expect(res.signal).toBe("SIGTERM");
+    expect(existsSync(marker)).toBe(false);
+    expect(queryWorkerPid(repo)).toBeNull();
+    expect(await waitDead(pid)).toBe(true);
+  });
+
+  it("P1-1：单请求真实超时走 runCore 直接回报 timedOut=true，冷启回退脚本零次执行且不双倍超时", async () => {
+    const marker = join(root, `timeout-fallback-${Math.random().toString(16).slice(2, 8)}.txt`);
+    const repo = makeWorkerRepo(
+      "timeout-no-double-dispatch",
+      [
+        "import sys, time",
+        "for _ in sys.stdin:",
+        "    time.sleep(30)",
+      ].join("\n") + "\n",
+      [
+        "from pathlib import Path",
+        `Path(${JSON.stringify(marker)}).write_text("DOUBLE_DISPATCH")`,
+        'print("cold-ran")',
+      ].join("\n") + "\n",
+    );
+
+    const t0 = Date.now();
+    const res = await runCore("STATUS", { ep: "/slow" }, { repoRoot: repo });
+    const elapsed = Date.now() - t0;
+
+    expect(res.timedOut).toBe(true);
+    expect(res.code).toBeNull();
+    expect(existsSync(marker)).toBe(false);
+    // 单倍 SPAWN_TIMEOUT_SHORT_MS (10s)，绝不退回再等一轮（20s）
+    expect(elapsed).toBeGreaterThanOrEqual(9_500);
+    expect(elapsed).toBeLessThan(14_000);
+    expect(queryWorkerPid(repo)).toBeNull();
+  }, 18_000);
+
+  it("P1-2：PROBE_MODEL_LIST 走独立 network lane，阻塞 1.2s 不拖慢 local lane 的 STATUS 也不连坐杀进程", async () => {
+    expect(queryWorkerLane("PROBE_MODEL_LIST")).toBe("network");
+    expect(queryWorkerLane("STATUS")).toBe("local");
+    expect(queryWorkerLane("VOICE_INFO")).toBe("local");
+
+    const repo = makeWorkerRepo(
+      "lane-isolation",
+      [
+        "import json, os, sys, time",
+        "for line in sys.stdin:",
+        "    req = json.loads(line)",
+        '    if req["op"] == "PROBE_MODEL_LIST":',
+        "        time.sleep(1.2)",
+        '        out = json.dumps({"items": ["m-net"], "pid": os.getpid()})',
+        "    else:",
+        '        out = json.dumps({"ep": req["args"]["ep"], "pid": os.getpid()})',
+        '    sys.stdout.write(json.dumps({"id": req["id"], "ok": True, "stdout": out, "stderr": "", "returncode": 0, "stdoutOverflow": False}) + "\\n")',
+        "    sys.stdout.flush()",
+      ].join("\n") + "\n",
+    );
+
+    const netPromise = runCore("PROBE_MODEL_LIST", {}, { repoRoot: repo });
+    // 等 network worker 起稳并进入 1.2s 阻塞
+    await new Promise<void>((r) => setTimeout(r, 100));
+    const netPid = queryWorkerPid(repo, "network");
+    expect(netPid).not.toBeNull();
+
+    const t0 = Date.now();
+    const localRes = await runCore("STATUS", { ep: "/fast-local" }, { repoRoot: repo });
+    const localMs = Date.now() - t0;
+    const localPid = queryWorkerPid(repo, "local");
+
+    expect(localRes.code).toBe(0);
+    expect(JSON.parse(localRes.stdoutFull!).ep).toBe("/fast-local");
+    expect(localMs).toBeLessThan(800);
+    expect(localPid).not.toBeNull();
+    expect(localPid).not.toBe(netPid);
+    // network worker 未被连坐杀掉，1.2s 后正常完成
+    const netRes = await netPromise;
+    expect(netRes.code).toBe(0);
+    expect(JSON.parse(netRes.stdoutFull!).items).toEqual(["m-net"]);
+    expect(queryWorkerPid(repo, "network")).toBe(netPid);
+
+    disposeQueryWorker(repo);
+    expect(queryWorkerPid(repo, "local")).toBeNull();
+    expect(queryWorkerPid(repo, "network")).toBeNull();
+    expect(await waitDead(localPid!)).toBe(true);
+    expect(await waitDead(netPid!)).toBe(true);
+  });
+
   it("环境变量变化时销毁旧 worker 重建，绝不串旧 env", async () => {
     const repo = makeWorkerRepo(
       "env-refresh",
@@ -231,31 +341,38 @@ describe("P3 Query Worker 复用、并发乱序与故障回退", () => {
     }
   });
 
-  it("测试钩子（keychainExec 非默认值）激活时绕过常驻 worker 走冷启，恢复后恢复复用", async () => {
+  it("P0-3：设置 __avaTestSetKeychainExec 后，KEYCHAIN_READ 走桩不启 worker，而 STATUS/AUTH_STATUS 仍正常命中常驻 worker", async () => {
     const repo = makeWorkerRepo(
-      "hook-bypass",
+      "keychain-hook-coexist",
       [
-        "import json, sys",
+        "import json, os, sys",
         "for line in sys.stdin:",
         "    req = json.loads(line)",
-        '    out = json.dumps({"source": "worker"})',
+        '    out = json.dumps({"source": "worker", "op": req["op"], "pid": os.getpid()})',
         '    sys.stdout.write(json.dumps({"id": req["id"], "ok": True, "stdout": out, "stderr": "", "returncode": 0, "stdoutOverflow": False}) + "\\n")',
         "    sys.stdout.flush()",
       ].join("\n") + "\n",
     );
+    const fakeSec = join(root, `sec-${Math.random().toString(16).slice(2, 6)}`);
+    shellScript(fakeSec, 'printf "stub-secret"');
     const origExec = keychainExecPath();
     try {
-      __avaTestSetKeychainExec("/tmp/fake-keychain");
-      const rBypass = await runCore("STATUS", { ep: "/ep" }, { repoRoot: repo });
-      expect(rBypass.code).toBe(0);
-      expect(JSON.parse(rBypass.stdoutFull!).source).toBe("cold-fallback");
+      __avaTestSetKeychainExec(fakeSec);
+      const rKey = await runCore("KEYCHAIN_READ", { envName: "AVA_TEST_KEY" }, { repoRoot: repo });
+      expect(rKey.code).toBe(0);
+      expect(rKey.stdoutTail).toBe("stub-secret");
       expect(queryWorkerPid(repo)).toBeNull();
 
-      __avaTestSetKeychainExec("/usr/bin/security");
-      const rWorker = await runCore("STATUS", { ep: "/ep" }, { repoRoot: repo });
-      expect(rWorker.code).toBe(0);
-      expect(JSON.parse(rWorker.stdoutFull!).source).toBe("worker");
-      expect(queryWorkerPid(repo)).not.toBeNull();
+      const rStatus = await runCore("STATUS", { ep: "/ep" }, { repoRoot: repo });
+      expect(rStatus.code).toBe(0);
+      expect(JSON.parse(rStatus.stdoutFull!).source).toBe("worker");
+      const pid = queryWorkerPid(repo);
+      expect(pid).not.toBeNull();
+
+      const rAuth = await runCore("AUTH_STATUS", {}, { repoRoot: repo });
+      expect(rAuth.code).toBe(0);
+      expect(JSON.parse(rAuth.stdoutFull!).source).toBe("worker");
+      expect(JSON.parse(rAuth.stdoutFull!).pid).toBe(pid);
     } finally {
       __avaTestSetKeychainExec(origExec);
     }

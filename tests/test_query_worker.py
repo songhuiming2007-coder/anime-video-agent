@@ -285,3 +285,158 @@ class TestBuiltinHandlersAndSubprocess:
         assert frames[2]["ok"] is False and frames[2]["returncode"] == 2
         assert frames[3]["returncode"] in (0, 1)
         assert json.loads(frames[3]["stdout"])
+
+    def test_os_fd_isolation_blocks_raw_fd1_noise_and_child_fd0_theft(self) -> None:
+        """P0-1：真实子进程下 os.write(1, ...) 不污染协议帧，且未传 DEVNULL 的子进程无法从 fd 0 偷读后续请求。"""
+        driver = "\n".join([
+            "import os, subprocess, sys",
+            "from pipeline.agent import query_worker as qw",
+            "def noisy_handler(args):",
+            "    os.write(1, b'RAW_FD1_NOISE\\n')",
+            "    child = subprocess.run([sys.executable, '-c', 'import sys; sys.stdout.write(sys.stdin.read())'], capture_output=True, text=True)",
+            "    print(f'ep={args.get(\"ep\")} child_stdin={child.stdout!r}')",
+            "    return 0",
+            "raise SystemExit(qw.main(handlers={'STATUS': noisy_handler}))",
+        ])
+        payload = "\n".join([
+            json.dumps({"id": "fd-1", "op": "STATUS", "args": {"ep": "first"}}),
+            json.dumps({"id": "fd-2", "op": "STATUS", "args": {"ep": "second"}}),
+        ]) + "\n"
+        env = {
+            **os.environ,
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONUTF8": "1",
+            "PYTHONUNBUFFERED": "1",
+        }
+        proc = subprocess.run(
+            [sys.executable, "-c", driver],
+            input=payload,
+            text=True,
+            capture_output=True,
+            cwd=REPO,
+            env=env,
+            timeout=15,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert "RAW_FD1_NOISE" not in proc.stdout
+        assert "RAW_FD1_NOISE" in proc.stderr
+        lines = proc.stdout.splitlines()
+        assert len(lines) == 2, f"协议行被污染: {lines!r}"
+        frames = [json.loads(line) for line in lines]
+        assert [f["id"] for f in frames] == ["fd-1", "fd-2"]
+        assert frames[0]["ok"] is True and frames[0]["stdout"].strip() == "ep=first child_stdin=''"
+        assert frames[1]["ok"] is True and frames[1]["stdout"].strip() == "ep=second child_stdin=''"
+
+    def test_process_caches_refresh_across_requests_in_same_worker(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """P0-2：同 worker 进程连续查询时，磁盘配置与 auth 全部进程级缓存均实时刷新。"""
+        from pipeline import paths, tts
+        from pipeline.agent import auth
+
+        monkeypatch.setattr(paths, "ROOT", tmp_path)
+        monkeypatch.setattr(paths, "DATA", tmp_path / "data")
+        monkeypatch.setattr(paths, "EPISODES", tmp_path / "data" / "episodes")
+        monkeypatch.setattr(paths, "CONFIG", tmp_path / "config")
+        monkeypatch.setattr(tts, "CONFIG", tmp_path / "config" / "voice.json")
+        monkeypatch.setenv("AVA_AUTH_PATH", str(tmp_path / "config" / "auth.local.json"))
+        monkeypatch.setenv("AVA_AUTH_KEYCHAIN", "0")
+
+        cfg_dir = tmp_path / "config"
+        cfg_dir.mkdir(parents=True)
+        (cfg_dir / "project.json").write_text(json.dumps({"video": {"crf": "18"}}), encoding="utf-8")
+        (cfg_dir / "voice.json").write_text(
+            json.dumps({
+                "engine": "mlx",
+                "model": "m",
+                "ref_audio": "r.wav",
+                "readings": {"雪乃": "雪奈"},
+            }),
+            encoding="utf-8",
+        )
+        (cfg_dir / "auth.local.json").write_text(
+            json.dumps({"version": 1, "providers": {}}),
+            encoding="utf-8",
+        )
+
+        # 第 1 次读取，触发 paths._CONF 与 tts._voice_cfg 填充
+        def read_configs(_args: dict) -> int:
+            print(json.dumps({
+                "crf": paths.conf("video.crf", "0"),
+                "readings": tts._voice_cfg(tmp_path / "config" / "voice.json").get("readings", {}),
+                "master_key_is_none": auth._CACHED_MASTER_KEY is None,
+                "env_models_len": len(auth._ENV_MODELS_CACHE),
+                "sync_fail_len": len(auth._MODELS_SYNC_FAILURES),
+                "copilot_len": len(auth._COPILOT_ENV_CACHE),
+            }, ensure_ascii=False))
+            return 0
+
+        r1 = qw.handle_request({"id": "c1", "op": "STATUS", "args": {}}, handlers={"STATUS": read_configs})
+        assert r1["ok"] is True
+        d1 = json.loads(r1["stdout"])
+        assert d1["crf"] == "18"
+        assert d1["readings"] == {"雪乃": "雪奈"}
+
+        # 第 1 次 AUTH_STATUS：尚未登录 deepseek
+        auth_r1 = qw.handle_request({"id": "a1", "op": "AUTH_STATUS", "args": {}})
+        assert auth_r1["ok"] is True, auth_r1["stderr"]
+        ds1 = next(p for p in json.loads(auth_r1["stdout"])["providers"] if p["id"] == "deepseek")
+        assert ds1["connected"] is False
+
+        # 中途外部改写三份磁盘配置，并往 auth 四处全局缓存注入脏值
+        (cfg_dir / "project.json").write_text(json.dumps({"video": {"crf": "23"}}), encoding="utf-8")
+        (cfg_dir / "voice.json").write_text(
+            json.dumps({
+                "engine": "mlx",
+                "model": "m",
+                "ref_audio": "r.wav",
+                "readings": {"雪乃": "雪奶"},
+            }),
+            encoding="utf-8",
+        )
+        (cfg_dir / "auth.local.json").write_text(
+            json.dumps({
+                "version": 1,
+                "providers": {
+                    "deepseek": {
+                        "type": "api_key",
+                        "api_key": "sk-test-new",
+                        "base_url": "https://api.deepseek.com/v1",
+                    }
+                },
+            }),
+            encoding="utf-8",
+        )
+        auth._CACHED_MASTER_KEY = b"k" * 32
+        auth._ENV_MODELS_CACHE[("deepseek", "u", "h")] = (9999999999999, ["stale-model"])
+        auth._MODELS_SYNC_FAILURES[("deepseek", "u", "h")] = 9999999999999
+        auth._COPILOT_ENV_CACHE[("tok", "d")] = ("st", "b", 9999999999999)
+
+        # 第 2 次查询：必须读到新配置且所有 auth 缓存已被清零
+        r2 = qw.handle_request({"id": "c2", "op": "STATUS", "args": {}}, handlers={"STATUS": read_configs})
+        assert r2["ok"] is True
+        d2 = json.loads(r2["stdout"])
+        assert d2["crf"] == "23"
+        assert d2["readings"] == {"雪乃": "雪奶"}
+        assert d2["master_key_is_none"] is True
+        assert d2["env_models_len"] == 0
+        assert d2["sync_fail_len"] == 0
+        assert d2["copilot_len"] == 0
+
+        # AUTH_STATUS 也立即看到外部改写后的 deepseek 已登录状态
+        auth_resp = qw.handle_request({"id": "a2", "op": "AUTH_STATUS", "args": {}})
+        assert auth_resp["ok"] is True, auth_resp["stderr"]
+        auth_data = json.loads(auth_resp["stdout"])
+        ds = next(p for p in auth_data["providers"] if p["id"] == "deepseek")
+        assert ds["connected"] is True
+
+    def test_non_standard_status_stub_signals_fallback(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """P0-3 支撑：当测试夹具用非标准脚本替换 pipeline.status（缺 inspect_episode）时返回 fallback=True。"""
+        import types
+
+        fake_mod = types.ModuleType("pipeline.status")
+        monkeypatch.setitem(sys.modules, "pipeline.status", fake_mod)
+        resp = qw.handle_request({"id": "fb1", "op": "STATUS", "args": {"ep": "/x"}})
+        assert resp["ok"] is False
+        assert resp.get("fallback") is True
+        assert "pipeline.status" not in sys.modules
