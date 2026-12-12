@@ -24,13 +24,17 @@ import hashlib
 import html
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import threading
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, NamedTuple
 
 from . import paths
 from .align import SEG_TOL, verify_alignment   # 叶子模块：approve 纯 JSON 校验，不背 clips 的 ML 依赖
@@ -38,6 +42,31 @@ from .align import SEG_TOL, verify_alignment   # 叶子模块：approve 纯 JSON
 THUMB_W = 400          # 够看清是谁在画面上，又不至于让一页几百张图卡住
 THUMB_Q = "4"          # ffmpeg -q:v，2 最好 31 最差
 EDGE = 0.4             # 首末帧往里缩一点，避开转场黑帧
+
+# Perf v2 P2 同源合批抽帧参数（取值依据见 docs/dev/plans/2026-12-12-workflow-speed-perf-v2.md §4）
+REVIEW_BATCH_GAP_S = 12.0       # 单次 ffmpeg 冷启+解封装 ~80–150ms；顺序解 ≤12s 更快且天然覆盖单片段 3 帧
+REVIEW_BATCH_MAX_SPAN_S = 45.0  # 单批总跨度上限，防空解码几分钟视频与单批长尾阻塞
+REVIEW_WORKERS = 6              # 沿用实测并发度，避免打爆外置盘随机读
+REVIEW_DEDUP_EPS_S = 0.05       # 50ms（>24fps 单帧 41.7ms）内并入同一时间槽，防 select 吞并错位
+REVIEW_BATCH_MAX_DRIFT_S = 0.25 # 批抽实得帧 pts_time 与目标槽最大容差，超差不贴帧改回退单点
+REVIEW_BATCH_PAD_S = 1.0        # 批抽 -t 末点余量，确保最后一槽完整解码不被提前截断
+REVIEW_BATCH_MAX_SLOTS = 48     # 单批槽数上限，防极端密集时间戳把 select 表达式拉爆
+
+_SHOWINFO_PTS_RE = re.compile(
+    r"Parsed_showinfo_\d+.*?\bpts_time:\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)"
+)
+
+
+class ThumbSlot(NamedTuple):
+    """同一源片内某个时间点及其对应的全部目标缩略图路径（重合时间点共享一次抽帧）。"""
+    t: float
+    dests: tuple[Path, ...]
+
+
+class ThumbBatch(NamedTuple):
+    """同一源片内一次连续顺序解码批次。"""
+    source: str
+    slots: tuple[ThumbSlot, ...]
 
 
 def _ep_label(s: dict) -> str:
@@ -124,38 +153,318 @@ def _thumb_path(
     return dest_dir / f"{tag}-{_source_key(source, source_fp)}-{start:.2f}-{dur:.2f}-{n}.jpg"
 
 
+def _norm_source(source: str | Path) -> str:
+    """将片源路径规范化为分组键（保留原生分隔符供 ffmpeg 直接读取）。"""
+    return os.path.normpath(str(source))
+
+
+def _stat_fp(source_str: str, fp_cache: dict[str, tuple[int, int] | None] | None = None) -> tuple[int, int] | None:
+    """读取片源 `(st_size, st_mtime_ns)` 文件指纹；同一批建页复用 `fp_cache` 避免重复 stat。"""
+    key = _norm_source(source_str)
+    if fp_cache is not None and key in fp_cache:
+        return fp_cache[key]
+    try:
+        st = Path(source_str).stat()
+        fp: tuple[int, int] | None = (st.st_size, st.st_mtime_ns)
+    except OSError:
+        fp = None
+    if fp_cache is not None:
+        fp_cache[key] = fp
+    return fp
+
+
+def _clip_thumb_specs(
+    clip: dict,
+    dest_dir: Path,
+    tag: str,
+    *,
+    fp_cache: dict[str, tuple[int, int] | None] | None = None,
+) -> tuple[str | None, list[tuple[float, Path]]]:
+    """计算单个片段三帧（进点/中间/出点）的 `(source_str, [(t, dest_path), ...])`。"""
+    source = clip.get("source")
+    if not source:
+        return None, []
+    source_str = str(source)
+    source_fp = _stat_fp(source_str, fp_cache)
+    start, dur = clip["start"], clip["dur"]
+    ts = [start + EDGE, start + dur / 2, start + max(EDGE, dur - EDGE)]
+    specs = [
+        (t, _thumb_path(dest_dir, tag, start, dur, n, source_str, source_fp=source_fp))
+        for n, t in enumerate(ts)
+    ]
+    return source_str, specs
+
+
+def _plan_thumb_batches(
+    tasks: Iterable[tuple[str, float, Path]],
+    *,
+    max_gap: float = REVIEW_BATCH_GAP_S,
+    max_span: float = REVIEW_BATCH_MAX_SPAN_S,
+    dedup_eps: float = REVIEW_DEDUP_EPS_S,
+    max_slots: int = REVIEW_BATCH_MAX_SLOTS,
+    skip_existing: bool = True,
+) -> list[ThumbBatch]:
+    """将缺失的 `(source_str, t, dest_path)` 抽帧任务按同源近邻合批（纯函数）。
+
+    规则：
+    1. 跳过空片源、已落盘缓存（`skip_existing=True` 时 `dest.exists()`）与重复 `dest_path`；
+    2. 按规范化片源路径分组（跨源不混批），组内按 `t` 升序排列（负时间戳钳到 0.0）；
+    3. 同源内距当前槽首点 `<= dedup_eps` 的重合/极近时间点并入同一 `ThumbSlot`，
+       共享单次抽帧后原子复制到各目标路径，消除 `select` 吞并串帧；
+    4. 相邻槽间隔 `<= max_gap`、批总跨度 `<= max_span` 且槽数 `< max_slots` 合并为一批，
+       超阈值自动拆批，避免空解码几分钟视频。
+    """
+    by_source: dict[str, list[tuple[float, Path]]] = {}
+    seen_dests: set[str] = set()
+    for raw_src, raw_t, dest in tasks:
+        if not raw_src:
+            continue
+        dest_p = Path(dest)
+        dest_key = os.path.normpath(str(dest_p))
+        if dest_key in seen_dests:
+            continue
+        if skip_existing and dest_p.exists():
+            seen_dests.add(dest_key)
+            continue
+        seen_dests.add(dest_key)
+        src_norm = _norm_source(raw_src)
+        t_clamped = max(0.0, float(raw_t))
+        by_source.setdefault(src_norm, []).append((t_clamped, dest_p))
+
+    batches: list[ThumbBatch] = []
+    for src_norm, items in by_source.items():
+        items.sort(key=lambda x: (x[0], str(x[1])))
+        # 1. 重合/极近时间戳合槽（相对槽首点判断，防链式滚雪球偏移）
+        slots: list[ThumbSlot] = []
+        cur_t = items[0][0]
+        cur_dests: list[Path] = [items[0][1]]
+        for t, dest_p in items[1:]:
+            if t - cur_t <= dedup_eps:
+                cur_dests.append(dest_p)
+            else:
+                slots.append(ThumbSlot(cur_t, tuple(cur_dests)))
+                cur_t = t
+                cur_dests = [dest_p]
+        slots.append(ThumbSlot(cur_t, tuple(cur_dests)))
+
+        # 2. 按间隔 / 跨度 / 槽数上限切批
+        cur_batch: list[ThumbSlot] = [slots[0]]
+        for slot in slots[1:]:
+            if (
+                slot.t - cur_batch[-1].t <= max_gap
+                and slot.t - cur_batch[0].t <= max_span
+                and len(cur_batch) < max_slots
+            ):
+                cur_batch.append(slot)
+            else:
+                batches.append(ThumbBatch(src_norm, tuple(cur_batch)))
+                cur_batch = [slot]
+        batches.append(ThumbBatch(src_norm, tuple(cur_batch)))
+    return batches
+
+
+def _build_single_cmd(source: str, t: float, dest: Path) -> list[str]:
+    """构造单点抽帧 ffmpeg 命令（纯函数）。"""
+    t_clamped = max(0.0, float(t))
+    return [
+        # -ss 放在 -i 前面走关键帧快速定位；审图不需要帧级精确；-map 0:V:0 避开高分辨率 attached_pic 封面流
+        "ffmpeg", "-nostdin", "-v", "error", "-y",
+        "-ss", f"{t_clamped:.3f}", "-i", source,
+        "-map", "0:V:0", "-frames:v", "1",
+        "-vf", f"scale={THUMB_W}:-2", "-q:v", THUMB_Q,
+        str(dest),
+    ]
+
+
+def _build_batch_cmd(batch: ThumbBatch, out_pattern: Path) -> list[str]:
+    """构造同源多点顺序解码 ffmpeg 命令（纯函数）。
+
+    用 `-ss t0 -t span -i source` 单次解封装并顺序解码，经非等距 `select` 滤镜逐槽选帧、
+    `showinfo` 输出每帧真实 `pts_time` 供落盘前逐槽核验，`scale=THUMB_W:-2` 与 `-q:v THUMB_Q`
+    与单点抽取画质完全一致。
+    """
+    if len(batch.slots) < 2:
+        raise ValueError("_build_batch_cmd 仅用于多点批次（len(slots) >= 2）")
+    t0 = batch.slots[0].t
+    rels = [max(0.0, slot.t - t0) for slot in batch.slots]
+    span = rels[-1] + REVIEW_BATCH_PAD_S
+    terms = ["isnan(prev_selected_t)"] + [
+        f"(gte(t,{r:.4f})*lt(prev_selected_t,{r:.4f}))" for r in rels[1:]
+    ]
+    vf = f"select='{'+'.join(terms)}',showinfo,scale={THUMB_W}:-2"
+    return [
+        "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "info", "-y",
+        "-ss", f"{t0:.3f}", "-t", f"{span:.3f}", "-i", batch.source,
+        "-map", "0:V:0", "-an", "-sn",
+        "-vf", vf,
+        "-fps_mode", "passthrough",
+        "-frames:v", str(len(batch.slots)),
+        "-q:v", THUMB_Q,
+        str(out_pattern),
+    ]
+
+
+def _parse_showinfo_pts(stderr: str) -> list[float]:
+    """从 ffmpeg `showinfo` stderr 中按序提取实得帧的 `pts_time`（纯函数）。"""
+    return [float(m.group(1)) for m in _SHOWINFO_PTS_RE.finditer(stderr)]
+
+
+def _match_batch_outputs(
+    rels: list[float],
+    pts_times: list[float],
+    files: list[Path],
+    *,
+    max_drift: float = REVIEW_BATCH_MAX_DRIFT_S,
+) -> dict[int, Path]:
+    """按实际 `pts_time` 将批抽临时文件精准对齐到槽位下标（纯函数，绝不顺移错位）。"""
+    if not files or len(files) != len(pts_times) or len(files) > len(rels):
+        return {}
+    matched: dict[int, Path] = {}
+    cursor = 0
+    n_slots = len(rels)
+    for pts_t, fp in zip(pts_times, files):
+        for i in range(cursor, n_slots):
+            lo = -0.10 if i == 0 else rels[i] - 0.005
+            if i + 1 < n_slots:
+                hi = min(rels[i] + max_drift, rels[i + 1] - 0.005)
+                hit = lo <= pts_t < hi
+            else:
+                hi = rels[i] + max_drift
+                hit = lo <= pts_t <= hi
+            if hit:
+                matched[i] = fp
+                cursor = i + 1
+                break
+            if pts_t < lo:
+                break
+    return matched
+
+
+def _atomic_copy_jpg(src: Path, dst: Path) -> None:
+    """将已落盘的完整 jpg 原子复制到另一目标路径（防中断留半截文件）。"""
+    if dst.exists():
+        return
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.name}.tmp.{os.getpid()}.{threading.get_ident()}.jpg")
+    try:
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _publish_slot_file(src_tmp: Path, dests: tuple[Path, ...]) -> None:
+    """把临时目录中验真通过的 jpg 原子落盘到该槽的全部目标路径。"""
+    if not dests or not src_tmp.exists() or src_tmp.stat().st_size == 0:
+        return
+    for extra in dests[1:]:
+        _atomic_copy_jpg(src_tmp, extra)
+    primary = dests[0]
+    if primary.exists():
+        return
+    primary.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.replace(src_tmp, primary)
+    except OSError:
+        # 跨文件系统兜底：在目标同目录原子拷贝再改名
+        _atomic_copy_jpg(src_tmp, primary)
+
+
+def _grab_single(source: str, t: float, dest: Path) -> bool:
+    """单点原子抽帧：先写同目录临时 `.jpg` 再 `os.replace` 落盘，防半截 jpg 污染缓存。"""
+    if dest.exists():
+        return True
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(f".{dest.name}.tmp.{os.getpid()}.{threading.get_ident()}.jpg")
+    try:
+        subprocess.run(_build_single_cmd(source, t, tmp), check=False, capture_output=True)
+        if tmp.exists() and tmp.stat().st_size > 0:
+            os.replace(tmp, dest)
+            return True
+        return False
+    except OSError:
+        return False
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _fill_slot_single(source: str, slot: ThumbSlot) -> None:
+    """单点补抽一个槽并同步同槽的全部重合目标路径。"""
+    existing = next((d for d in slot.dests if d.exists()), None)
+    if existing is not None:
+        for d in slot.dests:
+            if not d.exists():
+                _atomic_copy_jpg(existing, d)
+        return
+    primary = slot.dests[0]
+    if _grab_single(source, slot.t, primary):
+        for extra in slot.dests[1:]:
+            _atomic_copy_jpg(primary, extra)
+
+
+def _extract_thumb_batch(batch: ThumbBatch) -> None:
+    """执行一个同源抽帧批次：单点直走 `_grab_single`，多点顺序解码，异常/缺帧单点回退。"""
+    pending: list[ThumbSlot] = []
+    for slot in batch.slots:
+        existing = next((d for d in slot.dests if d.exists()), None)
+        if existing is not None:
+            for d in slot.dests:
+                if not d.exists():
+                    _atomic_copy_jpg(existing, d)
+        else:
+            pending.append(slot)
+
+    if not pending:
+        return
+    if len(pending) == 1:
+        _fill_slot_single(batch.source, pending[0])
+        return
+
+    eff_batch = ThumbBatch(batch.source, tuple(pending))
+    tmp_parent = pending[0].dests[0].parent
+    tmp_parent.mkdir(parents=True, exist_ok=True)
+    t0 = pending[0].t
+    rels = [max(0.0, s.t - t0) for s in pending]
+
+    with tempfile.TemporaryDirectory(prefix=".thumb_batch_", dir=tmp_parent) as tmp_dir:
+        out_pat = Path(tmp_dir) / "%04d.jpg"
+        try:
+            res = subprocess.run(
+                _build_batch_cmd(eff_batch, out_pat),
+                check=False, capture_output=True, text=True,
+                encoding="utf-8", errors="replace",
+            )
+        except (subprocess.SubprocessError, OSError):
+            res = None
+
+        if res is not None and res.returncode == 0:
+            pts_times = _parse_showinfo_pts(res.stderr)
+            got_files = sorted(Path(tmp_dir).glob("*.jpg"))
+            matched = _match_batch_outputs(rels, pts_times, got_files)
+            for slot_idx, fp in matched.items():
+                if fp.exists() and fp.stat().st_size > 0:
+                    _publish_slot_file(fp, pending[slot_idx].dests)
+
+    # 任何未落盘的槽（批抽异常、近 EOF 缺帧或 pts 失配）自动回退单点补抽，绝不静默丢帧或错位贴帧
+    for slot in pending:
+        if not all(d.exists() for d in slot.dests):
+            _fill_slot_single(batch.source, slot)
+
+
 def _frames(clip: dict, dest_dir: Path, tag: str) -> list[Path]:
-    """抽三帧：进点、中间、出点。
+    """抽三帧：进点、中间、出点（复用同源合批顺序解码，保持返回顺序与缓存契约不变）。
 
     三帧而不是一帧，是因为一个片段里镜头可能切换——只看中间帧会漏掉
     「前半段是对的人、后半段切走了」这种情况，而那正是要抓的错。
     """
-    source = clip.get("source")
-    if not source:
+    source_str, specs = _clip_thumb_specs(clip, dest_dir, tag)
+    if not source_str:
         return []
-    source_str = str(source)
-    source_fp: tuple[int, int] | None = None
-    try:
-        st = Path(source_str).stat()
-        source_fp = (st.st_size, st.st_mtime_ns)
-    except OSError:
-        source_fp = None
-    start, dur = clip["start"], clip["dur"]
-    ts = [start + EDGE, start + dur / 2, start + max(EDGE, dur - EDGE)]
-    out = []
-    for n, t in enumerate(ts):
-        p = _thumb_path(dest_dir, tag, start, dur, n, source_str, source_fp=source_fp)
-        if not p.exists():
-            subprocess.run(
-                # -ss 放在 -i 前面走关键帧快速定位；审图不需要帧级精确
-                ["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", f"{t:.3f}",
-                 "-i", source_str, "-frames:v", "1",
-                 "-vf", f"scale={THUMB_W}:-2", "-q:v", THUMB_Q, str(p)],
-                check=False, capture_output=True,
-            )
-        if p.exists():
-            out.append(p)
-    return out
+    missing = [(source_str, t, p) for t, p in specs if not p.exists()]
+    if missing:
+        for batch in _plan_thumb_batches(missing, skip_existing=True):
+            _extract_thumb_batch(batch)
+    return [p for _, p in specs if p.exists()]
 
 
 def _hhmmss(t: float) -> str:
@@ -368,10 +677,27 @@ def build(episode: Path) -> Path:
     shots_dir.mkdir(exist_ok=True)
 
     jobs = [(s, c, n) for s in segs for n, c in enumerate(s["clips"])]
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        frames = list(pool.map(
-            lambda j: _frames(j[1], shots_dir, f"s{j[0]['index']:02d}c{j[2]}"), jobs))
-    fmap = {(j[0]["index"], j[2]): f for j, f in zip(jobs, frames)}
+    fp_cache: dict[str, tuple[int, int] | None] = {}
+    job_specs: dict[tuple[int, int], list[Path]] = {}
+    missing_tasks: list[tuple[str, float, Path]] = []
+    for s, c, n in jobs:
+        tag = f"s{s['index']:02d}c{n}"
+        source_str, specs = _clip_thumb_specs(c, shots_dir, tag, fp_cache=fp_cache)
+        job_specs[(s["index"], n)] = [p for _, p in specs]
+        if source_str:
+            for t, p in specs:
+                if not p.exists():
+                    missing_tasks.append((source_str, t, p))
+
+    batches = _plan_thumb_batches(missing_tasks, skip_existing=True)
+    if batches:
+        with ThreadPoolExecutor(max_workers=REVIEW_WORKERS) as pool:
+            list(pool.map(_extract_thumb_batch, batches))
+
+    fmap = {
+        key: [p for p in paths_list if p.exists()]
+        for key, paths_list in job_specs.items()
+    }
 
     patch_pool = get_patch_pool(episode)
     attn_map = {
