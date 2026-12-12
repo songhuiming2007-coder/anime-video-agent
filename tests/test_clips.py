@@ -1886,3 +1886,66 @@ def test_clips_单池与多池配置producer为none时写人物查询当场硬�
     msg2 = str(exc2.value)
     assert "不启用通道 1" in msg2 and "锚点:" in msg2 and "查询:" in msg2 and "场景:" in msg2
 
+
+def test_candidate_propagates_sp_and_still_for_scene_channel():
+    """场景通道命中企划池静图 SP（season=None 且 sources 带 still: true）时必须透传 sp 与 still。"""
+    from types import SimpleNamespace
+
+    sources = {
+        ("Aimer", "SP245"): {"path": "raw/Aimer/静图-盘面扫图/SP245-cover.mp4", "duration": 12.0, "still": True},
+        ("Aimer", "SP215"): {"path": "raw/Aimer/MV/SP215-mv.mp4", "duration": 240.0},
+        ("Aimer", "S01E01"): {"path": "raw/Aimer/S01E01.mkv", "duration": 1440.0, "still": True},
+    }
+    u_still = SimpleNamespace(anime="Aimer", season=None, episode=245, start=1.0, end=8.0, text="封面")
+    u_mv = SimpleNamespace(anime="Aimer", season=None, episode=215, start=10.0, end=16.0, text="MV")
+    u_ep = SimpleNamespace(anime="Aimer", season=1, episode=1, start=10.0, end=16.0, text="正片")
+
+    cand_still = c.candidate(0.8, u_still, sources, floor=0.4)
+    assert cand_still is not None
+    assert cand_still.get("sp") is True
+    assert cand_still.get("still") is True
+
+    cand_mv = c.candidate(0.8, u_mv, sources, floor=0.4)
+    assert cand_mv is not None
+    assert cand_mv.get("sp") is True
+    assert "still" not in cand_mv
+
+    cand_ep = c.candidate(0.8, u_ep, sources, floor=0.4)
+    assert cand_ep is not None
+    assert "sp" not in cand_ep and "still" not in cand_ep
+
+
+def test_main_prints_motion_brief_when_present_and_silent_otherwise(tmp_path, monkeypatch, capsys):
+    """clips.main() 端到端接线：有高信号静图时打单行早报，纯动态期严格静默。"""
+    ep = tmp_path / "ep"
+    ep.mkdir()
+    dest = ep / "04-clips.json"
+    monkeypatch.setattr(sys, "argv", ["clips", str(ep)])
+    monkeypatch.setattr(c.paths, "require_data", lambda *a, **k: None)
+    monkeypatch.setattr(c, "run", lambda *a, **k: dest)
+
+    dest.write_text(json.dumps({
+        "anime": "Aimer", "total_duration": 9.0,
+        "segments": [{
+            "index": 7, "duration": 9.0, "status": "ok", "channel": "anchor",
+            "anchor": {"raw": "SP243 0:00"}, "top_score": None,
+            "clips": [{"season": None, "episode": 243, "source": "raw/Aimer/静图-盘面扫图/SP243.mp4",
+                       "dur": 9.0, "still": True}],
+        }],
+    }), encoding="utf-8")
+    assert c.main() == 0
+    out_still = capsys.readouterr().out
+    assert "◆ 动效候选信号：" in out_still and "段 7" in out_still
+
+    dest.write_text(json.dumps({
+        "anime": "春物", "total_duration": 5.0,
+        "segments": [{
+            "index": 1, "duration": 5.0, "status": "ok", "channel": "line", "top_score": 0.8,
+            "clips": [{"season": 1, "episode": 1, "source": "raw/春物/S01E01.mkv", "dur": 5.0}],
+        }],
+    }), encoding="utf-8")
+    assert c.main() == 0
+    out_vid = capsys.readouterr().out
+    assert "◆ 动效候选信号" not in out_vid
+
+

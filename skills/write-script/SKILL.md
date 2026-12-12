@@ -71,7 +71,7 @@ description: 把选题写成口播稿与分镜标注。用于视频制作第 02 
 原片拍不出的画面禁拿角色镜头硬凑，也禁空着：
 1. `write_episode_file` 登记当期 `02-asset-requests.json`（`段`/`要什么画面`/`原片为何给不了`/`状态`）；
 2. 外部静图走 `skills/acquire-assets/SKILL.md`（`acquire_propose` → 人点名 → `acquire fetch` → `acquire gate`）；动效在 `02-asset-requests.json` 登记，待 03/04 后走 `skills/make-motion-asset/SKILL.md`；
-3. **选池入库（D129）**：企划卷一律 `acquire register <文件> --pool <企划名>` 进企划池；普通期用 `--to-patch <期目录>` → `ingest_patch --anchor-only`；
+3. **选池入库（D129）**：外部图/视频企划卷一律 `acquire register <文件> --pool <企划名>` 进企划池，普通期用 `--to-patch <期目录>` → `ingest_patch --anchor-only`；单段定制时长的程序化动效无论普通期或企划卷，均落当期 `patch_assets/*-motion.mp4` 走 `ingest_patch --anchor-only` 入补丁池；
 4. 写锚点（`<企划名> SPxx 0:00` 或 `<补丁池名> SP01 0:00`，多图逗号蒙太奇），跑 `check_script` 校验。一段只走一个画面通道。
 
 ### 8.6 章节进度条（长视频/企划卷可选）

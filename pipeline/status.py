@@ -71,7 +71,7 @@ def notes_review_advisories(d: Path) -> list[str]:
 
 
 def _detect_advisories(d: Path) -> list[str]:
-    """常驻检测六条 advisory（Spec §2.2 + §2.6 + scout §4）。
+    """常驻检测各阶段 advisory（Spec §2.2 + §2.6 + scout §4 + D48/D61 + 动效登记接棒）。
 
     纪律：常驻性（解耦阶段）、坏文件免疫（各自 try/except）、零重依赖（内联轻逻辑）。
     """
@@ -215,6 +215,39 @@ def _detect_advisories(d: Path) -> list[str]:
         advisories.extend(notes_review_advisories(d))
     except (OSError, ValueError, SystemExit) as e:
         advisories.append(f"笔记审查报告检查失败：{e}")
+
+    # 9. 02-asset-requests.json 待落实动效登记（仅 03 配音后至 05 封板前透出：02 禁渲染不争状态卡预算，
+    # 05 新鲜批准封板或 05-final.mp4 落盘后自动收口）
+    try:
+        req_path = d / "02-asset-requests.json"
+        if req_path.is_file() and has_valid_audio_manifest(d) and not (d / "05-final.mp4").exists():
+            freshly_approved = False
+            if appr_path.exists() and clips_path.exists():
+                try:
+                    freshly_approved = not has_clips_approved_diff(d)
+                except Exception:
+                    freshly_approved = False
+            if not freshly_approved:
+                clips_data = None
+                if clips_path.exists():
+                    try:
+                        clips_data = json.loads(clips_path.read_text(encoding="utf-8"))
+                    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+                        clips_data = None
+                from .review import _clean_seg_label, pending_motion_requests
+                pending_reqs = pending_motion_requests(d, clips_data)
+                if pending_reqs:
+                    seg_tags = [
+                        _clean_seg_label(r.get("seg"), max_len=14)
+                        for r in pending_reqs[:4]
+                        if r.get("seg") not in (None, "")
+                    ]
+                    seg_hint = f"，{'/'.join(seg_tags)}{'…' if len(pending_reqs) > 4 else ''}" if seg_tags else ""
+                    advisories.append(
+                        f"动效登记待落实：{len(pending_reqs)} 条（见 02-asset-requests.json{seg_hint}）"
+                    )
+    except (OSError, ValueError, TypeError, json.JSONDecodeError) as e:
+        advisories.append(f"动效登记检查失败：{e}")
 
     # 5 & 6. 排片缺口与素材番笔记检测（Spec §4 / scout.probe 单次探测，消灭重复 WARN）
     try:

@@ -1,3 +1,4 @@
+import json
 import pytest
 from pathlib import Path
 from pipeline.status import inspect_episode, format_status
@@ -329,3 +330,71 @@ def test_status_corrupt_audio_manifest_stays_at_02_5(tmp_path: Path, bad_manifes
     assert "03 配音" not in status.completed_steps
     assert _check_audio_exists(tmp_path) is False
     assert topic_bgm_write_refusal(tmp_path, "01-topic.md", "# Topic\nBGM：测试曲\n") is not None
+
+
+def test_status_advisory_for_pending_motion_requests(tmp_path: Path):
+    """02-asset-requests.json 待落实动效只在 03 配音后至 05 封板前透出：
+    02/02.5 禁渲染期不冒出；03 后准确透出且清洗换行/去重段字；
+    05 新鲜批准、对应段落地 -motion.mp4 或 05-final.mp4 落盘后自动收口；坏 JSON 免疫。"""
+    (tmp_path / "01-topic.md").write_text("番: 春物\n类型: 杂谈\n", encoding="utf-8")
+    (tmp_path / "02-script.md").write_text("# 稿\n", encoding="utf-8")
+    req_path = tmp_path / "02-asset-requests.json"
+    req_path.write_text(
+        json.dumps([
+            {"段": "序章\n段落 10", "要什么画面": "发卡防线滑坡动效", "状态": "待造动效"},
+            {"段": 3, "要什么画面": "普通专辑封面静图", "状态": "待找"},
+        ], ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    # 1. 02/02.5（无配音）不冒出
+    st_025 = inspect_episode(tmp_path)
+    assert not any("动效登记待落实" in a for a in st_025.advisories), st_025.advisories
+
+    # 2. 03 配音落地后透出，且单行清洗、不出现重复「段 段」
+    audio_dir = tmp_path / "03-audio"
+    audio_dir.mkdir()
+    (audio_dir / "manifest.json").write_text(
+        json.dumps({"segments": [{"index": 10, "duration": 5.0}]}), encoding="utf-8"
+    )
+    st_035 = inspect_episode(tmp_path)
+    hits = [a for a in st_035.advisories if "动效登记待落实：1 条" in a]
+    assert len(hits) == 1, st_035.advisories
+    assert "\n" not in hits[0] and "段 序章" not in hits[0] and "序章 段落 10" in hits[0]
+
+    # 3. 05 新鲜批准封板后自动收口
+    clips_payload = json.dumps({
+        "segments": [{"index": 10, "clips": [{"source": "raw/春物/S01E01.mkv", "start": 0.0, "dur": 5.0}]}]
+    })
+    (tmp_path / "04-clips.json").write_text(clips_payload, encoding="utf-8")
+    (tmp_path / "04-clips.approved.json").write_text(clips_payload, encoding="utf-8")
+    st_06 = inspect_episode(tmp_path)
+    assert not any("动效登记待落实" in a for a in st_06.advisories), st_06.advisories
+
+    # 4. 重排导致 approved 过期后重新透出
+    (tmp_path / "04-clips.json").write_text(json.dumps({
+        "segments": [{"index": 10, "clips": [{"source": "raw/春物/S01E01.mkv", "start": 2.0, "dur": 5.0}]}]
+    }), encoding="utf-8")
+    st_stale = inspect_episode(tmp_path)
+    assert any("动效登记待落实：1 条" in a for a in st_stale.advisories), st_stale.advisories
+
+    # 5. 对应段落地 -motion.mp4 后自动消除
+    (tmp_path / "04-clips.approved.json").unlink()
+    (tmp_path / "04-clips.json").write_text(json.dumps({
+        "segments": [{"index": 10, "clips": [{"source": "patch_assets/x-motion.mp4", "start": 0.0, "dur": 5.0}]}]
+    }), encoding="utf-8")
+    st_landed = inspect_episode(tmp_path)
+    assert not any("动效登记待落实" in a for a in st_landed.advisories), st_landed.advisories
+
+    # 6. 未落地但成片 05-final.mp4 已产出后自动收口
+    (tmp_path / "04-clips.json").unlink()
+    (tmp_path / "05-final.mp4").write_bytes(b"mp4")
+    st_final = inspect_episode(tmp_path)
+    assert not any("动效登记待落实" in a for a in st_final.advisories), st_final.advisories
+
+    # 7. 坏 JSON 不崩溃、不误报
+    (tmp_path / "05-final.mp4").unlink()
+    req_path.write_text("{invalid", encoding="utf-8")
+    st_bad = inspect_episode(tmp_path)
+    assert not any("动效登记待落实" in a for a in st_bad.advisories), st_bad.advisories
+

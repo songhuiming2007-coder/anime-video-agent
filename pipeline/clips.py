@@ -413,6 +413,8 @@ def candidate(score: float, u, sources: dict,
         "span": round(u.end - start, 3), "limit": src["duration"],
         "score": round(float(score), 4), "line": u.text[:60],
         "presence": round(float(presence), 3) if presence is not None else None,
+        **({"sp": True} if u.season is None else {}),
+        **({"still": True} if u.season is None and src.get("still") else {}),
     }
 
 
@@ -1445,6 +1447,13 @@ def main() -> int:
     n_ext = sum(1 for s in segs if s["status"] == "ok_extended")
     if n_ext:
         print(f"◆ {n_ext} 段尾帧定格补足（ok_extended），审片时留意末段定格")
+    from .review import format_motion_brief, scan_motion_candidates
+    try:
+        motion_brief = format_motion_brief(scan_motion_candidates(data, a.episode))
+        if motion_brief:
+            print(motion_brief)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        print(f"WARN 动效候选扫描失败（已跳过）：{exc}", file=sys.stderr)
     print("下一步：人抽检时间码，确认后另存为 04-clips.approved.json")
     return 1 if bad else 0
 

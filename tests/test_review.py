@@ -13,6 +13,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -1005,4 +1006,278 @@ class TestBatchExtractionEndToEnd:
             assert float(arr.std()) > 20.0
             mad = float(np.abs(np.asarray(Image.open(rp).convert("RGB"), dtype=np.float32) - arr).mean())
             assert mad == 0.0
+
+
+class TestMotionCandidates:
+    """动效候选机器观测纯函数与端到端接线：覆盖企划池 `still: true`、老池静图桶与 `_微动.mp4`、
+    补丁池 `-still.mp4`、`02-asset-requests.json` 跨阶段接棒、`build()` 徽章与 `main()` stdout。"""
+
+    def test_still_and_motion_clip_predicates_and_badges(self):
+        # 企划池入库剥除 -still.mp4 后缀，靠显式 still: true 识别
+        pool_still = {"source": "data/library/raw/Aimer/静图-盘面扫图/SP245-cover.mp4", "still": True}
+        # 老池（如 EGOIST）既无 still 标也无 -still.mp4，靠规范静图桶或 _微动.mp4 兜底
+        legacy_bucket_still = {
+            "source": "data/library/raw/EGOIST/静图-盘面扫图/SP25-redjuice_立绘超清扫图.mp4",
+            "sp": True,
+        }
+        legacy_suffix_still = {"source": "data/library/raw/EGOIST/SP10-poster_微动.mp4"}
+        patch_still = {"source": "patch_assets/chart-still.mp4"}
+        motion_clip = {"source": "patch_assets/pool-motion.mp4"}
+        slug_motion_clip = {"source": "data/library/raw/Aimer/静图-盘面扫图/SP99-pool_motion.mp4"}
+        video_clip = {"source": "data/library/raw/Aimer/MV/SP215-mv.mp4"}
+
+        assert review.is_still_clip(pool_still) is True
+        assert review.is_still_clip(legacy_bucket_still) is True
+        assert review.is_still_clip(legacy_suffix_still) is True
+        assert review.is_still_clip(patch_still) is True
+        assert review.is_still_clip(motion_clip) is False
+        # 即使动效落在静图-桶下也绝不误判为静图
+        assert review.is_still_clip(slug_motion_clip) is False
+        assert review.is_still_clip(video_clip) is False
+
+        assert review.is_motion_clip(motion_clip) is True
+        assert review.is_motion_clip(slug_motion_clip) is True
+        assert review.is_motion_clip(pool_still) is False
+
+        assert "静图" in review._clip_media_badge(pool_still)
+        assert "静图" in review._clip_media_badge(legacy_bucket_still)
+        assert "动效" in review._clip_media_badge(motion_clip)
+        assert review._clip_media_badge(video_clip) == ""
+
+    def test_scan_high_signal_thresholds_sorting_and_motion_dedup(self):
+        data = {
+            "segments": [
+                {
+                    "index": 1,
+                    "text": "短静图过场不应触发噪声",
+                    "clips": [
+                        {"source": "raw/Aimer/静图-盘面扫图/SP01-a.mp4", "dur": 6.49, "still": True},
+                        {"source": "raw/Aimer/MV/SP02-mv.mp4", "dur": 4.0},
+                    ],
+                },
+                {
+                    "index": 2,
+                    "text": "恰好触达 6.5s 长静图边界",
+                    "clips": [
+                        {"source": "raw/Aimer/静图-盘面扫图/SP03-long.mp4", "dur": 6.5, "still": True},
+                    ],
+                },
+                {
+                    "index": 3,
+                    "text": "同段 3 张静图穿插 1 段视频（最大连切 2）",
+                    "clips": [
+                        {"source": "raw/Aimer/静图-史料截图/SP10-c1.mp4", "dur": 4.0, "still": True},
+                        {"source": "raw/Aimer/静图-史料截图/SP11-c2.mp4", "dur": 4.0, "still": True},
+                        {"source": "raw/Aimer/MV/SP12-mv.mp4", "dur": 3.0},
+                        {"source": "raw/Aimer/静图-史料截图/SP13-c3.mp4", "dur": 4.0, "still": True},
+                    ],
+                },
+                {
+                    "index": 4,
+                    "text": "静图尾帧定格延展",
+                    "clips": [
+                        {"source": "patch_assets/poster-still.mp4", "dur": 4.0, "extend": 1.5},
+                    ],
+                },
+                {
+                    "index": 5,
+                    "text": "已落地动效的段不重复催促",
+                    "clips": [
+                        {"source": "raw/Aimer/静图-盘面扫图/SP20-old.mp4", "dur": 9.0, "still": True},
+                        {"source": "patch_assets/seg5-motion.mp4", "dur": 5.0},
+                    ],
+                },
+            ]
+        }
+        rep = review.scan_motion_candidates(data)
+        assert rep["still_segs"] == 5
+        assert rep["still_clips"] == 7
+        assert rep["motion_segs"] == 1
+        assert [c["seg"] for c in rep["candidates"]] == [3, 2, 4]
+        assert rep["candidates"][0]["reasons"] == ["含3张静图(连切2)"]
+        assert rep["candidates"][1]["reasons"] == ["单静图6.5s"]
+        assert rep["candidates"][2]["reasons"] == ["静图定格"]
+
+    def test_pending_motion_requests_accuracy_and_anti_false_positive(self, tmp_path: Path):
+        req_file = tmp_path / "02-asset-requests.json"
+        req_file.write_text(
+            json.dumps([
+                # 误报陷阱：普通静图 / 英文子串 promotion & emotion & slow-motion / 否定句
+                {"段": 2, "要什么画面": "official promotion PV & emotion slow-motion still", "状态": "待找"},
+                {"段": 3, "要什么画面": "不需要动效，保留静态封面即可", "状态": "待找"},
+                {"段": 4, "要什么画面": "no motion needed", "状态": "pending"},
+                # 真实完结态：已入企划池 / 已补上 / 兜底 / 英文 done / 已取消
+                {"段": 5, "要什么画面": "标志排版动效", "状态": "已入企划池 supercell SP107"},
+                {"段": 6, "要什么画面": "数据跨度动效", "状态": "已补上：段6 用 SP222"},
+                {"段": 7, "要什么画面": "结构图动效", "状态": "找不到（已用意象视频兜底）"},
+                {"段": 8, "要什么画面": "timeline motion graphic", "状态": "done"},
+                {"段": 9, "要什么画面": "已取消动效", "状态": "已取消"},
+                # 已落地：段 15 已有 -motion.mp4
+                {"段": 15, "要什么画面": "已落地动效", "状态": "待造动效"},
+                # 正向保留 1：待办前缀不被括号内「取消」误杀 + 章节号 1 落地不误消段 10
+                {"段": "第1章 · 段 10", "要什么画面": "发卡防线滑坡动效", "状态": "待造动效（原方案取消，改做新版）"},
+                # 正向保留 2：纯英文 motion 未落地（防删掉英文正则后测试假绿）+ 日期不误抽为段号
+                {"段": "2011-05-25 段落 18-19", "要什么画面": "timeline motion graphic", "状态": "待找"},
+                # 正向保留 3：supercell 风格的「属性」字段 + 显式列举段号「段 55/56」+ 解释现状「静态图无动效，需程序化动效」不被误杀
+                {"段": "第2章 · 段 55/56", "属性": "动效", "要什么画面": "静态图无动效，需程序化动效声波可视化", "状态": "待找"},
+            ], ensure_ascii=False),
+            encoding="utf-8",
+        )
+        clips_data = {
+            "segments": [
+                {"index": 1, "clips": [{"source": "patch_assets/op-motion.mp4", "dur": 5.0}]},
+                {"index": 15, "clips": [{"source": "patch_assets/seg15-motion.mp4", "dur": 6.0}]},
+            ]
+        }
+        pending = review.pending_motion_requests(tmp_path, clips_data)
+        assert [(r["seg"], r["seg_ids"]) for r in pending] == [
+            ("第1章 · 段 10", [10]),
+            ("2011-05-25 段落 18-19", [18, 19]),
+            ("第2章 · 段 55/56", [55, 56]),
+        ]
+
+        # 坏 JSON / 非列表结构安全返回空
+        req_file.write_text("{broken json", encoding="utf-8")
+        assert review.pending_motion_requests(tmp_path, clips_data) == []
+        req_file.write_text('{"other": 1}', encoding="utf-8")
+        assert review.pending_motion_requests(tmp_path, clips_data) == []
+
+    def test_format_silent_requests_only_and_hard_byte_cap(self):
+        empty_rep = review.scan_motion_candidates({
+            "segments": [{"index": 1, "text": "普通番剧", "clips": [{"source": "S01E01.mkv", "dur": 5.0}]}]
+        })
+        assert review.format_motion_candidates(empty_rep) == ""
+        assert review.format_motion_brief(empty_rep) == ""
+
+        # 仅 02 登记（静图 0 段）：表头不得出现冗余「静图 0 段」
+        req_only_rep = {
+            "still_segs": 0, "still_clips": 0, "motion_segs": 0,
+            "requests": [{"seg": 10, "seg_ids": [10], "want": "发卡防线滑坡动效", "status": "待造动效"}],
+            "candidates": [],
+        }
+        req_block = review.format_motion_candidates(req_only_rep)
+        req_brief = review.format_motion_brief(req_only_rep)
+        assert "静图 0 段" not in req_block
+        assert "[02登记] 段 10" in req_block
+        assert "1 条 02 待造动效登记" in req_brief
+
+        # 极端中文输入：5 条多行超长登记 + 10 条超长中文目录/文件名/复合原因候选，严守硬字节上限
+        reqs = [
+            {"seg": "序章\n段落 10-15（含详细备注说明超长段号）", "seg_ids": [10], "want": "一" * 44, "status": "待造动效"}
+            for _ in range(5)
+        ]
+        cands = [{
+            "seg": 100 + i, "still_count": 3, "clip_count": 4, "max_run": 2,
+            "max_still_dur": 12.0, "sum_still_dur": 30.0, "has_extend": True,
+            "reasons": ["含3张静图(连切2)", "单静图12.0s", "静图定格"],
+            "sources": [review._short_source_label(
+                "data/library/raw/Aimer/静图-超长自定义中文分类目录名用于测试截断边界/SP999-" + "字" * 30 + ".mp4"
+            )],
+            "text": "口" * 28,
+        } for i in range(10)]
+        block = review.format_motion_candidates({
+            "still_segs": 20, "still_clips": 40, "motion_segs": 1, "requests": reqs, "candidates": cands,
+        })
+        assert len(block.encode("utf-8")) <= review.MOTION_BLOCK_MAX_BYTES
+        assert "段 段" not in block
+        assert "skills/make-motion-asset/SKILL.md" in block
+        # 登记行内不保留原始换行
+        for line in block.splitlines():
+            if "[02登记]" in line:
+                assert "序章 段落" in line or "另有" in line
+
+    def test_build_and_main_end_to_end_wiring(self, tmp_path: Path, monkeypatch, capsys):
+        """端到端接线：覆盖 review.build() 徽章渲染、review.main() stdout 输出、纯动态期静默与异常隔离。"""
+        # 1. 含静图 + 动效期（source 留空或预先落盘空缓存文件 → 零 ffmpeg 调用）
+        ep = tmp_path / "ep-still"
+        ep.mkdir()
+        (ep / "04-clips.json").write_text(json.dumps({
+            "anime": "Aimer", "total_duration": 20.0,
+            "segments": [
+                {
+                    "index": 1, "text": "长静图段", "duration": 9.0, "status": "ok",
+                    "channel": "anchor", "anchor": {"raw": "SP245 0:00"},
+                    "clips": [
+                        {"anime": "Aimer", "season": None, "episode": 245,
+                         "source": "data/library/raw/Aimer/静图-盘面扫图/SP245-cover.mp4",
+                         "start": 0.0, "dur": 9.0, "score": None, "still": True},
+                    ],
+                },
+                {
+                    "index": 2, "text": "已做动效段", "duration": 6.0, "status": "ok",
+                    "channel": "anchor", "anchor": {"raw": "ep-patch SP01 0:00"},
+                    "clips": [
+                        {"anime": "ep-patch", "season": None, "episode": 1,
+                         "source": "patch_assets/pool-motion.mp4",
+                         "start": 0.0, "dur": 6.0, "score": None},
+                    ],
+                },
+                {
+                    "index": 3, "text": "普通动态段", "duration": 5.0, "status": "ok",
+                    "channel": "anchor", "anchor": {"raw": "SP01 0:10"},
+                    "clips": [
+                        {"anime": "Aimer", "season": None, "episode": 1,
+                         "source": "data/library/raw/Aimer/MV/SP01-mv.mp4",
+                         "start": 10.0, "dur": 5.0, "score": None},
+                    ],
+                },
+            ],
+        }, ensure_ascii=False), encoding="utf-8")
+        # 预填 04-thumbs 缓存跳过 ffmpeg 抽帧
+        thumbs = ep / "04-thumbs"
+        thumbs.mkdir()
+        for seg_idx, src, dur in (
+            (1, "data/library/raw/Aimer/静图-盘面扫图/SP245-cover.mp4", 9.0),
+            (2, "patch_assets/pool-motion.mp4", 6.0),
+            (3, "data/library/raw/Aimer/MV/SP01-mv.mp4", 5.0),
+        ):
+            st = 10.0 if seg_idx == 3 else 0.0
+            for n in range(3):
+                _thumb_path(thumbs, f"s{seg_idx:02d}c0", st, dur, n, src).write_bytes(b"jpg")
+
+        monkeypatch.setattr(review.paths, "require_data", lambda: None)
+        monkeypatch.setattr(sys, "argv", ["review", str(ep)])
+        assert review.main() == 0
+        out = capsys.readouterr().out
+        assert "open '" in out and "--approve" in out
+        assert "◆ 动效候选" in out and "段   1" in out
+        assert len(out.encode("utf-8")) < 4096
+
+        html_text = (ep / "04-review.html").read_text(encoding="utf-8")
+        assert "静图 1 段" in html_text
+        assert "动效 1 段" in html_text
+        assert '<span class="badge badge--info">静图</span>' in html_text
+        assert '<span class="badge badge--info">动效</span>' in html_text
+
+        # 2. 纯动态番剧期：HTML 不出静图/动效徽章，stdout 零额外输出
+        ep_vid = tmp_path / "ep-video"
+        ep_vid.mkdir()
+        (ep_vid / "04-clips.json").write_text(json.dumps({
+            "anime": "春物", "total_duration": 5.0,
+            "segments": [{
+                "index": 1, "text": "纯动态番剧", "duration": 5.0, "status": "ok",
+                "channel": "line", "used_query": "台词",
+                "clips": [{"anime": "春物", "season": 1, "episode": 1,
+                           "source": "data/library/raw/春物/S01E01.mkv",
+                           "start": 10.0, "dur": 5.0, "score": 0.8}],
+            }],
+        }, ensure_ascii=False), encoding="utf-8")
+        t2 = ep_vid / "04-thumbs"
+        t2.mkdir()
+        for n in range(3):
+            _thumb_path(t2, "s01c0", 10.0, 5.0, n, "data/library/raw/春物/S01E01.mkv").write_bytes(b"jpg")
+        monkeypatch.setattr(sys, "argv", ["review", str(ep_vid)])
+        assert review.main() == 0
+        out_vid = capsys.readouterr().out
+        assert "open '" in out_vid and "◆ 动效候选" not in out_vid
+        html_vid = (ep_vid / "04-review.html").read_text(encoding="utf-8")
+        assert "静图 " not in html_vid and "动效 " not in html_vid
+
+        # 3. 异常隔离：扫描抛 ValueError 时 review.main() 仍返回 0 且 stderr 打 WARN
+        monkeypatch.setattr(review, "scan_motion_candidates", lambda *a, **k: (_ for _ in ()).throw(ValueError("bad dur")))
+        monkeypatch.setattr(sys, "argv", ["review", str(ep)])
+        assert review.main() == 0
+        assert "WARN 动效候选扫描失败" in capsys.readouterr().err
+
+
 

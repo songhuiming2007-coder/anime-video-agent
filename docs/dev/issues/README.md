@@ -11,7 +11,7 @@
 |---|---|---|---|---|---|
 | D92 | 复现中（2026-10-17） | 做片期模型反复先斩后奏、抢拍板或过度请示 | `config/agent/scopes/{production,director,creative}.md`、`pipeline/agent/tools.py` | D78, D90, ADR-0030 | 2026-10-14 规程与工具描述首轮收口后，10-16/10-17 supercell 卷一仍复现擅自改稿与未查旧期经验即张口编造；待进一步收紧硬约束或机制拦截。 |
 | D101 | 待处理（2026-10-15） | 文案浮夸腔残留与「娓娓道来」叙事感待 A/B | `skills/write-script/SKILL.md`、`pipeline/paths.py`、`docs/WORKFLOW.md` | D100 | 说明书与 runbook 标题已改中性并增 `语体:` 字段；待定两项：① 终稿样例驱动「娓娓道来」的下一轮 A/B；② `paths.py` excepthook / runbook 正文残余「严禁」与停机点叹号是否统一改中性。 |
-| D129 | 待人审（2026-10-20） | 企划卷补料一律进企划池的规程已起草待审 | `skills/acquire-assets/SKILL.md`、`skills/write-script/SKILL.md` | D121, D126, D127 | 人定「企划卷补料一律进企划池，补丁池仅归独立期」，对应两份 skill 条文已起草；待人审阅确认后移出。 |
+| D129 | 待人审（2026-12-12） | 企划卷外部补料进企划池、单段定制动效走当期补丁池规程已对齐 | `skills/acquire-assets/SKILL.md`、`skills/write-script/SKILL.md`、`skills/make-motion-asset/SKILL.md` | D121, D126, D127 | 外部图/视频企划卷一律进企划池、补丁池仅归独立期；2026-12-12 确认例外：单段定制时长的程序化动效无论普通期或企划卷均落当期 `patch_assets/*-motion.mp4` 走 `ingest_patch --anchor-only` 入补丁池，三份 skill 口径已对齐；待整体归档确认后移出。 |
 | D184 | 待处理（2026-12-10） | `cloud.py` `run_rsync` 同步中文文件名时在 macOS `openrsync` 下触发 UTF-8 `UnicodeDecodeError` | `pipeline/cloud.py::{run_rsync,cmd_lib_push,cmd_lib_pull}` | — | macOS 自带 `openrsync` 在 `-avz` 输出中文路径时，`subprocess.run(..., text=True)` 严格 UTF-8 解码抛出 `UnicodeDecodeError`（`invalid continuation byte`），导致 `lib-push`/`lib-pull` 中断（实测 `LC_ALL=en_US.UTF-8` 可绕过上行，下行仍复现）；下一步：`run_rsync` 补 `encoding="utf-8", errors="replace"` 并加单测。 |
 
 ---

@@ -52,6 +52,35 @@ REVIEW_BATCH_MAX_DRIFT_S = 0.25 # 批抽实得帧 pts_time 与目标槽最大容
 REVIEW_BATCH_PAD_S = 1.0        # 批抽 -t 末点余量，确保最后一槽完整解码不被提前截断
 REVIEW_BATCH_MAX_SLOTS = 48     # 单批槽数上限，防极端密集时间戳把 select 表达式拉爆
 
+# 动效候选观测参数（不依赖文件名猜测，仅读 04-clips.json 真实静图标/静图桶与 02-asset-requests.json）：
+# - STILL_LONG_S=6.5：常规动态切镜 3–5s，单张静图微动 ≥6.5s 肉眼即显呆滞；实测覆盖 Aimer 03 破晓淬火长静图高光段并滤除 3–5s 过场静图
+# - MOTION_CANDIDATES_MAX=8 / MOTION_BLOCK_MAX_BYTES=2600：受 jobs.py 4096B stdout_tail 截断上限约束，
+#   留足 ~1500B 给 open / --approve 行，确保动效清单绝不把审片命令挤出缓冲
+STILL_LONG_S = 6.5
+MOTION_CANDIDATES_MAX = 8
+MOTION_BLOCK_MAX_BYTES = 2600
+
+_MOTION_REQ_PENDING_PREFIX_RE = re.compile(
+    r"^\s*(?:待造|待做|待找|待补|待定|待生成|todo\b|pending\b)", re.I
+)
+_MOTION_REQ_DONE_KEYWORDS = (
+    "已入池", "已入企划池", "已补上", "已补", "已完成", "已落地", "已做", "已解决",
+    "已取消", "取消", "放弃", "不用", "改用", "改为", "兜底",
+)
+_MOTION_REQ_DONE_EN_RE = re.compile(
+    r"\b(?:done|completed|cancelled|canceled|skipped|resolved)\b", re.I
+)
+_MOTION_WORD_RE = re.compile(r"(?<![a-z0-9-])motion(?![a-z0-9])", re.I)
+_MOTION_NEG_RE = re.compile(
+    r"(?:不需要|不做|不用|无需|无须|免|别做)\s*动效|\b(?:no|not|without)\s+motion\b", re.I
+)
+_DATE_RE = re.compile(r"\b\d{4}[-/.]\d{1,2}[-/.]\d{1,2}\b")
+_EXPLICIT_SEG_RE = re.compile(
+    r"(?:段落?|seg(?:ment)?)\s*(\d+(?:\s*[-–—~～、,/，]\s*\d+)*)", re.I
+)
+_SEG_RANGE_RE = re.compile(r"(\d+)\s*[-–—~～]\s*(\d+)")
+_SEG_NUM_RE = re.compile(r"\d+")
+
 _SHOWINFO_PTS_RE = re.compile(
     r"Parsed_showinfo_\d+.*?\bpts_time:\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)"
 )
@@ -95,6 +124,366 @@ def _presence_txt(pr: float | None) -> str:
         return ""
     return ('<span class="flag">在场 0</span>' if pr == 0.0
             else f" · 在场 {pr:.2f}")
+
+
+def is_motion_clip(clip: dict) -> bool:
+    """判断片段是否为程序化动效素材（`tools/motion_render.py` 强制 `-motion.mp4`，
+    同时兼容 `acquire.slugify` 后的 `_motion.mp4`）。"""
+    src = str(clip.get("source") or "")
+    return src.endswith("-motion.mp4") or src.endswith("_motion.mp4")
+
+
+def is_still_clip(clip: dict) -> bool:
+    """判断片段是否为静图微动素材。
+
+    优先级：
+    1. 已是 `-motion.mp4`/`_motion.mp4` 的程序化动效必为 False；
+    2. D84 写入 `04-clips.json` 的显式 `still` 标为真源（覆盖企划池与补丁池）；
+    3. 兼容补丁池 `-still.mp4` 后缀、老池（如 EGOIST）`_微动.mp4` 后缀及规范静图桶 `静图-*`。
+    """
+    if is_motion_clip(clip):
+        return False
+    src = str(clip.get("source") or "")
+    if bool(clip.get("still")) or src.endswith("-still.mp4") or src.endswith("_微动.mp4"):
+        return True
+    return bool(src) and Path(src).parent.name.startswith("静图-")
+
+
+def _clip_media_badge(clip: dict) -> str:
+    """片段元信息行末尾的静图/动效提示徽章（纯信息标，不进阻断/告警列表）。"""
+    if is_motion_clip(clip):
+        return ' <span class="badge badge--info">动效</span>'
+    if is_still_clip(clip):
+        return ' <span class="badge badge--info">静图</span>'
+    return ""
+
+
+def _parse_seg_tokens(text: str) -> set[int]:
+    out: set[int] = set()
+    consumed_spans: list[tuple[int, int]] = []
+    for m in _SEG_RANGE_RE.finditer(text):
+        lo, hi = int(m.group(1)), int(m.group(2))
+        if 0 < lo <= hi <= 999 and (hi - lo) <= 50:
+            out.update(range(lo, hi + 1))
+            consumed_spans.append(m.span())
+    for m in _SEG_NUM_RE.finditer(text):
+        if any(s <= m.start() and m.end() <= e for s, e in consumed_spans):
+            continue
+        val = int(m.group(0))
+        if 0 < val <= 999:
+            out.add(val)
+    return out
+
+
+def _req_seg_indices(raw_seg: object) -> set[int]:
+    """从 `02-asset-requests.json` 的 `段` 字段提取段落号集合（纯函数）。
+
+    优先从显式 `段/段落/seg` 标记中提取（防止把 `第1章 · 段 10` 的章号 1 或日期误抽为段号）；
+    无显式标记时再退回纯数字/区间解析（如 `10`、`"4-7"`）。
+    """
+    if isinstance(raw_seg, bool) or raw_seg is None:
+        return set()
+    if isinstance(raw_seg, int):
+        return {raw_seg} if raw_seg > 0 else set()
+    text = _DATE_RE.sub(" ", str(raw_seg).strip())
+    if not text:
+        return set()
+    explicit = [m.group(1) for m in _EXPLICIT_SEG_RE.finditer(text)]
+    if explicit:
+        out: set[int] = set()
+        for chunk in explicit:
+            out.update(_parse_seg_tokens(chunk))
+        return out
+    return _parse_seg_tokens(text)
+
+
+def _motion_seg_set(clips_data: dict | None) -> set[int]:
+    """提取 `04-clips.json` 中已包含 `-motion.mp4` 片段的段号集合。"""
+    if not isinstance(clips_data, dict):
+        return set()
+    segs = clips_data.get("segments")
+    if not isinstance(segs, list):
+        return set()
+    out: set[int] = set()
+    for s in segs:
+        if not isinstance(s, dict):
+            continue
+        clips = s.get("clips") or []
+        if any(isinstance(c, dict) and is_motion_clip(c) for c in clips):
+            try:
+                out.add(int(s["index"]))
+            except (KeyError, TypeError, ValueError):
+                pass
+    return out
+
+
+def _is_motion_req_done(status: str) -> bool:
+    if not status:
+        return False
+    if _MOTION_REQ_PENDING_PREFIX_RE.match(status):
+        return False
+    if any(kw in status for kw in _MOTION_REQ_DONE_KEYWORDS):
+        return True
+    return bool(_MOTION_REQ_DONE_EN_RE.search(status))
+
+
+def pending_motion_requests(
+    episode: Path,
+    clips_data: dict | None = None,
+) -> list[dict]:
+    """读取 `02-asset-requests.json` 中尚未落实的动效登记项（坏文件免疫，零重依赖）。
+
+    产物即状态：若登记条目指向的段号已在 `clips_data` 出现 `-motion.mp4`，自动视为已落实剔除。
+    """
+    req_path = episode / "02-asset-requests.json"
+    if not req_path.is_file():
+        return []
+    try:
+        raw = json.loads(req_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return []
+    items = raw if isinstance(raw, list) else (raw.get("requests") if isinstance(raw, dict) else None)
+    if not isinstance(items, list):
+        return []
+
+    motion_segs = _motion_seg_set(clips_data)
+    pending: list[dict] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        status = str(item.get("状态") or item.get("status") or "").strip()
+        want = str(item.get("要什么画面") or item.get("want") or item.get("description") or "").strip()
+        kind = str(item.get("类型") or item.get("属性") or item.get("type") or "").strip()
+        combined = f"{status} {want} {kind}"
+        if "动效" not in combined and not _MOTION_WORD_RE.search(combined):
+            continue
+        if _MOTION_NEG_RE.search(combined):
+            continue
+        if _is_motion_req_done(status):
+            continue
+        raw_seg = item.get("段") if "段" in item else item.get("segment")
+        seg_ids = _req_seg_indices(raw_seg)
+        if seg_ids and (seg_ids & motion_segs):
+            continue
+        pending.append({
+            "seg": raw_seg,
+            "seg_ids": sorted(seg_ids),
+            "want": want,
+            "status": status,
+        })
+    return pending
+
+
+def _clean_seg_label(raw_seg: object, *, max_len: int = 18) -> str:
+    """单行清洗并截断登记段号标签，避免换行破坏输出并避免重复「段」字。"""
+    if raw_seg in (None, ""):
+        return "未标段"
+    cleaned = re.sub(r"\s+", " ", str(raw_seg)).strip()
+    if not cleaned:
+        return "未标段"
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max_len - 1] + "…"
+    return cleaned if "段" in cleaned else f"段 {cleaned}"
+
+
+def _short_source_label(source: str) -> str:
+    """将片源路径压成紧凑可读短名（限制目录与文件名长度，防极端中文撑爆缓冲）。"""
+    clean_src = re.sub(r"\s+", " ", source).strip()
+    p = Path(clean_src)
+    stem = p.stem
+    m = re.match(r"^(SP\d+)", stem)
+    parent = p.parent.name if p.parent and p.parent.name not in ("", ".", "patch_assets") else ""
+    if len(parent) > 12:
+        parent = parent[:11] + "…"
+    short = stem[:20] + ("…" if len(stem) > 20 else "")
+    if m and parent:
+        return f"{parent}/{short}"
+    return short
+
+
+def scan_motion_candidates(
+    data: dict,
+    episode: Path | None = None,
+    *,
+    long_still_s: float = STILL_LONG_S,
+) -> dict:
+    """扫描 `04-clips.json`（及可选 `02-asset-requests.json`）产出结构化动效候选观测（纯函数）。
+
+    高信号门槛（宁缺毋滥，防插播噪声）：
+    1. 段内无 `-motion.mp4`（已有动效段不重复提醒）；
+    2. 满足任一信号：静图片段 ≥ 2（多静图连切/密集静图）、单张静图占时 ≥ `long_still_s`、
+       或静图片段出现尾帧定格延展（`extend > 0`）。
+    """
+    segs = data.get("segments") if isinstance(data, dict) else []
+    if not isinstance(segs, list):
+        segs = []
+    motion_segs = _motion_seg_set(data)
+    requests = pending_motion_requests(episode, data) if episode is not None else []
+
+    still_segs = 0
+    still_clips = 0
+    candidates: list[dict] = []
+    for s in segs:
+        if not isinstance(s, dict):
+            continue
+        clips = [c for c in (s.get("clips") or []) if isinstance(c, dict)]
+        stills = [c for c in clips if is_still_clip(c)]
+        if not stills:
+            continue
+        still_segs += 1
+        still_clips += len(stills)
+        try:
+            seg_idx = int(s["index"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if seg_idx in motion_segs:
+            continue
+
+        durs = [float(c.get("dur") or 0.0) + float(c.get("extend") or 0.0) for c in stills]
+        max_dur = max(durs)
+        sum_dur = sum(durs)
+        has_ext = any(float(c.get("extend") or 0.0) > 0.0 for c in stills)
+
+        max_run = cur_run = 0
+        for c in clips:
+            if is_still_clip(c):
+                cur_run += 1
+                if cur_run > max_run:
+                    max_run = cur_run
+            else:
+                cur_run = 0
+
+        reasons: list[str] = []
+        if len(stills) >= 2:
+            if max_run >= 2 and max_run == len(stills):
+                reasons.append(f"连切{max_run}张静图")
+            elif max_run >= 2:
+                reasons.append(f"含{len(stills)}张静图(连切{max_run})")
+            else:
+                reasons.append(f"含{len(stills)}张静图")
+        if max_dur >= long_still_s:
+            reasons.append(f"单静图{max_dur:.1f}s")
+        if has_ext:
+            reasons.append("静图定格")
+        if not reasons:
+            continue
+
+        text_clean = re.sub(r"\s+", " ", str(s.get("text") or "")).strip()
+        sources = [_short_source_label(str(c.get("source") or "")) for c in stills if c.get("source")]
+        candidates.append({
+            "seg": seg_idx,
+            "still_count": len(stills),
+            "clip_count": len(clips),
+            "max_run": max_run,
+            "max_still_dur": round(max_dur, 2),
+            "sum_still_dur": round(sum_dur, 2),
+            "has_extend": has_ext,
+            "reasons": reasons,
+            "sources": sources,
+            "text": text_clean[:28],
+        })
+
+    candidates.sort(key=lambda r: (-r["sum_still_dur"], -r["still_count"], r["seg"]))
+    return {
+        "still_segs": still_segs,
+        "still_clips": still_clips,
+        "motion_segs": len(motion_segs),
+        "requests": requests,
+        "candidates": candidates,
+    }
+
+
+def format_motion_candidates(
+    report: dict,
+    *,
+    max_items: int = MOTION_CANDIDATES_MAX,
+    max_bytes: int = MOTION_BLOCK_MAX_BYTES,
+) -> str:
+    """将动效候选观测格式化为 `review` 末尾的紧凑清单；无信号返回空串（零噪声）。
+
+    严格执行 `max_bytes` UTF-8 字节上限，确保整块输出绝不把前方的 `open` / `--approve`
+    挤出 `jobs.py` 的 4096B `stdout_tail` 缓冲。
+    """
+    reqs = report.get("requests") or []
+    cands = report.get("candidates") or []
+    if not reqs and not cands:
+        return ""
+
+    still_segs = int(report.get("still_segs") or 0)
+    still_clips = int(report.get("still_clips") or 0)
+    motion_segs = int(report.get("motion_segs") or 0)
+    head_parts: list[str] = []
+    if still_segs > 0:
+        head_parts.append(f"静图 {still_segs} 段/{still_clips} 片段")
+    if cands:
+        head_parts.append(f"高信号 {len(cands)} 段")
+    if reqs:
+        head_parts.append(f"02待造登记 {len(reqs)} 条")
+    if motion_segs:
+        head_parts.append(f"已含动效 {motion_segs} 段")
+    header = f"◆ 动效候选（{' · '.join(head_parts)}）："
+    footer = (
+        "  → 移交 04-review.html 时从中挑 1–3 处最具视觉回报的顺附一句话动效提案，由人拍板（skills/make-motion-asset/SKILL.md）"
+    )
+
+    body_lines: list[str] = []
+    for r in reqs[:4]:
+        seg_lbl = _clean_seg_label(r.get("seg"), max_len=18)
+        want = re.sub(r"\s+", " ", str(r.get("want") or "")).strip()[:36]
+        body_lines.append(f"  [02登记] {seg_lbl} | {want}")
+    if len(reqs) > 4:
+        body_lines.append(f"  [02登记] …另有 {len(reqs) - 4} 条，见 02-asset-requests.json")
+
+    for c in cands[:max_items]:
+        reason_str = "/".join(c["reasons"])
+        src_hint = f" [{c['sources'][0]}]" if c.get("sources") else ""
+        txt = f"「{re.sub(r'\s+', ' ', str(c['text'])).strip()[:24]}」" if c.get("text") else ""
+        body_lines.append(
+            f"  段 {c['seg']:>3d} | {reason_str}（静图共{c['sum_still_dur']:.1f}s，{c['still_count']}/{c['clip_count']}片）"
+            f" {txt}{src_hint}"
+        )
+    if len(cands) > max_items:
+        body_lines.append(f"  …另有 {len(cands) - max_items} 段高信号静图")
+
+    # 按 UTF-8 字节上限安全装配：始终保住 header + footer，超出时提前截断并注明省略行数
+    kept: list[str] = [header]
+    footer_bytes = len(("\n" + footer).encode("utf-8"))
+    reserve_ellipsis = len("\n  …另有 999 条因输出上限省略".encode("utf-8"))
+    used = len(header.encode("utf-8"))
+    omitted = 0
+    for idx, line in enumerate(body_lines):
+        line_bytes = len(("\n" + line).encode("utf-8"))
+        has_more = idx < len(body_lines) - 1
+        needed = used + line_bytes + footer_bytes + (reserve_ellipsis if has_more else 0)
+        if needed > max_bytes:
+            omitted = len(body_lines) - idx
+            break
+        kept.append(line)
+        used += line_bytes
+    if omitted:
+        ellipsis_line = f"  …另有 {omitted} 条因输出上限省略"
+        if used + len(("\n" + ellipsis_line).encode("utf-8")) + footer_bytes <= max_bytes:
+            kept.append(ellipsis_line)
+    kept.append(footer)
+    return "\n".join(kept)
+
+
+def format_motion_brief(report: dict) -> str:
+    """将动效候选观测压缩为 `clips` 末尾的单行早报；无信号返回空串（零噪声）。"""
+    reqs = report.get("requests") or []
+    cands = report.get("candidates") or []
+    if not reqs and not cands:
+        return ""
+    parts: list[str] = []
+    if cands:
+        top_segs = "/".join(str(c["seg"]) for c in cands[:6])
+        more = "…" if len(cands) > 6 else ""
+        parts.append(
+            f"{report.get('still_segs', 0)} 段含静图（{len(cands)} 段长静图/多图，含段 {top_segs}{more}）"
+        )
+    if reqs:
+        parts.append(f"{len(reqs)} 条 02 待造动效登记")
+    return f"◆ 动效候选信号：{'；'.join(parts)}（跑 review 出审看页时附详细清单）"
 
 
 def _align_txt(seg: dict, audio_seg: dict | None, manifest_present: bool) -> str:
@@ -706,6 +1095,8 @@ def build(episode: Path) -> Path:
     }
     attn_segs = [s for s in segs if attn_map[s["index"]][0]]
     bad = [s for s in segs if s["status"] not in ("ok", "ok_extended")]
+    still_seg_cnt = sum(1 for s in segs if any(is_still_clip(c) for c in (s.get("clips") or [])))
+    motion_seg_cnt = len(_motion_seg_set(data))
     gen_at = datetime.now().strftime("%Y-%m-%d %H:%M")
 
     body = [
@@ -715,6 +1106,8 @@ def build(episode: Path) -> Path:
         f'{data["total_duration"]:.1f}s · 生成于 {gen_at}'
         + (f' · <span class="badge badge--danger">{len(bad)} 段阻断</span>' if bad else "")
         + (f' · <span class="badge badge--warn">{len(attn_segs)} 段需注意</span>' if attn_segs and len(attn_segs) != len(bad) else "")
+        + (f' · <span class="badge badge--info">静图 {still_seg_cnt} 段</span>' if still_seg_cnt else "")
+        + (f' · <span class="badge badge--info">动效 {motion_seg_cnt} 段</span>' if motion_seg_cnt else "")
         + "<br>看画面对不对得上上方这句口播。不对就报段号，别的不用管。</div>",
     ]
 
@@ -824,7 +1217,7 @@ def build(episode: Path) -> Path:
                 f'{html.escape(c.get("line") or "（无台词）")}</div>'
                 f'<div class="n">{html.escape(_clip_ep(c))} '
                 f'{_hhmmss(c["start"])} · {c["dur"]:.1f}s · {score_txt}'
-                f'{_presence_txt(c.get("presence"))}</div>'
+                f'{_presence_txt(c.get("presence"))}{_clip_media_badge(c)}</div>'
                 f'</div></div>')
         body.append("</div>")
 
@@ -996,6 +1389,13 @@ def main() -> int:
     print(f"{n} 张缩略图 → {dest}\n"
           f"  open '{dest}'\n"
           f"  看完没问题：python -m pipeline.review {a.episode} --approve")
+    try:
+        clips_data = json.loads((a.episode / "04-clips.json").read_text(encoding="utf-8"))
+        motion_block = format_motion_candidates(scan_motion_candidates(clips_data, a.episode))
+        if motion_block:
+            print(motion_block)
+    except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
+        print(f"WARN 动效候选扫描失败（已跳过）：{exc}", file=sys.stderr)
     return 0
 
 

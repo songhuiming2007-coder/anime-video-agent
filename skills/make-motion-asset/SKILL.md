@@ -8,7 +8,7 @@ description: 为某一段配音写一张程序化动效场景页（HTML，支持
 画面由程序画（Canvas 2D / WebGL2 / SVG），`tools/motion_render.py` 逐帧截图、合成与合约校验。动效是整期视频里的一个镜头，评判标准是切进前后相邻素材时能否自然承接色温、质感与叙事动机。
 
 ## 选点、边界与介入时机
-- **高回报选点**：开篇定调（前 5–10s）、静态核心物料 3D 物理空间舞台（替代扁平 `-still.mp4`）、强转折跨镜 2.5D/光学焊缝、无动态原片的静态插画分层视差、抽象原理与数据跨度。
+- **高回报选点**：开篇定调（前 5–10s）、静态核心物料 3D 物理空间舞台（替代扁平静图微动段，判据为 `04-clips.json` 的 `still: true` 或 `-still.mp4`，以 `review` 末尾机器候选清单为准）、强转折跨镜 2.5D/光学焊缝、无动态原片的静态插画分层视差、抽象原理与数据跨度。
 - **三条边界**：① 原片已有优质动态画面不截单帧重做 2.5D 抢戏；② 需读清文字/数据的网页与榜单截图不做大倾角或强虚化；③ 控制全片动效密度保反差。无独立无配音轨：可占满当段、同段多锚点吃进首尾几秒，或挂在前景 `## 音乐段` 的 `画面:` 上。
 - **时机**：02 仅登记 `02-asset-requests.json` 不空跑渲染；正式渲染在 03 配音后（推荐 04 初排后，便于 `--context` 抽真实前后切点帧）；短转场可用 `--duration` 单独定长。
 
@@ -56,4 +56,4 @@ python "$AVA_ROOT/tools/motion_render.py" motion/<名>.html --episode . --seg N 
     --splice motion/_scratch/splice-segN.mp4 --splice-bgm
 ```
 4. **连切复核**：先 `view_image` 看 `motion/_scratch/splice-segN-seams.png` 核对切入/切出两刀，再由人播放 `splice-segN.mp4` 确认。
-5. **入池重排**：`run_pipeline ingest_patch --anchor-only` → 从输出读真实池名与 `SPxx` 写入 `02-script.md` → `run_pipeline clips`。同帧数覆盖重渲直接重跑 `clips`；改帧数仅在池内无已打标检索素材时才用 `--reset`（否则换新文件名增量入池）。
+5. **入池重排**：无论普通期或企划卷，动效均按单段实测时长落当期 `patch_assets/<名>-motion.mp4`，经 `run_pipeline ingest_patch --anchor-only` 入本期补丁池 → 从输出读真实池名与 `SPxx` 写入 `02-script.md` → `run_pipeline clips`。同帧数覆盖重渲直接重跑 `clips`；改帧数仅在池内无已打标检索素材时才用 `--reset`（否则换新文件名增量入池）。

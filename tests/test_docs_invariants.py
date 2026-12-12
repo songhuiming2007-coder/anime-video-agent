@@ -292,4 +292,14 @@ def test_m4_phase0_and_write_script_live_action_invariants():
     assert "事实库" in script_rb
 
 
+def test_motion_candidate_docs_bound_to_review_output():
+    """动效候选口径守卫：05 移交规程与 pipeline scope 必须绑定 review 输出的「动效候选」清单，
+    不得退化回仅按 `-still.mp4` 文件名核查（企划池入库剥除该后缀，只写 still: true）。"""
+    for rel in ("config/agent/scopes/pipeline.md", "docs/runbook/05-timecode.md"):
+        text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        assert "动效候选" in text, f"{rel} 缺少对 review「动效候选」机器清单的引用"
+        assert "-still.mp4" not in text, f"{rel} 不得按 -still.mp4 文件名核查静图（企划池不带该后缀）"
+
+
+
 
