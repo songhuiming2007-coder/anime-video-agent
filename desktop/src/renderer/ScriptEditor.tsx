@@ -734,8 +734,12 @@ export function ScriptEditor({
               <button
                 type="button"
                 className="ui-btn ui-btn--ghost ui-btn--sm"
+                aria-expanded={checkExpanded}
                 onClick={() => setCheckExpanded((v) => !v)}
               >
+                <span className="ui-chev ui-chev--down" data-open={checkExpanded ? "1" : "0"}>
+                  <Icon name="chevron-down" size="sm" />
+                </span>
                 {checkExpanded ? "收起" : "展开全部"}
               </button>
               <button

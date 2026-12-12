@@ -1,8 +1,15 @@
 // Unified motion primitives: interruptible Disclosure (0fr <-> 1fr), sliding SegmentedBar pill,
-// compositor-only usePresence, fixed-track usePaneTransition, IconSwap, and VS-12-safe Collapsible.
+// compositor-only usePresence, fixed-track usePaneTransition, IconSwap, CheckMark, and VS-12-safe Collapsible.
 // Pure React + CSSOM (zero external deps, respects prefers-reduced-motion, VS-7 compliant).
 import { cloneElement, Fragment, isValidElement, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Icon } from "./icons";
+
+/** Single source of truth for JS motion timing (mirrors tokens.css --dur-*). */
+export const MOTION_PRESS = 90;
+export const MOTION_FAST = 100;
+export const MOTION_EXIT = 140;
+export const MOTION_BASE = 180;
+export const MOTION_ENTER = 240;
 
 /** Recursively strips data-testid and role from closing Disclosure snapshots while preserving element keys so exiting subtrees never unmount/remount. */
 export function stripClosingAttrs(node: ReactNode): ReactNode {
@@ -53,7 +60,7 @@ export type DisclosureState = "closed" | "opening" | "open" | "closing";
  * Uses double-rAF on fresh open so frame 1 paints the opening state before transitioning to open.
  * Instant under prefers-reduced-motion; interruptible mid-flight.
  */
-export function usePaneTransition(open: boolean, durMs = 240): DisclosureState {
+export function usePaneTransition(open: boolean, durMs = MOTION_ENTER): DisclosureState {
   const [state, setState] = useState<DisclosureState>(open ? "open" : "closed");
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -107,7 +114,7 @@ export function usePaneTransition(open: boolean, durMs = 240): DisclosureState {
  * Attaching the returned `ref` flushes initial closed style on fresh mount so enter plays on the very next frame
  * (~16ms, comfortably within VE-1's 120ms window); without `ref`, falls back to double-rAF.
  */
-export function usePresence(open: boolean, exitMs = 140): { mounted: boolean; status: "open" | "close"; ref: (node: HTMLElement | null) => void } {
+export function usePresence(open: boolean, exitMs = MOTION_EXIT): { mounted: boolean; status: "open" | "close"; ref: (node: HTMLElement | null) => void } {
   const [mounted, setMounted] = useState(open);
   const [status, setStatus] = useState<"open" | "close">(open ? "open" : "close");
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -250,7 +257,7 @@ export function Disclosure({
     timerRef.current = setTimeout(() => {
       timerRef.current = null;
       setState("closed");
-    }, 220);
+    }, MOTION_BASE + 30);
     return () => {
       if (timerRef.current !== null) {
         clearTimeout(timerRef.current);
@@ -469,6 +476,21 @@ export function SegmentedBar({
 }
 
 /**
+ * Optical checkmark slot with spring scale+opacity pop (zero reflow, shared across menus and lists).
+ */
+export function CheckMark({ checked, className }: { checked: boolean; className?: string }) {
+  return (
+    <span
+      className={["ui-check-slot", className].filter(Boolean).join(" ")}
+      data-checked={checked ? "1" : "0"}
+      aria-hidden="true"
+    >
+      <Icon name="check" size="sm" />
+    </span>
+  );
+}
+
+/**
  * Subtle tactile bump when a numeric count changes after initial mount.
  * Returns a transient "1" flag for 190ms when value changes (0ms on reduced-motion).
  */
@@ -481,9 +503,59 @@ export function useCountBump(value: number | string): boolean {
     prev.current = value;
     if (prefersReducedMotion()) return;
     setBump(true);
-    const t = setTimeout(() => setBump(false), 190);
+    const t = setTimeout(() => setBump(false), MOTION_BASE + 10);
     return () => clearTimeout(t);
   }, [value]);
 
   return bump;
+}
+
+/**
+ * Keeps a refresh icon spinning for at least one crisp revolution (~320ms) on manual click
+ * so fast local refreshes still give unmistakable tactile feedback.
+ */
+export function useSpinPulse(active: boolean, minMs = 320): boolean {
+  const [pulsing, setPulsing] = useState(false);
+  const startedAtRef = useRef<number | null>(null);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    if (active) {
+      if (prefersReducedMotion()) {
+        setPulsing(true);
+        return;
+      }
+      startedAtRef.current = Date.now();
+      setPulsing(true);
+      return;
+    }
+    if (startedAtRef.current === null || prefersReducedMotion()) {
+      startedAtRef.current = null;
+      setPulsing(false);
+      return;
+    }
+    const remain = Math.max(0, minMs - (Date.now() - startedAtRef.current));
+    if (remain === 0) {
+      startedAtRef.current = null;
+      setPulsing(false);
+      return;
+    }
+    timerRef.current = setTimeout(() => {
+      timerRef.current = null;
+      startedAtRef.current = null;
+      setPulsing(false);
+    }, remain);
+    return () => {
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    };
+  }, [active, minMs]);
+
+  return active || pulsing;
 }

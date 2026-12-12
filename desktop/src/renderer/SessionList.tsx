@@ -195,7 +195,9 @@ export function SessionList({
           <div className="ui-skeleton ui-skeleton--sm" />
         </div>
       )}
-      {rows?.map((r) => {
+      {rows !== null && (
+        <div className="ui-fade-swap">
+        {rows.map((r) => {
         const title = r.title || "（没有用户消息）";
         const prev = seen.current.get(r.sid);
         const swapped = prev !== undefined && prev !== title;
@@ -333,6 +335,8 @@ export function SessionList({
           </div>
         );
       })}
+        </div>
+      )}
       <Disclosure open={undoItem !== null} keepLastContent>
         {undoItem && (
           <div className="ep-trash-undo ui-card-enter" data-testid="session-undo">

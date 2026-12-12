@@ -25,7 +25,7 @@ import {
 import { copyText, useCodeCopyButtons } from "./copy";
 import { FloatingAnchor, type VirtualRect } from "./floating";
 import { Icon, type IconName } from "./icons";
-import { Disclosure, IconSwap, prefersReducedMotion, usePresence } from "./motion";
+import { Disclosure, IconSwap, MOTION_BASE, MOTION_EXIT, prefersReducedMotion, SegmentedBar, useCountBump, usePresence } from "./motion";
 import { Badge, StateView } from "./ui";
 
 export type PreviewTarget =
@@ -106,11 +106,19 @@ function Head({ rel, kind }: { rel: string; kind: PreviewKind | "dir" }) {
   );
 }
 
+export interface PreviewQuickAction {
+  id: string;
+  label: string;
+  icon: IconName;
+  onClick: () => void;
+}
+
 /** `head=false`：外面已有文件切换器当标题（D49-A S4），不再重复一行文件名 */
 export function PreviewPane({
   target,
   head = true,
   hasEpisode = false,
+  quickActions = [],
   visible = true,
   onPickFile,
   annotations = [],
@@ -122,6 +130,8 @@ export function PreviewPane({
   target: PreviewTarget | null;
   head?: boolean;
   hasEpisode?: boolean;
+  /** 空态快捷直达当前工序核心文件（按存在性与工序由宿主筛选，只出确定性已有项） */
+  quickActions?: readonly PreviewQuickAction[];
   /** 预览面板当前是否处于可见展开态（⌘J 收起时不卸载，用于收起批注浮层并禁用 Space 平移接管） */
   visible?: boolean;
   onPickFile?: (dirRel: string, fileName: string) => void;
@@ -135,6 +145,22 @@ export function PreviewPane({
     return (
       <div className="preview-body">
         <StateView kind="empty" title={hasEpisode ? "在顶部选择本期产物文件查看" : "选择一期或文件后可在这里预览"} />
+        {hasEpisode && quickActions.length > 0 && (
+          <div className="preview-empty-actions ui-fade-swap" data-testid="preview-quick-actions">
+            {quickActions.map((act) => (
+              <button
+                key={act.id}
+                type="button"
+                className="ui-btn ui-btn--sm"
+                data-testid="preview-quick-action"
+                onClick={act.onClick}
+              >
+                <Icon name={act.icon} size="sm" />
+                {act.label}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
     );
   }
@@ -506,11 +532,13 @@ function ImagePreview({
   const pointerInWrapRef = useRef(false);
   const spacePanActiveRef = useRef(false);
   const [view, setView] = useState({ z: 1, x: 0, y: 0 });
+  const viewRef = useRef(view);
+  viewRef.current = view;
   const [mode, setMode] = useState<"annotate" | "pan">(() => (canAnnotate ? "annotate" : "pan"));
   const [spacePan, setSpacePan] = useState(false);
   const [showBoxes, setShowBoxes] = useState(true);
   const [dragging, setDragging] = useState(false);
-  const [resetting, setResetting] = useState(false);
+  const [imgLoaded, setImgLoaded] = useState(false);
   const [imgErr, setImgErr] = useState(false);
   const [wrapSize, setWrapSize] = useState({ w: 0, h: 0 });
   const [natSize, setNatSize] = useState({ w: 0, h: 0 });
@@ -520,6 +548,8 @@ function ImagePreview({
   const [editingPin, setEditingPin] = useState(false);
   const [editText, setEditText] = useState("");
   const [capWarn, setCapWarn] = useState<string | null>(null);
+  const [deletedAnnot, setDeletedAnnot] = useState<ImageAnnotation | null>(null);
+  const deleteUndoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // ⌘J 收起预览栏时不卸载组件：必须立即关闭 Portal 浮层与 Space 平移态，防止浮层悬空残留
   useEffect(() => {
@@ -538,21 +568,45 @@ function ImagePreview({
     | { kind: "draw"; id: number; sx: number; sy: number; startNx: number; startNy: number }
     | null
   >(null);
-  const resetTimer = useRef<number | null>(null);
+  const resetRafRef = useRef<number | null>(null);
 
+  const cancelResetAnim = () => {
+    if (resetRafRef.current !== null) {
+      window.cancelAnimationFrame(resetRafRef.current);
+      resetRafRef.current = null;
+    }
+  };
+
+  /** 可打断 rAF 阻尼插值复位：图片、SVG 框选与角标逐帧同步归位，零错位 */
   const reset = () => {
-    setResetting(true);
-    setView({ z: 1, x: 0, y: 0 });
-    if (resetTimer.current !== null) window.clearTimeout(resetTimer.current);
-    resetTimer.current = window.setTimeout(() => {
-      resetTimer.current = null;
-      setResetting(false);
-    }, 240);
+    cancelResetAnim();
+    if (prefersReducedMotion()) {
+      setView({ z: 1, x: 0, y: 0 });
+      return;
+    }
+    const from = viewRef.current;
+    const t0 = performance.now();
+    const tick = (now: number) => {
+      const p = Math.min(1, (now - t0) / MOTION_BASE);
+      const ease = 1 - (1 - p) ** 3;
+      setView({
+        z: from.z + (1 - from.z) * ease,
+        x: from.x * (1 - ease),
+        y: from.y * (1 - ease),
+      });
+      if (p < 1) {
+        resetRafRef.current = window.requestAnimationFrame(tick);
+      } else {
+        resetRafRef.current = null;
+      }
+    };
+    resetRafRef.current = window.requestAnimationFrame(tick);
   };
 
   useEffect(() => {
     return () => {
-      if (resetTimer.current !== null) window.clearTimeout(resetTimer.current);
+      cancelResetAnim();
+      if (deleteUndoTimerRef.current !== null) clearTimeout(deleteUndoTimerRef.current);
     };
   }, []);
 
@@ -621,7 +675,7 @@ function ImagePreview({
     if (!el) return;
     const onWheel = (e: globalThis.WheelEvent) => {
       e.preventDefault();
-      setResetting(false);
+      cancelResetAnim();
       const rect = el.getBoundingClientRect();
       const cx = e.clientX - (rect.left + rect.width / 2);
       const cy = e.clientY - (rect.top + rect.height / 2);
@@ -676,7 +730,7 @@ function ImagePreview({
     if ((e.target as HTMLElement).closest("button")) return;
     const wantPan = e.button === 1 || (e.button === 0 && effectivePan);
     if (wantPan) {
-      setResetting(false);
+      cancelResetAnim();
       e.currentTarget.setPointerCapture(e.pointerId);
       drag.current = { kind: "pan", id: e.pointerId, sx: e.clientX, sy: e.clientY, ox: view.x, oy: view.y };
       setDragging(true);
@@ -687,7 +741,7 @@ function ImagePreview({
     if (!wrapEl) return;
     const pt = clientToNormalized(e.clientX, e.clientY, wrapEl.getBoundingClientRect(), imgRect);
     if (!pt) return;
-    setResetting(false);
+    cancelResetAnim();
     setActivePinId(null);
     setEditingPin(false);
     setDraftPopover(null);
@@ -766,7 +820,9 @@ function ImagePreview({
   };
 
   const moved = Math.abs(view.z - 1) > 0.005 || Math.abs(view.x) > 0.5 || Math.abs(view.y) > 0.5;
-  const pill = usePresence(moved, 140);
+  const pill = usePresence(moved, MOTION_EXIT);
+  const currentBump = useCountBump(currentItems.length);
+  const totalBump = useCountBump(annotations.length);
   const draftAnchorRect = visible && draftPopover ? toClampedVirtualRect(draftPopover.box, imgRect, wrapRef.current) : null;
   const activePinAnchorRect = visible && activePin ? toClampedVirtualRect(activePin.item, imgRect, wrapRef.current) : null;
   const previewDrawBox = drawBox ?? draftPopover?.box ?? null;
@@ -779,7 +835,7 @@ function ImagePreview({
     <div ref={stageRef} className="image-stage">
       {canAnnotate && (
         <div className="image-toolbar" data-testid="image-annot-toolbar">
-          <div className="ui-seg" role="group" aria-label="图片交互模式">
+          <SegmentedBar activeKey={mode} label="图片交互模式">
             <button
               type="button"
               aria-pressed={mode === "annotate"}
@@ -798,7 +854,7 @@ function ImagePreview({
               <Icon name="hand" size="sm" />
               平移
             </button>
-          </div>
+          </SegmentedBar>
           <span className="image-toolbar-hint">
             {mode === "annotate" ? "拖拽框选 · 按住空格平移 · 滚轮缩放" : "拖拽平移 · 双击复位 · 滚轮缩放"}
           </span>
@@ -812,8 +868,14 @@ function ImagePreview({
               title={showBoxes ? "暂时隐藏框选标记" : "显示框选标记"}
               onClick={() => setShowBoxes((v) => !v)}
             >
-              <Icon name={showBoxes ? "eye" : "eye-off"} size="sm" />
-              本图 {currentItems.length} 处
+              <IconSwap
+                active={showBoxes ? "on" : "off"}
+                items={[
+                  { key: "on", icon: <Icon name="eye" size="sm" /> },
+                  { key: "off", icon: <Icon name="eye-off" size="sm" /> },
+                ]}
+              />
+              本图 <span className="ui-count" data-bump={currentBump ? "1" : undefined}>{currentItems.length}</span> 处
             </button>
           )}
           {annotations.length > 0 && (
@@ -824,27 +886,68 @@ function ImagePreview({
               title="跳转到输入框查看并发送全部图片批注"
               onClick={() => onFocusComposer?.()}
             >
-              待发 {annotations.length}/{MAX_REGION_COMMENTS_PER_MESSAGE}（{countUniqueImages(annotations)} 图）
+              待发 <span className="ui-count" data-bump={totalBump ? "1" : undefined}>{annotations.length}/{MAX_REGION_COMMENTS_PER_MESSAGE}</span>（{countUniqueImages(annotations)} 图）
             </button>
           )}
         </div>
       )}
-      {capWarn && (
-        <div className="image-annot-warn" role="alert" data-testid="image-annot-warn">
-          <Icon name="alert" size="sm" />
-          <span>{capWarn}</span>
-          <span className="spacer" />
-          <button type="button" className="ui-btn ui-btn--ghost ui-btn--sm ui-btn--icon" aria-label="关闭提示" onClick={() => setCapWarn(null)}>
-            <Icon name="close" size="sm" />
-          </button>
-        </div>
-      )}
+      <Disclosure open={capWarn !== null} keepLastContent>
+        {capWarn && (
+          <div className="image-annot-warn ui-error-shake" role="alert" data-testid="image-annot-warn">
+            <Icon name="alert" size="sm" />
+            <span>{capWarn}</span>
+            <span className="spacer" />
+            <button type="button" className="ui-btn ui-btn--ghost ui-btn--sm ui-btn--icon" aria-label="关闭提示" onClick={() => setCapWarn(null)}>
+              <Icon name="close" size="sm" />
+            </button>
+          </div>
+        )}
+      </Disclosure>
+      <Disclosure open={deletedAnnot !== null} keepLastContent>
+        {deletedAnnot && (
+          <div className="composer-undo-bar ui-card-enter" role="status" data-testid="image-annot-undo">
+            <Icon name="info" size="sm" />
+            <span className="composer-undo-text">已删除区域批注</span>
+            <button
+              type="button"
+              className="ui-btn ui-btn--ghost ui-btn--sm"
+              data-testid="image-annot-undo-btn"
+              onClick={() => {
+                if (deleteUndoTimerRef.current !== null) {
+                  clearTimeout(deleteUndoTimerRef.current);
+                  deleteUndoTimerRef.current = null;
+                }
+                const saved = deletedAnnot;
+                setDeletedAnnot(null);
+                const err = onAddAnnotation?.(saved);
+                if (err) setCapWarn(err);
+              }}
+            >
+              <Icon name="undo" size="sm" />
+              撤销
+            </button>
+            <button
+              type="button"
+              className="ui-btn ui-btn--ghost ui-btn--sm ui-btn--icon"
+              aria-label="关闭撤销提示"
+              onClick={() => {
+                if (deleteUndoTimerRef.current !== null) {
+                  clearTimeout(deleteUndoTimerRef.current);
+                  deleteUndoTimerRef.current = null;
+                }
+                setDeletedAnnot(null);
+              }}
+            >
+              <Icon name="close" size="sm" />
+            </button>
+          </div>
+        )}
+      </Disclosure>
       <div
         ref={wrapRef}
         className="image-wrap"
         data-mode={effectivePan ? "pan" : "annotate"}
         data-dragging={dragging ? "1" : "0"}
-        data-resetting={resetting ? "1" : "0"}
         onPointerEnter={() => {
           pointerInWrapRef.current = true;
         }}
@@ -865,28 +968,36 @@ function ImagePreview({
           alt=""
           draggable={false}
           data-testid="image"
-          onLoad={(e) => setNatSize({ w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight })}
+          data-loaded={imgLoaded ? "1" : "0"}
+          onLoad={(e) => {
+            setNatSize({ w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight });
+            setImgLoaded(true);
+          }}
           onError={() => setImgErr(true)}
           style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.z})` }}
         />
-        {canAnnotate && imgRect.width > 0 && imgRect.height > 0 && (showBoxes || previewDrawBox !== null) && (
-          <svg className="image-annot-svg" aria-hidden="true" data-testid="image-annot-svg">
-            {showBoxes &&
-              currentItems.map(({ item }) => {
-                const r = normBoxToDisplayRect(item, imgRect);
-                const active = activePinId === item.id;
-                return (
-                  <rect
-                    key={item.id}
-                    x={r.left}
-                    y={r.top}
-                    width={Math.max(1, r.width)}
-                    height={Math.max(1, r.height)}
-                    rx={3}
-                    className={active ? "image-annot-rect image-annot-rect--active" : "image-annot-rect"}
-                  />
-                );
-              })}
+        {canAnnotate && imgRect.width > 0 && imgRect.height > 0 && (currentItems.length > 0 || previewDrawBox !== null) && (
+          <svg
+            className="image-annot-svg"
+            aria-hidden="true"
+            data-testid="image-annot-svg"
+            data-hidden={!showBoxes && previewDrawBox === null ? "1" : "0"}
+          >
+            {showBoxes && currentItems.map(({ item }) => {
+              const r = normBoxToDisplayRect(item, imgRect);
+              const active = activePinId === item.id;
+              return (
+                <rect
+                  key={item.id}
+                  x={r.left}
+                  y={r.top}
+                  width={Math.max(1, r.width)}
+                  height={Math.max(1, r.height)}
+                  rx={3}
+                  className={active ? "image-annot-rect image-annot-rect--active" : "image-annot-rect"}
+                />
+              );
+            })}
             {previewDrawBox && (() => {
               const r = normBoxToDisplayRect(previewDrawBox, imgRect);
               return (
@@ -902,8 +1013,8 @@ function ImagePreview({
             })()}
           </svg>
         )}
-        {canAnnotate && showBoxes && imgRect.width > 0 && imgRect.height > 0 && (
-          <div className="image-annot-pins">
+        {canAnnotate && currentItems.length > 0 && imgRect.width > 0 && imgRect.height > 0 && (
+          <div className="image-annot-pins" data-hidden={showBoxes ? "0" : "1"} inert={!showBoxes}>
             {currentItems.map(({ item, globalIdx }) => {
               const r = normBoxToDisplayRect(item, imgRect);
               const pos = computePinPlacement(r, wrapSize.w, wrapSize.h);
@@ -1116,8 +1227,15 @@ function ImagePreview({
                       className="ui-btn ui-btn--ghost ui-btn--sm image-annot-del-btn"
                       data-testid="image-annot-delete-btn"
                       onClick={() => {
-                        onDeleteAnnotation?.(activePin.item.id);
+                        const { id, ...saved } = activePin.item;
+                        onDeleteAnnotation?.(id);
                         setActivePinId(null);
+                        if (deleteUndoTimerRef.current !== null) clearTimeout(deleteUndoTimerRef.current);
+                        setDeletedAnnot(saved);
+                        deleteUndoTimerRef.current = setTimeout(() => {
+                          deleteUndoTimerRef.current = null;
+                          setDeletedAnnot(null);
+                        }, 5000);
                       }}
                     >
                       <Icon name="trash" size="sm" />

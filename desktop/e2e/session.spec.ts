@@ -143,7 +143,7 @@ test("TX-D47 请求卡正文按原样换行（写稿 diff 可读）；参数原�
     await expect(text).toHaveText(cardText);
     expect(await text.evaluate((el) => getComputedStyle(el).whiteSpace)).toBe("pre-wrap");
     const fields = L.page.getByTestId("request-card-fields");
-    expect(await fields.evaluate((d) => (d as HTMLDetailsElement).open)).toBe(false);
+    await expect(fields).toHaveAttribute("data-open", "0");
     await expect(fields.getByText("整篇原文")).toBeHidden();
   });
 });

@@ -433,7 +433,7 @@ export function FinalizeInputs({
             <div className="ui-skeleton ui-skeleton--md" />
           </div>
         ) : (
-          <div className="cover-grid" data-testid="cover-select" role="radiogroup" aria-label="封面">
+          <div className="cover-grid ui-fade-swap" data-testid="cover-select" role="radiogroup" aria-label="封面">
             {covers.map((c) => (
               <label key={c.rel} className="cover-opt" data-testid="cover-opt" data-rel={c.rel}>
                 <input
@@ -656,13 +656,7 @@ export function RequestCard({ convKey, req, rpc, disabled, focusApprove = false,
         </>
       )}
       {fieldEntries.length > 0 && (
-        <details className="request-card-fields" data-testid="request-card-fields">
-          <summary>
-            <span className="ui-chev">
-              <Icon name="chevron-right" size="sm" />
-            </span>
-            <span>参数原文</span>
-          </summary>
+        <Collapsible className="request-card-fields" testId="request-card-fields" keepMounted summary="参数原文">
           <ul className="fingerprints ui-kv">
             {fieldEntries.map(([k, v]) => (
               <li key={k}>
@@ -671,7 +665,7 @@ export function RequestCard({ convKey, req, rpc, disabled, focusApprove = false,
               </li>
             ))}
           </ul>
-        </details>
+        </Collapsible>
       )}
       <Disclosure open={feedbackAllowed && feedbackOpen}>
         <label className="ui-field">
@@ -785,7 +779,7 @@ export function RequestCard({ convKey, req, rpc, disabled, focusApprove = false,
         )}
         {focusedDecision !== null && options.includes(focusedDecision) && !busy && (
           // 提示放在按钮外，仅当按钮真正聚焦时显示，按钮文字只取 options 的标签（H-4）
-          <span className="muted request-enter-hint" data-testid="request-enter-hint">⏎ {DECISION_LABEL[focusedDecision] ?? focusedDecision}</span>
+          <span key={focusedDecision} className="muted request-enter-hint ui-fade-swap" data-testid="request-enter-hint">⏎ {DECISION_LABEL[focusedDecision] ?? focusedDecision}</span>
         )}
         {busy && (
           <span className="notice">

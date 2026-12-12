@@ -126,11 +126,13 @@ export function NewEpisodeForm({
           placeholder={todayPlaceholder(datePrefix)}
         />
       </label>
-      {name.trim() !== "" && finalName !== name.trim() && (
-        <div className="new-episode-preview" data-testid="episode-name-preview">
-          目录名：{finalName}
-        </div>
-      )}
+      <Disclosure open={name.trim() !== "" && finalName !== name.trim()} keepLastContent>
+        {name.trim() !== "" && finalName !== name.trim() && (
+          <div className="new-episode-preview" data-testid="episode-name-preview">
+            目录名：{finalName}
+          </div>
+        )}
+      </Disclosure>
       <label className="new-episode-check">
         <input
           type="checkbox"

@@ -29,14 +29,14 @@ import { isScriptDirty, ScriptEditor } from "./ScriptEditor";
 import { VoicePanel } from "./VoicePanel";
 import { healthAlerts, ModelControls, modelInfo, readyInfo, SessionHeader, SessionNotes, type ModelOpenReq } from "./SessionHeader";
 import { FloatingPopover, FloatingTooltip, TooltipGroup } from "./floating";
-import { Collapsible, Disclosure, SegmentedBar, useCountBump, usePaneTransition, usePresence } from "./motion";
+import { CheckMark, Collapsible, Disclosure, MOTION_ENTER, MOTION_EXIT, SegmentedBar, useCountBump, usePaneTransition, usePresence } from "./motion";
 import { CopyButton } from "./copy";
-import { Icon } from "./icons";
+import { Icon, type IconName } from "./icons";
 import { NewEpisodeForm, NewProjectForm, NewVolumeForm } from "./NewEpisodeForm";
 import { clampLeft, effectivePreviewW, gridColumns, LEFT_DEFAULT, LEFT_MAX, LEFT_MIN, previewMax, PREVIEW_MIN, type Layout } from "./layout";
 import { Splitter } from "./Splitter";
 import { SessionList, titleTick } from "./SessionList";
-import { PreviewPane, type PreviewTarget } from "./PreviewPane";
+import { PreviewPane, type PreviewQuickAction, type PreviewTarget } from "./PreviewPane";
 import { PreviewSwitcher } from "./PreviewSwitcher";
 import { generatingOf } from "../shared/artifactGroups";
 import { errText, RpcClient } from "./rpc";
@@ -204,7 +204,7 @@ function Main() {
     paneAnimTimer.current = setTimeout(() => {
       paneAnimTimer.current = null;
       setPaneAnimating(false);
-    }, 250);
+    }, MOTION_ENTER + 10);
   }, []);
   useEffect(() => () => { if (paneAnimTimer.current !== null) clearTimeout(paneAnimTimer.current); }, []);
   const mainRef = useRef<HTMLDivElement | null>(null);
@@ -216,9 +216,9 @@ function Main() {
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
-  const leftState = usePaneTransition(layout.leftOpen, 240);
-  const previewState = usePaneTransition(layout.previewOpen, 240);
-  const previewRail = usePresence(!layout.previewOpen, 140);
+  const leftState = usePaneTransition(layout.leftOpen, MOTION_ENTER);
+  const previewState = usePaneTransition(layout.previewOpen, MOTION_ENTER);
+  const previewRail = usePresence(!layout.previewOpen, MOTION_EXIT);
   const setPreviewOpen = useCallback((open: boolean) => {
     pulsePaneAnim();
     setLayout((l) => ({ ...l, previewOpen: open }));
@@ -664,6 +664,92 @@ function Main() {
   fetchConvRef.current = fetchConv;
 
   const reachOk = health?.reach === "ok";
+  // 预览区空态快捷入口：只读一次当前期顶层条目，按当前工序挑 1–2 个确实存在的核心产物直达
+  const [epRootEntries, setEpRootEntries] = useState<readonly TreeEntry[]>([]);
+  useEffect(() => {
+    if (showIdea || active === null || !reachOk || preview !== null) {
+      if (showIdea || active === null) setEpRootEntries([]);
+      return;
+    }
+    let alive = true;
+    const targetEp = active;
+    void rpc.call<TreeEntry[]>("tree.list", { epKey: targetEp, relDir: "" }).then(
+      (es) => {
+        if (alive && activeRef.current === targetEp) setEpRootEntries(es);
+      },
+      () => {
+        if (alive && activeRef.current === targetEp) setEpRootEntries([]);
+      },
+    );
+    return () => {
+      alive = false;
+    };
+  }, [active, showIdea, reachOk, preview, treeBump]);
+
+  const previewQuickActions: PreviewQuickAction[] = (() => {
+    if (showIdea || active === null || preview !== null || epRootEntries.length === 0) return [];
+    const byName = new Map(epRootEntries.map((e) => [e.name, e]));
+    const stepStr = ep?.status.ok ? ep.status.value.current_step : "";
+    const wantOrder: readonly string[] =
+      /^(06|07|08|09)/.test(stepStr)
+        ? ["06-final.mp4", "07-titles.md", "04-review.html", "02-script.md"]
+        : /^(04|05)/.test(stepStr)
+          ? ["04-review.html", "04-clips.json", "03-audio", "02-script.md"]
+          : /^(03)/.test(stepStr)
+            ? ["03-audio", "02-script.md", "01-topic.md"]
+            : ["02-script.md", "01-topic.md", "03-audio", "04-review.html"];
+    const meta: Record<string, { label: string; icon: IconName; kind: "file" | "dir" }> = {
+      "01-topic.md": { label: "选题 01-topic.md", icon: "file", kind: "file" },
+      "02-script.md": { label: "文稿 02-script.md", icon: "pen", kind: "file" },
+      "03-audio": { label: "顺听配音 03-audio", icon: "wave", kind: "dir" },
+      "04-review.html": { label: "审看页 04-review.html", icon: "file", kind: "file" },
+      "04-clips.json": { label: "排片 04-clips.json", icon: "file", kind: "file" },
+      "06-final.mp4": { label: "成片 06-final.mp4", icon: "film", kind: "file" },
+      "07-titles.md": { label: "标题 07-titles.md", icon: "file", kind: "file" },
+    };
+    const out: PreviewQuickAction[] = [];
+    const epKeyNow = active;
+    for (const name of wantOrder) {
+      if (out.length >= 2) break;
+      const entry = byName.get(name);
+      const fromDraft = name === "02-script.md" && !entry && byName.has("02-script.draft.md");
+      if (!entry && !fromDraft) continue;
+      const m = meta[name];
+      if (!m) continue;
+      out.push({
+        id: name,
+        label: fromDraft ? "从草稿编辑文稿" : m.label,
+        icon: m.icon,
+        onClick: () => {
+          if (m.kind === "dir") {
+            void rpc.call<TreeEntry[]>("tree.list", { epKey: epKeyNow, relDir: name }).then(
+              (sub) =>
+                pickHuman({
+                  kind: "dir",
+                  root: "episodes",
+                  rel: `${epKeyNow}/${name}`,
+                  entries: sub.filter((x) => x.kind === "file").map((x) => x.name),
+                }),
+              () => undefined,
+            );
+          } else {
+            pickHuman({ kind: "file", root: "episodes", rel: `${epKeyNow}/${name}`, size: entry?.size ?? null });
+          }
+        },
+      });
+    }
+    return out;
+  })();
+
+  const showSessions = useCallback(() => {
+    if (!layoutRef.current.leftOpen) {
+      pulsePaneAnim();
+      setLayout((l) => ({ ...l, leftOpen: true }));
+    }
+    requestAnimationFrame(() => {
+      document.querySelector('[data-testid="session-list"]')?.scrollIntoView({ block: "nearest" });
+    });
+  }, [pulsePaneAnim]);
   /** Spec 11 的深度组件按预览目标长出：02.5 编辑器长在 02-script.md 的 .md 预览旁；03.5 顺听面板替下 03-audio 队列 */
   const editorTarget = !showIdea && active !== null && preview?.kind === "file" && preview.root === "episodes" && preview.rel === `${active}/02-script.md`;
   // 03-audio 目标有两个来源：自动呼出（STOP_PREVIEW 的 rel 不带期名前缀）与产物树行（带期名前缀）
@@ -903,6 +989,7 @@ function Main() {
             onEnded={() => fetchConvRef.current(convKey, true)}
             onOpenLogin={openLogin}
             onCompact={() => setPrefillReq((p) => ({ text: "/compact", n: (p?.n ?? 0) + 1 }))}
+            onShowSessions={showSessions}
             title={headerTitle}
             ep={ep}
             leftOpen={layout.leftOpen}
@@ -950,25 +1037,31 @@ function Main() {
             }
           />
           {/* S8-R23：与 .main.stale 同一条件（不引入新判定），与 reach-banner 分工不同——横幅说原因，这里标出哪些区域是旧数据 */}
-          {!reachOk && (
-            <div className="stale-note">
-              <span className="ui-badge" data-testid="stale-mark">
-                陈旧
-              </span>
-            </div>
-          )}
+          <Disclosure open={!reachOk} keepLastContent>
+            {!reachOk && (
+              <div className="stale-note">
+                <span className="ui-badge" data-testid="stale-mark">
+                  陈旧
+                </span>
+              </div>
+            )}
+          </Disclosure>
           {!showIdea && activeProject !== null && <ProjectHeader p={activeProjObj} projKey={activeProject} />}
           <div className="conv">
-            {justCreated !== null && justCreated.epKey === active && !showIdea && (
-              <div className="conv-note ui-card-enter" data-testid="idea-note" data-migrated={justCreated.migrated ? "1" : "0"}>
-                {justCreated.migrated ? `已带入选题会话记录（${justCreated.messages} 条消息）` : "选题会话的讨论不会带入本期；需要的要点可在这里说明"}
-              </div>
-            )}
-            {showIdea && ideaCarriedTo !== null && (conv?.phase ?? "none") === "none" && (
-              <div className="conv-note ui-card-enter" data-testid="idea-carried">
-                已带入 {ideaCarriedTo}
-              </div>
-            )}
+            <Disclosure open={justCreated !== null && justCreated.epKey === active && !showIdea} keepLastContent>
+              {justCreated !== null && justCreated.epKey === active && !showIdea && (
+                <div className="conv-note ui-card-enter" data-testid="idea-note" data-migrated={justCreated.migrated ? "1" : "0"}>
+                  {justCreated.migrated ? `已带入选题会话记录（${justCreated.messages} 条消息）` : "选题会话的讨论不会带入本期；需要的要点可在这里说明"}
+                </div>
+              )}
+            </Disclosure>
+            <Disclosure open={showIdea && ideaCarriedTo !== null && (conv?.phase ?? "none") === "none"} keepLastContent>
+              {showIdea && ideaCarriedTo !== null && (conv?.phase ?? "none") === "none" && (
+                <div className="conv-note ui-card-enter" data-testid="idea-carried">
+                  已带入 {ideaCarriedTo}
+                </div>
+              )}
+            </Disclosure>
             <ConversationPane
               key={`conv:${convKey}`}
               rows={rows}
@@ -1144,6 +1237,7 @@ function Main() {
                       key={active ?? "-"}
                       target={preview}
                       hasEpisode={Boolean(ep && !showIdea && active !== null)}
+                      quickActions={previewQuickActions}
                       head={!(ep && !showIdea && active !== null)}
                       visible={layout.previewOpen && previewState === "open"}
                       annotations={regionCommentsByConv[convKey] ?? EMPTY_REGION_COMMENTS}
@@ -1360,7 +1454,9 @@ function ThemeMenu({
               <Icon name="terminal" size="sm" />
               <span className="ui-row-title">展开全部工具详情</span>
               <kbd className="ui-kbd">⌃O</kbd>
-              <span className="model-pop-check">{toolsExpanded && <Icon name="check" size="sm" />}</span>
+              <span className="model-pop-check">
+                <CheckMark checked={toolsExpanded} />
+              </span>
             </button>
             <button
               type="button"
@@ -1372,7 +1468,9 @@ function ThemeMenu({
               <Icon name="sparkles" size="sm" />
               <span className="ui-row-title">常驻展开思考过程</span>
               <kbd className="ui-kbd">⌃T</kbd>
-              <span className="model-pop-check">{thinkingExpanded && <Icon name="check" size="sm" />}</span>
+              <span className="model-pop-check">
+                <CheckMark checked={thinkingExpanded} />
+              </span>
             </button>
           </div>
           <div className="theme-pop-foot">
@@ -1826,6 +1924,9 @@ function Timeline({ ep, open, onToggle }: { ep: EpisodeState; open: boolean; onT
   const nonJob = ep.events.filter((e) => e.kind.startsWith("approval_") || e.kind === "unknown" || e.kind === "human_time_recorded" || e.kind.startsWith("script_save"));
   // D71：机检退出码 1 是「稿件没过」，不是作业故障，不计入失败
   const failed = ep.jobs.filter((j) => j.state === "failed" && !isCheckNotPassed(j)).length;
+  const jobsBump = useCountBump(ep.jobs.length);
+  const failedBump = useCountBump(failed);
+  const eventsBump = useCountBump(nonJob.length);
   const bodyId = `timeline-body-${ep.epKey}`;
   return (
     <footer className="timeline" data-testid="timeline">
@@ -1836,10 +1937,10 @@ function Timeline({ ep, open, onToggle }: { ep: EpisodeState; open: boolean; onT
           </span>
           时间线
         </button>
-        <span className="ui-badge">作业 {ep.jobs.length}</span>
-        {failed > 0 && <span className="ui-badge ui-badge--danger">失败 {failed}</span>}
+        <span className="ui-badge" data-bump={jobsBump ? "1" : undefined}>作业 {ep.jobs.length}</span>
+        {failed > 0 && <span className="ui-badge ui-badge--danger" data-bump={failedBump ? "1" : undefined}>失败 {failed}</span>}
         {ep.degradedNotices.length > 0 && <span className="ui-badge ui-badge--warn">有遗漏</span>}
-        <span className="ui-badge">事件 {nonJob.length}</span>
+        <span className="ui-badge" data-bump={eventsBump ? "1" : undefined}>事件 {nonJob.length}</span>
       </div>
       <Disclosure open={open} keepMounted>
         <div className="timeline-body" id={bodyId}>

@@ -1,6 +1,23 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { isValidElement, type ReactElement } from "react";
 import { describe, expect, it } from "vitest";
-import { stripClosingAttrs } from "../../src/renderer/motion";
+import { MOTION_BASE, MOTION_ENTER, MOTION_EXIT, MOTION_FAST, MOTION_PRESS, stripClosingAttrs } from "../../src/renderer/motion";
+
+describe("motion timing parity with tokens.css", () => {
+  it("JS 动效时长常量与 tokens.css --dur-* 保持单一真相源", () => {
+    const css = readFileSync(join(__dirname, "../../src/renderer/tokens.css"), "utf-8");
+    const dur = (name: string) => {
+      const m = new RegExp(`--dur-${name}:\\s*(\\d+)ms;`).exec(css);
+      return m ? Number(m[1]) : -1;
+    };
+    expect(MOTION_PRESS).toBe(dur("press"));
+    expect(MOTION_FAST).toBe(dur("fast"));
+    expect(MOTION_EXIT).toBe(dur("exit"));
+    expect(MOTION_BASE).toBe(dur("base"));
+    expect(MOTION_ENTER).toBe(dur("enter"));
+  });
+});
 
 describe("stripClosingAttrs", () => {
   it("剥离顶层与深层嵌套的 data-testid 与 role，并保持数组子元素原有 key（不触发退场卸载重挂）", () => {

@@ -10,7 +10,7 @@ import type { VoiceCheckJson, VoiceInfoJson, VoicePatchJson, VoiceSegmentJson } 
 import { heardKey, lockState, redoSegments, segStatus, synthSummary, type SegStatusKind } from "../shared/voiceInfo";
 import { FloatingTooltip } from "./floating";
 import { Icon } from "./icons";
-import { Collapsible, Disclosure, IconSwap, prefersReducedMotion, SegmentedBar } from "./motion";
+import { Collapsible, Disclosure, IconSwap, prefersReducedMotion, SegmentedBar, useCountBump, useSpinPulse } from "./motion";
 import { errText, type RpcClient } from "./rpc";
 import { Badge, StateView } from "./ui";
 
@@ -432,6 +432,8 @@ export function VoicePanel({ epKey, rpc, onReady, live = false }: { epKey: strin
 
   const redoSegs = useMemo(() => (info ? redoSegments(info) : []), [info]);
   const redoSet = useMemo(() => new Set(redoSegs), [redoSegs]);
+  const spinRefresh = useSpinPulse(refreshing);
+  const redoBump = useCountBump(redoSegs.length);
   const marksBySeg = useMemo(() => {
     const map = new Map<string, string[]>();
     if (!info) return map;
@@ -668,7 +670,7 @@ export function VoicePanel({ epKey, rpc, onReady, live = false }: { epKey: strin
               onClick={() => void load()}
               aria-label="刷新"
             >
-              <Icon name="refresh" size="sm" className={refreshing ? "ui-spin-icon" : undefined} />
+              <Icon name="refresh" size="sm" className={spinRefresh ? "ui-spin-icon" : undefined} />
             </button>
           )}
         />
@@ -910,7 +912,19 @@ export function VoicePanel({ epKey, rpc, onReady, live = false }: { epKey: strin
         <div className="voice-input" data-testid="voice-input">
           <label className="ui-field">
             如「1段 雪乃 改成 xuě nǎi」「2段 语气发飘 换种子」
-            <input className="ui-input" data-testid="voice-raw" value={raw} onChange={(e) => setRaw(e.target.value)} />
+            <input
+              className="ui-input"
+              data-testid="voice-raw"
+              value={raw}
+              onChange={(e) => setRaw(e.target.value)}
+              onKeyDown={(e) => {
+                if (!e.nativeEvent.isTrusted) return;
+                if (e.key !== "Enter" || e.nativeEvent.isComposing || e.keyCode === 229) return;
+                if (busy || raw.trim() === "" || busyRef.current) return;
+                e.preventDefault();
+                void doParse(rpc.call("voice.parse", { epKey, text: raw }));
+              }}
+            />
           </label>
           <button
             type="button"
@@ -1012,7 +1026,7 @@ export function VoicePanel({ epKey, rpc, onReady, live = false }: { epKey: strin
           </span>
         ) : (
           <span data-testid="voice-redo-segs" title={`段 ${redoSegs.join("、")}`}>
-            <Badge tone="warn">待重配 {redoSegs.length} 段</Badge> 段 {redoSegs.length > 6 ? `${redoSegs.slice(0, 6).join("、")} 等 ${redoSegs.length} 段` : redoSegs.join("、")}
+            <span className="ui-badge ui-badge--warn" data-bump={redoBump ? "1" : undefined}>待重配 {redoSegs.length} 段</span> 段 {redoSegs.length > 6 ? `${redoSegs.slice(0, 6).join("、")} 等 ${redoSegs.length} 段` : redoSegs.join("、")}
           </span>
         )}
         <span className="voice-foot-sp" />
@@ -1153,6 +1167,7 @@ function FixCard({
   };
   const needSupersede = result !== null && !result.ok && result.lines.some((l) => l.includes("--supersede"));
 
+  const canSubmit = !busy && !writing && check !== null && check.ok;
   return (
     <div
       ref={cardRef}
@@ -1165,31 +1180,62 @@ function FixCard({
         }
       }}
     >
-      <span>{method === "homophone" ? "期望读音（核对用）" : `「${word}」应读`}</span>
-      <span>
-        <input
-          className="ui-input voice-fix-input"
-          data-testid="fix-pinyin"
-          autoFocus
-          placeholder={method === "latin" ? "如 Eternal Wind" : "如 jie3 di4"}
-          value={pinyin}
-          onChange={(e) => setPinyin(e.target.value)}
-        />
-      </span>
-      <span>改法</span>
-      <SegmentedBar activeKey={method} label="改法">
-        <button type="button" aria-pressed={method === "pinyin"} data-testid="fix-method-pinyin" onClick={() => setMethod("pinyin")}>
-          拼音直注
-        </button>
-        <button type="button" aria-pressed={method === "homophone"} data-testid="fix-method-homophone" onClick={() => setMethod("homophone")}>
-          同音字
-        </button>
-        <button type="button" aria-pressed={method === "latin"} data-testid="fix-method-latin" onClick={() => setMethod("latin")}>
-          英文改写
-        </button>
-      </SegmentedBar>
-      {method === "homophone" && (
-        <>
+      <div className="voice-fix-row">
+        <span>{method === "homophone" ? "期望读音（核对用）" : `「${word}」应读`}</span>
+        <span>
+          {effScope === "global" ? (
+            <input
+              key="fix-global"
+              className="ui-input voice-fix-input"
+              data-testid="fix-pinyin"
+              autoFocus
+              placeholder={method === "latin" ? "如 Eternal Wind" : "如 jie3 di4"}
+              value={pinyin}
+              onChange={(e) => setPinyin(e.target.value)}
+              onKeyDown={(e) => {
+                if (!e.nativeEvent.isTrusted) return;
+                if (e.key !== "Enter" || e.nativeEvent.isComposing || e.keyCode === 229) return;
+                if (!canSubmit || needSupersede || isLocked()) return;
+                e.preventDefault();
+                void finishGlobal(rpc.call<VoiceCheckJson>("voice.global", { epKey, ...reading, supersede: "false" }));
+              }}
+            />
+          ) : (
+            <input
+              key="fix-local"
+              className="ui-input voice-fix-input"
+              data-testid="fix-pinyin"
+              autoFocus
+              placeholder="如 jie3 di4"
+              value={pinyin}
+              onChange={(e) => setPinyin(e.target.value)}
+              onKeyDown={(e) => {
+                if (!e.nativeEvent.isTrusted) return;
+                if (e.key !== "Enter" || e.nativeEvent.isComposing || e.keyCode === 229) return;
+                if (!canSubmit || isLocked()) return;
+                e.preventDefault();
+                onAdd(rpc.call("voice.add", { epKey, text: `段${label} ${word} 改成 ${pinyin.trim()}${effScope === "ep" ? " 所有段" : ""}` }));
+              }}
+            />
+          )}
+        </span>
+      </div>
+      <div className="voice-fix-row">
+        <span>改法</span>
+        <SegmentedBar activeKey={method} label="改法">
+          <button type="button" aria-pressed={method === "pinyin"} data-testid="fix-method-pinyin" onClick={() => setMethod("pinyin")}>
+            拼音直注
+          </button>
+          <button type="button" aria-pressed={method === "homophone"} data-testid="fix-method-homophone" onClick={() => setMethod("homophone")}>
+            同音字
+          </button>
+          <button type="button" aria-pressed={method === "latin"} data-testid="fix-method-latin" onClick={() => setMethod("latin")}>
+            英文改写
+          </button>
+        </SegmentedBar>
+      </div>
+      <Disclosure open={method === "homophone"}>
+        <div className="voice-fix-row">
           <span>同音字</span>
           <span>
             <input
@@ -1198,49 +1244,53 @@ function FixCard({
               placeholder="读音唯一的字"
               value={homophone}
               onChange={(e) => setHomophone(e.target.value)}
+              onKeyDown={(e) => {
+                if (!e.nativeEvent.isTrusted) return;
+                if (e.key !== "Enter" || e.nativeEvent.isComposing || e.keyCode === 229) return;
+                if (!canSubmit || needSupersede || isLocked()) return;
+                e.preventDefault();
+                void finishGlobal(rpc.call<VoiceCheckJson>("voice.global", { epKey, ...reading, supersede: "false" }));
+              }}
             />
           </span>
-        </>
-      )}
-      <span>范围</span>
-      <SegmentedBar activeKey={effScope} label="生效范围">
-        <button type="button" aria-pressed={effScope === "seg"} disabled={method !== "pinyin"} data-testid="fix-scope-seg" onClick={() => setScope("seg")}>
-          本段 {label}
-        </button>
-        <button type="button" aria-pressed={effScope === "ep"} disabled={method !== "pinyin"} data-testid="fix-scope-ep" onClick={() => setScope("ep")}>
-          本期
-        </button>
-        <button type="button" aria-pressed={effScope === "global"} data-testid="fix-scope-global" onClick={() => setScope("global")}>
-          全局
-        </button>
-      </SegmentedBar>
-      {method === "homophone" && (
-        <>
-          <span />
-          <span className="muted">同音字只写全局表（所有作品、所有期）</span>
-        </>
-      )}
-      {method === "latin" && (
-        <>
-          <span />
-          <span className="muted" data-testid="fix-latin-hint">
+        </div>
+      </Disclosure>
+      <div className="voice-fix-row">
+        <span>范围</span>
+        <SegmentedBar activeKey={effScope} label="生效范围">
+          <button type="button" aria-pressed={effScope === "seg"} disabled={method !== "pinyin"} data-testid="fix-scope-seg" onClick={() => setScope("seg")}>
+            本段 {label}
+          </button>
+          <button type="button" aria-pressed={effScope === "ep"} disabled={method !== "pinyin"} data-testid="fix-scope-ep" onClick={() => setScope("ep")}>
+            本期
+          </button>
+          <button type="button" aria-pressed={effScope === "global"} data-testid="fix-scope-global" onClick={() => setScope("global")}>
+            全局
+          </button>
+        </SegmentedBar>
+      </div>
+      <Disclosure open={method === "homophone" || method === "latin"} keepLastContent>
+        {method === "homophone" ? (
+          <div className="muted voice-fix-hint">同音字只写全局表（所有作品、所有期）</div>
+        ) : method === "latin" ? (
+          <div className="muted voice-fix-hint" data-testid="fix-latin-hint">
             全大写常被逐字母念：改成首字母大写或小写；缩写要逐字母念就用空格隔开（如 M two U）。只写全局表，写入后重配本段复听确认
-          </span>
-        </>
-      )}
-      <span>核对</span>
-      <span className={check === null ? "muted" : check.ok ? "voice-ok" : "voice-bad"} data-testid="fix-check">
-        {!ready ? "填好读音后自动核对" : check === null ? "核对中…" : check.lines.join("；")}
-      </span>
-      {result !== null && !result.ok && (
-        <>
-          <span />
-          <span className="voice-bad ui-error-shake" data-testid="fix-result">
+          </div>
+        ) : null}
+      </Disclosure>
+      <div className="voice-fix-row">
+        <span>核对</span>
+        <span className={check === null ? "muted" : check.ok ? "voice-ok" : "voice-bad"} data-testid="fix-check">
+          {!ready ? "填好读音后自动核对" : check === null ? "核对中…" : check.lines.join("；")}
+        </span>
+      </div>
+      <Disclosure open={result !== null && !result.ok} keepLastContent>
+        {result !== null && !result.ok && (
+          <div className="voice-bad voice-fix-hint ui-error-shake" data-testid="fix-result">
             {result.lines.join("；")}
-          </span>
-        </>
-      )}
-      <span />
+          </div>
+        )}
+      </Disclosure>
       <span className="voice-fix-actions">
         {needSupersede ? (
           <button

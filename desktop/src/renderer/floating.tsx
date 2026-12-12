@@ -22,6 +22,7 @@ import {
   type Placement,
 } from "@floating-ui/react";
 import { useLayoutEffect, useRef, useState, type ReactElement, type ReactNode, type RefObject } from "react";
+import { MOTION_BASE, MOTION_ENTER, MOTION_FAST } from "./motion";
 
 function isReducedMotion(): boolean {
   return typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -94,7 +95,7 @@ export function FloatingPopover({
 
   const reduced = isReducedMotion();
   const { isMounted, status } = useTransitionStatus(context, {
-    duration: reduced ? 0 : { open: 220, close: 100 },
+    duration: reduced ? 0 : { open: MOTION_ENTER, close: MOTION_FAST },
   });
 
   const click = useClick(context);
@@ -181,7 +182,7 @@ export function FloatingTooltip({ label, placement = "bottom", disabled, renderT
 
   const reduced = isReducedMotion();
   const { isMounted, status } = useTransitionStatus(context, {
-    duration: reduced ? 0 : { open: 160, close: 100 },
+    duration: reduced ? 0 : { open: MOTION_BASE, close: MOTION_FAST },
   });
   const { side, align } = splitPlacement(resolvedPlacement);
 
@@ -327,7 +328,7 @@ export function FloatingAnchor({
 
   const reduced = isReducedMotion();
   const { isMounted, status } = useTransitionStatus(context, {
-    duration: reduced ? 0 : { open: 160, close: 90 },
+    duration: reduced ? 0 : { open: MOTION_BASE, close: MOTION_FAST },
   });
 
   const dismiss = useDismiss(context, {
@@ -396,7 +397,7 @@ export function FloatingModal({ open, onClose, ariaLabel, testId, backdropTestId
 
   const reduced = isReducedMotion();
   const { isMounted, status } = useTransitionStatus(context, {
-    duration: reduced ? 0 : { open: 220, close: 100 },
+    duration: reduced ? 0 : { open: MOTION_ENTER, close: MOTION_FAST },
   });
 
   const dismiss = useDismiss(context, { outsidePressEvent: "mousedown" });

@@ -29,7 +29,7 @@ import {
 } from "../shared/regionComments";
 import { FloatingTooltip } from "./floating";
 import { Icon } from "./icons";
-import { Disclosure, IconSwap } from "./motion";
+import { Disclosure, IconSwap, MOTION_EXIT, usePresence } from "./motion";
 import { errText, type RpcClient } from "./rpc";
 
 /** 按会话保存未发送草稿，切去其他期或选题再切回时不丢字 */
@@ -110,11 +110,48 @@ export function Composer({
   const [errNonce, setErrNonce] = useState(0);
   const [inFlight, setInFlight] = useState(0);
   const [stopping, setStopping] = useState(false);
+  /** UX：防误丢——/compact 预填覆写前保留原草稿、清空引用或批注后提供 5 秒行内撤销 */
+  const [undoBanner, setUndoBanner] = useState<
+    | { kind: "draft"; text: string }
+    | { kind: "quotes"; convKey: ConvKey; items: readonly QuoteDraft[] }
+    | { kind: "annots"; convKey: ConvKey; items: readonly DraftRegionComment[]; single?: boolean }
+    | null
+  >(null);
+  const undoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const valueRef = useRef(value);
+  valueRef.current = value;
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const convKeyRef = useRef(convKey);
+  const stopBtn = usePresence(running, MOTION_EXIT);
   const annotsOverCap = regionComments.length > MAX_REGION_COMMENTS_PER_MESSAGE;
   const canSend = !disabled && !annotsOverCap && (value.trim() !== "" || regionComments.length > 0);
   const target = convKey === "idea" ? "选题会话" : convKey.startsWith("proj:") ? `企划会话 · ${convKey.slice(5)}` : convKey.slice(3);
+
+  const clearUndo = () => {
+    if (undoTimerRef.current !== null) {
+      clearTimeout(undoTimerRef.current);
+      undoTimerRef.current = null;
+    }
+    setUndoBanner(null);
+  };
+
+  const armUndo = (next: NonNullable<typeof undoBanner>, timeoutMs = 5000) => {
+    if (undoTimerRef.current !== null) {
+      clearTimeout(undoTimerRef.current);
+      undoTimerRef.current = null;
+    }
+    setUndoBanner(next);
+    if (timeoutMs > 0) {
+      undoTimerRef.current = setTimeout(() => {
+        undoTimerRef.current = null;
+        setUndoBanner(null);
+      }, timeoutMs);
+    }
+  };
+
+  useEffect(() => () => {
+    if (undoTimerRef.current !== null) clearTimeout(undoTimerRef.current);
+  }, []);
 
   const showError = (msg: string) => {
     setError(msg);
@@ -128,6 +165,7 @@ export function Composer({
     setError(null);
     setInFlight(0);
     setStopping(false);
+    clearUndo();
     // 首次访问某会话时记下此刻已有的退回键（无退回记 ""），避免切走后后台新产生的退回在切回时被误吞
     if (!seenReturns.has(convKey)) {
       seenReturns.set(convKey, returned ? returned.key : "");
@@ -163,9 +201,13 @@ export function Composer({
     }
   }, [convKey, onRestoreQuotes, onRestoreRegionComments, returned]);
 
-  // 外部预填（例如 /compact）：写入输入框并聚焦
+  // 外部预填（例如 /compact）：写入输入框并聚焦；已有未发送草稿时不静默丢字，保留在行内撤销条里
   useEffect(() => {
     if (!prefillReq) return;
+    const prevText = valueRef.current;
+    if (prevText.trim() !== "" && prevText.trim() !== prefillReq.text.trim()) {
+      armUndo({ kind: "draft", text: prevText }, 0);
+    }
     setValue(prefillReq.text);
     drafts.set(convKeyRef.current, prefillReq.text);
     setError(null);
@@ -240,7 +282,11 @@ export function Composer({
                   type="button"
                   className="ui-btn ui-btn--ghost ui-btn--sm"
                   data-testid="composer-quotes-clear"
-                  onClick={() => onClearQuotes?.(convKey)}
+                  onClick={() => {
+                    const saved = quotes;
+                    onClearQuotes?.(convKey);
+                    armUndo({ kind: "quotes", convKey, items: saved });
+                  }}
                 >
                   清空
                 </button>
@@ -284,66 +330,13 @@ export function Composer({
                 type="button"
                 className="ui-btn ui-btn--ghost ui-btn--sm"
                 data-testid="composer-annots-clear"
-                onClick={() => onClearRegionComments?.(convKey)}
-              >
-                清空
-              </button>
-              <button
-                type="button"
-                className="ui-btn ui-btn--primary ui-btn--sm"
-                data-testid="composer-send-annots"
-                disabled={disabled || annotsOverCap}
-                onClick={(e) => {
-                  if (!e.nativeEvent.isTrusted) return;
-                  if (disabled || regionComments.length === 0) return;
-                  if (regionComments.length > MAX_REGION_COMMENTS_PER_MESSAGE) {
-                    showError(`当前有 ${regionComments.length} 处图片批注，超出单次 ${MAX_REGION_COMMENTS_PER_MESSAGE} 处上限，请删减后再发送`);
-                    return;
-                  }
-                  const rawText = value;
-                  if (containsLoginSecret(rawText)) {
-                    updateValue("");
-                    onSlash?.("/login");
-                    showError("为防止密钥留在聊天记录中，请直接在登录弹窗内填写凭据");
-                    return;
-                  }
-                  const sentQuotes = quotes;
-                  const sentAnnots = regionComments;
-                  const hasQuotes = sentQuotes.length > 0;
-                  const text = formatQuotedMessage(sentQuotes, rawText);
-                  const annotations = stripDraftAnnotations(sentAnnots);
-                  const targetKey = convKey;
-                  const sendRepoEpoch = repoEpoch;
-                  updateValue("");
-                  if (hasQuotes) onClearQuotes?.(targetKey);
-                  onClearRegionComments?.(targetKey);
-                  setError(null);
-                  setInFlight((n) => n + 1);
-                  void rpc
-                    .call("conv.send", { convKey: targetKey, text, annotations })
-                    .then(
-                      () => {
-                        if (repoEpoch !== sendRepoEpoch) return;
-                        if (convKeyRef.current === targetKey) setInFlight((n) => Math.max(0, n - 1));
-                      },
-                      (err) => {
-                        if (repoEpoch !== sendRepoEpoch) return;
-                        const existing = drafts.get(targetKey) ?? "";
-                        const restored = rawText === "" ? existing : existing.trim() === "" ? rawText : `${rawText}\n${existing}`;
-                        if (restored !== "") drafts.set(targetKey, restored);
-                        if (hasQuotes) onRestoreQuotes?.(targetKey, sentQuotes);
-                        onRestoreRegionComments?.(targetKey, sentAnnots);
-                        if (convKeyRef.current === targetKey) {
-                          setInFlight((n) => Math.max(0, n - 1));
-                          setValue(restored);
-                          showError(errText(err));
-                        }
-                      },
-                    );
+                onClick={() => {
+                  const saved = regionComments;
+                  onClearRegionComments?.(convKey);
+                  armUndo({ kind: "annots", convKey, items: saved });
                 }}
               >
-                <Icon name="send" size="sm" />
-                {running ? "排队发送批注" : "发送批注"}
+                清空
               </button>
             </div>
             <div className="composer-annot-list">
@@ -366,13 +359,60 @@ export function Composer({
                     className="ui-btn ui-btn--ghost ui-btn--sm ui-btn--icon composer-annot-del"
                     aria-label={`移除批注 #${idx + 1}`}
                     data-testid="composer-annot-remove"
-                    onClick={() => onRemoveRegionComment?.(a.id)}
+                    onClick={() => {
+                      onRemoveRegionComment?.(a.id);
+                      armUndo({ kind: "annots", convKey, items: [a], single: true });
+                    }}
                   >
                     <Icon name="close" size="sm" />
                   </button>
                 </div>
               ))}
             </div>
+          </div>
+        )}
+      </Disclosure>
+      <Disclosure key={`undo:${convKey}`} open={undoBanner !== null} keepLastContent>
+        {undoBanner !== null && (
+          <div className="composer-undo-bar ui-card-enter" data-testid="composer-undo" role="status">
+            <Icon name="info" size="sm" />
+            <span className="composer-undo-text">
+              {undoBanner.kind === "draft"
+                ? "已暂存之前的未发送草稿"
+                : undoBanner.kind === "quotes"
+                  ? `已清空 ${undoBanner.items.length} 段引用`
+                  : undoBanner.single
+                    ? "已移除 1 处图片批注"
+                    : `已清空 ${undoBanner.items.length} 处图片批注`}
+            </span>
+            <button
+              type="button"
+              className="ui-btn ui-btn--ghost ui-btn--sm"
+              data-testid="composer-undo-btn"
+              onClick={() => {
+                const cur = undoBanner;
+                clearUndo();
+                if (cur.kind === "draft") {
+                  updateValue(cur.text);
+                  inputRef.current?.focus();
+                } else if (cur.kind === "quotes") {
+                  onRestoreQuotes?.(cur.convKey, cur.items);
+                } else {
+                  onRestoreRegionComments?.(cur.convKey, cur.items);
+                }
+              }}
+            >
+              <Icon name="undo" size="sm" />
+              {undoBanner.kind === "draft" ? "恢复原草稿" : "撤销"}
+            </button>
+            <button
+              type="button"
+              className="ui-btn ui-btn--ghost ui-btn--sm ui-btn--icon"
+              aria-label="关闭提示"
+              onClick={clearUndo}
+            >
+              <Icon name="close" size="sm" />
+            </button>
           </div>
         )}
       </Disclosure>
@@ -387,7 +427,7 @@ export function Composer({
           disabled
             ? "数据目录暂不可达，恢复后可继续对话"
             : regionComments.length > 0
-              ? "可选：补充整体说明，或直接按 Enter / 点击发送批注"
+              ? "可继续框选累积批注，补充整体说明后一并发送（Enter 发送）"
               : quotes.length > 0
                 ? "写下针对引用内容的追问或纠正（Enter 发送，Shift+Enter 换行）"
                 : running
@@ -477,34 +517,43 @@ export function Composer({
         </span>
         {toolbar}
         <span className="spacer" />
-        {running && (
-          <FloatingTooltip
-            label={<><span>停止当前回合</span><kbd className="ui-kbd">⌘.</kbd></>}
-            renderTrigger={(tip) => (
-              <button
-                type="button"
-                ref={tip.ref}
-                {...tip.props}
-                className="ui-btn ui-btn--ghost ui-btn--sm ui-confirm-enter"
-                data-testid="composer-stop"
-                disabled={stopping}
-                onClick={(e) => {
-                  if (!e.nativeEvent.isTrusted) return;
-                  const targetKey = convKey;
-                  setStopping(true);
-                  setError(null);
-                  void rpc.call("conv.interrupt", { convKey: targetKey, turnId: turnId ?? "" }).catch((err) => {
-                    if (convKeyRef.current !== targetKey) return;
-                    setStopping(false);
-                    showError(errText(err));
-                  });
-                }}
-              >
-                {stopping ? <span className="ui-spinner" /> : <Icon name="stop" size="sm" />}
-                {stopping ? "正在停止…" : "停止"}
-              </button>
-            )}
-          />
+        {stopBtn.mounted && (
+          <span ref={stopBtn.ref} className="composer-stop-wrap" data-status={stopBtn.status} inert={!running}>
+            <FloatingTooltip
+              label={<><span>停止当前回合</span><kbd className="ui-kbd">⌘.</kbd></>}
+              disabled={!running}
+              renderTrigger={(tip) => (
+                <button
+                  type="button"
+                  ref={tip.ref}
+                  {...tip.props}
+                  className="ui-btn ui-btn--ghost ui-btn--sm"
+                  data-testid={running ? "composer-stop" : undefined}
+                  disabled={stopping || !running}
+                  onClick={(e) => {
+                    if (!e.nativeEvent.isTrusted) return;
+                    const targetKey = convKey;
+                    setStopping(true);
+                    setError(null);
+                    void rpc.call("conv.interrupt", { convKey: targetKey, turnId: turnId ?? "" }).catch((err) => {
+                      if (convKeyRef.current !== targetKey) return;
+                      setStopping(false);
+                      showError(errText(err));
+                    });
+                  }}
+                >
+                  <IconSwap
+                    active={stopping ? "busy" : "stop"}
+                    items={[
+                      { key: "stop", icon: <Icon name="stop" size="sm" /> },
+                      { key: "busy", icon: <span className="ui-spinner" /> },
+                    ]}
+                  />
+                  {stopping ? "正在停止…" : "停止"}
+                </button>
+              )}
+            />
+          </span>
         )}
         <button
           type="button"
@@ -577,7 +626,15 @@ export function Composer({
               { key: "busy", icon: <span className="ui-spinner" /> },
             ]}
           />
-          {running ? "排队" : "发送"}
+          <span key={`${running ? "q" : "s"}:${regionComments.length > 0 ? "a" : ""}`} className="ui-fade-swap">
+            {regionComments.length > 0
+              ? running
+                ? `排队（${regionComments.length} 处批注）`
+                : `发送（${regionComments.length} 处批注）`
+              : running
+                ? "排队"
+                : "发送"}
+          </span>
         </button>
       </div>
     </div>

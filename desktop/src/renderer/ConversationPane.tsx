@@ -37,7 +37,7 @@ import { countUniqueImages, formatBoxPercent, shortImageName } from "../shared/r
 import { CopyButton } from "./copy";
 import { FloatingAnchor, type VirtualRect } from "./floating";
 import { Icon, type IconName } from "./icons";
-import { Collapsible, Disclosure, prefersReducedMotion, usePresence } from "./motion";
+import { Collapsible, Disclosure, MOTION_EXIT, prefersReducedMotion, usePresence } from "./motion";
 import { ChatMarkdown } from "./PreviewPane";
 
 /** 离底部不超过这么多像素就算「人在看最新」：新行到来时跟到底；人往上翻了就不打扰（D39 S2） */
@@ -371,7 +371,7 @@ export function ConversationPane({
       if (rows.length > 0) mountedAt.current = Date.now();
     }
   }
-  const jump = usePresence(showJump, 140);
+  const jump = usePresence(showJump, MOTION_EXIT);
 
   const syncSelection = useCallback(() => {
     if (!onQuote) {
@@ -1005,6 +1005,11 @@ const ToolLine = memo(function ToolLine({
     };
   }, [fresh, animKey, markPlayed]);
   const status = toolStatus(row, turnRunning);
+  const prevStatusRef = useRef(status);
+  const statusSwapped = prevStatusRef.current !== status;
+  useEffect(() => {
+    prevStatusRef.current = status;
+  }, [status]);
   const cat = toolCategory(row.name);
   const running = status === "run";
   const lastLog = row.logs.length > 0 ? row.logs[row.logs.length - 1] : "";
@@ -1055,7 +1060,13 @@ const ToolLine = memo(function ToolLine({
         {/* D82（人选 C）：已开工单的工具行行尾「复制给 coding agent」，复制的是帧里的交接文本原文（core 模板生成） */}
         {row.handoff !== null && <CopyButton text={row.handoff} label="复制给 coding agent" testId="tool-handoff" className="conv-tool-handoff" />}
         {dur !== "" && <span className="conv-tool-dur">{dur}</span>}
-        <span className="conv-tool-status" data-st={status} title={fail !== "" ? fail : undefined} data-testid="tool-status">
+        <span
+          key={statusSwapped ? status : "init"}
+          className={`conv-tool-status${statusSwapped ? " ui-fade-swap" : ""}`}
+          data-st={status}
+          title={fail !== "" ? fail : undefined}
+          data-testid="tool-status"
+        >
           {statusWord(row, status)}
         </span>
         <Chevron open={open} onToggle={onToggle} />

@@ -736,76 +736,80 @@ export function LoginModal({
                   </div>
                 </div>
 
-                {current.connected && (
-                  <div className="ui-card login-connected-card" data-testid="login-connected-card">
-                    <div className="login-connected-row">
-                      <span className="ui-badge ui-badge--ok">当前已连接</span>
-                      {current.masked_secret && <span className="login-secret-mask">{current.masked_secret}</span>}
-                      {logoutArmed ? (
-                        <span className="login-logout-confirm ui-confirm-enter">
+                <Disclosure open={current.connected} keepLastContent>
+                  {current.connected && (
+                    <div className="ui-card login-connected-card" data-testid="login-connected-card">
+                      <div className="login-connected-row">
+                        <span className="ui-badge ui-badge--ok">当前已连接</span>
+                        {current.masked_secret && <span className="login-secret-mask">{current.masked_secret}</span>}
+                        {logoutArmed ? (
+                          <span className="login-logout-confirm ui-confirm-enter">
+                            <button
+                              type="button"
+                              className="ui-btn ui-btn--danger ui-btn--sm login-logout-btn"
+                              data-testid="login-logout-confirm"
+                              disabled={busy}
+                              onClick={handleLogout}
+                            >
+                              {busy && <span className="ui-spinner" />}
+                              确认退出
+                            </button>
+                            <button
+                              type="button"
+                              className="ui-btn ui-btn--ghost ui-btn--sm"
+                              data-testid="login-logout-cancel"
+                              disabled={busy}
+                              onClick={() => setLogoutArmed(false)}
+                            >
+                              取消
+                            </button>
+                          </span>
+                        ) : (
                           <button
                             type="button"
-                            className="ui-btn ui-btn--danger ui-btn--sm login-logout-btn"
-                            data-testid="login-logout-confirm"
+                            className="ui-btn ui-btn--ghost ui-btn--danger-hover ui-btn--sm login-logout-btn"
+                            data-testid="login-logout-btn"
                             disabled={busy}
-                            onClick={handleLogout}
+                            onClick={() => setLogoutArmed(true)}
                           >
-                            {busy && <span className="ui-spinner" />}
-                            确认退出
+                            退出登录
                           </button>
-                          <button
-                            type="button"
-                            className="ui-btn ui-btn--ghost ui-btn--sm"
-                            data-testid="login-logout-cancel"
-                            disabled={busy}
-                            onClick={() => setLogoutArmed(false)}
-                          >
-                            取消
-                          </button>
-                        </span>
-                      ) : (
-                        <button
-                          type="button"
-                          className="ui-btn ui-btn--ghost ui-btn--danger-hover ui-btn--sm login-logout-btn"
-                          data-testid="login-logout-btn"
-                          disabled={busy}
-                          onClick={() => setLogoutArmed(true)}
-                        >
-                          退出登录
-                        </button>
+                        )}
+                      </div>
+                      {expiryNote && <div className="warn login-connected-meta">{expiryNote.text}</div>}
+                      <div className="muted login-connected-meta">地址：{current.base_url}</div>
+                      {current.models.length > 0 && (
+                        <div className="muted login-connected-meta" data-testid="login-connected-models">
+                          可用模型（前缀 {current.id}/）：{current.models.slice(0, 6).join("、")}
+                          {current.models.length > 6 ? ` 等 ${current.models.length} 个` : ""}
+                        </div>
                       )}
                     </div>
-                    {expiryNote && <div className="warn login-connected-meta">{expiryNote.text}</div>}
-                    <div className="muted login-connected-meta">地址：{current.base_url}</div>
-                    {current.models.length > 0 && (
-                      <div className="muted login-connected-meta" data-testid="login-connected-models">
-                        可用模型（前缀 {current.id}/）：{current.models.slice(0, 6).join("、")}
-                        {current.models.length > 6 ? ` 等 ${current.models.length} 个` : ""}
-                      </div>
-                    )}
-                  </div>
-                )}
+                  )}
+                </Disclosure>
 
-                {!current.connected && (current.env_configured || (current.env_vars?.length ?? 0) > 0) && (
-                  <div className="ui-card login-env-card" data-testid="login-env-card">
-                    {current.env_configured ? (
-                      <>
-                        <span className="ui-badge ui-badge--ok">环境变量已就绪</span>
-                        <span>检测到 <code>{current.env_source}</code></span>
-                        {current.masked_env_secret && <span className="login-secret-mask">{current.masked_env_secret}</span>}
-                      </>
-                    ) : (
-                      <>
-                        <span className="muted">支持环境变量：</span>
-                        <div className="login-env-badges">
-                          {(current.env_vars ?? []).map((ev) => (
-                            <span key={ev} className="ui-badge">{ev}</span>
-                          ))}
-                        </div>
-                      </>
-                    )}
-                  </div>
-                )}
+                <Disclosure open={!current.connected && (current.env_configured || (current.env_vars?.length ?? 0) > 0)} keepLastContent>
+                  {!current.connected && (current.env_configured || (current.env_vars?.length ?? 0) > 0) && (
+                    <div className="ui-card login-env-card" data-testid="login-env-card">
+                      {current.env_configured ? (
+                        <>
+                          <span className="ui-badge ui-badge--ok">环境变量已就绪</span>
+                          <span>检测到 <code>{current.env_source}</code></span>
+                          {current.masked_env_secret && <span className="login-secret-mask">{current.masked_env_secret}</span>}
+                        </>
+                      ) : (
+                        <>
+                          <span className="muted">支持环境变量：</span>
+                          <div className="login-env-badges">
+                            {(current.env_vars ?? []).map((ev) => (
+                              <span key={ev} className="ui-badge">{ev}</span>
+                            ))}
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  )}
+                </Disclosure>
 
                 {current.auth_modes.length > 1 && (
                   <SegmentedBar activeKey={mode} className="login-mode-tabs" role="group" label="认证方式">

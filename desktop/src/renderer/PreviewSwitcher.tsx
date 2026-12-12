@@ -103,6 +103,47 @@ export function PreviewSwitcher({
     if (open && epKey) loadRoot();
   }, [open, epKey, loadRoot]);
 
+  // 打开文件切换器时，若当前预览文件位于子目录（如 07-cover/import/a.png），自动展开父目录并把当前项滚入视野
+  useEffect(() => {
+    if (!open || !epKey || !current || current.root !== "episodes") return;
+    const rel = current.rel.replace(new RegExp(`^${escapeRe(epKey)}/`), "");
+    const parts = rel.split("/").filter(Boolean);
+    if (parts.length > 1) {
+      const targetEp = epKey;
+      const dirs: string[] = [];
+      for (let i = 1; i < parts.length; i += 1) dirs.push(parts.slice(0, i).join("/"));
+      setSubOpen((m) => {
+        let changed = false;
+        const next = { ...m };
+        for (const d of dirs) {
+          if (!next[d]) {
+            next[d] = true;
+            changed = true;
+          }
+        }
+        return changed ? next : m;
+      });
+      for (const d of dirs) {
+        if (!subTrees[d] || typeof subTrees[d] === "string") {
+          setSubTrees((m) => ({ ...m, [d]: "loading" }));
+          rpc.call<TreeEntry[]>("tree.list", { epKey: targetEp, relDir: d }).then(
+            (sub) => {
+              if (epKeyRef.current === targetEp) setSubTrees((m) => ({ ...m, [d]: sub }));
+            },
+            (e) => {
+              if (epKeyRef.current === targetEp) setSubTrees((m) => ({ ...m, [d]: errText(e) }));
+            },
+          );
+        }
+      }
+    }
+    const raf = requestAnimationFrame(() => {
+      const active = filesListRef.current?.querySelector('[aria-current="true"]');
+      if (active instanceof HTMLElement) active.scrollIntoView({ block: "nearest" });
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [open, epKey]); // eslint-disable-line react-hooks/exhaustive-deps
+
   // 已展开的子目录在 treeBump（如新导入封面）后也刷新
   useEffect(() => {
     const targetEp = epKey;
@@ -329,7 +370,7 @@ export function PreviewSwitcher({
                     data-testid="preview-switch-btn"
                   >
                     <Icon name={triggerIcon} size="sm" />
-                    <span className="preview-switch-label">{label}</span>
+                    <span key={label} className="preview-switch-label ui-fade-swap">{label}</span>
                     {curRel === "02-script.md" && <Badge>可编辑</Badge>}
                     <span className="ui-chev ui-chev--down" data-open={open ? "1" : "0"}>
                       <Icon name="chevron-down" size="sm" />
@@ -349,8 +390,9 @@ export function PreviewSwitcher({
                     <div className="ui-skeleton ui-skeleton--sm" />
                   </div>
                 )}
-                {entries !== null &&
-                  allItems.map((g) => (
+                {entries !== null && (
+                  <div className="ui-fade-swap">
+                  {allItems.map((g) => (
                     <div key={g.title} className="preview-switch-group">
                       <div className="ui-popover-title preview-switch-gtitle">{g.title}</div>
                       {g.items.map((it: SwitchItem) => (
@@ -394,6 +436,8 @@ export function PreviewSwitcher({
                       ))}
                     </div>
                   ))}
+                  </div>
+                )}
               </div>
             )}
           />

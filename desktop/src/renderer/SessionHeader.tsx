@@ -6,7 +6,7 @@ import type { AppPrefs, AuthStatusResult, ConvEntry, ConvKey, ConvPhase, Created
 import { contextText, type ContextReading } from "../shared/convFold";
 import { CopyButton } from "./copy";
 import { FloatingPopover, FloatingTooltip } from "./floating";
-import { Disclosure, SegmentedBar, useCountBump } from "./motion";
+import { CheckMark, Disclosure, SegmentedBar, useCountBump, useSpinPulse } from "./motion";
 import { HumanTimeReadout } from "./HumanTimeReadout";
 import { LoginModal } from "./LoginModal";
 import { NewEpisodeForm } from "./NewEpisodeForm";
@@ -73,6 +73,7 @@ export function SessionHeader({
   onEnded,
   onOpenLogin,
   onCompact,
+  onShowSessions,
   title,
   ep,
   leftOpen,
@@ -103,6 +104,7 @@ export function SessionHeader({
   onEnded: () => void;
   onOpenLogin?: () => void;
   onCompact?: () => void;
+  onShowSessions?: () => void;
   title: string;
   ep?: EpisodeState;
   leftOpen: boolean;
@@ -151,11 +153,14 @@ export function SessionHeader({
   const alerts = healthAlerts(health);
   const healthDanger = !linked || health?.codeFreeze.ok === false || health?.buildProvenance.kind === "dirty";
   const ctxPct = context?.tokens !== null && context?.tokens !== undefined && context.ctxWindow ? Math.min(100, Math.round((context.tokens / context.ctxWindow) * 100)) : null;
+  const ctxBump = useCountBump(contextReadout ?? "");
+  const spinRefresh = useSpinPulse(refreshing);
   return (
     <>
       <div className="session-head" data-testid="session-head" data-conv={convKey} data-phase={phase}>
-        {!leftOpen && (
+        <span className="head-left-wrap" data-open={leftOpen ? "0" : "1"} inert={leftOpen}>
           <FloatingTooltip
+            disabled={leftOpen}
             label={<><span>{leftAttention ? "展开侧栏（有后台待答）" : "展开侧栏"}</span><kbd className="ui-kbd">⌘B</kbd></>}
             renderTrigger={(trigger) => (
               <button
@@ -166,14 +171,15 @@ export function SessionHeader({
                 aria-label="侧栏"
                 aria-pressed={false}
                 aria-controls="ava-left"
+                tabIndex={leftOpen ? -1 : undefined}
                 onClick={onToggleLeft}
-                data-testid="toggle-left"
+                data-testid={leftOpen ? undefined : "toggle-left"}
               >
                 <Icon name="panel-left" size="sm" />
               </button>
             )}
           />
-        )}
+        </span>
         <strong className="head-title">{title}</strong>
         {statusVal !== null && (
           <>
@@ -212,9 +218,21 @@ export function SessionHeader({
           </span>
         )}
         {info.otherSessions > 0 && (
-          <span className="muted" data-testid="other-sessions">
-            该期还有 {info.otherSessions} 个会话
-          </span>
+          onShowSessions ? (
+            <button
+              type="button"
+              className="ui-btn ui-btn--ghost ui-btn--sm head-other-sessions"
+              data-testid="other-sessions"
+              title="在侧栏查看该期的全部历史会话"
+              onClick={onShowSessions}
+            >
+              该期还有 {info.otherSessions} 个会话
+            </button>
+          ) : (
+            <span className="muted" data-testid="other-sessions">
+              该期还有 {info.otherSessions} 个会话
+            </span>
+          )
         )}
         {info.llm === "degraded" && (
           onOpenLogin ? (
@@ -255,6 +273,7 @@ export function SessionHeader({
                     {...trigger.props}
                     className="ui-badge session-head-readout"
                     data-testid="context-readout"
+                    data-bump={ctxBump ? "1" : undefined}
                   >
                     {contextReadout}
                   </button>
@@ -445,7 +464,7 @@ export function SessionHeader({
                 onClick={onRefresh}
                 data-testid="refresh"
               >
-                <Icon name="refresh" size="sm" className={refreshing ? "ui-spin-icon" : undefined} />
+                <Icon name="refresh" size="sm" className={spinRefresh ? "ui-spin-icon" : undefined} />
               </button>
             )}
           />
@@ -1010,6 +1029,15 @@ export function ModelControls({ rpc, convKey, phase, info, openReq = null, pendi
     const btn = listRef.current?.querySelector(`[data-model="${CSS.escape(item.id)}"]`);
     if (btn instanceof HTMLElement) btn.scrollIntoView({ block: "nearest" });
   }, [modelOpen, kbdNavActive, modelKbdIdx, flatModels]);
+  // 打开模型下拉且列表就绪时，自动把当前生效模型滚入视野，省去手动翻找
+  useEffect(() => {
+    if (!modelOpen || models === null || modelQuery !== "") return;
+    const raf = requestAnimationFrame(() => {
+      const cur = listRef.current?.querySelector('[aria-current="true"]');
+      if (cur instanceof HTMLElement) cur.scrollIntoView({ block: "nearest" });
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [modelOpen, models]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     if (sourceFilter !== null && models !== null && !modelGroups.some((g) => g.id === sourceFilter)) {
       setSourceFilter(null);
@@ -1168,7 +1196,7 @@ export function ModelControls({ rpc, convKey, phase, info, openReq = null, pendi
                   {activeSource.shortLabel}
                 </span>
               )}
-              <span className="model-ctl-label" data-testid="model-label">{activeModel ?? "—"}</span>
+              <span key={activeModel ?? "_none"} className="model-ctl-label ui-fade-swap" data-testid="model-label">{activeModel ?? "—"}</span>
               {pendingModel !== null && <span className="ui-badge" data-testid="model-pending">待生效</span>}
               <span className="ui-chev ui-chev--down" data-open={modelOpen ? "1" : "0"}>
                 <Icon name="chevron-down" size="sm" />
@@ -1335,7 +1363,9 @@ export function ModelControls({ rpc, convKey, phase, info, openReq = null, pendi
                               {mEffs && mEffs.length > 0 && (
                                 <span className="model-pop-meta" data-testid="model-row-efforts">{mEffs.length}档</span>
                               )}
-                              <span className="model-pop-check">{activeModel === m ? <Icon name="check" size="sm" /> : null}</span>
+                              <span className="model-pop-check">
+                                <CheckMark checked={activeModel === m} />
+                              </span>
                             </button>
                           );
                         })}
@@ -1581,7 +1611,9 @@ export function ModelControls({ rpc, convKey, phase, info, openReq = null, pendi
                   }}
                 >
                   <span className="ui-row-title">跟随模型默认</span>
-                  <span className="model-pop-check">{currentEffort === null ? <Icon name="check" size="sm" /> : null}</span>
+                  <span className="model-pop-check">
+                    <CheckMark checked={currentEffort === null} />
+                  </span>
                 </button>
                 {((currentEffort !== null && currentEffort !== prefs.defaultEffort) || prefs.defaultEffort !== null || prefNotice !== null) && (
                   <div className="model-pop-defaults">
@@ -1661,7 +1693,7 @@ export function ModelControls({ rpc, convKey, phase, info, openReq = null, pendi
         />
       </div>
       {err !== null && !modelOpen && (
-        <span className="warn model-ctl-err" data-testid="model-ctl-err" title={err}>
+        <span className="warn model-ctl-err ui-error-shake" data-testid="model-ctl-err" title={err}>
           <span>{err}</span>
           <button type="button" className="ui-btn ui-btn--ghost ui-btn--sm ui-btn--icon" aria-label="关闭错误提示" onClick={() => setErr(null)}>
             <Icon name="close" size="sm" />
@@ -1669,7 +1701,7 @@ export function ModelControls({ rpc, convKey, phase, info, openReq = null, pendi
         </span>
       )}
       {err === null && warn !== null && !modelOpen && (
-        <span className="warn model-ctl-err" data-testid="model-ctl-warn" title={warn}>
+        <span className="warn model-ctl-err ui-card-enter" data-testid="model-ctl-warn" title={warn}>
           <span>{warn}</span>
           <button type="button" className="ui-btn ui-btn--ghost ui-btn--sm ui-btn--icon" aria-label="关闭提醒" onClick={() => setWarn(null)}>
             <Icon name="close" size="sm" />
