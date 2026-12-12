@@ -236,10 +236,11 @@ def parse_shots(path: Path, animes: list[str] | None = None,
                 anchor_none = True              # 理由缺失由 check_script 拦
             else:
                 # 单段多锚点蒙太奇（2026-09-07）：逗号/续行分隔的有序锚点列表，
-                # 排片顺序 = 书写顺序。企划池（anime_of）只对 SP 锚点开放。
+                # 排片顺序 = 书写顺序。企划池（anime_of）始终排在 extra 首位，确保
+                # 企划卷启用当期补丁池（*-patch）时，裸写 `SPxx` 仍默认归企划池而非被补丁池劫持。
                 main = bgm.anime_of(path.parent)
-                extra = ([main] if main and main not in (animes or []) else []) + [
-                    p for p in (extra_pools or []) if p != main and p not in (animes or [])
+                extra = ([main] if main else []) + [
+                    p for p in (extra_pools or []) if p != main
                 ]
                 anchors = [_parse_anchor(x, i, animes, extra)
                            for x in _anchor_items(raw_field)]

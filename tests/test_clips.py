@@ -1949,3 +1949,21 @@ def test_main_prints_motion_brief_when_present_and_silent_otherwise(tmp_path, mo
     assert "◆ 动效候选信号" not in out_vid
 
 
+def test_parse_shots_project_volume_bare_sp_not_hijacked_by_patch_pool(tmp_path):
+    """企划卷（番: Aimer，无素材番剧）启用当期补丁池（03-patch）时，
+    裸写 SP228 必须继续归属企划池 Aimer，显式 03-patch SP01 归属补丁池，不得被补丁池劫持。"""
+    ep = tmp_path / "03-vol"
+    ep.mkdir()
+    (ep / "01-topic.md").write_text("番: Aimer\n类型: 纪录片\n", encoding="utf-8")
+    sc = ep / "02-script.md"
+    sc.write_text(
+        "## 段落 1\n\n配音：动效段。\n\n画面：\n  锚点: 03-patch SP01 0:00, SP228 1:00\n\n"
+        "## 段落 2\n\n配音：企划池原片。\n\n画面：\n  锚点: SP228 2:00\n",
+        encoding="utf-8",
+    )
+    shots = c.parse_shots(sc, animes=["Aimer"], extra_pools=["03-patch"])
+    assert [a["anime"] for a in shots[0]["anchors"]] == ["03-patch", "Aimer"]
+    assert shots[1]["anchor"]["anime"] == "Aimer"
+
+
+
