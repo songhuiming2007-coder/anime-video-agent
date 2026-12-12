@@ -1,6 +1,6 @@
 # 工作流速度与交互响应二期提速计划（Perf v2）
 
-> 状态：**P1–P2、P4 已完成施工与红队二轮复审 PASS（代码闭环，待真机验收）；P3、P5–P6 待动工**
+> 状态：**P1–P4 已完成施工与红队二轮复审 PASS（代码闭环，待真机验收）；P5–P6 待动工**
 
 ## 1. 目标与对应 issue / 相关 ADR
 
@@ -172,7 +172,7 @@ cd desktop && npm run typecheck && npm run test
 ### 机检与代码闭环（由施工 / 审查 session 逐项勾选）
 - [x] **P1 施工 + 审查**：`render.py` 切片内容寻址缓存 + 普通期音频并行落仓，定向单测与变异检验全绿
 - [x] **P2 施工 + 审查**：`review.py` 同源合批抽帧落仓，定向单测与变异检验全绿（`4b9b691`、`3ddc891`，二轮红队复审 PASS）
-- [ ] **P3 施工 + 审查**：`desktop` 只读 Python Query Worker 落仓，Python + Desktop 单测 / TG 守卫 / E2E 全绿
+- [x] **P3 施工 + 审查**：`desktop` 只读 Python Query Worker 落仓，Python + Desktop 单测 / TG 守卫 / E2E 全绿（`b0d09b5`、`d9642f2`，二轮红队复审 PASS）
 - [x] **P4 施工 + 审查**：`tts.py` 本地短保活守护进程落仓，定向单测与变异检验全绿（`b7e242b`、`24c7dd8`，二轮红队复审 PASS）
 - [ ] **P5 施工 + 审查**：`assemble.py` 编码提速 + 多卷并发落仓，定向单测与变异检验全绿
 - [ ] **P6 施工 + 审查**：`ingest.py` + `shots.py` Phase 0 按集并发落仓，定向单测与变异检验全绿
