@@ -84,8 +84,10 @@ FRAME_W = 448
 
 # Phase 0 批量镜头扫描/抽帧按集并发与单路 ffmpeg 线程上限（Perf v2 P6）：
 # 外置 T7 SSD 顺序读 ~1 GB/s 可轻松喂饱 3 路 1080p 蓝光流（每路 ~3–8 MB/s），
-# 每路 scdet 限 2 线程总计 6 线程，留足系统与桌面交互核余量。
+# 每路 scdet 限 2 线程总计 6 线程，留足系统与桌面交互核余量；
+# 硬上限 6 路（12 线程并接近 Apple Silicon VideoToolbox 并发会话上限，防 16GB 机型内存抖动/软解回退）。
 SHOTS_SCAN_WORKERS = 3
+SHOTS_MAX_WORKERS = 6
 SHOTS_SCAN_THREADS = 2
 
 
@@ -513,19 +515,20 @@ def _scdet_ffmpeg_cmd(
 
 def resolve_batch_workers(
     workers: int,
-    detectors: list[str] | tuple[str, ...] | set[str],
+    detectors: list[str] | tuple[str, ...] | set[str] = (),
 ) -> int:
     """解析批量镜头扫描的有效并发度（纯函数）。
 
     - 校验 `workers` 为 >= 1 的正整数；
     - 若本批任一集启用 `transnetv2` 神经切镜，自动把并发度收窄为 `1`
-      （避免多份模型推理并发吃爆 GPU/内存，且绝不静默降级为 scdet）。
+      （避免多份模型推理并发吃爆 GPU/内存，且绝不静默降级为 scdet）；
+    - 否则夹紧至安全上限 `SHOTS_MAX_WORKERS`（防止传入超大值打爆内存/外置盘/硬解会话）。
     """
     if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
         raise SystemExit(f"FAIL --workers 必须是 >= 1 的整数，实得 {workers!r}")
     if any(d == "transnetv2" for d in detectors):
         return 1
-    return workers
+    return min(workers, SHOTS_MAX_WORKERS)
 
 
 def resolve_scan_threads(eff_workers: int, n_items: int) -> int | None:
@@ -758,6 +761,8 @@ def build_batch(
     - 任一待扫集启用 `transnetv2` 时自动将并发度收窄为 `1`（避免多份模型同时吃爆 GPU/内存），不降级；
     - 每集产物 JSON 经 `paths.atomic_write` 原子落盘，单集失败不中断其余集。
     """
+    # 入口最先校验 --workers，避免先吐若干 SKIP/FAIL 行后再报错
+    capped_base = resolve_batch_workers(workers, ())
     from .ingest import load_sources  # 延迟 import，理由见文件顶部注释
 
     sources = load_sources(anime)
@@ -803,9 +808,18 @@ def build_batch(
     scan_threads = resolve_scan_threads(eff_workers, len(pending))
     if workers > 1 and eff_workers == 1 and any(d == "transnetv2" for d in pending_detectors):
         print("INFO  transnetv2 神经切镜自动收窄并发为 1（不降级）", flush=True)
+    elif workers > capped_base:
+        print(
+            f"INFO  --workers {workers} 超出安全上限 {SHOTS_MAX_WORKERS}，已夹紧为 {eff_workers}",
+            flush=True,
+        )
+
+    cancel_event = threading.Event()
 
     def _run_one(item: tuple[int, str, int | None, int, Path, str]) -> tuple[int, dict]:
         idx, k, season, ep, src_path, _det = item
+        if cancel_event.is_set():
+            return idx, {"key": k, "status": "CANCELLED"}
         try:
             if scan_threads is None:
                 out = build(src_path, anime, season, ep, out_dir=out_dir)
@@ -831,12 +845,19 @@ def build_batch(
             results[idx] = res
             _report(res)
     else:
-        with ThreadPoolExecutor(max_workers=min(eff_workers, len(pending))) as pool:
+        pool = ThreadPoolExecutor(max_workers=min(eff_workers, len(pending)))
+        try:
             futs = [pool.submit(_run_one, item) for item in pending]
             for fut in as_completed(futs):
                 idx, res = fut.result()
                 results[idx] = res
                 _report(res)
+        except BaseException:
+            cancel_event.set()
+            pool.shutdown(wait=True, cancel_futures=True)
+            raise
+        else:
+            pool.shutdown(wait=True)
 
     ordered = [r for r in results if r is not None]
     bad = sum(1 for r in ordered if r["status"] == "FAIL")
@@ -870,8 +891,12 @@ def _run_frame_batch(
     workers: int = SHOTS_SCAN_WORKERS,
     check_config: bool = True,
 ) -> tuple[list[dict], int]:
-    if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
-        raise SystemExit(f"FAIL --workers 必须是 >= 1 的整数，实得 {workers!r}")
+    capped_workers = resolve_batch_workers(workers, ())
+    if workers > capped_workers:
+        print(
+            f"INFO  --workers {workers} 超出安全上限 {SHOTS_MAX_WORKERS}，已夹紧为 {capped_workers}",
+            flush=True,
+        )
     # 主线程预热配置缓存，避免并发工作线程首次初始化 paths._CONF
     paths.conf("visual")
     if keys is None:
@@ -881,7 +906,11 @@ def _run_frame_batch(
     else:
         target_keys = list(dict.fromkeys(keys))
 
+    cancel_event = threading.Event()
+
     def _one(idx: int, k: str) -> tuple[int, dict]:
+        if cancel_event.is_set():
+            return idx, {"key": k, "status": "CANCELLED"}
         try:
             out = fn(anime, k, out_dir=out_dir, dest_dir=dest_dir, check_config=check_config)
             return idx, {"key": k, "status": "OK", "path": out}
@@ -895,19 +924,26 @@ def _run_frame_batch(
             print(f"FAIL  {res['key']:<12} {res['error']}", flush=True)
 
     results: list[dict | None] = [None] * len(target_keys)
-    eff_workers = 1 if len(target_keys) <= 1 else min(workers, len(target_keys))
+    eff_workers = 1 if len(target_keys) <= 1 else min(capped_workers, len(target_keys))
     if eff_workers == 1:
         for idx, k in enumerate(target_keys):
             _, res = _one(idx, k)
             results[idx] = res
             _report(res)
     else:
-        with ThreadPoolExecutor(max_workers=eff_workers) as pool:
+        pool = ThreadPoolExecutor(max_workers=eff_workers)
+        try:
             futs = [pool.submit(_one, idx, k) for idx, k in enumerate(target_keys)]
             for fut in as_completed(futs):
                 idx, res = fut.result()
                 results[idx] = res
                 _report(res)
+        except BaseException:
+            cancel_event.set()
+            pool.shutdown(wait=True, cancel_futures=True)
+            raise
+        else:
+            pool.shutdown(wait=True)
 
     ordered = [r for r in results if r is not None]
     bad = sum(1 for r in ordered if r["status"] == "FAIL")
@@ -1857,6 +1893,7 @@ def main() -> int:
         return 0
 
     if a.cmd == "build":
+        resolve_batch_workers(a.workers, ())
         if a.all or a.episodes:
             if a.all and a.episodes:
                 raise SystemExit("FAIL --all 与 --episodes 二选一")
@@ -1885,6 +1922,7 @@ def main() -> int:
         return 0
 
     if a.cmd == "frames":
+        resolve_batch_workers(a.workers, ())
         if a.all and a.episode:
             raise SystemExit("FAIL --all 与显式集键不可同传")
         if not a.all and not a.episode:
@@ -1897,6 +1935,7 @@ def main() -> int:
         return 1 if bad else 0
 
     if a.cmd == "caption-frames":
+        resolve_batch_workers(a.workers, ())
         if a.all and a.episode:
             raise SystemExit("FAIL --all 与显式集键不可同传")
         if not a.all and not a.episode:

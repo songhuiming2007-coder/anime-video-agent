@@ -14,6 +14,7 @@ import glob
 import json
 import os
 import re
+import threading
 from dataclasses import dataclass, asdict
 from datetime import date
 from pathlib import Path
@@ -187,14 +188,17 @@ def _compile_non_dialogue(table: dict) -> re.Pattern:
 
 
 _NON_DIALOGUE_RE: re.Pattern | None = None
+_NON_DIALOGUE_LOCK = threading.Lock()
 
 
 def non_dialogue_re() -> re.Pattern:
     """当前生效的非对白 style 正则：表从 config/project.json 读，缓存编译一次。"""
     global _NON_DIALOGUE_RE
     if _NON_DIALOGUE_RE is None:
-        _NON_DIALOGUE_RE = build_non_dialogue_re(
-            paths.conf("subtitle.non_dialogue_styles", _DEFAULT_NON_DIALOGUE_STYLES))
+        with _NON_DIALOGUE_LOCK:
+            if _NON_DIALOGUE_RE is None:
+                _NON_DIALOGUE_RE = build_non_dialogue_re(
+                    paths.conf("subtitle.non_dialogue_styles", _DEFAULT_NON_DIALOGUE_STYLES))
     return _NON_DIALOGUE_RE
 
 
@@ -361,6 +365,9 @@ def parse(path: Path, anime: str, season: int | None, episode: int) -> list[Unit
 
 _model: SentenceTransformer | None = None
 _models: dict[str, SentenceTransformer] = {}
+# 保护嵌入模型懒加载单例与 .encode() 推理（Rust tokenizer 非线程安全、MPS GPU 不支持并发前向）；
+# 用可重入锁避免 embed() 持锁调用 model() 时自锁，同时允许 parse() 与磁盘 I/O 在外层并发推进。
+_MODEL_LOCK = threading.RLock()
 
 
 def model_query_prefix(model_id: str) -> str:
@@ -454,13 +461,14 @@ def _load_sentence_transformer(model_name: str) -> SentenceTransformer:
 def model(model_name: str | None = None) -> SentenceTransformer:
     global _model
     mid = model_name or MODEL_NAME
-    if mid == MODEL_NAME and _model is not None:
-        return _model
-    if mid not in _models:
-        _models[mid] = _load_sentence_transformer(mid)
-        if mid == MODEL_NAME:
-            _model = _models[mid]
-    return _models[mid]
+    with _MODEL_LOCK:
+        if mid == MODEL_NAME and _model is not None:
+            return _model
+        if mid not in _models:
+            _models[mid] = _load_sentence_transformer(mid)
+            if mid == MODEL_NAME:
+                _model = _models[mid]
+        return _models[mid]
 
 
 def embed(
@@ -469,9 +477,10 @@ def embed(
     mid = model_name or MODEL_NAME
     prefix = model_query_prefix(mid)
     payload = [prefix + t for t in texts] if (is_query and prefix) else texts
-    return model(mid).encode(
-        payload, normalize_embeddings=True, show_progress_bar=False
-    ).astype(np.float32)
+    with _MODEL_LOCK:
+        return model(mid).encode(
+            payload, normalize_embeddings=True, show_progress_bar=False
+        ).astype(np.float32)
 
 
 def meta(dim: int, model_name: str | None = None) -> dict:
@@ -505,11 +514,19 @@ def _atomic_write(dest: Path, data: str) -> None:
 
 
 def _atomic_save(dest: Path, vecs: np.ndarray) -> None:
-    # np.save 对不以 .npy 结尾的路径会自作主张补 .npy，给它文件句柄才老实
-    tmp = dest.with_name(dest.name + ".tmp")
-    with open(tmp, "wb") as f:
-        np.save(f, vecs)
-    os.replace(tmp, dest)
+    # np.save 对不以 .npy 结尾的路径会自作主张补 .npy，给它文件句柄才老实；
+    # 临时名带 pid + tid 并在 finally 清理未替换残留（与 paths.atomic_write 同口径）。
+    tmp = dest.with_name(f".{dest.name}.{os.getpid()}_{threading.get_ident()}.tmp")
+    try:
+        with open(tmp, "wb") as f:
+            np.save(f, vecs)
+        os.replace(tmp, dest)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
 
 def has_index(

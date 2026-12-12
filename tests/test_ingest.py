@@ -678,5 +678,176 @@ class TestPhase0ConcurrencyAndSafety:
             ingest.main()
         assert exc.value.code == 0 and seen == [1]
 
+    def test_workers超大值夹紧至安全上限且实际并发不超上限(self, tmp_path, monkeypatch, capsys):
+        import threading
+        import time
+
+        assert ingest.resolve_ingest_workers(99) == ingest.INGEST_MAX_WORKERS
+        assert ingest.resolve_ingest_workers(ingest.INGEST_MAX_WORKERS) == ingest.INGEST_MAX_WORKERS
+
+        vids = self._make_season(tmp_path / "raw", 12)
+        src_json = tmp_path / "sources.json"
+        monkeypatch.setattr(ingest, "SOURCES", src_json)
+        monkeypatch.setattr(ingest, "verify", lambda v, s: (True, []))
+        monkeypatch.setattr(ingest, "intact", lambda v: (True, "ok"))
+        monkeypatch.setattr(
+            ingest, "probe_video",
+            lambda v: {"duration": 100.0, "fps": "24/1", "frame": 1 / 24, "width": 1920, "height": 1080},
+        )
+        lock = threading.Lock()
+        active = 0
+        max_active = 0
+
+        def slow_build(sub, anime, season, ep, index_dir):
+            nonlocal active, max_active
+            with lock:
+                active += 1
+                max_active = max(max_active, active)
+            try:
+                time.sleep(0.03)
+                return ep
+            finally:
+                with lock:
+                    active -= 1
+
+        monkeypatch.setattr(ingest, "build", slow_build)
+        rows, bad = ingest._phase0_run(vids, "长番", 1, index_dir=tmp_path / "idx", workers=99)
+        assert bad == 0 and len(rows) == 12
+        assert max_active <= ingest.INGEST_MAX_WORKERS
+        assert "超出安全上限" in capsys.readouterr().out
+
+    def test_KeyboardInterrupt取消排队任务且不在index留下孤儿文件(self, tmp_path, monkeypatch):
+        from concurrent.futures import ThreadPoolExecutor as _RealPool
+        import threading
+        import time
+
+        vids = self._make_season(tmp_path / "raw", 8)
+        idx_dir = tmp_path / "idx"
+        idx_dir.mkdir()
+        src_json = tmp_path / "sources.json"
+        monkeypatch.setattr(ingest, "SOURCES", src_json)
+        monkeypatch.setattr(ingest, "verify", lambda v, s: (True, []))
+        monkeypatch.setattr(ingest, "intact", lambda v: (True, "ok"))
+        monkeypatch.setattr(
+            ingest, "probe_video",
+            lambda v: {"duration": 100.0, "fps": "24/1", "frame": 1 / 24, "width": 1920, "height": 1080},
+        )
+
+        lock = threading.Lock()
+        dispatched = 0
+        built_eps: list[int] = []
+
+        class _CountingPool(_RealPool):
+            def submit(self, fn, /, *args, **kwargs):
+                def _wrapped(*a, **kw):
+                    nonlocal dispatched
+                    with lock:
+                        dispatched += 1
+                    return fn(*a, **kw)
+                return super().submit(_wrapped, *args, **kwargs)
+
+        # 第 1 集立刻完成触发主线程中断，其余集在 verify 阶段耗时；
+        # 既验证 cancel_futures=True 取消排队任务，又验证 cancel_event 阻止在飞任务进入 build 落孤儿索引。
+        def slow_verify(v, s):
+            if "[01]" not in v.name:
+                time.sleep(0.15)
+            return True, []
+
+        def tracked_build(sub, anime, season, ep, index_dir):
+            with lock:
+                built_eps.append(ep)
+            (index_dir / f"{anime}_S01E{ep:02d}.json").write_text("{}", encoding="utf-8")
+            (index_dir / f"{anime}_S01E{ep:02d}.npy").write_bytes(b"x")
+            return 10
+
+        real_commit = ingest._commit_source_entry
+        committed = 0
+
+        def interrupt_on_first(*a, **kw):
+            nonlocal committed
+            committed += 1
+            res = real_commit(*a, **kw)
+            if committed == 1:
+                raise KeyboardInterrupt("user ctrl-c")
+            return res
+
+        monkeypatch.setattr(ingest, "ThreadPoolExecutor", _CountingPool)
+        monkeypatch.setattr(ingest, "verify", slow_verify)
+        monkeypatch.setattr(ingest, "build", tracked_build)
+        monkeypatch.setattr(ingest, "_commit_source_entry", interrupt_on_first)
+
+        with pytest.raises(KeyboardInterrupt):
+            ingest._phase0_run(vids, "中断番", 1, index_dir=idx_dir, workers=2)
+
+        # cancel_futures=True 必须阻止排队中的后续集启动；若退回 cancel_futures=False 则 8 集全启动
+        assert dispatched < 8
+        # 已取消与未入 build 的在飞集都不应在 index/ 留下孤儿文件
+        assert built_eps == [1]
+        assert sorted(p.name for p in idx_dir.glob("*.json")) == ["中断番_S01E01.json"]
+
+    def test_并发模式下reindex与force与workers1语义完全一致(self, tmp_path, monkeypatch):
+        import json as _json
+        import time
+
+        vids = self._make_season(tmp_path / "raw", 4)
+        monkeypatch.setattr(ingest, "intact", lambda v: (True, "ok"))
+        monkeypatch.setattr(
+            ingest, "probe_video",
+            lambda v: {"duration": 100.0, "fps": "24/1", "frame": 1 / 24, "width": 1920, "height": 1080},
+        )
+        verified: list[str] = []
+
+        def fake_verify(v, s):
+            time.sleep(0.01)
+            verified.append(v.name)
+            return True, []
+
+        monkeypatch.setattr(ingest, "verify", fake_verify)
+        monkeypatch.setattr(ingest, "build", lambda sub, a, s, e, idx: e * 10)
+
+        # 先建两份等价基线 sources.json
+        src1 = tmp_path / "s1.json"
+        src4 = tmp_path / "s4.json"
+        monkeypatch.setattr(ingest, "SOURCES", src1)
+        assert ingest.phase0(vids, "等价番", 1, index_dir=tmp_path / "idx1", workers=1) == 0
+        src4.write_text(src1.read_text(encoding="utf-8"), encoding="utf-8")
+
+        # 修改第 2 集字幕，触发单集指纹失效；其余 3 集指纹不变
+        (tmp_path / "raw" / "Show [02].Chs&Jap.ass").write_text("[Script Info]\n; updated ep2\n", encoding="utf-8")
+
+        # 1. --reindex：workers=1 vs workers=4
+        verified.clear()
+        monkeypatch.setattr(ingest, "SOURCES", src1)
+        rows_r1, bad_r1 = ingest._phase0_run(vids, "等价番", 1, index_dir=tmp_path / "idx1", reindex=True, workers=1)
+        ver_r1 = sorted(verified)
+
+        verified.clear()
+        monkeypatch.setattr(ingest, "SOURCES", src4)
+        rows_r4, bad_r4 = ingest._phase0_run(vids, "等价番", 1, index_dir=tmp_path / "idx4", reindex=True, workers=4)
+        ver_r4 = sorted(verified)
+
+        assert bad_r1 == 0 and bad_r4 == 0
+        assert ver_r1 == ver_r4 == ["Show [02].mkv"]
+        assert rows_r4 == rows_r1
+        assert src4.read_text(encoding="utf-8") == src1.read_text(encoding="utf-8")
+
+        # 2. --force：workers=1 vs workers=4
+        verified.clear()
+        monkeypatch.setattr(ingest, "SOURCES", src1)
+        rows_f1, bad_f1 = ingest._phase0_run(vids, "等价番", 1, index_dir=tmp_path / "idx1", force=True, workers=1)
+        ver_f1 = sorted(verified)
+
+        verified.clear()
+        monkeypatch.setattr(ingest, "SOURCES", src4)
+        rows_f4, bad_f4 = ingest._phase0_run(vids, "等价番", 1, index_dir=tmp_path / "idx4", force=True, workers=4)
+        ver_f4 = sorted(verified)
+
+        assert bad_f1 == 0 and bad_f4 == 0
+        assert ver_f1 == ver_f4 == [v.name for v in sorted(vids)]
+        assert rows_f4 == rows_f1
+        assert _json.loads(src4.read_text(encoding="utf-8")) == _json.loads(src1.read_text(encoding="utf-8"))
+        assert src4.read_text(encoding="utf-8") == src1.read_text(encoding="utf-8")
+
+
 
 

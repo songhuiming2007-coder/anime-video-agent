@@ -1218,5 +1218,116 @@ class TestBatchScanConcurrencyAndThrottling:
         with pytest.raises(SystemExit, match="二选一"):
             shots.main()
 
+    def test_workers超大值夹紧至安全上限且实际并发不超上限(self, tmp_path, monkeypatch, capsys):
+        import threading
+        import time
+
+        assert shots.resolve_batch_workers(99, ["scdet"]) == shots.SHOTS_MAX_WORKERS
+        assert shots.resolve_batch_workers(99, ["transnetv2"]) == 1
+
+        self._setup_batch_pool(tmp_path, monkeypatch, detector="scdet", thr=10.0, count=10)
+        out_dir = tmp_path / "shots"
+        lock = threading.Lock()
+        active = 0
+        max_active = 0
+
+        def slow_scan(video, duration=None, *, detector="scdet", threads=None):
+            nonlocal active, max_active
+            with lock:
+                active += 1
+                max_active = max(max_active, active)
+            try:
+                time.sleep(0.03)
+                return [(30.0, 20.0)]
+            finally:
+                with lock:
+                    active -= 1
+
+        monkeypatch.setattr(shots, "scan", slow_scan)
+        rows, bad = shots.build_batch("测试番", out_dir=out_dir, workers=99)
+        assert bad == 0 and len(rows) == 10
+        assert max_active <= shots.SHOTS_MAX_WORKERS
+        assert "超出安全上限" in capsys.readouterr().out
+
+    def test_build_batch与frames_batch中断取消排队任务(self, tmp_path, monkeypatch):
+        from concurrent.futures import ThreadPoolExecutor as _RealPool
+        import threading
+        import time
+
+        self._setup_batch_pool(tmp_path, monkeypatch, detector="scdet", thr=10.0, count=8)
+        out_dir = tmp_path / "shots"
+        lock = threading.Lock()
+        dispatched = 0
+
+        class _CountingPool(_RealPool):
+            def submit(self, fn, /, *args, **kwargs):
+                def _wrapped(*a, **kw):
+                    nonlocal dispatched
+                    with lock:
+                        dispatched += 1
+                    return fn(*a, **kw)
+                return super().submit(_wrapped, *args, **kwargs)
+
+        def slow_scan(video, duration=None, *, detector="scdet", threads=None):
+            if "ep01" not in video.name:
+                time.sleep(0.15)
+            return [(20.0, 20.0)]
+
+        real_as_completed = shots.as_completed
+
+        def interrupt_after_first(futs):
+            it = real_as_completed(futs)
+            yield next(it)
+            raise KeyboardInterrupt("user ctrl-c")
+
+        monkeypatch.setattr(shots, "ThreadPoolExecutor", _CountingPool)
+        monkeypatch.setattr(shots, "scan", slow_scan)
+        monkeypatch.setattr(shots, "as_completed", interrupt_after_first)
+
+        with pytest.raises(KeyboardInterrupt):
+            shots.build_batch("测试番", out_dir=out_dir, workers=2)
+        assert dispatched < 8
+        assert len(list(out_dir.glob("*.json"))) < 8
+
+        # 同样验证 frames_batch 中断时取消排队任务
+        fr_shots = tmp_path / "fr_shots"
+        fr_shots.mkdir()
+        for ep in range(1, 9):
+            (fr_shots / f"测试番_S01E{ep:02d}.json").write_text("{}", encoding="utf-8")
+        dispatched = 0
+
+        def slow_frames(anime, key, out_dir=shots.SHOTS_DIR, dest_dir=shots.FRAMES_DIR, check_config=True):
+            if key != "S01E01":
+                time.sleep(0.15)
+            return dest_dir / f"{anime}_{key}"
+
+        monkeypatch.setattr(shots, "frames", slow_frames)
+        with pytest.raises(KeyboardInterrupt):
+            shots.frames_batch("测试番", out_dir=fr_shots, dest_dir=tmp_path / "fr_out", workers=2)
+        assert dispatched < 8
+
+    def test_build_batch提前校验workers且单集CLI不静默放行workers0(self, tmp_path, monkeypatch, capsys):
+        self._setup_batch_pool(tmp_path, monkeypatch, detector="scdet", thr=10.0, count=2)
+        out_dir = tmp_path / "shots"
+        out_dir.mkdir()
+        (out_dir / "测试番_S01E01.json").write_text("{}", encoding="utf-8")
+
+        # 校验必须在打印任何 SKIP 行之前触发
+        with pytest.raises(SystemExit, match="workers"):
+            shots.build_batch("测试番", out_dir=out_dir, workers=0)
+        assert capsys.readouterr().out == ""
+
+        # 单集 CLI 入口同样拒绝 --workers 0，不静默短路放行
+        monkeypatch.setattr(shots.paths, "require_data", lambda: None)
+        for argv in (
+            ["shots", "frames", "测试番", "S01E01", "--workers", "0"],
+            ["shots", "caption-frames", "测试番", "S01E01", "--workers", "0"],
+            ["shots", "build", "ep01.mkv", "--anime", "测试番", "--season", "1", "--episode", "1", "--workers", "0"],
+        ):
+            monkeypatch.setattr(sys, "argv", argv)
+            with pytest.raises(SystemExit, match="workers"):
+                shots.main()
+
+
 
 

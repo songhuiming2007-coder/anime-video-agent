@@ -789,3 +789,80 @@ class TestSpCueIndexBuild:
             subindex.build(srt, "奥本海默", None, 0, idx_dir, sp=1000)
 
 
+class TestThreadSafetyAndAtomicSave:
+    """Perf v2 P6 审查修复：subindex.model()/embed() 源头线程安全与 _atomic_save 异常清理。"""
+
+    def test_多线程并发model仅加载一次且返回同一实例(self, monkeypatch):
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        import time
+
+        monkeypatch.setattr(subindex, "_model", None)
+        monkeypatch.setattr(subindex, "_models", {})
+        lock = threading.Lock()
+        load_calls = 0
+
+        def slow_loader(mid):
+            nonlocal load_calls
+            time.sleep(0.03)
+            with lock:
+                load_calls += 1
+            return object()
+
+        monkeypatch.setattr(subindex, "_load_sentence_transformer", slow_loader)
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            futs = [pool.submit(subindex.model) for _ in range(6)]
+            objs = [f.result() for f in futs]
+        assert load_calls == 1
+        assert len({id(o) for o in objs}) == 1
+
+    def test_多线程并发embed编码最大并发度为1(self, monkeypatch):
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        import time
+
+        lock = threading.Lock()
+        active = 0
+        max_active = 0
+
+        class _StubEncoder:
+            def encode(self, texts, **kwargs):
+                nonlocal active, max_active
+                with lock:
+                    active += 1
+                    max_active = max(max_active, active)
+                try:
+                    time.sleep(0.03)
+                    return np.ones((len(texts), 4), dtype=np.float32)
+                finally:
+                    with lock:
+                        active -= 1
+
+        stub = _StubEncoder()
+        monkeypatch.setattr(subindex, "_model", stub)
+        monkeypatch.setattr(subindex, "_models", {subindex.MODEL_NAME: stub})
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futs = [pool.submit(subindex.embed, [f"句{i}"]) for i in range(4)]
+            arrs = [f.result() for f in futs]
+        assert max_active == 1
+        assert all(a.shape == (1, 4) and a.dtype == np.float32 for a in arrs)
+
+    def test_atomic_save失败清理残留tmp且正常落盘无tmp(self, tmp_path, monkeypatch):
+        dest = tmp_path / "ep.npy"
+        subindex._atomic_save(dest, np.zeros((2, 4), dtype=np.float32))
+        assert dest.is_file()
+        assert list(tmp_path.glob(".*.tmp")) == []
+
+        dest_fail = tmp_path / "fail.npy"
+        monkeypatch.setattr(
+            subindex.np, "save",
+            lambda f, v: (_ for _ in ()).throw(OSError("disk full")),
+        )
+        with pytest.raises(OSError, match="disk full"):
+            subindex._atomic_save(dest_fail, np.zeros((2, 4), dtype=np.float32))
+        assert not dest_fail.exists()
+        assert list(tmp_path.glob(".*.tmp")) == []
+
+
+

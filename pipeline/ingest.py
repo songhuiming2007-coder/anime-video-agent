@@ -75,17 +75,22 @@ LATIN = re.compile(r"[A-Za-z]")
 VERIFY_LANGS = ("ja", "zh", "en", "auto")
 
 # Phase 0 整季入库按集限流并发常量（Perf v2 P6）：
-# 外置 T7 SSD 顺序读 ~1 GB/s 可喂饱 3–4 路 1080p 蓝光解封装/字幕提取，同时留足系统交互核余量。
+# 外置 T7 SSD 顺序读 ~1 GB/s 可喂饱 3–4 路 1080p 蓝光解封装/字幕提取，同时留足系统交互核余量；
+# 上限 8 路：超 8 路全片解复用与音频抽帧会打崩外置盘随机读及 16GB 统一内存。
 INGEST_WORKERS = 4
+INGEST_MAX_WORKERS = 8
 # 共享 sources.json 读写锁：保护并发 register / phase0 落盘零丢项、不写坏 JSON。
 _SOURCES_LOCK = threading.Lock()
 # 本地 Whisper ASR 单槽信号量：串行化 Apple Silicon GPU/ANE 推理防多路 OOM，
 # 不阻塞其余集的 ffmpeg 解封装、音频切片与字幕提取。
 asr_sem = threading.Semaphore(1)
-# subindex.build 内部懒加载 SentenceTransformer 单例并走 MPS/CPU 编码，无内置锁；
-# 对默认真实 build 串行化以防多线程重复加载模型权重或 MPS 并发崩溃，不阻塞其余集的 ffmpeg/探针工作。
-_EMBED_LOCK = threading.Lock()
-_DEFAULT_BUILD = build
+
+
+def resolve_ingest_workers(workers: int) -> int:
+    """解析 phase0 有效并发度（纯函数）：校验正整数并夹紧至安全上限 `INGEST_MAX_WORKERS`。"""
+    if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
+        raise SystemExit(f"FAIL --workers 必须是 >= 1 的整数，实得 {workers!r}")
+    return min(workers, INGEST_MAX_WORKERS)
 
 
 @dataclass
@@ -908,11 +913,14 @@ def _phase0_one(
     audio_stream: int | None,
     existing_entry: dict | None,
     use_default_register: bool,
+    cancel_event: threading.Event | None = None,
 ) -> _Phase0Outcome:
     """单集入库纯任务函数：集号解析 → 跳过判据 → 字幕定位 → 对轴核验 → 建索引 → 完整性与规格探测。
 
     不直接读写 sources.json 也不直接 print，供主线程收口落盘与实时输出。
     """
+    if cancel_event is not None and cancel_event.is_set():
+        return _Phase0Outcome(index, "CANCELLED", video.name, "已取消", [], video)
     if episode is not None:
         # 剧场版/电影单文件：文件名没有 [NN] 通例可循（N26），集号由人显式给
         ep = episode
@@ -957,6 +965,8 @@ def _phase0_one(
         )
     reverified = bool(existing_entry and not registered)
     if not registered:
+        if cancel_event is not None and cancel_event.is_set():
+            return _Phase0Outcome(index, "CANCELLED", tag, "已取消", [], video, ep=ep, sub_path=sub_path)
         try:
             if lang == "ja" and audio_stream is None:
                 ok, detail = verify(video, sub_path)
@@ -976,16 +986,17 @@ def _phase0_one(
                 list(detail), video, ep=ep, sub_path=sub_path,
             )
 
+    if cancel_event is not None and cancel_event.is_set():
+        return _Phase0Outcome(index, "CANCELLED", tag, "已取消", [], video, ep=ep, sub_path=sub_path)
+
     # build/register 的失败也要逐集报 FAIL、不打断整批（E10）：verify 分支
     # 早就是这样的，这两条曾是裸奔——一集字幕解析不出台词（build 直接
     # SystemExit）或 intact 不过（register SystemExit），后面二十几集全停。
     # 批量命令里单点失败停下整批，等于逼人一次次重跑前端。
     try:
-        if build is _DEFAULT_BUILD:
-            with _EMBED_LOCK:
-                n = build(sub_path, anime, season, ep, index_dir)
-        else:
-            n = build(sub_path, anime, season, ep, index_dir)
+        n = build(sub_path, anime, season, ep, index_dir)
+        if cancel_event is not None and cancel_event.is_set():
+            return _Phase0Outcome(index, "CANCELLED", tag, "已取消", [], video, ep=ep, sub_path=sub_path)
         source_entry: dict | None = None
         if use_default_register:
             if lang == "ja" and audio_stream is None:
@@ -1029,8 +1040,14 @@ def _phase0_run(
 
     返回 `(按视频排序的确定性结果行, 失败集数)`。
     """
-    if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
-        raise SystemExit(f"FAIL --workers 必须是 >= 1 的整数，实得 {workers!r}")
+    capped_workers = resolve_ingest_workers(workers)
+    if workers > capped_workers:
+        print(
+            f"INFO  --workers {workers} 超出安全上限 {INGEST_MAX_WORKERS}，已夹紧为 {capped_workers}",
+            flush=True,
+        )
+    # 主线程预热配置缓存，避免并发工作线程首次竞态读盘初始化 paths._CONF
+    paths.conf("subtitle")
 
     ordered_videos = sorted(videos)
     use_default_register = register is _DEFAULT_REGISTER
@@ -1097,7 +1114,7 @@ def _phase0_run(
         return res
 
     outcomes: list[_Phase0Outcome | None] = [None] * len(ordered_videos)
-    eff_workers = 1 if (has_dup_tags or len(ordered_videos) <= 1) else min(workers, len(ordered_videos))
+    eff_workers = 1 if (has_dup_tags or len(ordered_videos) <= 1) else min(capped_workers, len(ordered_videos))
     if eff_workers == 1:
         for idx, video in enumerate(ordered_videos):
             res = _phase0_one(
@@ -1110,7 +1127,9 @@ def _phase0_run(
             )
             outcomes[idx] = _finalize(res)
     else:
-        with ThreadPoolExecutor(max_workers=eff_workers) as pool:
+        cancel_event = threading.Event()
+        pool = ThreadPoolExecutor(max_workers=eff_workers)
+        try:
             futs = [
                 pool.submit(
                     _phase0_one, idx, video,
@@ -1119,12 +1138,19 @@ def _phase0_run(
                     episode=episode, lang=lang, audio_stream=audio_stream,
                     existing_entry=item_existing[idx],
                     use_default_register=use_default_register,
+                    cancel_event=cancel_event,
                 )
                 for idx, video in enumerate(ordered_videos)
             ]
             for fut in as_completed(futs):
                 res = _finalize(fut.result())
                 outcomes[res.index] = res
+        except BaseException:
+            cancel_event.set()
+            pool.shutdown(wait=True, cancel_futures=True)
+            raise
+        else:
+            pool.shutdown(wait=True)
 
     rows = [(r.status, r.tag, r.detail) for r in outcomes if r is not None]
     bad = sum(1 for status, _, _ in rows if status == "FAIL")
