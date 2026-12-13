@@ -29,7 +29,7 @@ import tempfile
 import wave
 from pathlib import Path
 
-from . import paths  # 必须在 mlx_whisper 之前：把模型缓存钉到 SSD
+from . import ffmpeg_env, paths  # 必须在 mlx_whisper 之前：把模型缓存钉到 SSD
 
 REPO = "mlx-community/whisper-large-v3-turbo"
 
@@ -49,7 +49,7 @@ def _extract_audio_cmd(
 
     `audio_stream` 非空时显式 `-map 0:a:<idx>`，避免多音轨电影误抽导演评论轨或次要配音轨。
     """
-    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(video)]
+    cmd = [ffmpeg_env.ffmpeg_cmd_name(), "-y", "-loglevel", "error", "-i", str(video)]
     if audio_stream is not None:
         if isinstance(audio_stream, bool) or audio_stream < 0:
             raise ValueError(f"audio_stream 必须为非负整数，实得 {audio_stream!r}")
@@ -87,7 +87,7 @@ def run(
     try:
         extract_audio(video, audio, audio_stream=audio_stream)
         dur = float(subprocess.run(
-            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+            [ffmpeg_env.ffprobe_cmd_name(), "-v", "error", "-show_entries", "format=duration",
              "-of", "csv=p=0", str(audio)],
             capture_output=True, text=True, check=True).stdout.strip())
 

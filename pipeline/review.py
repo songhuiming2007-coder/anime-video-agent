@@ -36,7 +36,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import BinaryIO, NamedTuple
 
-from . import paths
+from . import ffmpeg_env, paths
 from .align import SEG_TOL, verify_alignment   # 叶子模块：approve 纯 JSON 校验，不背 clips 的 ML 依赖
 
 THUMB_W = 400          # 够看清是谁在画面上，又不至于让一页几百张图卡住
@@ -657,7 +657,7 @@ def _build_single_cmd(source: str, t: float, dest: Path) -> list[str]:
     t_clamped = max(0.0, float(t))
     return [
         # -ss 放在 -i 前面走关键帧快速定位；审图不需要帧级精确；-map 0:V:0 避开高分辨率 attached_pic 封面流
-        "ffmpeg", "-nostdin", "-v", "error", "-y",
+        ffmpeg_env.ffmpeg_cmd_name(), "-nostdin", "-v", "error", "-y",
         "-ss", f"{t_clamped:.3f}", "-i", source,
         "-map", "0:V:0", "-frames:v", "1",
         "-vf", f"scale={THUMB_W}:-2", "-q:v", THUMB_Q,
@@ -682,7 +682,7 @@ def _build_batch_cmd(batch: ThumbBatch, out_pattern: Path) -> list[str]:
     ]
     vf = f"select='{'+'.join(terms)}',showinfo,scale={THUMB_W}:-2"
     return [
-        "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "info", "-y",
+        ffmpeg_env.ffmpeg_cmd_name(), "-nostdin", "-hide_banner", "-loglevel", "info", "-y",
         "-ss", f"{t0:.3f}", "-t", f"{span:.3f}", "-i", batch.source,
         "-map", "0:V:0", "-an", "-sn",
         "-vf", vf,

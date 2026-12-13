@@ -32,7 +32,7 @@ import urllib.parse
 from pathlib import Path
 from typing import Iterator
 
-from . import paths, sheet
+from . import ffmpeg_env, paths, sheet
 from .keys import format_key, key_sort, parse_key
 
 # **`ingest` 不在模块顶层 import。** 它经 `subindex` 拖进 pysubs2 与整条字幕栈，
@@ -413,7 +413,7 @@ def _transnetv2_ffmpeg_cmd(video: Path, duration: float | None = None) -> list[s
     遇 1080i 隔行源（`r_frame_rate ≈ 2 × avg_frame_rate`）会把每帧复制成 2 帧补到场率，
     再除以 `effective_scan_fps` 会把全部切点时间码静默翻倍（2×）并截断后半片。
     """
-    cmd = ["ffmpeg", "-nostdin", "-v", "error"]
+    cmd = [ffmpeg_env.ffmpeg_cmd_name(), "-nostdin", "-v", "error"]
     if duration is not None:
         cmd += ["-t", f"{duration:.3f}"]
     cmd += [
@@ -499,7 +499,7 @@ def _scdet_ffmpeg_cmd(
     单集默认 `threads=None` 保持原行为；并发批量扫描时显式传 `-threads SHOTS_SCAN_THREADS`
     置于 `-i` 之前，防止多路 ffmpeg 抢满全部 CPU 核。
     """
-    cmd = ["ffmpeg", "-nostdin", "-v", "info", "-nostats"]
+    cmd = [ffmpeg_env.ffmpeg_cmd_name(), "-nostdin", "-v", "info", "-nostats"]
     if threads is not None:
         if isinstance(threads, bool) or not isinstance(threads, int) or threads < 1:
             raise ValueError(f"threads 必须是 >= 1 的整数，实得 {threads!r}")
@@ -688,7 +688,7 @@ def check_cfr(
 
 def _probe_vfr(video: Path) -> tuple[str | None, str | None, str | None]:
     out = subprocess.run(
-        ["ffprobe", "-v", "error", "-select_streams", "v:0",
+        [ffmpeg_env.ffprobe_cmd_name(), "-v", "error", "-select_streams", "v:0",
          "-show_entries", "stream=r_frame_rate,avg_frame_rate,field_order",
          "-of", "json", str(video)],
         capture_output=True, text=True, check=True,
@@ -1620,7 +1620,7 @@ def _probe_duration(video: Path) -> float:
 
 def _probe(video: Path) -> tuple[float, str]:
     out = subprocess.run(
-        ["ffprobe", "-v", "error", "-select_streams", "v:0",
+        [ffmpeg_env.ffprobe_cmd_name(), "-v", "error", "-select_streams", "v:0",
          "-show_entries", "stream=r_frame_rate", "-show_entries", "format=duration",
          "-of", "json", str(video)],
         capture_output=True, text=True, check=True).stdout
@@ -1666,10 +1666,9 @@ def _extract_cmd(
     filter_flag: str | None = None,
 ) -> list[str]:
     """组装抽帧 ffmpeg 命令（纯函数）：限线程 + filter_script 避免超长命令行与全核抢占。"""
-    from . import ffmpeg_env
-
-    flag = filter_flag or ffmpeg_env.filter_script_flag()
-    cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y"]
+    ff_bin = ffmpeg_env.ffmpeg_cmd_name(require_libass=False)
+    flag = filter_flag or ffmpeg_env.filter_script_flag(None if ff_bin == "ffmpeg" else ff_bin)
+    cmd = [ff_bin, "-nostdin", "-v", "error", "-y"]
     if hwaccel:
         cmd += ["-hwaccel", hwaccel]
     cmd += [

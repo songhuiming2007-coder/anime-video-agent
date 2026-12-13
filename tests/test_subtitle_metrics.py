@@ -14,11 +14,13 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from pipeline import qc, render
+from pipeline import ffmpeg_env, qc, render
 from pipeline import subtitle_metrics as m
 
 pytestmark = pytest.mark.skipif(
-    not (shutil.which("ffmpeg") and shutil.which("fc-match")), reason="需要 ffmpeg 与 fontconfig")
+    not (ffmpeg_env.resolve_ffmpeg(require_libass=True) and shutil.which("fc-match")),
+    reason="需要带 libass 的 ffmpeg 与 fontconfig",
+)
 
 
 def _render(text: str, d: Path, wrap_style: int = 0) -> np.ndarray:
@@ -38,7 +40,7 @@ Style: VO,{render.FONT},{render.FONT_SIZE},&H00FFFFFF,&H00000000,&H00000000,0,0,
 Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
 Dialogue: 0,0:00:00.00,0:00:01.00,VO,,0,0,0,,{text}
 """, encoding="utf-8")
-    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi",
+    subprocess.run([ffmpeg_env.ffmpeg_cmd_name(require_libass=True), "-nostdin", "-v", "error", "-y", "-f", "lavfi",
                     "-i", f"color=c=black:s={render.W}x{render.H}:d=0.1",
                     "-vf", "ass=t.ass", "-frames:v", "1", "t.png"], check=True, cwd=d)
     return np.asarray(Image.open(d / "t.png").convert("L")) > 128

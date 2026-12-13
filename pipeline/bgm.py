@@ -134,7 +134,7 @@ def extract(cue: Path, out_dir: Path, only_instrumental: bool = True) -> list[Pa
         if dest.exists():
             made.append(dest)
             continue
-        cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y",
+        cmd = [ffmpeg_env.ffmpeg_cmd_name(), "-nostdin", "-v", "error", "-y",
                "-i", str(audio), "-ss", f"{t.start:.6f}"]
         if t.end is not None:
             cmd += ["-to", f"{t.end:.6f}"]
@@ -164,14 +164,14 @@ def measure(audio: Path) -> dict:
     观众要等多久才听到东西」，正是选曲真正关心的那个量。
     """
     dur = float(subprocess.run(
-        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+        [ffmpeg_env.ffprobe_cmd_name(), "-v", "error", "-show_entries", "format=duration",
          "-of", "csv=p=0", str(audio)],
         capture_output=True, text=True, encoding="utf-8", errors="replace", check=True).stdout.strip())
 
     # loudnorm 的 print_format=json 把测量结果写在 stderr 里，前后可能夹杂含花括号的日志，
     # 统一经 ffmpeg_env.extract_loudnorm_json 提取（P0-3）。
     p = subprocess.run(
-        ["ffmpeg", "-nostdin", "-v", "info", "-i", str(audio),
+        [ffmpeg_env.ffmpeg_cmd_name(), "-nostdin", "-v", "info", "-i", str(audio),
          "-af", "loudnorm=print_format=json", "-f", "null", "-"],
         capture_output=True, text=True, encoding="utf-8", errors="replace")
     lufs = _parse_loudnorm_lufs(p.stderr)
@@ -179,7 +179,7 @@ def measure(audio: Path) -> dict:
     # 入声点：astats 给 RMS（reset=12：每 12 个音频帧复位一次统计，起平滑作用），
     # 找第一个超 -30 dBFS 的时刻。
     p = subprocess.run(
-        ["ffmpeg", "-nostdin", "-v", "error", "-t", "30", "-i", str(audio),
+        [ffmpeg_env.ffmpeg_cmd_name(), "-nostdin", "-v", "error", "-t", "30", "-i", str(audio),
          "-af", "astats=metadata=1:reset=12,"
                 "ametadata=print:key=lavfi.astats.Overall.RMS_level:file=-",
          "-f", "null", "-"],

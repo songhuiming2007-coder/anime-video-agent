@@ -40,7 +40,7 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Callable
 
-from . import paths
+from . import ffmpeg_env, paths
 from . import project as project_mod
 
 # 取值全部来自 EGOIST 典藏版已交付的 assemble.sh（验收要求与典藏版逐项一致，改了就对不上）
@@ -493,7 +493,7 @@ def preview(rest: list[str]) -> tuple[bool, list[str]]:
 
 
 def probe_streams(path: Path, runner: Runner) -> list[dict]:
-    p = runner(["ffprobe", "-v", "error", "-show_entries", "stream=" + ",".join(SIG_FIELDS), "-of", "json", str(path)])
+    p = runner([ffmpeg_env.ffprobe_cmd_name(), "-v", "error", "-show_entries", "stream=" + ",".join(SIG_FIELDS), "-of", "json", str(path)])
     if p.returncode != 0:
         raise AssembleError(1, f"ffprobe 读不了 {path}：{p.stderr.strip()}")
     return json.loads(p.stdout).get("streams", [])
@@ -504,7 +504,7 @@ def signature(streams: list[dict]) -> list[tuple]:
 
 
 def probe_duration(path: Path, runner: Runner) -> float:
-    p = runner(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)])
+    p = runner([ffmpeg_env.ffprobe_cmd_name(), "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)])
     if p.returncode != 0:
         raise AssembleError(1, f"ffprobe 读不了 {path}：{p.stderr.strip()}")
     return float(p.stdout.strip())
@@ -532,7 +532,7 @@ class Base:
 def _probe_video_codec_hints(path: Path, runner: Runner) -> tuple[int, str]:
     """读取视频流 `(has_b_frames, tags.encoder)`，防无 B 帧 VT 与带 B 帧 libx264 流拷贝混拼。"""
     p = runner([
-        "ffprobe", "-v", "error", "-select_streams", "v:0",
+        ffmpeg_env.ffprobe_cmd_name(), "-v", "error", "-select_streams", "v:0",
         "-show_entries", "stream=has_b_frames:stream_tags=encoder", "-of", "json", str(path),
     ])
     if p.returncode != 0:
@@ -681,7 +681,7 @@ def _vt_decode_available() -> bool:
         return False
     try:
         r = subprocess.run(
-            ["ffmpeg", "-nostdin", "-hide_banner", "-hwaccels"],
+            [ffmpeg_env.ffmpeg_cmd_name(), "-nostdin", "-hide_banner", "-hwaccels"],
             capture_output=True, text=True, timeout=5,
         )
     except (OSError, subprocess.SubprocessError):
@@ -697,15 +697,16 @@ def _verify_decode(
     log: Callable[[str], None] = print,
 ) -> None:
     """全片逐帧解码自证：macOS 硬解可用时先试 videotoolbox，硬解异常自动回退纯软解复跑定罪。"""
+    ff_bin = ffmpeg_env.ffmpeg_cmd_name()
     hw = _vt_decode_available() if use_hwaccel is None else bool(use_hwaccel)
     if hw:
-        hw_dec = runner(["ffmpeg", "-v", "error", "-hwaccel", "videotoolbox", "-i", str(path), "-f", "null", "-"])
+        hw_dec = runner([ff_bin, "-v", "error", "-hwaccel", "videotoolbox", "-i", str(path), "-f", "null", "-"])
         hw_detail = ((hw_dec.stdout or "") + (hw_dec.stderr or "")).strip()
         if not hw_detail and hw_dec.returncode == 0:
             return
         log("  ⚠ 硬件解码自证异常，回退软件解码复核...")
 
-    dec = runner(["ffmpeg", "-v", "error", "-i", str(path), "-f", "null", "-"])
+    dec = runner([ff_bin, "-v", "error", "-i", str(path), "-f", "null", "-"])
     detail = ((dec.stdout or "") + (dec.stderr or "")).strip()
     if detail or dec.returncode != 0:
         raise AssembleError(1, "全片解码有报错：\n" + "\n".join(detail.splitlines()[:5]))
@@ -723,7 +724,7 @@ def card_argv(
     v_enc = TRIM_VIDEO_ARGS if video_enc is None else video_enc
     a_enc = TRIM_AUDIO_ARGS if audio_enc is None else audio_enc
     return [
-        "ffmpeg", "-y", "-loglevel", "error", "-loop", "1", "-t", str(CARD_SECONDS), "-i", str(cover),
+        ffmpeg_env.ffmpeg_cmd_name(), "-y", "-loglevel", "error", "-loop", "1", "-t", str(CARD_SECONDS), "-i", str(cover),
         "-f", "lavfi", "-t", str(CARD_SECONDS), "-i", f"anullsrc=r={b.sample_rate}:cl={b.layout}",
         "-map", "0:v", "-map", "1:a",
         "-vf", (f"scale={b.width}:{b.height}:force_original_aspect_ratio=increase,crop={b.width}:{b.height},"
@@ -747,7 +748,7 @@ def trim_argv(
     v_enc = TRIM_VIDEO_ARGS if video_enc is None else video_enc
     a_enc = TRIM_AUDIO_ARGS if audio_enc is None else audio_enc
     return [
-        "ffmpeg", "-y", "-loglevel", "error", "-ss", "0", "-to", cut, "-i", str(src),
+        ffmpeg_env.ffmpeg_cmd_name(), "-y", "-loglevel", "error", "-ss", "0", "-to", cut, "-i", str(src),
         "-vf", f"fade=t=out:st={st}:d={TRIM_FADE_S}", "-af", f"afade=t=out:st={st}:d={TRIM_FADE_S}",
         *v_enc, "-pix_fmt", b.pix_fmt, "-color_range", COLOR_RANGE, "-r", b.fps,
         *a_enc, "-ac", str(b.channels), "-ar", b.sample_rate, str(out),
@@ -793,14 +794,14 @@ def cut_argv(
     fc = (";".join(v_parts + a_parts)
           + ";" + "".join(f"[v{i}]" for i in range(n)) + f"concat=n={n}:v=1:a=0[v]"
           + ";" + "".join(f"[a{i}]" for i in range(n)) + f"concat=n={n}:v=0:a=1[a]")
-    return ["ffmpeg", "-y", "-loglevel", "error", "-i", str(src),
+    return [ffmpeg_env.ffmpeg_cmd_name(), "-y", "-loglevel", "error", "-i", str(src),
             "-filter_complex", fc, "-map", "[v]", "-map", "[a]",
             *v_enc, "-pix_fmt", b.pix_fmt, "-color_range", COLOR_RANGE, "-r", b.fps,
             *a_enc, "-ac", str(b.channels), "-ar", b.sample_rate, str(out)]
 
 
 def concat_argv(listing: Path, out: Path) -> list[str]:
-    return ["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", str(listing), "-c", "copy",
+    return [ffmpeg_env.ffmpeg_cmd_name(), "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", str(listing), "-c", "copy",
             str(out)]
 
 
@@ -815,7 +816,7 @@ def concat_line(path: Path) -> str:
 def _probe_video_meta(src: Path, runner: Runner) -> tuple[int, float] | None:
     """读取源片视频流 `(timescale, start_pts)`；非 H.264 或无有效 time_base 返回 None。"""
     p = runner([
-        "ffprobe", "-v", "error", "-select_streams", "v:0",
+        ffmpeg_env.ffprobe_cmd_name(), "-v", "error", "-select_streams", "v:0",
         "-show_entries", "stream=codec_name,time_base,start_time", "-of", "json", str(src),
     ])
     if p.returncode != 0:
@@ -840,7 +841,7 @@ def _probe_video_meta(src: Path, runner: Runner) -> tuple[int, float] | None:
 def _probe_keyframes(src: Path, lo: float, hi: float, runner: Runner) -> list[tuple[float, int]]:
     """探测区间 `[lo, hi]` 内的视频关键帧（MP4 同步样本 `(pts_time, size)` 升序去重）。"""
     p = runner([
-        "ffprobe", "-v", "error", "-read_intervals", f"{max(0.0, lo):.2f}%{hi:.2f}",
+        ffmpeg_env.ffprobe_cmd_name(), "-v", "error", "-read_intervals", f"{max(0.0, lo):.2f}%{hi:.2f}",
         "-select_streams", "v:0", "-show_entries", "packet=pts_time,size,flags", "-of", "json", str(src),
     ])
     if p.returncode != 0:
@@ -863,7 +864,7 @@ def _probe_keyframes(src: Path, lo: float, hi: float, runner: Runner) -> list[tu
 def _probe_pkt_stats(path: Path, runner: Runner) -> tuple[int, int] | None:
     """返回视频流 `(总包数, 首包字节数)`；探测失败返回 None。"""
     p = runner([
-        "ffprobe", "-v", "error", "-select_streams", "v:0",
+        ffmpeg_env.ffprobe_cmd_name(), "-v", "error", "-select_streams", "v:0",
         "-show_entries", "packet=size", "-of", "json", str(path),
     ])
     if p.returncode != 0:
@@ -879,7 +880,7 @@ def _probe_pkt_stats(path: Path, runner: Runner) -> tuple[int, int] | None:
 
 def _probe_pkt_count(path: Path, runner: Runner) -> int | None:
     p = runner([
-        "ffprobe", "-v", "error", "-count_packets", "-select_streams", "v:0",
+        ffmpeg_env.ffprobe_cmd_name(), "-v", "error", "-count_packets", "-select_streams", "v:0",
         "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", str(path),
     ])
     if p.returncode != 0:
@@ -965,7 +966,7 @@ def _smart_splice_part(
                     if head_want >= 24 and tail_want >= 1:
                         hv = sp_dir / f"w{idx}_head.mp4"
                         _ffmpeg([
-                            "ffmpeg", "-y", "-loglevel", "error", "-i", str(src),
+                            ffmpeg_env.ffmpeg_cmd_name(), "-y", "-loglevel", "error", "-i", str(src),
                             "-frames:v", str(head_want), "-an", "-c:v", "copy",
                             "-video_track_timescale", str(timescale), str(hv),
                         ], runner, f"关键帧拷贝 {tag} 头段")
@@ -980,7 +981,7 @@ def _smart_splice_part(
                             if cancelled():
                                 return False
                             _ffmpeg([
-                                "ffmpeg", "-y", "-loglevel", "error", "-ss", f"{_seek_before_frame(kf_out):.6f}", "-i", str(src),
+                                ffmpeg_env.ffmpeg_cmd_name(), "-y", "-loglevel", "error", "-ss", f"{_seek_before_frame(kf_out):.6f}", "-i", str(src),
                                 "-frames:v", str(tail_want), "-an", "-vf", ",".join(vf_ops), *enc, str(tv),
                             ], runner, f"尾段重编 {tag}")
                             if cancelled():
@@ -1016,7 +1017,7 @@ def _smart_splice_part(
                         if cancelled():
                             return False
                         _ffmpeg([
-                            "ffmpeg", "-y", "-loglevel", "error",
+                            ffmpeg_env.ffmpeg_cmd_name(), "-y", "-loglevel", "error",
                             "-noaccurate_seek", "-ss", f"{kf_in + 0.01:.6f}", "-i", str(src),
                             "-frames:v", str(mid_want), "-an", "-c:v", "copy",
                             "-avoid_negative_ts", "make_zero", "-video_track_timescale", str(timescale), str(mv),
@@ -1032,7 +1033,7 @@ def _smart_splice_part(
                             if cancelled():
                                 return False
                             _ffmpeg([
-                                "ffmpeg", "-y", "-loglevel", "error", "-ss", f"{_seek_before_frame(a_q):.6f}", "-i", str(src),
+                                ffmpeg_env.ffmpeg_cmd_name(), "-y", "-loglevel", "error", "-ss", f"{_seek_before_frame(a_q):.6f}", "-i", str(src),
                                 "-frames:v", str(head_want), "-an", "-vf", ",".join(h_ops), *enc, str(hv),
                             ], runner, f"头缝重编 {tag}")
                             if cancelled():
@@ -1049,7 +1050,7 @@ def _smart_splice_part(
                                 if cancelled():
                                     return False
                                 _ffmpeg([
-                                    "ffmpeg", "-y", "-loglevel", "error", "-ss", f"{_seek_before_frame(kf_out):.6f}", "-i", str(src),
+                                    ffmpeg_env.ffmpeg_cmd_name(), "-y", "-loglevel", "error", "-ss", f"{_seek_before_frame(kf_out):.6f}", "-i", str(src),
                                     "-frames:v", str(tail_want), "-an", "-vf", ",".join(t_ops), *enc, str(tv),
                                 ], runner, f"尾缝重编 {tag}")
                                 if cancelled():
@@ -1070,7 +1071,7 @@ def _smart_splice_part(
                 fst = max(0.0, win_frames / fps - fade_out)
                 w_ops.append(f"fade=t=out:st={fst:.3f}:d={fade_out:g}")
             _ffmpeg([
-                "ffmpeg", "-y", "-loglevel", "error", "-ss", f"{_seek_before_frame(a_q):.6f}", "-i", str(src),
+                ffmpeg_env.ffmpeg_cmd_name(), "-y", "-loglevel", "error", "-ss", f"{_seek_before_frame(a_q):.6f}", "-i", str(src),
                 "-frames:v", str(win_frames), "-an", "-vf", ",".join(w_ops), *enc, str(wv),
             ], runner, f"窗口重编 {tag}")
             if cancelled() or _probe_pkt_count(wv, runner) != win_frames:
@@ -1088,7 +1089,7 @@ def _smart_splice_part(
             af = (f"afade=t=out:st={max(0.0, cut_end - TRIM_FADE_S):.3f}:d={TRIM_FADE_S}"
                   if tail_cut else "anull")
             _ffmpeg([
-                "ffmpeg", "-y", "-loglevel", "error",
+                ffmpeg_env.ffmpeg_cmd_name(), "-y", "-loglevel", "error",
                 "-f", "concat", "-safe", "0", "-i", str(vlist),
                 *([] if a_wins[0][2] else ["-to", f"{cut_end:.6f}"]), "-i", str(src),
                 "-map", "0:v:0", "-map", "1:a:0",
@@ -1111,7 +1112,7 @@ def _smart_splice_part(
                 a_parts.append(au + f"[a{idx}]")
             fc = ";".join(a_parts) + ";" + "".join(f"[a{i}]" for i in range(n_win)) + f"concat=n={n_win}:v=0:a=1[a]"
             _ffmpeg([
-                "ffmpeg", "-y", "-loglevel", "error",
+                ffmpeg_env.ffmpeg_cmd_name(), "-y", "-loglevel", "error",
                 "-f", "concat", "-safe", "0", "-i", str(vlist), "-i", str(src),
                 "-filter_complex", fc, "-map", "0:v:0", "-map", "[a]",
                 "-c:v", "copy", *a_enc,
@@ -1351,9 +1352,7 @@ def _hud_reburn_argv(
     if v_tail is not None:
         fc_parts.append(v_tail)
     fc_parts.extend([*a_parts, "".join(f"[a{i}]" for i in range(n)) + f"concat=n={n}:v=0:a=1[a]"])
-    from . import ffmpeg_env
-
-    ff_bin = ffmpeg_env.ffmpeg_cmd_name(require_libass=True) if hud_ass is not None else "ffmpeg"
+    ff_bin = ffmpeg_env.ffmpeg_cmd_name(require_libass=hud_ass is not None)
     return [
         ff_bin, "-y", "-loglevel", "error",
         "-i", str(src), "-i", str(clean_top),

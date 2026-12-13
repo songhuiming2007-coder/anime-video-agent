@@ -39,7 +39,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import urlparse
 
-from . import paths
+from . import ffmpeg_env, paths
 from .keys import SP_MAX, SP_NUM
 from .still_geometry import (  # noqa: F401  重新导出：门禁、still_argv 与测试照旧从 acquire 取
     SHOT_MAX_H_OVER_W, SHOT_MIN_FRAME_FIT,
@@ -454,7 +454,7 @@ def aria2c_batch_argv(input_file: Path, *, jobs: int = ARIA2C_BATCH_JOBS) -> lis
 def batch_mux_argv(video_path: Path, audio_path: Path, out_path: Path) -> list[str]:
     """DASH 双流无损混流命令（显式 `-map 0:v:0 -map 1:a:0` + `-c copy`，mp4 附 `+faststart`）。"""
     argv = [
-        "ffmpeg", "-nostdin", "-v", "error", "-y",
+        ffmpeg_env.ffmpeg_cmd_name(), "-nostdin", "-v", "error", "-y",
         "-i", str(video_path),
         "-i", str(audio_path),
         "-map", "0:v:0",
@@ -985,7 +985,7 @@ def still_argv(src: Path, dest: Path, size: tuple[int, int] | None = None,
                f"pad=1920:1080:(ow-iw)/2:(oh-ih)/2:{pad},setsar=1,")
     vf = (fit + f"zoompan=z='1+{step:.8f}*on':d={frames}:x='iw/2-(iw/zoom/2)':"
           f"y='ih/2-(ih/zoom/2)':s=1920x1080:fps={STILL_FPS}")
-    return ["ffmpeg", "-nostdin", "-v", "error", "-n", "-i", str(src),
+    return [ffmpeg_env.ffmpeg_cmd_name(), "-nostdin", "-v", "error", "-n", "-i", str(src),
             "-vf", vf, "-frames:v", str(frames), "-r", STILL_FPS,
             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-an", str(dest)]
 
@@ -1041,7 +1041,7 @@ def probe_media(path: Path) -> dict:
     批量 gate 里一个坏文件不该打断整批（E10）。
     """
     proc = subprocess.run(
-        ["ffprobe", "-v", "error", "-show_streams", "-show_format",
+        [ffmpeg_env.ffprobe_cmd_name(), "-v", "error", "-show_streams", "-show_format",
          "-of", "json", str(path)],
         capture_output=True, text=True,
     )

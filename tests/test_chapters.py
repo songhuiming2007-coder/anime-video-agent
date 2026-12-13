@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import shutil
 import subprocess
 from pathlib import Path
 
@@ -13,11 +12,11 @@ from PIL import Image
 
 from pipeline import chapters as ch
 from pipeline import check_script as cs
-from pipeline import paths, render
+from pipeline import ffmpeg_env, paths, render
 
 needs_ffmpeg = pytest.mark.skipif(
-    not (shutil.which("ffmpeg") and shutil.which("ffprobe")),
-    reason="需要 ffmpeg / ffprobe",
+    not (ffmpeg_env.resolve_ffmpeg(require_libass=True) and ffmpeg_env.resolve_ffprobe()),
+    reason="需要带 libass 的 ffmpeg / ffprobe",
 )
 
 
@@ -374,7 +373,7 @@ class TestRealFfmpegHudRender:
         out_mp4 = tmp_path / "out.mp4"
         subprocess.run(
             [
-                "ffmpeg", "-nostdin", "-y", "-loglevel", "error",
+                ffmpeg_env.ffmpeg_cmd_name(require_libass=True), "-nostdin", "-y", "-loglevel", "error",
                 "-f", "lavfi", "-i", "color=c=black:s=1920x1080:r=24:d=3.2",
                 "-vf", vf, "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(out_mp4),
             ],
@@ -384,7 +383,7 @@ class TestRealFfmpegHudRender:
         def gold_right_x(ts: float) -> tuple[int, int]:
             png = tmp_path / f"f_{ts:.2f}.png"
             subprocess.run(
-                ["ffmpeg", "-nostdin", "-y", "-loglevel", "error",
+                [ffmpeg_env.ffmpeg_cmd_name(), "-nostdin", "-y", "-loglevel", "error",
                  "-ss", f"{ts:.2f}", "-i", str(out_mp4), "-frames:v", "1", str(png)],
                 check=True,
             )
@@ -438,7 +437,7 @@ class TestRealFfmpegHudRender:
         out_png = tmp_path / "frame.png"
         subprocess.run(
             [
-                "ffmpeg", "-nostdin", "-y", "-loglevel", "error",
+                ffmpeg_env.ffmpeg_cmd_name(require_libass=True), "-nostdin", "-y", "-loglevel", "error",
                 "-f", "lavfi", "-i", "color=c=black:s=1920x1080:d=2.0",
                 "-ss", "1.6", "-vf", f"ass={ass_path.name}", "-frames:v", "1", str(out_png),
             ],
@@ -580,7 +579,7 @@ class TestMusicHud:
         out_mp4 = tmp_path / "out.mp4"
         subprocess.run(
             [
-                "ffmpeg", "-nostdin", "-y", "-loglevel", "error",
+                ffmpeg_env.ffmpeg_cmd_name(require_libass=True), "-nostdin", "-y", "-loglevel", "error",
                 "-f", "lavfi", "-i", "color=c=black:s=1920x1080:r=24:d=3.0",
                 "-vf", vf, "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(out_mp4),
             ],
@@ -590,7 +589,7 @@ class TestMusicHud:
         def top_right_gold_and_max(ts: float) -> tuple[bool, int]:
             png = tmp_path / f"m_{ts:.2f}.png"
             subprocess.run(
-                ["ffmpeg", "-nostdin", "-y", "-loglevel", "error",
+                [ffmpeg_env.ffmpeg_cmd_name(), "-nostdin", "-y", "-loglevel", "error",
                  "-ss", f"{ts:.2f}", "-i", str(out_mp4), "-frames:v", "1", str(png)],
                 check=True,
             )
@@ -637,7 +636,7 @@ class TestMusicHud:
         out_mp4 = tmp_path / "wide.mp4"
         subprocess.run(
             [
-                "ffmpeg", "-nostdin", "-y", "-loglevel", "error",
+                ffmpeg_env.ffmpeg_cmd_name(require_libass=True), "-nostdin", "-y", "-loglevel", "error",
                 "-f", "lavfi", "-i", "color=c=black:s=1920x1080:r=24:d=3.5",
                 "-vf", vf, "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(out_mp4),
             ],
@@ -646,7 +645,7 @@ class TestMusicHud:
         for ts in (0.7, 2.2):
             png = tmp_path / f"w_{ts:.1f}.png"
             subprocess.run(
-                ["ffmpeg", "-nostdin", "-y", "-loglevel", "error",
+                [ffmpeg_env.ffmpeg_cmd_name(), "-nostdin", "-y", "-loglevel", "error",
                  "-ss", f"{ts:.1f}", "-i", str(out_mp4), "-frames:v", "1", str(png)],
                 check=True,
             )
@@ -799,7 +798,7 @@ class TestDocumentaryHud:
         )
         out_png = tmp_path / "doc_frame.png"
         subprocess.run([
-            "ffmpeg", "-nostdin", "-y", "-loglevel", "error",
+            ffmpeg_env.ffmpeg_cmd_name(require_libass=True), "-nostdin", "-y", "-loglevel", "error",
             "-f", "lavfi", "-i", "color=c=black:s=1920x1080:d=3.0",
             "-ss", "1.0", "-vf", f"ass={ass_path.name}", "-frames:v", "1", str(out_png),
         ], check=True, cwd=tmp_path)

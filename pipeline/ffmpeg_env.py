@@ -14,7 +14,7 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 import functools
 import json
 import os
@@ -41,6 +41,14 @@ REQUIRED_FILTERS: tuple[str, ...] = (
     "scdet",
 )
 
+# `loudnorm=print_format=json` 必需的标准测量字段集（缺任一字段下游 render.py/qc.py 会 KeyError）
+LOUDNORM_REQUIRED_KEYS: frozenset[str] = frozenset({
+    "input_i",
+    "input_tp",
+    "input_lra",
+    "input_thresh",
+})
+
 # 滤镜脚本参数形态：FFmpeg 7.1+/8/9+ 用 `-/filter:v`（FFmpeg 9 已移除 `-filter_script:v`），
 # FFmpeg ≤7.0 自动回退旧参数。
 FILTER_SCRIPT_MODERN = "-/filter:v"
@@ -66,13 +74,18 @@ def _default_is_exec(path: Path) -> bool:
 
 
 def parse_filter_help_available(filter_name: str, output: str) -> bool:
-    """判定 `ffmpeg -hide_banner -h filter=<name>` 输出是否表明该滤镜已编入（纯函数）。"""
+    """判定 `ffmpeg -hide_banner -h filter=<name>` 输出是否表明该滤镜已编入（纯函数）。
+
+    逐行精确匹配 `Filter <name>`（整行或后跟空白），免疫首行前导 Fontconfig / dyld /
+    library configuration mismatch 等警告行，同时不误匹配 `Filter <name>xxx` 前缀近似名。
+    """
     prefix = f"Filter {filter_name}"
     for line in (output or "").splitlines():
         s = line.strip()
         if not s:
             continue
-        return s == prefix or s.startswith(prefix + " ") or s.startswith(prefix + "\t")
+        if s == prefix or s.startswith(prefix + " ") or s.startswith(prefix + "\t"):
+            return True
     return False
 
 
@@ -119,8 +132,13 @@ def _probe_filter_uncached(filter_name: str, ffmpeg_exe: str) -> bool:
         )
     except (OSError, subprocess.SubprocessError):
         return False
-    combined = f"{proc.stdout or ''}\n{proc.stderr or ''}"
-    return parse_filter_help_available(filter_name, combined)
+    if proc.returncode != 0:
+        return False
+    # ffmpeg -h filter=<name> 正常打印在 stdout；优先只扫 stdout 避免 stderr 警告干扰，
+    # 仅在 stdout 为空时才兜底检查 stderr。
+    out = proc.stdout or ""
+    text = out if out.strip() else (proc.stderr or "")
+    return parse_filter_help_available(filter_name, text)
 
 
 @functools.lru_cache(maxsize=64)
@@ -226,6 +244,27 @@ def ffmpeg_cmd_name(
     return resolved
 
 
+def ffprobe_cmd_name(
+    *,
+    which: Callable[[str], str | None] = shutil.which,
+    extra_dirs: Sequence[str] = HOMEBREW_FFMPEG_FULL_DIRS,
+    is_exec: Callable[[Path], bool] = _default_is_exec,
+) -> str:
+    """返回子进程 argv[0] 应使用的 ffprobe 命令名（PATH 优先，缺省时回落 keg-only `ffmpeg-full`）。"""
+    from_path = which("ffprobe")
+    resolved = resolve_ffprobe(which=which, extra_dirs=extra_dirs, is_exec=is_exec)
+    if resolved is None:
+        return "ffprobe"
+    if from_path:
+        try:
+            if Path(resolved).resolve() == Path(from_path).resolve():
+                return "ffprobe"
+        except OSError:
+            if resolved == from_path:
+                return "ffprobe"
+    return resolved
+
+
 def ffmpeg_binary_sig(*, require_libass: bool = False) -> str:
     """返回当前生效 `ffmpeg` 二进制的身份签名（供 `subtitle_metrics` 缓存失效校验复用）。"""
     return binary_sig(resolve_ffmpeg(require_libass=require_libass))
@@ -291,24 +330,43 @@ def filter_script_flag(ffmpeg_exe: str | None = None) -> str:
     return _cached_filter_script_flag(exe, binary_sig(exe))
 
 
-def extract_loudnorm_json(stderr: str) -> dict[str, Any] | None:
+def extract_loudnorm_json(
+    stderr: str,
+    *,
+    required_keys: Collection[str] = LOUDNORM_REQUIRED_KEYS,
+) -> dict[str, Any] | None:
     """从 ffmpeg `loudnorm=...:print_format=json` stderr 提取测量 JSON 对象（纯函数）。
 
-    逐个匹配独立 JSON 块并校验含 `input_i` 键，免疫 stderr 前后夹杂带花括号的普通日志或警告。
+    使用 `json.JSONDecoder().raw_decode` 扫描所有合法 JSON 对象（支持嵌套花括号）：
+    - 优先返回最后一个同时满足 `LOUDNORM_REQUIRED_KEYS | required_keys` 的完整 loudnorm 块；
+    - 仅当未找到完整块且调用方显式指定了 `required_keys` 时，退回满足 `required_keys` 的最后一个块；
+    - 免疫前导日志花括号与仅含 `input_i` 的残缺块抢先命中。
     """
     if not stderr:
         return None
-    for m in re.finditer(r"\{[^{}]*\}", stderr, re.S):
-        block = m.group(0)
-        if '"input_i"' not in block and "input_i" not in block:
-            continue
+    req = frozenset(required_keys)
+    full_req = LOUDNORM_REQUIRED_KEYS | req
+    decoder = json.JSONDecoder()
+    last_full: dict[str, Any] | None = None
+    last_partial: dict[str, Any] | None = None
+    pos = 0
+    n = len(stderr)
+    while pos < n:
+        brace = stderr.find("{", pos)
+        if brace == -1:
+            break
         try:
-            doc = json.loads(block)
+            obj, end = decoder.raw_decode(stderr, brace)
         except ValueError:
+            pos = brace + 1
             continue
-        if isinstance(doc, dict) and "input_i" in doc:
-            return doc
-    return None
+        if isinstance(obj, dict):
+            if full_req.issubset(obj.keys()):
+                last_full = obj
+            elif req and req.issubset(obj.keys()):
+                last_partial = obj
+        pos = max(end, brace + 1)
+    return last_full if last_full is not None else last_partial
 
 
 def parse_blackdetect(stderr: str) -> list[tuple[float, float]]:
@@ -336,40 +394,100 @@ def probe_version_line(ffmpeg_exe: str) -> str:
         return ""
 
 
-def probe_toolchain_capabilities() -> dict[str, Any]:
-    """汇总本机 FFmpeg / FFprobe 实际能力快照（供 preflight 与 CI 门禁消费）。"""
-    default_ff = resolve_ffmpeg(require_libass=False)
-    libass_ff = resolve_ffmpeg(require_libass=True)
-    ffprobe_exe = resolve_ffprobe()
-    active_ff = libass_ff or default_ff
+def probe_toolchain_capabilities(
+    *,
+    which: Callable[[str], str | None] = shutil.which,
+    extra_dirs: Sequence[str] = HOMEBREW_FFMPEG_FULL_DIRS,
+    is_exec: Callable[[Path], bool] = _default_is_exec,
+    has_filter_fn: Callable[[str, str], bool] | None = None,
+    flag_probe_fn: Callable[[str], str] | None = None,
+    version_fn: Callable[[str], str] | None = None,
+) -> dict[str, Any]:
+    """汇总本机 FFmpeg / FFprobe 实际能力快照（供 preflight 与 CI 门禁消费）。
 
+    多版本混装场景（PATH 默认 `ffmpeg` 缺 `libass`，keg-only `ffmpeg-full` 提供 `libass`）下，
+    对运行时实际会被调用的 `default_ff`（非字幕路径）与 `libass_ff`（字幕路径）分别验真，
+    避免只探测 `ffmpeg-full` 掩盖 PATH 默认 `ffmpeg` 缺滤镜或参数不兼容的问题（P0-4）。
+    """
+    checker = has_filter_fn or (lambda name, exe: has_filter(name, exe))
+    prober = flag_probe_fn or filter_script_flag
+    ver_reader = version_fn or probe_version_line
+
+    default_ff = resolve_ffmpeg(
+        require_libass=False, which=which, extra_dirs=extra_dirs, is_exec=is_exec, has_filter_fn=checker
+    )
+    libass_ff = resolve_ffmpeg(
+        require_libass=True, which=which, extra_dirs=extra_dirs, is_exec=is_exec, has_filter_fn=checker
+    )
+    ffprobe_exe = resolve_ffprobe(which=which, extra_dirs=extra_dirs, is_exec=is_exec)
+    active_ff = libass_ff or default_ff
+    used_fallback = bool(
+        default_ff and libass_ff and binary_sig(default_ff) != binary_sig(libass_ff)
+    )
+
+    default_filters: dict[str, bool] = {}
+    libass_filters: dict[str, bool] = {}
     filters: dict[str, bool] = {}
     for name in REQUIRED_FILTERS:
-        filters[name] = has_filter(name, active_ff) if active_ff else False
+        def_ok = checker(name, default_ff) if default_ff else False
+        lib_ok = checker(name, libass_ff) if libass_ff else False
+        default_filters[name] = def_ok
+        libass_filters[name] = lib_ok
+        if name == "ass":
+            filters[name] = lib_ok
+        elif used_fallback:
+            # 混装时非字幕路径走 default_ff、字幕终混走 libass_ff，两侧都必须具备该非 ass 核心滤镜
+            filters[name] = bool(def_ok and lib_ok)
+        else:
+            filters[name] = bool(checker(name, active_ff)) if active_ff else False
 
     flag: str | None = None
+    default_flag: str | None = None
     flag_error: str | None = None
-    if active_ff:
+    flag_errors: list[str] = []
+    if default_ff:
         try:
-            flag = filter_script_flag(active_ff)
+            default_flag = prober(default_ff)
         except RuntimeError as exc:
-            flag_error = str(exc)
+            flag_errors.append(f"default({default_ff}): {exc}")
+    if libass_ff and (not default_ff or used_fallback):
+        try:
+            flag = prober(libass_ff)
+        except RuntimeError as exc:
+            flag_errors.append(f"libass({libass_ff}): {exc}")
+    else:
+        flag = default_flag
+
+    if flag_errors:
+        flag_error = "; ".join(flag_errors)
+    effective_flag = default_flag if (default_ff and not used_fallback) else (
+        default_flag if (default_flag is not None and flag is not None) else None
+    )
 
     missing_filters = [k for k, ok in filters.items() if not ok]
-    ok = bool(active_ff and ffprobe_exe and not missing_filters and flag is not None)
+    ok = bool(
+        default_ff
+        and libass_ff
+        and ffprobe_exe
+        and not missing_filters
+        and effective_flag is not None
+        and flag_error is None
+    )
     return {
         "ok": ok,
         "ffmpeg": default_ff,
         "ffmpeg_libass": libass_ff,
-        "ffmpeg_version": probe_version_line(active_ff) if active_ff else "",
+        "ffmpeg_version": ver_reader(active_ff) if active_ff else "",
         "ffprobe": ffprobe_exe,
-        "filter_script_flag": flag,
+        "filter_script_flag": effective_flag,
+        "default_filter_script_flag": default_flag,
+        "libass_filter_script_flag": flag,
         "filter_script_error": flag_error,
         "filters": filters,
+        "default_filters": default_filters,
+        "libass_filters": libass_filters,
         "missing_filters": missing_filters,
-        "used_keg_only_fallback": bool(
-            default_ff and libass_ff and binary_sig(default_ff) != binary_sig(libass_ff)
-        ),
+        "used_keg_only_fallback": used_fallback,
     }
 
 

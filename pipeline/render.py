@@ -147,7 +147,7 @@ BGM_XFADE = 3.0
 
 
 def _ffprobe(path: Path, entries: str, stream: str | None = None) -> str:
-    cmd = ["ffprobe", "-v", "error"]
+    cmd = [ffmpeg_env.ffprobe_cmd_name(), "-v", "error"]
     if stream:
         cmd += ["-select_streams", stream]
     cmd += ["-show_entries", entries, "-of", "csv=p=0", str(path)]
@@ -170,7 +170,7 @@ def _parse_duration_field(fmt: dict, path: Path, name: str) -> float:
 def duration(path: Path) -> float:
     """媒体时长（秒）。静态图片直接报错（N31）：ffprobe 对 jpg 报单帧 0.04 s，不拦会静默切出 0.04 s 的片段。"""
     out = subprocess.run(
-        ["ffprobe", "-v", "error", "-show_entries", "format=format_name,duration", "-of", "json", str(path)],
+        [ffmpeg_env.ffprobe_cmd_name(), "-v", "error", "-show_entries", "format=format_name,duration", "-of", "json", str(path)],
         capture_output=True, text=True, check=True,
     ).stdout
     fmt = json.loads(out).get("format", {})
@@ -214,7 +214,7 @@ def frame_time(path: Path) -> float:
 def frame_count(path: Path) -> int:
     """视频流实际有几帧（逐包数，不信容器头）。"""
     out = subprocess.run(
-        ["ffprobe", "-v", "error", "-count_packets", "-select_streams", "v:0",
+        [ffmpeg_env.ffprobe_cmd_name(), "-v", "error", "-count_packets", "-select_streams", "v:0",
          "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", str(path)],
         capture_output=True, text=True, check=True).stdout.strip()
     return int(out.split(",")[0])
@@ -251,7 +251,7 @@ def _probe_source(path: Path) -> tuple[float, float, float]:
     保持 N31 静态图片拒收守卫不变，把每个切片切前的 3 次 ffprobe 合并为 1 次并支持同源复用。
     """
     out = subprocess.run(
-        ["ffprobe", "-v", "error", "-select_streams", "v:0",
+        [ffmpeg_env.ffprobe_cmd_name(), "-v", "error", "-select_streams", "v:0",
          "-show_entries", "format=format_name,duration:stream=r_frame_rate,start_time,duration",
          "-of", "json", str(path)],
         capture_output=True, text=True, check=True,
@@ -293,7 +293,7 @@ def _spec_has_video_meta(rec: dict | None) -> bool:
 def _probe_source_spec(path: Path) -> dict:
     """即时 probe 单个片源的分辨率、色彩与扫描规格，供补丁池或老 sources.json 缺字段时回退。"""
     out = subprocess.run(
-        ["ffprobe", "-v", "error", "-select_streams", "v:0",
+        [ffmpeg_env.ffprobe_cmd_name(), "-v", "error", "-select_streams", "v:0",
          "-show_entries", "stream=width,height,color_transfer,color_primaries,color_space,field_order",
          "-of", "json", str(path)],
         capture_output=True, text=True, check=True,
@@ -322,7 +322,7 @@ def _probe_cut_result(path: Path) -> tuple[int, float]:
     把切后守卫 2 的 2 次 ffprobe（frame_count + duration）合并为 1 次。
     """
     out = subprocess.run(
-        ["ffprobe", "-v", "error", "-count_packets", "-select_streams", "v:0",
+        [ffmpeg_env.ffprobe_cmd_name(), "-v", "error", "-count_packets", "-select_streams", "v:0",
          "-show_entries", "format=format_name,duration:stream=nb_read_packets",
          "-of", "json", str(path)],
         capture_output=True, text=True, check=True,
@@ -637,7 +637,7 @@ def _videotoolbox_available() -> bool:
         return False
     try:
         r = subprocess.run(
-            ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+            [ffmpeg_env.ffmpeg_cmd_name(), "-nostdin", "-hide_banner", "-loglevel", "error",
              "-f", "lavfi", "-i", "color=c=black:s=64x64:r=24:d=0.05",
              "-frames:v", "1", "-c:v", "h264_videotoolbox", "-q:v", _VT_PROBE_QUALITY,
              "-pix_fmt", "yuv420p", "-color_range", "tv",
@@ -748,7 +748,7 @@ def build_source_audio_extract_cmd(
     写入 16-bit 整型会产生永久硬削波；32-bit 浮点无损保留峰值，交下游 `bgm.measure` + 线性增益归一。
     """
     cmd = [
-        "ffmpeg", "-nostdin", "-y", "-loglevel", "error",
+        ffmpeg_env.ffmpeg_cmd_name(), "-nostdin", "-y", "-loglevel", "error",
         "-ss", f"{t0:.3f}", "-t", f"{dur:.3f}", "-i", str(src),
         "-map", f"0:{audio_stream}", "-vn",
     ]
@@ -877,7 +877,7 @@ def _aac_at_available() -> bool:
         return False
     try:
         r = subprocess.run(
-            ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+            [ffmpeg_env.ffmpeg_cmd_name(), "-nostdin", "-hide_banner", "-loglevel", "error",
              "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
              "-t", "0.1", "-c:a", "aac_at", "-b:a", "192k", "-ar", "48000",
              "-f", "null", "-"],
@@ -1197,7 +1197,7 @@ def cut(
     filt, is_complex = build_video_filter(
         video_spec, slow=slow, pad=pad, pillarbox_mode=pillarbox_mode
     )
-    cmd = ["ffmpeg", "-nostdin", "-y", "-loglevel", "error",
+    cmd = [ffmpeg_env.ffmpeg_cmd_name(), "-nostdin", "-y", "-loglevel", "error",
            "-ss", f"{clip['start']:.3f}"]
     if slow > 1.0:
         # 输入级 -t（放在 -i 前）：只读 take 秒，交给 setpts 拉成 want。
@@ -1848,7 +1848,10 @@ def _extract_loudnorm_json(stderr: str) -> dict:
     纯函数，好测。委托 `ffmpeg_env.extract_loudnorm_json` 按含 `input_i` 键的独立块定位，
     免疫前后普通日志/警告中出现其他花括号的干扰。
     """
-    doc = ffmpeg_env.extract_loudnorm_json(stderr)
+    doc = ffmpeg_env.extract_loudnorm_json(
+        stderr,
+        required_keys=ffmpeg_env.LOUDNORM_REQUIRED_KEYS | {"target_offset"},
+    )
     if doc is None:
         raise SystemExit("FAIL loudnorm 测量输出里没有 JSON")
     return doc
@@ -1864,7 +1867,7 @@ def _measure_loudnorm(path: Path) -> dict:
     大音量音乐 + 旁白交替必踩。第二遍用测到的值做**线性增益**重放
     （linear=true），段落间相对响度与混音时完全一致。
     """
-    cmd = ["ffmpeg", "-nostdin", "-loglevel", "info",
+    cmd = [ffmpeg_env.ffmpeg_cmd_name(), "-nostdin", "-loglevel", "info",
            "-i", str(path),
            "-af", f"loudnorm=I={LUFS}:TP={TRUE_PEAK}:LRA={LRA}:print_format=json",
            "-f", "null", "-"]
@@ -2103,7 +2106,7 @@ def _bgm_bed(
                   + f"amix=inputs={len(labels)}:duration=longest:normalize=0,"
                   + f"{tail_fx}[out]")
 
-    cmd = ["ffmpeg", "-nostdin", "-y", "-loglevel", "error",
+    cmd = [ffmpeg_env.ffmpeg_cmd_name(), "-nostdin", "-y", "-loglevel", "error",
            *inputs, "-filter_complex", "".join(fg),
            "-map", "[out]", "-ac", "2", "-ar", "48000",
            "-c:a", "pcm_s16le", str(bed)]
@@ -2182,7 +2185,7 @@ def _vol_expr(events: list[dict], lufs: float) -> str:
 def _probe_audio_stream(src: Path, audio_stream: str) -> tuple[bool, int | None]:
     """探测源片指定音轨是否存在并返回实际声道数。"""
     p = subprocess.run(
-        ["ffprobe", "-v", "error", "-select_streams", audio_stream,
+        [ffmpeg_env.ffprobe_cmd_name(), "-v", "error", "-select_streams", audio_stream,
          "-show_entries", "stream=codec_type,channels", "-of", "json", str(src)],
         capture_output=True, text=True, check=True,
     )
@@ -2296,7 +2299,7 @@ def _soundbite_bed(plan: dict, work: Path, episode: Path | None = None) -> Path 
         fg.append("".join(labels) + f"amix=inputs={n}:duration=longest:normalize=0[out]")
     bed = work / "soundbites.wav"
     subprocess.run(
-        ["ffmpeg", "-nostdin", "-y", "-loglevel", "error",
+        [ffmpeg_env.ffmpeg_cmd_name(), "-nostdin", "-y", "-loglevel", "error",
          *inputs, "-filter_complex", "".join(fg),
          "-map", "[out]", "-ac", "2", "-ar", "48000",
          "-c:a", "pcm_s16le", str(bed)],
@@ -2351,7 +2354,7 @@ def _music_bed(plan: dict, work: Path, episode: Path | None = None) -> Path | No
               + f"amix=inputs={n}:duration=longest:normalize=0[out]")
     bed = work / "music-bed.wav"
     print(f"  音乐床 {n} 个 run…", file=sys.stderr)
-    cmd = ["ffmpeg", "-nostdin", "-y", "-loglevel", "error",
+    cmd = [ffmpeg_env.ffmpeg_cmd_name(), "-nostdin", "-y", "-loglevel", "error",
            *inputs, "-filter_complex", "".join(fg),
            "-map", "[out]", "-ac", "2", "-ar", "48000",
            "-c:a", "pcm_s16le", str(bed)]
@@ -2554,7 +2557,7 @@ def _still_frames(
             cache_tracker["all_hits"] = False
         frame = work / f"still-{k:02d}.png"
         subprocess.run(
-            ["ffmpeg", "-nostdin", "-y", "-loglevel", "error",
+            [ffmpeg_env.ffmpeg_cmd_name(), "-nostdin", "-y", "-loglevel", "error",
              *(["-sseof", "-0.05"] if sseof else []),
              "-i", str(src), "-frames:v", "1", str(frame)],
             check=True, capture_output=True,
@@ -2567,7 +2570,7 @@ def _still_frames(
         # 定格段用 CUT_PRESET：单帧循环帧间冗余极大，编码快且后续合成会重编。
         def _encode_still(dest: Path, _frame: Path = frame, _n: int = n) -> None:
             subprocess.run(
-                ["ffmpeg", "-nostdin", "-y", "-loglevel", "error",
+                [ffmpeg_env.ffmpeg_cmd_name(), "-nostdin", "-y", "-loglevel", "error",
                  "-loop", "1", "-framerate", FPS, "-i", str(_frame),
                  "-frames:v", str(_n),
                  "-vf", "format=yuv420p",
@@ -2824,7 +2827,7 @@ def _prepare_audio(
             + f"amix=inputs={len(segs)}:duration=longest:normalize=0[outv]"
         )
         subprocess.run(
-            ["ffmpeg", "-nostdin", "-y", "-loglevel", "error",
+            [ffmpeg_env.ffmpeg_cmd_name(), "-nostdin", "-y", "-loglevel", "error",
              *vin, "-filter_complex", "".join(vfg),
              "-map", "[outv]", "-ac", "2", "-ar", "48000",
              "-c:a", "pcm_s16le", str(voice)],
@@ -2836,7 +2839,7 @@ def _prepare_audio(
             src = (audio_dir / s["file"]).resolve()
             dst = work / f"v{s['index']:03d}.wav"
             subprocess.run(
-                ["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", str(src),
+                [ffmpeg_env.ffmpeg_cmd_name(), "-nostdin", "-y", "-loglevel", "error", "-i", str(src),
                  "-af", f"afade=t=in:st=0:d={FADE_IN},"
                         f"afade=t=out:st={max(0.0, s['duration'] - FADE_OUT):.4f}:d={FADE_OUT},"
                         f"aresample=48000,aformat=channel_layouts=stereo",
@@ -2856,7 +2859,7 @@ def _prepare_audio(
         alst.write_text("".join(f"file '{p.name}'\n" for p in faded),
                         encoding="utf-8")
         subprocess.run(
-            ["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-f", "concat",
+            [ffmpeg_env.ffmpeg_cmd_name(), "-nostdin", "-y", "-loglevel", "error", "-f", "concat",
              "-safe", "0", "-i", str(alst), "-c", "copy", str(voice)],
             check=True, capture_output=True, cwd=work,
         )
@@ -2907,7 +2910,7 @@ def _prepare_audio(
             want, has_bgm=bed is not None, has_soundbite=sb_bed is not None,
         )
         subprocess.run(
-            ["ffmpeg", "-nostdin", "-y", "-loglevel", "error",
+            [ffmpeg_env.ffmpeg_cmd_name(), "-nostdin", "-y", "-loglevel", "error",
              *mix_inputs,
              "-filter_complex", mix_fg,
              "-map", "[out]", "-ac", "2", "-ar", "48000",
@@ -3446,7 +3449,7 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
                     tmp_video = cache_work / f".video.{os.getpid()}.{threading.get_ident()}.tmp.mp4"
                     try:
                         subprocess.run(
-                            ["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-f", "concat",
+                            [ffmpeg_env.ffmpeg_cmd_name(), "-nostdin", "-y", "-loglevel", "error", "-f", "concat",
                              "-safe", "0", "-i", str(lst), "-c", "copy", str(tmp_video)],
                             check=True, capture_output=True, cwd=work,
                         )
@@ -3466,7 +3469,7 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
                         raise
                 else:
                     subprocess.run(
-                        ["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-f", "concat",
+                        [ffmpeg_env.ffmpeg_cmd_name(), "-nostdin", "-y", "-loglevel", "error", "-f", "concat",
                          "-safe", "0", "-i", str(lst), "-c", "copy", str(video)],
                         check=True, capture_output=True, cwd=work,
                     )

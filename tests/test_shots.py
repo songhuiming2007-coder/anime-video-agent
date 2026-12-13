@@ -732,6 +732,25 @@ class TestExtractHelpers:
         )
         assert "-filter_script:v" in legacy and legacy[legacy.index("-filter_script:v") + 1] == str(flt)
 
+    def test_extract_cmd_默认委托ffmpeg_env且命令与探针同源(self, tmp_path, monkeypatch):
+        """P0-4 / P2 回归：filter_flag=None 必须真实调用 ffmpeg_env.filter_script_flag，且与 cmd[0] 同源。"""
+        vid = tmp_path / "movie.mkv"
+        flt = tmp_path / "select.flt"
+        out = tmp_path / "out"
+        seen_exe: list[str | None] = []
+
+        monkeypatch.setattr(shots.ffmpeg_env, "ffmpeg_cmd_name", lambda **_kw: "/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg")
+
+        def _fake_flag(exe=None):
+            seen_exe.append(exe)
+            return "-filter_script:v"
+
+        monkeypatch.setattr(shots.ffmpeg_env, "filter_script_flag", _fake_flag)
+        cmd = shots._extract_cmd(vid, flt, out, "%05d.jpg", hwaccel=None, threads=4)
+        assert cmd[0] == "/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg"
+        assert seen_exe == ["/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg"]
+        assert "-filter_script:v" in cmd and "-/filter:v" not in cmd
+
     def test_caption_frames_抽帧前清理中断残留tmp(self, tmp_path, monkeypatch):
         shots_dir = tmp_path / "shots"
         shots_dir.mkdir()

@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import paths
+from . import ffmpeg_env, paths
 
 # 8 kHz 单声道保留节拍和人声，定位粒度 0.125 ms；限制整轨 FFT 内存，不拿长演唱会当单曲 MV。
 RATE = 8000
@@ -16,7 +16,7 @@ MAX_MV_S = 900
 def _decode(path: Path, start: float, args: list[str]) -> bytes:
     if start < 0:
         raise ValueError(f"解码起点不能为负：{start:.3f}s")
-    proc = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-ss", f"{start:.6f}",
+    proc = subprocess.run([ffmpeg_env.ffmpeg_cmd_name(), "-nostdin", "-v", "error", "-ss", f"{start:.6f}",
                            "-i", str(path), *args, "-"], check=False,
                           capture_output=True)
     if proc.returncode or not proc.stdout:

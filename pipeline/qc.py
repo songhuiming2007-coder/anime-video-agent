@@ -96,7 +96,7 @@ def _tail(err: str) -> str:
 
 def _probe(video: Path, entries: str, stream: str) -> str:
     return subprocess.run(
-        ["ffprobe", "-v", "error", "-select_streams", stream,
+        [ffmpeg_env.ffprobe_cmd_name(), "-v", "error", "-select_streams", stream,
          "-show_entries", entries, "-of", "csv=p=0", str(video)],
         capture_output=True, text=True, check=True,
     ).stdout.strip()
@@ -112,7 +112,7 @@ def _duration(video: Path, stream: str) -> float:
     raw = _probe(video, "stream=duration", stream).split(",")[0].strip()
     if not raw or raw == "N/A":
         raw = subprocess.run(
-            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+            [ffmpeg_env.ffprobe_cmd_name(), "-v", "error", "-show_entries", "format=duration",
              "-of", "csv=p=0", str(video)],
             capture_output=True, text=True, check=True).stdout.strip()
     if not raw or raw == "N/A":
@@ -127,7 +127,7 @@ def _audio_packet_check(video: Path, adur: float) -> Check | None:
     遵循判据 4「拿不到能证伪信息时跳过、不定罪」。
     """
     p = subprocess.run(
-        ["ffprobe", "-v", "error", "-select_streams", "a:0",
+        [ffmpeg_env.ffprobe_cmd_name(), "-v", "error", "-select_streams", "a:0",
          "-show_entries", "stream=codec_name,profile,sample_rate,nb_frames",
          "-of", "json", str(video)],
         capture_output=True, text=True, check=False,
@@ -489,7 +489,7 @@ def _probe_source_blacks(
     def _check_one(item: tuple[str, float, float]) -> tuple[str, list[tuple[float, float]], str | None]:
         src, lo, hi = item
         err, rc = _run([
-            "ffmpeg", "-nostdin", "-ss", f"{lo:.3f}",
+            ffmpeg_env.ffmpeg_cmd_name(), "-nostdin", "-ss", f"{lo:.3f}",
             "-t", f"{hi - lo:.3f}", "-i", src, "-vf",
             f"blackdetect=d={limit}:pic_th=0.98", "-an",
             "-f", "null", "-",
@@ -588,7 +588,7 @@ def _music_join_checks(video: Path, mplan: dict) -> list[Check]:
     （24fps 41.7 ms）就报——稿子里的数字对不对不构成证据，只有成片算。
     """
     from . import music_sync as msy
-    from . import ffmpeg_env, paths as paths_mod
+    from . import paths as paths_mod
     joins = [(tr, i, ev) for tr in (mplan.get("tracks") or [])
              for i, ev in enumerate(tr["events"]) if ev.get("join")]
     if not joins:
@@ -734,8 +734,9 @@ def check(video: Path, plan: dict | None = None,
     # 1. 音频侧必须加 `-vn`（此前漏传导致 loudnorm 与 silencedetect 各自全片软解 1080p 视频）；
     #    用 `asplit=2` 并行分支同时跑 loudnorm 与 silencedetect（不可串接，否则 loudnorm 改电平门限）。
     # 2. 视频侧 `blackdetect` 仅解码画面（`-an`），与音频侧并发执行，28.6 分钟长片实测 95s → 35s（2.7×）。
+    ff_bin = ffmpeg_env.ffmpeg_cmd_name()
     audio_cmd = [
-        "ffmpeg", "-nostdin", "-i", str(video), "-vn",
+        ff_bin, "-nostdin", "-i", str(video), "-vn",
         "-filter_complex",
         f"[0:a]asplit=2[a1][a2];[a1]loudnorm=print_format=json[o1];"
         f"[a2]silencedetect=n=-45dB:d={SILENCE_MAX}[o2]",
@@ -743,7 +744,7 @@ def check(video: Path, plan: dict | None = None,
     ]
     black_max = black_max_for_pool(_pool_of(video.parent, plan))
     video_cmd = [
-        "ffmpeg", "-nostdin", "-i", str(video), "-vf",
+        ff_bin, "-nostdin", "-i", str(video), "-vf",
         f"blackdetect=d={black_max}:pic_th=0.98", "-an", "-f", "null", "-",
     ]
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -752,8 +753,12 @@ def check(video: Path, plan: dict | None = None,
         err_a, rc_a = f_aud.result()
         err_v, rc_v = f_vid.result()
 
-    # 响度与削波：用第二遍 loudnorm 的测量结果，不改文件
-    loud_doc = ffmpeg_env.extract_loudnorm_json(err_a) if rc_a == 0 else None
+    # 响度与削波：用第二遍 loudnorm 的测量结果，不改文件（优先匹配完整 4 键，至少须含 input_i/input_tp 防 KeyError）
+    loud_doc = (
+        ffmpeg_env.extract_loudnorm_json(err_a, required_keys=("input_i", "input_tp"))
+        if rc_a == 0
+        else None
+    )
     if rc_a != 0:
         out.append(Check("响度测量", False,
                          f"ffmpeg 退出码 {rc_a}：{_tail(err_a)}"))

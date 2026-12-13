@@ -568,6 +568,8 @@ export function sessionArgv(t: SessionTemplate, ep: string | undefined, repoRoot
 export function childEnv(src: Record<string, string | undefined>, homebrewPath = false): Record<string, string> {
   // 系统目录始终排最前；Homebrew FFmpeg 9+ 将 libass 移至 keg-only 的 ffmpeg-full，
   // 将其排在 /opt/homebrew/bin 之前（不存在时 POSIX PATH 查找自动跳过，不破无 ffmpeg-full 的环境）。
+  // 注：桌面端仅打包 Apple Silicon (mac arm64)，故仅包含 /opt/homebrew 前缀；Python 侧
+  // pipeline/ffmpeg_env.py 与 preflight.sh 额外兼容 Intel macOS 的 /usr/local 前缀。
   const path = homebrewPath
     ? "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/opt/ffmpeg-full/bin:/opt/homebrew/bin"
     : "/usr/bin:/bin:/usr/sbin:/sbin";

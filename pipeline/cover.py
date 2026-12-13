@@ -33,7 +33,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from . import paths
+from . import ffmpeg_env, paths
 from .ingest import load_sources
 from .keys import EP_NUM_LOOSE, ep_key
 
@@ -289,7 +289,7 @@ def _grab(src: str, t: float, dest: Path) -> Path | None:
     if dest.exists():
         return dest
     subprocess.run(
-        ["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", f"{t:.2f}", "-i", src,
+        [ffmpeg_env.ffmpeg_cmd_name(), "-nostdin", "-v", "error", "-y", "-ss", f"{t:.2f}", "-i", src,
          "-frames:v", "1", "-vf", f"scale={THUMB_W}:-2", "-q:v", "3", str(dest)],
         check=False, capture_output=True)
     return dest if dest.exists() else None
@@ -362,7 +362,7 @@ def _grab_batch(
         f"scale={THUMB_W}:-2"
     )
     subprocess.run(
-        ["ffmpeg", "-nostdin", "-v", "error", "-y",
+        [ffmpeg_env.ffmpeg_cmd_name(), "-nostdin", "-v", "error", "-y",
          "-ss", f"{t0:.2f}", "-t", f"{span:.2f}", "-i", src,
          "-an", "-sn", "-vf", vf,
          "-fps_mode", "passthrough", "-frames:v", str(n), "-q:v", "3", str(pat)],

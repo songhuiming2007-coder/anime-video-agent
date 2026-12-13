@@ -44,7 +44,7 @@ from pathlib import Path
 
 from pypinyin import Style, pinyin
 
-from . import paths  # 必须在任何 HF 库之前，把模型缓存钉到 SSD
+from . import ffmpeg_env, paths  # 必须在任何 HF 库之前，把模型缓存钉到 SSD
 from . import asr
 from . import g2p
 from . import tts_daemon
@@ -831,7 +831,7 @@ def cer(ref: str, hyp: str) -> tuple[int, float]:
 
 def probe_duration(path: Path) -> float:
     out = subprocess.run(
-        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+        [ffmpeg_env.ffprobe_cmd_name(), "-v", "error", "-show_entries", "format=duration",
          "-of", "csv=p=0", str(path)],
         capture_output=True, text=True, check=True,
     ).stdout.strip()

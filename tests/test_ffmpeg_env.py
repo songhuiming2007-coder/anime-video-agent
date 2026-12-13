@@ -29,6 +29,15 @@ def test_parse_filter_help_available_正反例():
     )
     assert fe.parse_filter_help_available("ass", real_ass_help) is True
     assert fe.parse_filter_help_available("ass", "\n\nFilter ass\n") is True
+    # P1-1 回归：首行前导 Fontconfig / dyld / library mismatch 警告不得阻断后续 Filter 行识别
+    warn_prefixed = (
+        "Fontconfig warning: ignoring UTF-8: not a valid region tag\n"
+        "WARNING: library configuration mismatch\n"
+        "Filter ass\n"
+        "  Render ASS subtitles onto input video using the libass library.\n"
+    )
+    assert fe.parse_filter_help_available("ass", warn_prefixed) is True
+    assert fe.parse_filter_help_available("ass", "Filter ass\tRender subtitles\n") is True
     assert fe.parse_filter_help_available("ass", "Unknown filter 'ass'.\n") is False
     # 前缀近似名（如 Filter asset）不得误判为 ass
     assert fe.parse_filter_help_available("ass", "Filter asset\n") is False
@@ -39,7 +48,8 @@ def test_resolve_ffmpeg_与_ffmpeg_cmd_name_keg_only回落(tmp_path: Path):
     path_ff = tmp_path / "hb_bin" / "ffmpeg"
     full_dir = tmp_path / "ffmpeg_full" / "bin"
     full_ff = full_dir / "ffmpeg"
-    for p in (path_ff, full_ff):
+    full_fp = full_dir / "ffprobe"
+    for p in (path_ff, full_ff, full_fp):
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text("#!/bin/sh\n", encoding="utf-8")
         p.chmod(0o755)
@@ -96,6 +106,85 @@ def test_resolve_ffmpeg_与_ffmpeg_cmd_name_keg_only回落(tmp_path: Path):
             has_filter_fn=lambda _n, _e: False,
         )
 
+    # 场景 4（P0-4 / P2）：PATH 中无任何 ffmpeg/ffprobe（纯 keg-only 安装）→ 均统一回落 ffmpeg-full
+    assert fe.resolve_ffmpeg(require_libass=False, which=lambda _: None, extra_dirs=(str(full_dir),)) == str(full_ff)
+    assert fe.ffmpeg_cmd_name(require_libass=False, which=lambda _: None, extra_dirs=(str(full_dir),)) == str(full_ff)
+    assert fe.resolve_ffprobe(which=lambda _: None, extra_dirs=(str(full_dir),)) == str(full_fp)
+    assert fe.ffprobe_cmd_name(which=lambda _: None, extra_dirs=(str(full_dir),)) == str(full_fp)
+    assert fe.ffprobe_cmd_name(which=lambda _: str(full_fp), extra_dirs=(str(full_dir),)) == "ffprobe"
+
+    # 场景 5：candidate_bins 遇到指向同一真实二进制的 symlink 自动去重
+    link_ff = tmp_path / "symlink_bin" / "ffmpeg"
+    link_ff.parent.mkdir(parents=True, exist_ok=True)
+    link_ff.symlink_to(full_ff)
+    cands = fe.candidate_bins("ffmpeg", which=lambda _: str(link_ff), extra_dirs=(str(full_dir),))
+    assert cands == [str(link_ff)]
+
+
+def test_probe_toolchain_capabilities_混装双端验真与main失败退1(tmp_path: Path, monkeypatch):
+    """P0-4 回归：PATH 默认 ffmpeg 缺非 ass 滤镜或 flag 失败时，即使 ffmpeg-full 完整也必须判 ok=False。"""
+    path_dir = tmp_path / "hb_bin"
+    full_dir = tmp_path / "ffmpeg_full" / "bin"
+    for d in (path_dir, full_dir):
+        d.mkdir(parents=True, exist_ok=True)
+        for tool in ("ffmpeg", "ffprobe"):
+            p = d / tool
+            p.write_text(f"#!/bin/sh\n# {d.name}\n", encoding="utf-8")
+            p.chmod(0o755)
+    path_ff = path_dir / "ffmpeg"
+    full_ff = full_dir / "ffmpeg"
+
+    def _which(name: str) -> str | None:
+        return str(path_dir / name)
+
+    # 1. 混装健康：PATH default_ff 缺 ass 但具备其余 4 滤镜，full_ff 具备全部 5 滤镜 → ok=True
+    cap_ok = fe.probe_toolchain_capabilities(
+        which=_which,
+        extra_dirs=(str(full_dir),),
+        has_filter_fn=lambda name, exe: (name != "ass") if Path(exe).resolve() == path_ff.resolve() else True,
+        flag_probe_fn=lambda _exe: fe.FILTER_SCRIPT_MODERN,
+        version_fn=lambda _exe: "ffmpeg version 9.0",
+    )
+    assert cap_ok["ok"] is True
+    assert cap_ok["used_keg_only_fallback"] is True
+    assert cap_ok["default_filters"]["ass"] is False
+    assert cap_ok["libass_filters"]["ass"] is True
+
+    # 2. 混装残缺：PATH default_ff 缺 scdet（尽管 full_ff 全都有）→ 必须判 ok=False，杜绝 Split-Brain 假绿
+    cap_bad_filter = fe.probe_toolchain_capabilities(
+        which=_which,
+        extra_dirs=(str(full_dir),),
+        has_filter_fn=lambda name, exe: (
+            name not in ("ass", "scdet") if Path(exe).resolve() == path_ff.resolve() else True
+        ),
+        flag_probe_fn=lambda _exe: fe.FILTER_SCRIPT_MODERN,
+        version_fn=lambda _exe: "ffmpeg version 9.0",
+    )
+    assert cap_bad_filter["ok"] is False
+    assert "scdet" in cap_bad_filter["missing_filters"]
+
+    # 3. 混装 flag 故障：PATH default_ff 不支持脚本参数 → 必须判 ok=False
+    def _default_flag_boom(exe: str) -> str:
+        if Path(exe).resolve() == path_ff.resolve():
+            raise RuntimeError("default broken")
+        return fe.FILTER_SCRIPT_MODERN
+
+    cap_bad_flag = fe.probe_toolchain_capabilities(
+        which=_which,
+        extra_dirs=(str(full_dir),),
+        has_filter_fn=lambda name, exe: (name != "ass") if Path(exe).resolve() == path_ff.resolve() else True,
+        flag_probe_fn=_default_flag_boom,
+        version_fn=lambda _exe: "ffmpeg version 9.0",
+    )
+    assert cap_bad_flag["ok"] is False
+    assert cap_bad_flag["filter_script_error"] is not None
+
+    # 4. CLI main(["--check"]) 在能力不足时返回退出码 1
+    monkeypatch.setattr(fe, "probe_toolchain_capabilities", lambda: cap_bad_filter)
+    assert fe.main(["--check"]) == 1
+    monkeypatch.setattr(fe, "probe_toolchain_capabilities", lambda: cap_ok)
+    assert fe.main(["--check"]) == 0
+
 
 def test_probe_filter_script_flag_现代优先与旧版回落():
     seen: list[list[str]] = []
@@ -148,6 +237,21 @@ def test_extract_loudnorm_json_免疫前后花括号日志():
     assert fe.extract_loudnorm_json("no json here") is None
     assert fe.extract_loudnorm_json('{"other": 1}') is None
 
+    # P1-2 回归：前导残缺块（仅有 input_i）不得抢先命中；多合法块时取末尾块；支持嵌套花括号
+    partial_and_multi = (
+        '[info] comment: {"input_i": "fake"}\n'
+        '[Parsed_loudnorm_0] {"input_i": "-19.0", "input_tp": "-3.0", "input_lra": "5.0", "input_thresh": "-29.0"}\n'
+        '[Parsed_loudnorm_1] {"input_i": "-15.2", "input_tp": "-1.1", "input_lra": "6.4", '
+        '"input_thresh": "-25.8", "meta": {"pass": 2}}\n'
+    )
+    doc2 = fe.extract_loudnorm_json(partial_and_multi)
+    assert doc2 is not None
+    assert doc2["input_i"] == "-15.2"
+    assert doc2["input_tp"] == "-1.1"
+    assert doc2["meta"] == {"pass": 2}
+    # 仅含残缺块（缺 input_tp/input_lra/input_thresh）返回 None，防止下游 KeyError
+    assert fe.extract_loudnorm_json('{"input_i": "fake"}') is None
+
 
 def test_parse_blackdetect_兼容空白与科学计数法():
     err = (
@@ -158,6 +262,10 @@ def test_parse_blackdetect_兼容空白与科学计数法():
     assert fe.parse_blackdetect("") == []
 
 
+@pytest.mark.skipif(
+    fe.resolve_ffmpeg(require_libass=False) is None,
+    reason="无本机 ffmpeg 的纯函数环境跳过真机探针（CI macos job 由 ffmpeg_env --check 强制兜底）",
+)
 def test_本机真实ffmpeg能力探针通过():
     cap = fe.probe_toolchain_capabilities()
     assert cap["ok"] is True, f"本机 ffmpeg 能力自检失败: {cap}"

@@ -23,7 +23,7 @@
 
 from __future__ import annotations
 
-from . import paths  # 必须在任何 HF 库之前：把模型缓存钉到 SSD
+from . import ffmpeg_env, paths  # 必须在任何 HF 库之前：把模型缓存钉到 SSD
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -158,7 +158,7 @@ def select_sub_track(tracks: list[SubTrack]) -> SubTrack:
 
 def probe(video: Path) -> list[SubTrack]:
     r = subprocess.run(
-        ["ffprobe", "-v", "error", "-select_streams", "s",
+        [ffmpeg_env.ffprobe_cmd_name(), "-v", "error", "-select_streams", "s",
          "-show_entries", "stream=index,codec_name:stream_tags=language,title",
          "-of", "json", str(video)],
         capture_output=True, text=True, check=True,
@@ -188,7 +188,7 @@ def extract(video: Path, dest: Path, track: SubTrack | None = None) -> Path:
     sub_indices = [t.index for t in all_tracks]
     rel = sub_indices.index(track.index)
     subprocess.run(
-        ["ffmpeg", "-y", "-loglevel", "error", "-i", str(video),
+        [ffmpeg_env.ffmpeg_cmd_name(), "-y", "-loglevel", "error", "-i", str(video),
          "-map", f"0:s:{rel}", "-c:s", "copy" if dest.suffix == ".ass" and
          track.codec in ("ass", "ssa") else "text", str(dest)],
         check=True, capture_output=True,
@@ -276,7 +276,7 @@ def intact(video: Path) -> tuple[bool, str]:
     # 足以抓出所有残缺，比全解码快一个量级。实测 89 个文件零漏放零误杀。
     # -progress 把实际处理到的时长吐到 stdout，用来跟 expected 比。
     proc = subprocess.run(
-        ["ffmpeg", "-nostdin", "-v", "error", "-progress", "pipe:1",
+        [ffmpeg_env.ffmpeg_cmd_name(), "-nostdin", "-v", "error", "-progress", "pipe:1",
          "-i", str(video), "-c", "copy", "-f", "null", "-"],
         capture_output=True, text=True,
     )
@@ -301,7 +301,7 @@ def intact(video: Path) -> tuple[bool, str]:
 
 def _video_duration(video: Path) -> float:
     return float(subprocess.run(
-        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+        [ffmpeg_env.ffprobe_cmd_name(), "-v", "error", "-show_entries", "format=duration",
          "-of", "csv=p=0", str(video)],
         capture_output=True, text=True, check=True,
     ).stdout.strip())
@@ -387,7 +387,7 @@ def _clip_audio(
     if isinstance(audio_stream, bool) or audio_stream < 0:
         raise ValueError(f"audio_stream 必须为非负整数，实得 {audio_stream!r}")
     subprocess.run(
-        ["ffmpeg", "-y", "-loglevel", "error", "-ss", f"{start:.3f}",
+        [ffmpeg_env.ffmpeg_cmd_name(), "-y", "-loglevel", "error", "-ss", f"{start:.3f}",
          "-i", str(video), "-t", f"{dur:.3f}",
          "-map", f"0:a:{audio_stream}",
          "-vn", "-ar", "16000", "-ac", "1", str(dest)],
@@ -647,7 +647,7 @@ def probe_video(
     截取守卫的「1 帧」容差要按精确值算，浮点近似会在长片上攒出误差。
     """
     out = subprocess.run(
-        ["ffprobe", "-v", "error",
+        [ffmpeg_env.ffprobe_cmd_name(), "-v", "error",
          "-show_entries",
          "stream=index,codec_type,r_frame_rate,avg_frame_rate,width,height,"
          "color_transfer,color_primaries,color_space,field_order,channels:"

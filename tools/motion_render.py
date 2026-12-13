@@ -50,7 +50,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from pipeline import paths  # noqa: E402
+from pipeline import ffmpeg_env, paths  # noqa: E402
 from pipeline.chapters import BAR_HEIGHT  # noqa: E402
 from pipeline.qc import BLACK_MAX  # noqa: E402
 
@@ -928,7 +928,7 @@ def _load_episode_clips(episode: Path) -> dict[str, Any] | None:
 def _extract_video_frame(source: Path, t: float, *, normalize_canvas: bool = False) -> Image.Image | None:
     if not source.is_file():
         return None
-    cmd = ["ffmpeg", "-v", "error", "-ss", f"{max(0.0, t):.3f}", "-i", str(source)]
+    cmd = [ffmpeg_env.ffmpeg_cmd_name(), "-v", "error", "-ss", f"{max(0.0, t):.3f}", "-i", str(source)]
     if normalize_canvas:
         cmd.extend([
             "-vf",
@@ -1115,7 +1115,7 @@ def run_context(episode: Path, seg: int, out_dir: Path) -> int:
 
 def _media_duration(path: Path) -> float:
     out = subprocess.check_output(
-        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
+        [ffmpeg_env.ffprobe_cmd_name(), "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
         text=True,
     ).strip()
     return float(out)
@@ -1124,7 +1124,7 @@ def _media_duration(path: Path) -> float:
 def _normalize_video_piece(src: Path, start: float, dur: float, dest: Path) -> None:
     # tpad=stop_mode=clone 防止源片尾端短于 dur 时视频提前截断导致后段音画漂移
     cmd = [
-        "ffmpeg", "-v", "error", "-y",
+        ffmpeg_env.ffmpeg_cmd_name(), "-v", "error", "-y",
         "-ss", f"{max(0.0, start):.3f}", "-i", str(src),
         "-vf", f"scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,tpad=stop_mode=clone:stop_duration={dur:.3f},fps={FPS}",
         "-t", f"{dur:.3f}",
@@ -1139,14 +1139,14 @@ def _normalize_video_piece(src: Path, start: float, dur: float, dest: Path) -> N
 def _normalize_audio_piece(wav: Path | None, start: float, dur: float, dest: Path) -> None:
     if wav is not None and wav.is_file():
         cmd = [
-            "ffmpeg", "-v", "error", "-y",
+            ffmpeg_env.ffmpeg_cmd_name(), "-v", "error", "-y",
             "-ss", f"{max(0.0, start):.3f}", "-i", str(wav), "-t", f"{dur:.3f}",
             "-af", f"apad=whole_dur={dur:.3f}", "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
             str(dest),
         ]
     else:
         cmd = [
-            "ffmpeg", "-v", "error", "-y",
+            ffmpeg_env.ffmpeg_cmd_name(), "-v", "error", "-y",
             "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", f"{dur:.3f}",
             "-c:a", "pcm_s16le", str(dest),
         ]
@@ -1256,7 +1256,7 @@ def _prepare_bgm_bed(track_path: Path, track_start: float, total_dur: float, luf
         f"apad=whole_dur={total_dur:.3f}"
     )
     cmd = [
-        "ffmpeg", "-v", "error", "-y",
+        ffmpeg_env.ffmpeg_cmd_name(), "-v", "error", "-y",
         "-ss", f"{max(0.0, track_start):.3f}", "-i", str(track_path), "-t", f"{total_dur:.3f}",
         "-af", af, "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
         str(dest),
@@ -1387,14 +1387,14 @@ def run_splice_preview(
         if use_bgm_file is not None:
             vo_full = tmp / "vo_full.wav"
             r_vo = subprocess.run(
-                ["ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", str(a_list),
+                [ffmpeg_env.ffmpeg_cmd_name(), "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", str(a_list),
                  "-c:a", "pcm_s16le", str(vo_full)],
                 capture_output=True, text=True,
             )
             if r_vo.returncode != 0:
                 fail(f"连切人声合并失败: {r_vo.stderr.strip()}")
             cmd = [
-                "ffmpeg", "-v", "error", "-y",
+                ffmpeg_env.ffmpeg_cmd_name(), "-v", "error", "-y",
                 "-f", "concat", "-safe", "0", "-i", str(v_list),
                 "-i", str(vo_full), "-i", str(use_bgm_file),
                 "-filter_complex", "[1:a][2:a]amix=inputs=2:duration=first:normalize=0[aout]",
@@ -1404,7 +1404,7 @@ def run_splice_preview(
             ]
         else:
             cmd = [
-                "ffmpeg", "-v", "error", "-y",
+                ffmpeg_env.ffmpeg_cmd_name(), "-v", "error", "-y",
                 "-f", "concat", "-safe", "0", "-i", str(v_list),
                 "-f", "concat", "-safe", "0", "-i", str(a_list),
                 "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
@@ -1575,7 +1575,7 @@ def shoot(page, errors: list[str], t: float) -> bytes:
 def render_video(p, scene: Path, motion: dict, n: int, out: Path, *, gpu: str = "auto") -> list[str]:
     """逐帧截图直接送 ffmpeg 合成，返回每帧 PNG 的 sha256（复现检查用）。"""
     browser, page, errors = open_scene(p, scene, motion, debug=False, gpu=gpu)
-    cmd = ["ffmpeg", "-v", "error", "-y", "-f", "image2pipe", "-c:v", "png",
+    cmd = [ffmpeg_env.ffmpeg_cmd_name(), "-v", "error", "-y", "-f", "image2pipe", "-c:v", "png",
            "-framerate", str(FPS), "-i", "-",
            "-c:v", "libx264", "-preset", PRESET, "-crf", CRF, "-pix_fmt", "yuv420p",
            "-an", "-movflags", "+faststart", "-f", "mp4", str(out)]
@@ -1619,7 +1619,7 @@ def frame_hashes(p, scene: Path, motion: dict, n: int, *, gpu: str = "auto") -> 
 def check_output(out: Path, n: int) -> None:
     """产物合约：分辨率、帧率、帧数、无音轨、无黑场。任何一项不过就失败退出。"""
     r = subprocess.run(
-        ["ffprobe", "-v", "error", "-count_packets", "-show_entries",
+        [ffmpeg_env.ffprobe_cmd_name(), "-v", "error", "-count_packets", "-show_entries",
          "stream=codec_type,width,height,r_frame_rate,nb_read_packets", "-of", "json", str(out)],
         capture_output=True, text=True, check=True)
     streams = json.loads(r.stdout)["streams"]
@@ -1637,13 +1637,12 @@ def check_output(out: Path, n: int) -> None:
             problems.append(f"帧数 {v['nb_read_packets']}，应为 {n}")
     # 与 07 质检同一组参数（qc.py：blackdetect d=BLACK_MAX pic_th=0.98）。
     # 07 对 SP 素材放宽到 BLACK_MAX_SP，这里按更严的 BLACK_MAX 卡：生成画面没有理由出黑场。
-    r = subprocess.run(["ffmpeg", "-nostdin", "-i", str(out), "-vf",
+    r = subprocess.run([ffmpeg_env.ffmpeg_cmd_name(), "-nostdin", "-i", str(out), "-vf",
                         f"blackdetect=d={BLACK_MAX}:pic_th=0.98", "-an", "-f", "null", "-"],
                        capture_output=True, text=True)
     if r.returncode != 0:
         problems.append(f"blackdetect 跑不动，退出码 {r.returncode}")
-    from pipeline.ffmpeg_env import parse_blackdetect
-    blacks = parse_blackdetect(r.stderr)
+    blacks = ffmpeg_env.parse_blackdetect(r.stderr)
     if blacks:
         problems.append(
             "黑场 " + ", ".join(f"{a:g}–{b:g}s" for a, b in blacks)
