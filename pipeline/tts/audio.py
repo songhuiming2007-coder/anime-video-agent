@@ -187,7 +187,7 @@ def _longest_gap(path: Path) -> float:
         best = max(best, run)
     return round(best * _GAP_WIN, 2)
 
-def seed_pins_impl(seg: settings.Segment, seeds: dict | None) -> tuple[int | None, ...]:
+def seed_pins(seg: settings.Segment, seeds: dict | None) -> tuple[int | None, ...]:
     """该段每个合成单元会用的**钉种子**（None = 没钉，走派生式 attempt*1000+index+offset）。
 
     `seeds` 是 `segment_seeds` 的**原始映射**（不是整个 cfg）：调用方一律传
@@ -229,7 +229,7 @@ def render_segment(
         _pad_tail(dest, pause)
         take.duration = round(qc_readback.probe_duration(dest), 3)
         take.sentences = [{"text": seg.text, "start": 0.0, "duration": round(speak, 3)}]
-        take.seed_pins = list(seed_pins_impl(seg, getattr(engine, "segment_seeds", {})))
+        take.seed_pins = list(seed_pins(seg, getattr(engine, "segment_seeds", {})))
         take.pause_after = pause
         return take
 
@@ -344,7 +344,7 @@ def render_segment(
                     emotion=emo_name, speed=spd_name,
                     g2p_injections=seg_injections or None,
                     synth_logic=settings.SYNTH_LOGIC_VERSION,
-                    seed_pins=list(seed_pins_impl(seg, getattr(engine, "segment_seeds", {}))),
+                    seed_pins=list(seed_pins(seg, getattr(engine, "segment_seeds", {}))),
                     seeds_used=seeds_used or None,
                     seed_base=getattr(engine, "seed_offset", 0),
                     voice=eff_voice, voice_ref=voice_ref, pause_after=pause,
@@ -859,6 +859,3 @@ def _progress_note(msg: str) -> None:
 
 def _now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%S")
-
-# 跨模块公开契约（供 corrections.py 复用）
-seed_pins = seed_pins_impl

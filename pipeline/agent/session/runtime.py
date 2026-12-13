@@ -754,10 +754,10 @@ class AgentSession(context_ops.SessionContextMixin):
                 raw_cmd = args_dict.get("command")
                 raw_desc = args_dict.get("description")
                 self._tool_commands[index] = (
-                    presentation.scrub_raw_impl(raw_cmd, self.host.root, secrets) if isinstance(raw_cmd, str) else ""
+                    presentation.scrub_raw(raw_cmd, self.host.root, secrets) if isinstance(raw_cmd, str) else ""
                 )
                 self._tool_descriptions[index] = (
-                    presentation.clean(presentation.scrub_raw_impl(raw_desc, self.host.root, secrets)).strip()
+                    presentation.clean(presentation.scrub_raw(raw_desc, self.host.root, secrets)).strip()
                     if isinstance(raw_desc, str)
                     else ""
                 )
@@ -767,7 +767,7 @@ class AgentSession(context_ops.SessionContextMixin):
             summary = self._tool_summaries.get(index, "")
             ok, observation = presentation.tool_flags(payload.get("content"))
             if observation is not None:
-                observation = presentation.scrub_raw_impl(observation, self.host.root, secrets)
+                observation = presentation.scrub_raw(observation, self.host.root, secrets)
             popped_args = self._tool_args.pop(index, None)
             raw_args_for_view = popped_args if popped_args is not None else payload.get("args")
         frame = {
@@ -800,9 +800,9 @@ class AgentSession(context_ops.SessionContextMixin):
                 secret_values=secrets,
             )
             if r_meta is not None:
-                frame["result_meta"] = presentation.clean(presentation.scrub_raw_impl(r_meta, self.host.root, secrets))
+                frame["result_meta"] = presentation.clean(presentation.scrub_raw(r_meta, self.host.root, secrets))
             if r_preview is not None:
-                frame["result_preview"] = presentation.scrub_str_impl(r_preview, self.host.root, secrets)
+                frame["result_preview"] = presentation.scrub_str(r_preview, self.host.root, secrets)
         if name == "run_pipeline" and not is_start:
             # D82 §4.7：成功的 tickets open 带交接文本（core 模板生成；条件键，TS 侧 CONDITIONAL 登记）
             from pipeline.agent.tools import ticket_handoff

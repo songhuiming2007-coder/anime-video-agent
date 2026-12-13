@@ -31,7 +31,7 @@ def _avsync_cues(episode: Path, plan: dict) -> list[tuple[float, float, str]]:
         tag = b.get("avsync")
         if not tag or b.get("src_subs") is False:
             continue
-        anime, key = probe.resolve_tag_impl(episode, tag)
+        anime, key = probe.resolve_tag(episode, tag)
         all_cues = subcues.load_cues(anime, key)
         if all_cues is None:
             if key.startswith("SP") and not b.get("src_subs_explicit"):
@@ -142,11 +142,11 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
         for line in sync_mod.align_plan(episode, music_plan):
             print(f"  MV同步 {line}", file=sys.stderr)
     if music_plan is None:
-        bgm_plan = audio.bgm_plan_impl(episode, acc, starts)
+        bgm_plan = audio.bgm_plan(episode, acc, starts)
     elif not has_music_blocks:
         # 仅含 `## 原声段` 而无 `## 音乐段`：沿用普通期 `01-topic.md` 的 `BGM:` 配置，
         # 在原声段槽位自动淡出静音让路、槽后恢复，不强制 `状态: 背景铺底` 也不触发 D133。
-        bgm_plan = audio.bgm_plan_impl(
+        bgm_plan = audio.bgm_plan(
             episode,
             float(music_plan["total_duration"]),
             [float(s["start"]) for s in music_plan["segments"]],
@@ -249,12 +249,12 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
             ))
             if len(uniq_srcs) > 1:
                 with ThreadPoolExecutor(max_workers=min(workers, len(uniq_srcs))) as ppool:
-                    for src_key, info in zip(uniq_srcs, ppool.map(lambda s: probe.probe_source_impl(Path(s)), uniq_srcs)):
+                    for src_key, info in zip(uniq_srcs, ppool.map(lambda s: probe.probe_source(Path(s)), uniq_srcs)):
                         src_cache[src_key] = info
             elif uniq_srcs:
-                src_cache[uniq_srcs[0]] = probe.probe_source_impl(Path(uniq_srcs[0]))
+                src_cache[uniq_srcs[0]] = probe.probe_source(Path(uniq_srcs[0]))
             # 补丁池（04-patch/）或老 sources.json 缺失色彩/隔行字段时即时 probe 补齐，避免静默跳过 HDR/去隔行
-            if probe.probe_source_impl is probe.DEFAULT_PROBE_SOURCE:
+            if probe.probe_source is probe.DEFAULT_PROBE_SOURCE:
                 missing_specs = [s for s in uniq_srcs if not probe.spec_has_video_meta(src_specs.get(s))]
                 if len(missing_specs) > 1:
                     with ThreadPoolExecutor(max_workers=min(workers, len(missing_specs))) as spool:

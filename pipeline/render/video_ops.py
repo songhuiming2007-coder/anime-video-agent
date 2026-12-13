@@ -13,7 +13,7 @@ from ..align import SEG_TOL, has_clips_approved_diff, verify_alignment, verify_s
 from . import probe
 
 
-def _parse_vt_quality(raw: str | int) -> str:
+def parse_vt_quality(raw: str | int) -> str:
     """校验 video.vt_quality 必须为 1–100 的整数，避免非法配置值在能力探测中被静默吞掉。"""
     try:
         q = int(str(raw).strip())
@@ -28,7 +28,7 @@ def _parse_vt_quality(raw: str | int) -> str:
     return str(q)
 
 @functools.lru_cache(maxsize=1)
-def _videotoolbox_available() -> bool:
+def videotoolbox_available() -> bool:
     """探测本机 ffmpeg 是否可真正跑通 h264_videotoolbox 硬件编码（进程内缓存）。
 
     使用固定测试质量 `_VT_PROBE_QUALITY` 跑 1 帧 64x64 空输出，与可调 `VT_QUALITY` 解耦，
@@ -56,8 +56,8 @@ def resolve_vt_quality(pool: str | None = None) -> str:
     if pool:
         by_pool = paths.conf("video.vt_quality_by_pool", {})
         if isinstance(by_pool, dict) and pool in by_pool:
-            return _parse_vt_quality(by_pool[pool])
-    return _parse_vt_quality(probe.VT_QUALITY)
+            return parse_vt_quality(by_pool[pool])
+    return parse_vt_quality(probe.VT_QUALITY)
 
 def final_video_encoder_args(
     encoder: str | None = None, pool: str | None = None
@@ -70,7 +70,7 @@ def final_video_encoder_args(
         )
     if mode == "videotoolbox":
         vt_q = resolve_vt_quality(pool)
-        if not _videotoolbox_available():
+        if not videotoolbox_available():
             raise SystemExit(
                 "FAIL video.encoder=videotoolbox 但本机 ffmpeg 无法启用 h264_videotoolbox；"
                 "请改回 auto 或 libx264"
@@ -80,7 +80,7 @@ def final_video_encoder_args(
             "-pix_fmt", "yuv420p", "-color_range", "tv",
             "-profile:v", "high", "-spatial_aq", "1",
         ]
-    if mode == "auto" and _videotoolbox_available():
+    if mode == "auto" and videotoolbox_available():
         vt_q = resolve_vt_quality(pool)
         return [
             "-c:v", "h264_videotoolbox", "-q:v", vt_q,
@@ -353,7 +353,7 @@ def cut(
         and probe.frame_time is probe.DEFAULT_FRAME_TIME
         and probe.video_tail_gap is probe.DEFAULT_TAIL_GAP
     ):
-        src_dur, src_ft, tail_gap = probe.probe_source_impl(src)
+        src_dur, src_ft, tail_gap = probe.probe_source(src)
     else:
         src_dur = probe.duration(src)
         src_ft = None
@@ -443,7 +443,7 @@ def music_visual_slots(plan: dict) -> list[tuple[float, float, str | None]]:
                         ep_tag, start_s = fgs[-1]["visual"].rsplit(None, 1)
                         # 统一走 _hhmmss_to_sec（审查 B3'：float() 只认纯秒数，
                         # 换期写 `1:33.75` 冒号格式会 ValueError 崩溃）
-                        vis = f"{ep_tag} {probe.hhmmss_to_sec_impl(start_s) + fgs[-1]['dur']:.2f}"
+                        vis = f"{ep_tag} {probe.hhmmss_to_sec(start_s) + fgs[-1]['dur']:.2f}"
                 visual.append((ev["at"], ev["t1"] - ev["t0"], vis))
     visual.sort(key=lambda v: v[0])
     return visual
@@ -499,7 +499,7 @@ def still_frames(
         if vis:
             ep_tag, start_s = vis.rsplit(None, 1)
             src = probe.source_path(episode, ep_tag)
-            clip_start = probe.hhmmss_to_sec_impl(start_s)
+            clip_start = probe.hhmmss_to_sec(start_s)
             # 素材比槽位短 → 按比例放慢铺满（试听型短片源，三期 6s 封面微动铺 17/32/11s）。
             # 上限 MAX_SLOW：越限声称自己“还在动”就不成立了，当场 FAIL 而不是
             # 静默出一个卡帧的伪静止画面。
@@ -509,7 +509,7 @@ def still_frames(
             if info is not None:
                 src_dur = info[0]
             elif use_fast_probe:
-                info = probe.probe_source_impl(Path(src))
+                info = probe.probe_source(Path(src))
                 local_cache[src_key] = info
                 src_dur = info[0]
             else:
@@ -528,13 +528,13 @@ def still_frames(
             spec = src_specs.get(src_key) if src_specs is not None else None
             if (
                 not probe.spec_has_video_meta(spec)
-                and probe.probe_source_impl is probe.DEFAULT_PROBE_SOURCE
+                and probe.probe_source is probe.DEFAULT_PROBE_SOURCE
                 and Path(src).is_file()
             ):
                 spec = probe.probe_source_spec(Path(src))
                 if src_specs is not None:
                     src_specs[src_key] = spec
-            slot_pool = probe.resolve_tag_impl(episode, ep_tag)[0] if (ep_tag and bgm.anime_of(episode)) else None
+            slot_pool = probe.resolve_tag(episode, ep_tag)[0] if (ep_tag and bgm.anime_of(episode)) else None
             slot_pb = resolve_pillarbox_mode(episode, slot_pool) if slot_pool else pillarbox_mode
             clip = {"source": str(src), "start": clip_start, "dur": dur, "_pillarbox": slot_pb}
             seg_path = work / f"visual-{k:02d}.mp4"
@@ -677,8 +677,3 @@ def still_frames(
     return [item for item in slots_out if item is not None]
 
 DEFAULT_STILL_FRAMES = still_frames
-
-def videotoolbox_available(*args, **kwargs):
-    return _videotoolbox_available(*args, **kwargs)
-
-parse_vt_quality = _parse_vt_quality

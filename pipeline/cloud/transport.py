@@ -124,7 +124,7 @@ def resolve_effective_cloud_provider_for_agent(
     except Exception:
         return "autodl"
 
-def cloud_context_impl(
+def cloud_context(
     args: argparse.Namespace | None = None,
     *,
     cli_provider: str | None = None,
@@ -170,7 +170,7 @@ def cloud_context_impl(
         "drive_root": drive_root,
     }
 
-def require_drive_root_impl(ctx: dict[str, Any]) -> Path:
+def require_drive_root(ctx: dict[str, Any]) -> Path:
     """确保 colab-drive 的本地 Drive 目录可用；不可达则给出明确指引并 SystemExit。"""
     drive_root = ctx.get("drive_root")
     if not cloud_drive.is_drive_reachable(drive_root):
@@ -198,7 +198,7 @@ def require_local_cloudflared(prof: dict) -> None:
             "     或切换零隧道队列模式: python -m pipeline.cloud use colab-drive"
         )
 
-def _ssh_host(cfg_local: dict, provider: str | None = None, *, slot: str = config.DEFAULT_SLOT) -> str:
+def ssh_host(cfg_local: dict, provider: str | None = None, *, slot: str = config.DEFAULT_SLOT) -> str:
     """获取 SSH 连接目标 Host 别名（定义在 data/cloud/ssh_config，没有该文件时走 ~/.ssh/config）。"""
     p = provider or "autodl"
     prof = config.provider_profile(cfg_local, p, slot=slot)
@@ -852,7 +852,7 @@ def preflight_remote_capacity(host: str, remote_root: str, remote_ep_dir: str,
 
 def remote_maintenance(args: argparse.Namespace, script_of, label: str) -> int:
     """relocate-data / clean-frames 共用的前置：实例可达、没有活跃任务，再执行脚本。"""
-    ctx = cloud_context_impl(args)
+    ctx = cloud_context(args)
     if ctx["provider"] == "colab-drive":
         print(f"[*] {label} 仅适用于 SSH 挂载实例，colab-drive 队列模式无需此维护操作。")
         return 0
@@ -987,12 +987,3 @@ def session_tasks(provider: str, slot: str) -> list[str]:
         return [str(x) for x in tasks] if isinstance(tasks, list) else []
     except Exception:
         return []
-
-def cloud_context(*args: Any, **kwargs: Any):
-    return cloud_context_impl(*args, **kwargs)
-
-def require_drive_root(*args: Any, **kwargs: Any):
-    return require_drive_root_impl(*args, **kwargs)
-
-def ssh_host(*args: Any, **kwargs: Any):
-    return _ssh_host(*args, **kwargs)

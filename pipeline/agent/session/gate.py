@@ -579,12 +579,12 @@ def _tool_request(
         else args
     )
     mem_preview = (
-        [presentation.scrub_raw_impl(str(ln), root, secrets) for ln in render_plan_preview(memory_plan)]
+        [presentation.scrub_raw(str(ln), root, secrets) for ln in render_plan_preview(memory_plan)]
         if memory_plan
         else None
     )
     cmd_preview = (
-        [presentation.scrub_raw_impl(str(ln), root, secrets) for ln in command_preview]
+        [presentation.scrub_raw(str(ln), root, secrets) for ln in command_preview]
         if command_preview is not None
         else None
     )
@@ -609,12 +609,12 @@ def _tool_request(
         "args": (
             presentation.scrub_arg_tree(args, root=root, secret_values=secrets)
             if isinstance(args, dict)
-            else presentation.scrub_str_impl(str(args), root, secrets)
+            else presentation.scrub_str(str(args), root, secrets)
         ),
-        "argv": [presentation.scrub_raw_impl(str(x), root, secrets) for x in (argv or [])],
-        "target": presentation.scrub_raw_impl(_target_of(memory_plan, argv, args), root, secrets),
+        "argv": [presentation.scrub_raw(str(x), root, secrets) for x in (argv or [])],
+        "target": presentation.scrub_raw(_target_of(memory_plan, argv, args), root, secrets),
         "stop_label": stop_label,
-        "danger": presentation.clean(presentation.scrub_raw_impl(marks[0] if marks else "无", root, secrets)),
+        "danger": presentation.clean(presentation.scrub_raw(marks[0] if marks else "无", root, secrets)),
         "memory_preview": list(mem_preview) if mem_preview else [],
     }
     return types.HumanRequest(
@@ -623,13 +623,13 @@ def _tool_request(
         # §3.1：回合内的请求带本回合 turn_id（M9 实测此前写死 None，review_tool_call 收到的 turn_id 白传）
         turn_id=turn_id,
         title=f"工具审查: {name}",
-        card_text=presentation.scrub_raw_impl("\n".join(body), root, secrets),
+        card_text=presentation.scrub_raw("\n".join(body), root, secrets),
         fields=fields,
         # ADR-0030 决策 5：bash 硬危险 / cloud 卡多一个「本会话都批准」（排在中间：终端 y 取首项、其余取末项）
         options=("approve", types.SESSION_ALLOW_DECISION, "reject") if session_allow else ("approve", "reject"),
         feedback_allowed=True,
         card_summary=(
-            presentation.scrub_raw_impl("\n".join(presentation.clean(ln) for ln in card_summary), root, secrets)
+            presentation.scrub_raw("\n".join(presentation.clean(ln) for ln in card_summary), root, secrets)
             if card_summary
             else None
         ),

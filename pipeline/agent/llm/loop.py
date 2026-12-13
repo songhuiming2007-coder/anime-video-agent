@@ -657,7 +657,7 @@ def run_tool_loop(
         sent_images = vision.count_turn_images(aged)
         est_tok = _estimate_projected_tokens(aged)
         requested_len = len(convo)
-        settings.LAST_USAGE_impl.set(None)
+        settings.LAST_USAGE.set(None)
         wire_model = cfg.wire_model_for(purpose)
         thoughts_disabled = wire_model in disabled_thoughts_models
         pre_inc = False
@@ -744,12 +744,12 @@ def run_tool_loop(
             if control.on_text_delta is not None:  # type: ignore[union-attr]
                 control.on_text_delta(chunk)  # type: ignore[union-attr]
 
-        delta_token = settings.ON_TEXT_DELTA_impl.set(
+        delta_token = settings.ON_TEXT_DELTA.set(
             _wrapped_text_delta
             if (control.on_text_delta is not None or control.on_activity is not None)  # type: ignore[union-attr]
             else None
         )
-        think_token = settings.ON_THINKING_DELTA_impl.set(
+        think_token = settings.ON_THINKING_DELTA.set(
             _wrapped_thinking_delta
             if (control.on_thinking_delta is not None or control.on_activity is not None)  # type: ignore[union-attr]
             else None
@@ -760,7 +760,7 @@ def run_tool_loop(
         )
         root_token = settings.REQUEST_ROOT.set(effective_root)
         thoughts_token = (
-            settings.GOOGLE_THOUGHTS_OVERRIDE_impl.set(False) if thoughts_disabled else None
+            settings.GOOGLE_THOUGHTS_OVERRIDE.set(False) if thoughts_disabled else None
         )
         try:
             call_kwargs: dict[str, Any] = {
@@ -780,14 +780,14 @@ def run_tool_loop(
             )
         finally:
             if thoughts_token is not None:
-                settings.GOOGLE_THOUGHTS_OVERRIDE_impl.reset(thoughts_token)
+                settings.GOOGLE_THOUGHTS_OVERRIDE.reset(thoughts_token)
             settings.REQUEST_ROOT.reset(root_token)
             settings.ON_RESPONSE_HEADERS.reset(resp_hdr_token)
             settings.ON_REQUEST_SENT.reset(req_sent_token)
-            settings.ON_THINKING_DELTA_impl.reset(think_token)
-            settings.ON_TEXT_DELTA_impl.reset(delta_token)
-        prompt_tokens = loop_types.prompt_tokens_of(settings.LAST_USAGE_impl.get())
-        last_usage = settings.LAST_USAGE_impl.get()
+            settings.ON_THINKING_DELTA.reset(think_token)
+            settings.ON_TEXT_DELTA.reset(delta_token)
+        prompt_tokens = loop_types.prompt_tokens_of(settings.LAST_USAGE.get())
+        last_usage = settings.LAST_USAGE.get()
         cached_tokens = loop_types.usage_int(last_usage, "cached_tokens")
         step_thoughts = loop_types.usage_int(last_usage, "thoughts_tokens")
         if step_thoughts is not None:
@@ -849,7 +849,7 @@ def run_tool_loop(
                 "content": settings.WRAPUP_INSTRUCTION.replace(
                     "{reason}", loop_types.STOP_REASON_TEXT.get(reason, reason)
                 ),
-                settings.WRAPUP_KEY_impl: True,  # D65 §3.4：老化的边界扫描跳过收尾指令（红队 F1）
+                settings.WRAPUP_KEY: True,  # D65 §3.4：老化的边界扫描跳过收尾指令（红队 F1）
             },
             "wrapup_instruction",
         )

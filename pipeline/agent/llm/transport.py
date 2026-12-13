@@ -360,7 +360,7 @@ def chat_complete(
         return settings.local_directive_message(scope, "缺少 config/agent.json 或环境变量密钥")
     cfg = settings.resolve_config_for_purpose(cfg, purpose, root=eff_root)
 
-    wired = settings.wire_messages_impl(messages, purpose)
+    wired = settings.wire_messages(messages, purpose)
     endpoint = cfg.endpoint_for(purpose)
     build_req, parse_stream, parse_json = _PROTOCOL_ADAPTERS.get(
         cfg.api_protocol,
@@ -429,7 +429,7 @@ def chat_complete(
                     )
                 finally:
                     settings.ON_STREAM_PROGRESS.reset(progress_tok)
-                settings.LAST_USAGE_impl.set(usage)
+                settings.LAST_USAGE.set(usage)
                 return settings.stamp_sig_provenance(message, cfg, purpose)
             body = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
@@ -463,7 +463,7 @@ def chat_complete(
     if not isinstance(body, (dict, list)) or (isinstance(body, dict) is False and cfg.api_protocol not in ("google-generative-ai", "google-vertex")):
         raise settings.LLMError(f"{cfg.api_protocol} 响应不是 JSON 对象")
     msg, usage = parse_json(body)
-    settings.LAST_USAGE_impl.set(usage if isinstance(usage, dict) else None)
+    settings.LAST_USAGE.set(usage if isinstance(usage, dict) else None)
     return settings.stamp_sig_provenance(msg, cfg, purpose)
 
 ORIG_CHAT_COMPLETE = chat_complete

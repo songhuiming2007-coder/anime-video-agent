@@ -19,7 +19,7 @@ from . import config, ssh_plan, task_plan, transport
 
 def cmd_up(args: argparse.Namespace) -> int:
     """开机/接入命令：检测 AutoDL 或 Colab 运行时状态、激活 watchdog 并开启计费会话（支持 --slot 多开）。"""
-    ctx = transport.cloud_context_impl(args, allow_auto_slot=True, prefer_existing_slot=False)
+    ctx = transport.cloud_context(args, allow_auto_slot=True, prefer_existing_slot=False)
     cfg_global, cfg_local = ctx["cfg_global"], ctx["cfg_local"]
     provider, slot, slot_explicit, st, rpaths, host, unit = (
         ctx["provider"],
@@ -50,7 +50,7 @@ def cmd_up(args: argparse.Namespace) -> int:
             print(f"[*] 自动分配并发槽位: {slot} (Host: {host})")
 
         if provider == "colab-drive":
-            drive_root = transport.require_drive_root_impl(ctx)
+            drive_root = transport.require_drive_root(ctx)
             cloud_drive.ensure_drive_layout(drive_root)
             print(f"[*] 检查 Colab Drive Worker 在线状态 (槽位: {slot}, 目录: {drive_root})...")
             hb = cloud_drive.parse_worker_heartbeat(drive_root)
@@ -640,7 +640,7 @@ def cmd_up(args: argparse.Namespace) -> int:
 
 def cmd_down(args: argparse.Namespace) -> int:
     """关机/释放结算命令：按后端+槽位双单位精算费用，落盘账簿，只释放对应槽位实例。"""
-    ctx = transport.cloud_context_impl(args)
+    ctx = transport.cloud_context(args)
     cfg_global = ctx["cfg_global"]
     provider = ctx["provider"]
     slot = ctx["slot"]
@@ -935,12 +935,12 @@ def cmd_down(args: argparse.Namespace) -> int:
 
 def cmd_hold(args: argparse.Namespace) -> int:
     """D130：人要求配完不关机。写保持标记（再次 hold 即续期），看门狗到期前不做空闲关机/释放。"""
-    ctx = transport.cloud_context_impl(args)
+    ctx = transport.cloud_context(args)
     cfg_global, provider, host, rpaths = ctx["cfg_global"], ctx["provider"], ctx["host"], ctx["rpaths"]
     seconds = int(ctx["settings"].get("hold_seconds", ssh_plan.DEFAULT_HOLD_SECONDS))
 
     if provider == "colab-drive":
-        drive_root = transport.require_drive_root_impl(ctx)
+        drive_root = transport.require_drive_root(ctx)
         now = int(time.time())
         start, until = cloud_drive.write_drive_hold(drive_root, seconds, now_epoch=now)
         renewed = start < now
@@ -987,11 +987,11 @@ def cmd_hold(args: argparse.Namespace) -> int:
 
 def cmd_release(args: argparse.Namespace) -> int:
     """D130：撤掉保持标记，看门狗恢复空闲关机/释放。"""
-    ctx = transport.cloud_context_impl(args)
+    ctx = transport.cloud_context(args)
     provider, host, rpaths, st = ctx["provider"], ctx["host"], ctx["rpaths"], ctx["settings"]
     idle_sec = int(st.get("idle_shutdown_seconds", config.DEFAULT_IDLE_SHUTDOWN_SECONDS))
     if provider == "colab-drive":
-        drive_root = transport.require_drive_root_impl(ctx)
+        drive_root = transport.require_drive_root(ctx)
         cloud_drive.clear_drive_hold(drive_root)
         print(f"[OK] 已撤 Drive 保持标记：没有活跃任务时，Worker 约 {idle_sec} 秒后自动释放（要马上释放用 cloud down）")
         return 0
@@ -1085,7 +1085,7 @@ def _probe_slot_summary(
 
 def cmd_status(args: argparse.Namespace) -> int:
     """工况与账簿查询命令（支持 AutoDL / Colab SSH / Colab Drive、多槽位汇总、双单位账簿与 --task 任务快照）。"""
-    ctx = transport.cloud_context_impl(args)
+    ctx = transport.cloud_context(args)
     cfg_global, provider, slot, slot_explicit, host, rpaths, st, unit = (
         ctx["cfg_global"],
         ctx["provider"],

@@ -289,7 +289,7 @@ def _get_gemini_major_version(model_id: str) -> int | None:
     m = _GEMINI_MAJOR_RE.search(model_id or "")
     return int(m.group(1)) if m else None
 
-def _uses_google_thinking_level(model_id: str, entry: Any = None) -> bool:
+def uses_google_thinking_level(model_id: str, entry: Any = None) -> bool:
     """对齐 Pi google-shared.js::usesGoogleThinkingLevel：Gemini 3+/4+ 与 Gemma 4 用 thinkingLevel，Gemini 2.5 用 thinkingBudget。"""
     if entry is not None and getattr(entry, "google_thinking_mode", None) is not None:
         return entry.google_thinking_mode == "level"
@@ -349,7 +349,7 @@ def _google_include_thoughts_enabled(
         return False
     if thinking_cfg is not None and thinking_cfg.get("thinkingBudget") == 0:
         return False
-    eff = override if override is not None else settings.GOOGLE_THOUGHTS_OVERRIDE_impl.get()
+    eff = override if override is not None else settings.GOOGLE_THOUGHTS_OVERRIDE.get()
     if eff is False:
         return False
     if eff is True:
@@ -398,7 +398,7 @@ def google_thinking_config(
             if entry is not None and entry.google_none_thinking_budget is not None:
                 return {"thinkingBudget": entry.google_none_thinking_budget}
             return None
-        if _uses_google_thinking_level(model_id, entry):
+        if uses_google_thinking_level(model_id, entry):
             g_lvl = _google_level_for_effort(model_id, lvl, entry)
             if g_lvl is not None:
                 cfg_dict = {"thinkingLevel": g_lvl}
@@ -773,5 +773,3 @@ def assemble_google_stream(lines: Iterator[str]) -> tuple[dict[str, Any], dict[s
     if state["finish_reason"] is None and not state["block_reason"]:
         raise settings.LLMError("Gemini 流式响应中途断开（缺少 finishReason）", retryable=True, error_kind="network")
     return _finalize_google_message(state)
-
-uses_google_thinking_level = _uses_google_thinking_level

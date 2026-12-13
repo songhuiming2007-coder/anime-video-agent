@@ -16,7 +16,7 @@ from . import config, ssh_plan, task_plan, transport
 
 def cmd_exec(args: argparse.Namespace) -> int:
     """远端执行核心：一律 tmux 包裹后台化，仅 --fg 允许直连短命令。"""
-    ctx = transport.cloud_context_impl(args)
+    ctx = transport.cloud_context(args)
     slot = ctx["slot"]
     if ctx["provider"] == "colab-drive":
         raise SystemExit("FAIL colab-drive 为无隧道队列模式，不支持 exec；请改用 run / sync-code 或切换到 --provider colab")
@@ -67,7 +67,7 @@ def cmd_exec(args: argparse.Namespace) -> int:
 
 def cmd_logs(args: argparse.Namespace) -> int:
     """查看或追踪远端 tmux 任务日志（默认过滤第三方 ML 噪音，加 --raw 看全量；支持位置参数与 --session）。"""
-    ctx = transport.cloud_context_impl(args)
+    ctx = transport.cloud_context(args)
     session_name = (
         getattr(args, "session_opt", None)
         or getattr(args, "session", None)
@@ -79,7 +79,7 @@ def cmd_logs(args: argparse.Namespace) -> int:
     lines_n = max(1, int(getattr(args, "lines", 30) or 30))
 
     if ctx["provider"] == "colab-drive":
-        drive_root = transport.require_drive_root_impl(ctx)
+        drive_root = transport.require_drive_root(ctx)
         jobs = cloud_drive.list_drive_jobs(drive_root)
         job_id = session_name
         if not any(j["job_id"] == job_id for j in jobs):
@@ -162,7 +162,7 @@ def cmd_logs(args: argparse.Namespace) -> int:
 
 def cmd_wait(args: argparse.Namespace) -> int:
     """免卡阻塞等待远端任务结束，返回结构化状态、进度与失败根因尾部（取代 bash sleep && ssh 轮询）。"""
-    ctx = transport.cloud_context_impl(args)
+    ctx = transport.cloud_context(args)
     session_name = (
         getattr(args, "session_opt", None)
         or getattr(args, "session", None)
@@ -175,7 +175,7 @@ def cmd_wait(args: argparse.Namespace) -> int:
     raw_mode = bool(getattr(args, "raw", False))
 
     if ctx["provider"] == "colab-drive":
-        drive_root = transport.require_drive_root_impl(ctx)
+        drive_root = transport.require_drive_root(ctx)
         jobs = cloud_drive.list_drive_jobs(drive_root)
         job_id = session_name
         if not any(j["job_id"] == job_id for j in jobs):
@@ -346,7 +346,7 @@ def cmd_push(args: argparse.Namespace) -> int:
     if not ep_dir.is_dir():
         raise SystemExit(f"FAIL 本期目录不存在: {ep_dir}")
 
-    ctx = transport.cloud_context_impl(args)
+    ctx = transport.cloud_context(args)
     cfg_global = ctx["cfg_global"]
     provider = ctx["provider"]
     sync_items = list(cfg_global.get(
@@ -363,7 +363,7 @@ def cmd_push(args: argparse.Namespace) -> int:
             sync_items = [*sync_items, config.AUDIO_SYNC_ITEM]
 
     if provider == "colab-drive":
-        drive_root = transport.require_drive_root_impl(ctx)
+        drive_root = transport.require_drive_root(ctx)
         staged = cloud_drive.stage_episode_inputs(
             drive_root, ep_dir, rel_path, sync_items, paths.ROOT, with_audio=with_audio
         )
@@ -410,12 +410,12 @@ def cmd_lib_push(args: argparse.Namespace) -> int:
     if miss:
         raise SystemExit("FAIL 打标输入不全，整批没传：\n     " + "\n     ".join(miss))
 
-    ctx = transport.cloud_context_impl(args)
+    ctx = transport.cloud_context(args)
     provider = ctx["provider"]
     slot = ctx["slot"]
     slot_flag = config.cli_scope_flags(ctx["cfg_global"], ctx["cfg_local"], provider, slot)
     if provider == "colab-drive":
-        drive_root = transport.require_drive_root_impl(ctx)
+        drive_root = transport.require_drive_root(ctx)
         staged = cloud_drive.stage_lib_inputs(drive_root, args.pool, keys, shots_rel, frames_rel, paths.ROOT)
         print(f"[OK] lib-push 完成（Drive 暂存 {len(staged)} 项）：{args.pool} {' '.join(keys)}。下一步 cloud lib-captions {args.pool} {' '.join(keys)} --provider colab-drive{f' --slot {slot}' if slot != config.DEFAULT_SLOT else ''}")
         return 0
@@ -446,7 +446,7 @@ def cmd_lib_push(args: argparse.Namespace) -> int:
 def cmd_lib_captions(args: argparse.Namespace) -> int:
     """番池素材云端打标：先核远端/Drive 代码（D107），再提交任务。"""
     keys = task_plan.lib_target(args)
-    ctx = transport.cloud_context_impl(args)
+    ctx = transport.cloud_context(args)
     cfg_global = ctx["cfg_global"]
     provider = ctx["provider"]
     slot = ctx["slot"]
@@ -455,7 +455,7 @@ def cmd_lib_captions(args: argparse.Namespace) -> int:
     rpaths = ctx["rpaths"]
 
     if provider == "colab-drive":
-        drive_root = transport.require_drive_root_impl(ctx)
+        drive_root = transport.require_drive_root(ctx)
         mf = cloud_drive.read_drive_code_manifest(drive_root)
         if isinstance(mf, str):
             raise SystemExit(f"FAIL 没开跑：{mf}")
@@ -552,7 +552,7 @@ def cmd_lib_pull(args: argparse.Namespace) -> int:
     keys = task_plan.lib_target(args)
     paths.require_data()
     _, _, vindex_rel = task_plan.lib_dirs()
-    ctx = transport.cloud_context_impl(args)
+    ctx = transport.cloud_context(args)
     provider = ctx["provider"]
     slot = ctx["slot"]
     slot_flag = config.cli_scope_flags(ctx["cfg_global"], ctx["cfg_local"], provider, slot)
@@ -560,7 +560,7 @@ def cmd_lib_pull(args: argparse.Namespace) -> int:
     local_dir.mkdir(parents=True, exist_ok=True)
 
     if provider == "colab-drive":
-        drive_root = transport.require_drive_root_impl(ctx)
+        drive_root = transport.require_drive_root(ctx)
         if cloud_drive.active_drive_jobs(drive_root):
             raise SystemExit("FAIL Drive 队列仍有未完成任务，跑完再 lib-pull")
         job_id, ok_list, missing = cloud_drive.pull_drive_lib_outputs(
@@ -847,7 +847,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         print(f"       python -m pipeline.cloud pull {args.target} --slots {slots_csv}{prov_hint}")
         return 0
 
-    ctx = transport.cloud_context_impl(args, cli_provider=cli_prov, cli_slot=cli_slot)
+    ctx = transport.cloud_context(args, cli_provider=cli_prov, cli_slot=cli_slot)
     cfg_global = ctx["cfg_global"]
     provider = ctx["provider"]
     slot = ctx["slot"]
@@ -856,7 +856,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     rpaths = ctx["rpaths"]
 
     if provider == "colab-drive":
-        drive_root = transport.require_drive_root_impl(ctx)
+        drive_root = transport.require_drive_root(ctx)
         mf = cloud_drive.read_drive_code_manifest(drive_root)
         if isinstance(mf, str):
             raise SystemExit(f"FAIL 没开跑：{mf}")
@@ -1059,7 +1059,7 @@ def cmd_pull(args: argparse.Namespace) -> int:
             return 1
         return 0
 
-    ctx = transport.cloud_context_impl(args)
+    ctx = transport.cloud_context(args)
     cfg_global = ctx["cfg_global"]
     provider = ctx["provider"]
     slot = ctx["slot"]
@@ -1084,7 +1084,7 @@ def cmd_pull(args: argparse.Namespace) -> int:
             shard_allowed_files = [*shard_allowed_files, "probe.log"]
 
     if provider == "colab-drive":
-        drive_root = transport.require_drive_root_impl(ctx)
+        drive_root = transport.require_drive_root(ctx)
         active = cloud_drive.active_drive_jobs(drive_root)
         if active:
             print(f"[*] 提示: Drive 队列仍有未完成任务 ({active})")
@@ -1170,7 +1170,7 @@ def cmd_pull(args: argparse.Namespace) -> int:
 
 def cmd_attach(args: argparse.Namespace) -> int:
     """本地接入远端 tmux 会话（colab-drive 自动回退为实时跟踪 Drive 任务日志）。"""
-    ctx = transport.cloud_context_impl(args)
+    ctx = transport.cloud_context(args)
     session_name = (getattr(args, "session_pos", None) or args.session or "ava-tts").strip()
     if ctx["provider"] == "colab-drive":
         return cmd_logs(argparse.Namespace(

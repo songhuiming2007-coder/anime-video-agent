@@ -74,15 +74,15 @@ RETRYABLE_HTTP = frozenset({408, 409, 429})
 # D56：最近一次 chat_complete 响应里的 `usage`（服务商按自己的分词器算的 token 数）。
 # 走 ContextVar 而不是改返回值：chat_complete 有约 60 处测试替身按固定签名拦截，替身不写它，
 # 读出来就是 None，调用方回落到字数口径。
-LAST_USAGE_impl: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar("ava_llm_last_usage", default=None)
+LAST_USAGE: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar("ava_llm_last_usage", default=None)
 
 # 流式文本增量回调：与 _LAST_USAGE 同走 ContextVar，避免改 chat_complete 签名而撞碎 ~60 处固定签名测试替身。
-ON_TEXT_DELTA_impl: contextvars.ContextVar[Callable[[str], None] | None] = contextvars.ContextVar(
+ON_TEXT_DELTA: contextvars.ContextVar[Callable[[str], None] | None] = contextvars.ContextVar(
     "ava_llm_on_text_delta", default=None
 )
 
 # D173：流式思考增量回调（与 _ON_TEXT_DELTA 对称，供非 Google 协议与任何主动返回 thought 块的后端实时推思考）
-ON_THINKING_DELTA_impl: contextvars.ContextVar[Callable[[str], None] | None] = contextvars.ContextVar(
+ON_THINKING_DELTA: contextvars.ContextVar[Callable[[str], None] | None] = contextvars.ContextVar(
     "ava_llm_on_thinking_delta", default=None
 )
 
@@ -102,7 +102,7 @@ REQUEST_ROOT: contextvars.ContextVar[Path | None] = contextvars.ContextVar(
 # Google 原生协议 includeThoughts 覆写：
 # None = 按 compact.json 的 google_include_thoughts 决定（默认 False）；
 # True = 探针强制开启；False = 运行期熔断降级关闭。
-GOOGLE_THOUGHTS_OVERRIDE_impl: contextvars.ContextVar[bool | None] = contextvars.ContextVar(
+GOOGLE_THOUGHTS_OVERRIDE: contextvars.ContextVar[bool | None] = contextvars.ContextVar(
     "ava_llm_google_thoughts_override", default=None
 )
 
@@ -136,14 +136,14 @@ def last_llm_config_error() -> str | None:
 def emit_text_delta(text: str) -> None:
     if not text:
         return
-    cb = ON_TEXT_DELTA_impl.get()
+    cb = ON_TEXT_DELTA.get()
     if cb is not None:
         cb(text)
 
 def emit_thinking_delta(text: str) -> None:
     if not text:
         return
-    cb = ON_THINKING_DELTA_impl.get()
+    cb = ON_THINKING_DELTA.get()
     if cb is not None:
         cb(text)
 
@@ -181,7 +181,7 @@ _TIER_KEY = "_ava_tier"
 
 # D65（§3.4，红队 F1）：收尾指令消息的内部标记——老化的边界扫描跳过它，否则收尾总结会在
 # 「刚拿到的大结果」被老化、且 tool_choice=none 禁止重读的双重 degradation 下生成。
-WRAPUP_KEY_impl = "_ava_wrapup"
+WRAPUP_KEY = "_ava_wrapup"
 
 # D79：回合中途送达的排队消息（照 Pi 的 steering）的内部标记——老化边界扫描跳过它，否则回合中途
 # 插一条用户消息会把本回合前半段、模型正在用的工具结果当成旧回合换成占位串
@@ -196,7 +196,7 @@ ANNOTATIONS_KEY = vision.ANNOTATIONS_KEY
 # 进请求体前一律删除的宿主内部字段：档位 + D62 压缩标记（摘要 / 一次性重注入卡）+ D65 收尾标记 + D79 排队标记
 # + D90 图片引用 + 图片区域批注元数据 + 状态卡身份键 + D172 工作文件同步标记
 _INTERNAL_KEYS = frozenset({
-    _TIER_KEY, COMPACT_KEY, WRAPUP_KEY_impl, STEER_KEY, IMAGE_KEY, ANNOTATIONS_KEY,
+    _TIER_KEY, COMPACT_KEY, WRAPUP_KEY, STEER_KEY, IMAGE_KEY, ANNOTATIONS_KEY,
     STATUS_CARD_KEY, FILE_SYNC_KEY, MODEL_HANDOFF_KEY,
 })
 
@@ -715,7 +715,7 @@ def _standard_message(message: dict[str, Any]) -> dict[str, Any]:
         ]
     return clean
 
-def wire_messages_impl(messages: list[dict[str, Any]], purpose: str | None) -> list[dict[str, Any]]:
+def wire_messages(messages: list[dict[str, Any]], purpose: str | None) -> list[dict[str, Any]]:
     """请求体用的消息序列（Spec 7 §2.7 决策 7b）。
 
     没有任何消息带宿主内部标记（档位 / D62 压缩标记 / 状态卡键）→ **原样返回同一个列表对象**。
@@ -1022,16 +1022,3 @@ RATE_LIMIT_RE = re.compile(
     r"(?:HTTP\s+429\b|tokens?\s+per\s+min(?:ute)?\b|\bTPM\b|rate[ _-]?limit)",
     re.IGNORECASE,
 )
-
-# 跨模块公开契约（供 aging / vision / session / probe_google_thoughts 使用）
-WRAPUP_KEY = WRAPUP_KEY_impl
-
-wire_messages = wire_messages_impl
-
-LAST_USAGE = LAST_USAGE_impl
-
-GOOGLE_THOUGHTS_OVERRIDE = GOOGLE_THOUGHTS_OVERRIDE_impl
-
-ON_THINKING_DELTA = ON_THINKING_DELTA_impl
-
-ON_TEXT_DELTA = ON_TEXT_DELTA_impl

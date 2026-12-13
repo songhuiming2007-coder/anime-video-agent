@@ -24,8 +24,8 @@ _COMPAT_ALIASES = {
     "_script_sync_meta": (script_sync, "script_sync_meta"),
     "_scrub_arg_tree": (presentation, "scrub_arg_tree"),
     "_scrub_obj_strings": (presentation, "scrub_obj_strings"),
-    "_scrub_raw": (presentation, "scrub_raw_impl"),
-    "_scrub_str": (presentation, "scrub_str_impl"),
+    "_scrub_raw": (presentation, "scrub_raw"),
+    "_scrub_str": (presentation, "scrub_str"),
     "_sigint_blocked": (types, "sigint_blocked"),
 }
 

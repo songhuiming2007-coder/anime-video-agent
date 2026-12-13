@@ -174,7 +174,7 @@ def src_cache_key(path: str | Path) -> str:
     except OSError:
         return str(path)
 
-def probe_source_impl(path: Path) -> tuple[float, float, float]:
+def probe_source(path: Path) -> tuple[float, float, float]:
     """单次 ffprobe 取齐源片三项元信息：(容器时长, 单帧时长, 视频流尾差)。
 
     等价于 (duration(path), frame_time(path), _video_tail_gap(path, src_dur))，
@@ -211,7 +211,7 @@ def probe_source_impl(path: Path) -> tuple[float, float, float]:
             tail_gap = 0.0
     return src_dur, src_ft, tail_gap
 
-DEFAULT_PROBE_SOURCE = probe_source_impl
+DEFAULT_PROBE_SOURCE = probe_source
 
 def spec_has_video_meta(rec: dict | None) -> bool:
     """sources.json 记录是否已包含 M1 色彩与扫描规格（老记录或补丁池通常缺失，需即时 probe）。"""
@@ -544,7 +544,7 @@ def load_source_specs() -> dict[str, dict]:
                 out[src_cache_key(paths.ROOT / p)] = rec
     return out
 
-def resolve_tag_impl(episode: Path, ep_tag: str) -> tuple[str, str]:
+def resolve_tag(episode: Path, ep_tag: str) -> tuple[str, str]:
     """`S01E01` / `罪恶王冠 S01E01` / `EGOIST SP04` → (番, 规范集键)。
 
     番名前缀（跨番混剪，2026-09-06）：写了番名就归该番，没写归主番；写了番表里没有的
@@ -576,9 +576,9 @@ def resolve_tag_impl(episode: Path, ep_tag: str) -> tuple[str, str]:
             ep_tag = ep_key(int(ep_m.group(1)), int(ep_m.group(2)))
     return anime, ep_tag
 
-def source_record_impl(episode: Path, ep_tag: str) -> tuple[Path, dict]:
+def source_record(episode: Path, ep_tag: str) -> tuple[Path, dict]:
     """`S01E01` / `罪恶王冠 S01E01` → `(片源路径, sources.json 记录)`。归属规则见 `_resolve_tag`。"""
-    anime, ep_tag = resolve_tag_impl(episode, ep_tag)
+    anime, ep_tag = resolve_tag(episode, ep_tag)
     # 不走 ingest.load_sources：它会连带 subindex 的 ML 栈，渲染刻意不背；
     # 表的结构就是 {番: {集键: 记录}}，这里只做查 key 这一件事
     sources = json.loads((paths.DATA / "library" / "sources.json")
@@ -590,11 +590,11 @@ def source_record_impl(episode: Path, ep_tag: str) -> tuple[Path, dict]:
 
 def source_path(episode: Path, ep_tag: str) -> Path:
     """`S01E01` / `罪恶王冠 S01E01` → 该集片源路径（data/library/sources.json）。归属规则见 `_resolve_tag`。"""
-    return source_record_impl(episode, ep_tag)[0]
+    return source_record(episode, ep_tag)[0]
 
 DEFAULT_SOURCE_PATH = source_path
 
-def hhmmss_to_sec_impl(s: str) -> float:
+def hhmmss_to_sec(s: str) -> float:
     """`0:00` / `1:33.75` / `93.75` → 秒。负数当场报错——它会绕过截取守卫的
     上界检查（`-2 > src_dur` 为假），切出片尾倒数的错误画面（2026-08-16 审计 2-12）。"""
     parts = [float(x) for x in s.split(":")]
@@ -606,13 +606,3 @@ def hhmmss_to_sec_impl(s: str) -> float:
 FINAL = "05-final.mp4"
 
 FINAL_PART = ".05-final.partial.mp4"
-
-def probe_source(*args, **kwargs):
-    return probe_source_impl(*args, **kwargs)
-
-def source_record(*args, **kwargs):
-    return source_record_impl(*args, **kwargs)
-
-resolve_tag = resolve_tag_impl
-
-hhmmss_to_sec = hhmmss_to_sec_impl

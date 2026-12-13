@@ -23,10 +23,10 @@ class _ExplicitTimeoutAction(argparse.Action):
         setattr(namespace, self.dest, values)
         setattr(namespace, "_timeout_explicit", True)
 
-class _ParserHelpExit(Exception):
+class ParserHelpExit(Exception):
     """内部哨兵：预检时识别 `-h/--help` 无错误退出。"""
 
-class _SilentArgumentParser(argparse.ArgumentParser):
+class SilentArgumentParser(argparse.ArgumentParser):
     """静默 argparse（不写 stderr/stdout、不调 sys.exit），供审批前参数预检线程安全复用。"""
 
     def _print_message(self, message: str, file: Any = None) -> None:
@@ -38,7 +38,7 @@ class _SilentArgumentParser(argparse.ArgumentParser):
     def exit(self, status: int = 0, message: str | None = None):
         if status != 0:
             raise ValueError((message or f"参数解析失败（退出码 {status}）").strip())
-        raise _ParserHelpExit()
+        raise ParserHelpExit()
 
 class _UniqueSlotsAction(argparse.Action):
     """防重复 `--slots` 的 argparse Action（Round-2 P1-5）：二次出现立即报错，绝不静默覆盖前一份。"""
@@ -229,10 +229,10 @@ def validate_cloud_cli_args(
     tokens = [str(t) for t in args_list]
     if not tokens:
         return False, "cloud 缺少子命令（例如 status / up / push / run / wait / logs / pull / down）。"
-    parser = build_parser(parser_cls=_SilentArgumentParser)
+    parser = build_parser(parser_cls=SilentArgumentParser)
     try:
         ns = parser.parse_args(tokens)
-    except _ParserHelpExit:
+    except ParserHelpExit:
         return True, ""
     except ValueError as exc:
         return False, f"cloud 参数语法错误：{exc}"
@@ -342,8 +342,3 @@ def main() -> int:
     if fn:
         return fn(args)
     return 0
-
-# 跨模块公开契约（供 session / ingest_patch 调用；转发以兼容既有测试 monkeypatch）
-ParserHelpExit = _ParserHelpExit
-
-SilentArgumentParser = _SilentArgumentParser

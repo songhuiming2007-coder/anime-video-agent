@@ -1258,7 +1258,7 @@ def _send_history(
             # 延迟 import：协议进程 fd 隔离（main ②）必须先于任何 pipeline.* import，
             # 本函数是模块级的，拿不到 main() 里的局部 import（N48 实测 NameError）
             from pipeline.agent.session import (
-                clean_text as _clean,
+                clean as _clean,
                 is_duplicate_tool_result,
                 is_human_rejected_tool_result,
                 scrub_raw as _scrub_raw,

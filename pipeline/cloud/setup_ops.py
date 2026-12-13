@@ -426,7 +426,7 @@ def _doctor_colab_drive(ctx: dict[str, Any], *, task: str | None = None) -> int:
 
 def cmd_doctor(args: argparse.Namespace) -> int:
     """环境自检诊断命令（逐项检查，支持 AutoDL / Colab SSH / Colab Drive）。"""
-    ctx = transport.cloud_context_impl(args)
+    ctx = transport.cloud_context(args)
     provider = ctx["provider"]
     slot = ctx["slot"]
     if provider == "colab-drive":
@@ -611,7 +611,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
 def cmd_fix_env(args: argparse.Namespace) -> int:
     """按 doctor 的判据修远端环境：仓库缺了就克隆、模型缺 / 小 / 坏就重下（D59，弹卡）。"""
-    ctx = transport.cloud_context_impl(args)
+    ctx = transport.cloud_context(args)
     provider = ctx["provider"]
     if provider == "colab-drive":
         print("[*] colab-drive 队列模式的模型与环境由 Colab Bootstrap Cell 1 就地安装；如需预检请在 Colab 运行 Cell 1。")
@@ -667,12 +667,12 @@ def cmd_clean_frames(args: argparse.Namespace) -> int:
 
 def cmd_sync_code(args: argparse.Namespace) -> int:
     """D107：把本地 pipeline/ config/（不含 *.local.json）pyproject.toml 推到远端或 Drive 队列，再按哈希核对一遍。"""
-    ctx = transport.cloud_context_impl(args)
+    ctx = transport.cloud_context(args)
     cfg_global = ctx["cfg_global"]
     provider = ctx["provider"]
 
     if provider == "colab-drive":
-        drive_root = transport.require_drive_root_impl(ctx)
+        drive_root = transport.require_drive_root(ctx)
         active = cloud_drive.active_drive_jobs(drive_root)
         if active:
             raise SystemExit(f"FAIL Drive 队列有未完成任务（{', '.join(active)}），跑完再 sync-code")

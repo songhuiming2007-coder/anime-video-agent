@@ -71,7 +71,7 @@ def extract_thinking_text(message: dict[str, Any] | None) -> str | None:
             return "[已加密思考块]"
     return None
 
-def scrub_raw_impl(text: str, root: Path | None, secrets: list[str] | None = None) -> str:
+def scrub_raw(text: str, root: Path | None, secrets: list[str] | None = None) -> str:
     """清理孤立 UTF-16 代理并按已知密钥列表脱敏（保留换行/制表符供调用方决定后续压缩策略）。"""
     safe = text.encode("utf-8", errors="replace").decode("utf-8")
     if secrets is None:
@@ -83,8 +83,8 @@ def scrub_raw_impl(text: str, root: Path | None, secrets: list[str] | None = Non
             safe = safe.replace(v, "[已脱敏]")
     return safe
 
-def scrub_str_impl(text: str, root: Path | None, secrets: list[str] | None = None) -> str:
-    return _clean_preview(scrub_raw_impl(text, root, secrets))
+def scrub_str(text: str, root: Path | None, secrets: list[str] | None = None) -> str:
+    return _clean_preview(scrub_raw(text, root, secrets))
 
 def scrub_obj_strings(
     value: Any, root: Path | None, secrets: list[str], *, depth: int = 0
@@ -93,10 +93,10 @@ def scrub_obj_strings(
     if not secrets or depth > 6:
         return value
     if isinstance(value, str):
-        return scrub_raw_impl(value, root, secrets)
+        return scrub_raw(value, root, secrets)
     if isinstance(value, dict):
         return {
-            (scrub_raw_impl(k, root, secrets) if isinstance(k, str) else k): scrub_obj_strings(
+            (scrub_raw(k, root, secrets) if isinstance(k, str) else k): scrub_obj_strings(
                 v, root, secrets, depth=depth + 1
             )
             for k, v in value.items()
@@ -133,7 +133,7 @@ def _sanitize_arg_value(
     if isinstance(value, float):
         return value if value == value and value not in (float("inf"), float("-inf")) else str(value)
     if isinstance(value, str):
-        cleaned = scrub_str_impl(value, root, secrets)
+        cleaned = scrub_str(value, root, secrets)
         if str_cap is not None and len(cleaned) > str_cap:
             return f"{cleaned[: max(1, str_cap - 1)]}…（共 {len(cleaned)} 字）"
         return cleaned
@@ -154,7 +154,7 @@ def _sanitize_arg_value(
         if depth >= max_depth:
             return f"{{…共 {len(value)} 键}}"
         return {
-            scrub_str_impl(str(k), root, secrets): _sanitize_arg_value(
+            scrub_str(str(k), root, secrets): _sanitize_arg_value(
                 v, root=root, secrets=secrets, str_cap=str_cap, list_cap=list_cap, max_depth=max_depth, depth=depth + 1
             )
             for k, v in value.items()
@@ -217,7 +217,7 @@ def tool_args_view(
     compact: dict[str, Any] = {}
     items = list(args.items())
     for idx_k, (k, v) in enumerate(items):
-        ck = scrub_str_impl(str(k), root, secrets)
+        ck = scrub_str(str(k), root, secrets)
         if len(ck) > 120:
             ck = f"{ck[:100]}…（键长 {len(ck)}）"
         if ck in compact:
@@ -467,7 +467,7 @@ def tool_summary(
         summary = "" if key is None else str(args.get(key, "")).strip()
     else:
         summary = json.dumps(args, ensure_ascii=False)[:60] if args else ""
-    return clean(scrub_raw_impl(summary, root, secrets))
+    return clean(scrub_raw(summary, root, secrets))
 
 def tool_flags(content: Any) -> tuple[bool | None, str | None]:
     """§3.1 的 ok/observation 判定（只在 core 做一次，host/TS 不解析工具内容）。
@@ -960,10 +960,3 @@ def tool_result_preview(
 def echo_line(name: str, args: dict[str, Any]) -> str:
     """终端 `[tool]` 回显（与 Spec 1 cli.py:803-819 同一规则，扩展到全部工具）。"""
     return clean(f"[tool] {name} {tool_summary(name, args)}".strip())
-
-# 跨模块公开契约（供 protocol.py 等使用）
-clean_text = clean
-
-scrub_raw = scrub_raw_impl
-
-scrub_str = scrub_str_impl

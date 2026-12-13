@@ -170,7 +170,7 @@ def _reusable(
         # **钉种子变了必须重做**：那一段音频不可能是这个种子产的，而复用就变成了
         # 「配置里改了种子却什么也没发生」。旧 manifest 没记 seed_pins（None）时
         # 按「当时没钉」处理——现在也没钉就照样可复用，现在钉了才判重做。
-        cur = audio.seed_pins_impl(seg, cfg.get("segment_seeds"))
+        cur = audio.seed_pins(seg, cfg.get("segment_seeds"))
         old_pins = tuple(take.seed_pins) if take.seed_pins is not None else (None,) * len(cur)
         if cur != old_pins:
             seed_changed.append(take.index)

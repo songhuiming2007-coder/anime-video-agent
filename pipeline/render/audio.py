@@ -308,7 +308,7 @@ def _seg_entry(episode: Path, slot: str, pattern: re.Pattern) -> float | None:
         raise SystemExit(f"FAIL `BGM{slot}切入点` 格式不对，应为 `BGM{slot}切入点: N秒`")
     return None
 
-def bgm_plan_impl(episode: Path, total: float, starts: list[float]) -> list[tuple[dict, float, float]] | None:
+def bgm_plan(episode: Path, total: float, starts: list[float]) -> list[tuple[dict, float, float]] | None:
     """拼 BGM 段序列 [(曲目记录, 绝对起点, 曲内偏移)]。起点显式或自动接上一首结尾。
 
     没配曲目表返回 None（渲染无 BGM 版，允许状态）。`BGM:` 列表优先，
@@ -594,7 +594,7 @@ def _extract_source_audio_slices(
         if episode is None:
             raise SystemExit(f"FAIL {kind_name}需要 episode 解析源片路径（内部调用错误）")
         if probe.source_path is probe.DEFAULT_SOURCE_PATH:
-            src, rec = probe.source_record_impl(episode, av)
+            src, rec = probe.source_record(episode, av)
         else:
             src, rec = probe.source_path(episode, av), {}
         t0, dur, at = b["t0"], b["dur"], b["start"]
@@ -935,7 +935,3 @@ def prepare_audio(
     _check_cancel()
     loud = _measure_loudnorm(voice)
     return voice, loud
-
-# 跨模块公开契约（供 assemble / check_script / music_sync 调用；转发以兼容既有测试 monkeypatch）
-def bgm_plan(*args, **kwargs):
-    return bgm_plan_impl(*args, **kwargs)

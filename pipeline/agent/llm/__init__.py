@@ -2,31 +2,35 @@
 
 from __future__ import annotations
 
-import datetime
-import urllib
-import urllib.error
-import urllib.parse
-import urllib.request
-from pipeline.agent.tools import ToolContext
 from pipeline.pkg_facade import build_owner_map, install_facade
 from . import settings, wire_openai, wire_anthropic, wire_google, wire_bedrock, transport, loop_types, loop
 
 _SUBMODULES = (settings, wire_openai, wire_anthropic, wire_google, wire_bedrock, transport, loop_types, loop)
+_BROADCAST_IMPORTS = (
+    "MAX_BATCH_TOOL_CHARS",
+    "ToolContext",
+    "assert_egress_boundary",
+    "build_tool_schemas",
+    "datetime",
+    "execute_tool",
+    "paths",
+    "urllib",
+)
 _COMPAT_ALIASES = {
     "_ANNOTATIONS_KEY": (settings, "ANNOTATIONS_KEY"),
     "_CONTEXT_OVERFLOW_RE": (settings, "CONTEXT_OVERFLOW_RE"),
     "_EST_TOKENS_PER_IMAGE": (settings, "EST_TOKENS_PER_IMAGE"),
     "_GOOGLE_PROTOCOLS": (settings, "GOOGLE_PROTOCOLS"),
-    "_GOOGLE_THOUGHTS_OVERRIDE": (settings, "GOOGLE_THOUGHTS_OVERRIDE_impl"),
+    "_GOOGLE_THOUGHTS_OVERRIDE": (settings, "GOOGLE_THOUGHTS_OVERRIDE"),
     "_IMAGE_KEY": (settings, "IMAGE_KEY"),
     "_LAST_GOOGLE_INCLUDE_THOUGHTS": (settings, "LAST_GOOGLE_INCLUDE_THOUGHTS"),
     "_LAST_GOOGLE_THOUGHTS_MODEL": (settings, "LAST_GOOGLE_THOUGHTS_MODEL"),
-    "_LAST_USAGE": (settings, "LAST_USAGE_impl"),
+    "_LAST_USAGE": (settings, "LAST_USAGE"),
     "_ON_REQUEST_SENT": (settings, "ON_REQUEST_SENT"),
     "_ON_RESPONSE_HEADERS": (settings, "ON_RESPONSE_HEADERS"),
     "_ON_STREAM_PROGRESS": (settings, "ON_STREAM_PROGRESS"),
-    "_ON_TEXT_DELTA": (settings, "ON_TEXT_DELTA_impl"),
-    "_ON_THINKING_DELTA": (settings, "ON_THINKING_DELTA_impl"),
+    "_ON_TEXT_DELTA": (settings, "ON_TEXT_DELTA"),
+    "_ON_THINKING_DELTA": (settings, "ON_THINKING_DELTA"),
     "_ORIG_CHAT_COMPLETE": (transport, "ORIG_CHAT_COMPLETE"),
     "_RATE_LIMIT_RE": (settings, "RATE_LIMIT_RE"),
     "_REQUEST_ROOT": (settings, "REQUEST_ROOT"),
@@ -37,7 +41,7 @@ _COMPAT_ALIASES = {
     "_SYNTH_HUMAN_VOIDED": (loop_types, "SYNTH_HUMAN_VOIDED"),
     "_SYNTH_UNKNOWN": (loop_types, "SYNTH_UNKNOWN"),
     "_SYNTH_WRAPUP": (loop_types, "SYNTH_WRAPUP"),
-    "_WRAPUP_KEY": (settings, "WRAPUP_KEY_impl"),
+    "_WRAPUP_KEY": (settings, "WRAPUP_KEY"),
     "_anthropic_json_to_message": (wire_anthropic, "anthropic_json_to_message"),
     "_anthropic_request": (wire_anthropic, "anthropic_request"),
     "_assemble_anthropic_stream": (wire_anthropic, "assemble_anthropic_stream"),
@@ -77,13 +81,10 @@ _COMPAT_ALIASES = {
     "_trace": (loop_types, "trace"),
     "_trace_tool_args": (loop_types, "trace_tool_args"),
     "_usage_int": (loop_types, "usage_int"),
-    "_wire_messages": (settings, "wire_messages_impl"),
+    "_uses_google_thinking_level": (wire_google, "uses_google_thinking_level"),
+    "_wire_messages": (settings, "wire_messages"),
     "_working_budget_for_loop": (loop_types, "working_budget_for_loop"),
     "_zero_lookups": (loop_types, "zero_lookups"),
-    "assert_egress_boundary": (transport, "assert_egress_boundary"),
-    "build_tool_schemas": (loop, "build_tool_schemas"),
-    "execute_tool": (loop, "execute_tool"),
-    "paths": (settings, "paths"),
 }
 
-install_facade(__name__, build_owner_map(_SUBMODULES, extra=_COMPAT_ALIASES))
+install_facade(__name__, build_owner_map(_SUBMODULES, broadcast=_BROADCAST_IMPORTS, extra=_COMPAT_ALIASES))

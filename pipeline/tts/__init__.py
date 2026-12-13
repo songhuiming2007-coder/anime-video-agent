@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
-from pipeline import paths
 from pipeline.pkg_facade import build_owner_map, install_facade
 from . import settings, qc_readback, backend, audio, sharding, runner
 
 _SUBMODULES = (settings, qc_readback, backend, audio, sharding, runner)
+_BROADCAST_IMPORTS = (
+    "asr",
+    "compute_script_vo_hash",
+    "os",
+    "parse_pause_value",
+    "paths",
+    "sys",
+)
 _COMPAT_ALIASES = {
     "_KANA": (qc_readback, "KANA"),
     "_LATIN": (qc_readback, "LATIN"),
@@ -29,18 +36,13 @@ _COMPAT_ALIASES = {
     "_ref_text_for": (settings, "ref_text_for"),
     "_repad_tail": (audio, "repad_tail"),
     "_seed_for": (backend, "seed_for"),
-    "_seed_pins": (audio, "seed_pins_impl"),
+    "_seed_pins": (audio, "seed_pins"),
     "_stale_downstream": (audio, "stale_downstream"),
     "_synth_lock": (audio, "synth_lock"),
     "_unmeasured_titles": (qc_readback, "unmeasured_titles"),
     "_use_voice_cfg": (settings, "use_voice_cfg"),
     "_voice_ref_key": (settings, "voice_ref_key"),
     "_voice_ref_matches": (settings, "voice_ref_matches"),
-    "asr": (qc_readback, "asr"),
-    "compute_script_vo_hash": (runner, "compute_script_vo_hash"),
-    "os": (audio, "os"),
-    "parse_pause_value": (settings, "parse_pause_value"),
-    "sys": (runner, "sys"),
 }
 
-install_facade(__name__, build_owner_map(_SUBMODULES, extra=_COMPAT_ALIASES))
+install_facade(__name__, build_owner_map(_SUBMODULES, broadcast=_BROADCAST_IMPORTS, extra=_COMPAT_ALIASES))
