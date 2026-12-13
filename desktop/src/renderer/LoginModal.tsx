@@ -204,6 +204,7 @@ export function LoginModal({
   const listRef = useRef<HTMLDivElement | null>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
   const detailRef = useRef<HTMLDivElement | null>(null);
+  const codeInputRef = useRef<HTMLInputElement | null>(null);
   const feedbackRef = useRef<HTMLDivElement | null>(null);
   const msgSeqRef = useRef(0);
   const openRef = useRef(open);
@@ -297,6 +298,21 @@ export function LoginModal({
     const t = window.setTimeout(() => setLogoutArmed(false), 5000);
     return () => window.clearTimeout(t);
   }, [logoutArmed]);
+
+  // 从浏览器复制 OAuth 回调链接切回 AVA 窗口时，若正等粘贴回调码且输入框为空，自动聚焦输入框，直接 ⌘V 即可
+  useEffect(() => {
+    if (!open || mode !== "oauth_pkce" || !started?.authorize_url) return;
+    const focusIfEmpty = () => {
+      const el = codeInputRef.current;
+      if (el && el.value.trim() === "") el.focus({ preventScroll: true });
+    };
+    const raf = requestAnimationFrame(focusIfEmpty);
+    window.addEventListener("focus", focusIfEmpty);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener("focus", focusIfEmpty);
+    };
+  }, [open, mode, started?.authorize_url]);
 
   const providers = status?.providers ?? [];
   const q = query.trim().toLowerCase();
@@ -630,7 +646,7 @@ export function LoginModal({
 
         <div className="login-modal-body">
           <div className="login-provider-pane">
-            <div className={`ui-search login-provider-search${query !== "" ? " ui-search--clearable" : ""}`}>
+            <div className="ui-search ui-search--clearable login-provider-search">
               <Icon name="search" size="sm" />
               <input
                 ref={searchRef}
@@ -660,19 +676,20 @@ export function LoginModal({
                   }
                 }}
               />
-              {query !== "" && (
-                <button
-                  type="button"
-                  className="ui-btn ui-btn--ghost ui-btn--sm ui-btn--icon ui-search-clear"
-                  aria-label="清空筛选"
-                  onClick={() => {
-                    setQuery("");
-                    searchRef.current?.focus();
-                  }}
-                >
-                  <Icon name="close" size="sm" />
-                </button>
-              )}
+              <button
+                type="button"
+                className="ui-btn ui-btn--ghost ui-btn--sm ui-btn--icon ui-search-clear"
+                data-visible={query !== "" ? "1" : "0"}
+                tabIndex={query !== "" ? undefined : -1}
+                aria-hidden={query === "" || undefined}
+                aria-label="清空筛选"
+                onClick={() => {
+                  setQuery("");
+                  searchRef.current?.focus();
+                }}
+              >
+                <Icon name="close" size="sm" />
+              </button>
             </div>
             <div className="login-provider-list" ref={listRef}>
               {groups.map((grp) => (
@@ -1033,6 +1050,7 @@ export function LoginModal({
                     <label className="ui-field">
                       <span>第 2 步：粘贴授权完成后的回调链接或授权码</span>
                       <input
+                        ref={codeInputRef}
                         className="ui-input login-mono-input"
                         data-testid="login-code-input"
                         value={authCode}

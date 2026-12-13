@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import type { ImportedCoverJson } from "../shared/protocol";
 import { FloatingTooltip } from "./floating";
 import { Icon } from "./icons";
+import { IconSwap } from "./motion";
 import { errText, type RpcClient } from "./rpc";
 
 const COVER_MAX_BYTES = 32 * 1024 * 1024;
@@ -115,7 +116,13 @@ export function CoverImport({
                 inputRef.current?.click();
               }}
             >
-              {busy ? <span className="ui-spinner" /> : <Icon name="image" size="sm" />}
+              <IconSwap
+                active={busy ? "busy" : "idle"}
+                items={[
+                  { key: "idle", icon: <Icon name="image" size="sm" /> },
+                  { key: "busy", icon: <span className="ui-spinner" /> },
+                ]}
+              />
               {busy ? "导入中…" : "导入封面"}
             </button>
           )}

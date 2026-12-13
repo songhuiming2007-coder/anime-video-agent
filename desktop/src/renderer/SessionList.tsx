@@ -10,7 +10,7 @@ import type { ConvEntry, ConvKey, ConvSnapshot, SessionRow, TrashRow } from "../
 import { formatRelTime } from "../shared/relTime";
 import { titleProblem } from "../shared/sessionTitle";
 import { Icon } from "./icons";
-import { Disclosure, useCountBump } from "./motion";
+import { Disclosure, IconSwap, useCountBump } from "./motion";
 import { errText, type RpcClient } from "./rpc";
 
 /** D80：本会话键收到过几帧 session_title——变了就重取会话列表（标题在回合结束之后才异步到达，阶段早已变完） */
@@ -186,7 +186,13 @@ export function SessionList({
           act("new", rpc.call("conv.fresh", { convKey }), () => onFresh?.());
         }}
       >
-        {busyId === "new" ? <span className="ui-spinner" /> : <Icon name="plus" size="sm" />}
+        <IconSwap
+          active={busyId === "new" ? "busy" : "idle"}
+          items={[
+            { key: "idle", icon: <Icon name="plus" size="sm" /> },
+            { key: "busy", icon: <span className="ui-spinner" /> },
+          ]}
+        />
         <span className="ui-row-title">新会话</span>
       </button>
       {rows === null && error === null && (

@@ -352,7 +352,6 @@ test("D170：/login 与工具栏弹窗支持 44 家服务商、分组过滤、�
     await page.getByTestId("login-key-input").fill("sk-deepseek-e2e-test-987654");
     await page.getByTestId("login-submit-btn").click();
     await expect(page.getByTestId("login-connected-card")).toBeVisible();
-    await expect(page.getByTestId("login-connected-count")).toHaveText("1");
     await expect(page.getByTestId("login-key-input")).toHaveValue("");
     await search.fill("");
     await expect(page.getByTestId("login-provider-row")).toHaveCount(44);
@@ -373,17 +372,21 @@ test("D170：/login 与工具栏弹窗支持 44 家服务商、分组过滤、�
 
     await page.getByTestId("login-close-btn").click();
     await expect(modal).toHaveCount(0);
+    // 已连接服务商且模型正常时，工具栏「登录」按钮自动收起，省出窄栏空间
+    await expect(page.getByTestId("login-btn")).toHaveCount(0);
 
-    // 模型菜单立刻包含已登录服务商的模型并可选中，且菜单头提供“服务商登录”入口
+    // 模型菜单立刻包含已登录服务商的模型并可选中，且菜单头提供“服务商登录”入口与已连接计数
     await page.getByTestId("model-btn").click();
     await expect(page.getByTestId("model-pop-login")).toBeVisible();
+    await expect(page.getByTestId("login-connected-count")).toHaveText("1");
     const dsRow = page.locator('[data-testid=model-row][data-model="deepseek/deepseek-chat"]');
     await expect(dsRow).toBeVisible();
     await dsRow.click();
     await expect(page.getByTestId("model-label")).toHaveText("deepseek/deepseek-chat");
 
-    // 点击 toolbar 登录按钮进入并退出登录 DeepSeek → 模型菜单移除该服务商模型，表单输入也保持清空
-    await page.getByTestId("login-btn").click();
+    // 通过模型菜单顶部的“服务商登录”进入并退出登录 DeepSeek → 工具栏恢复“登录”提示、模型菜单移除该服务商模型
+    await page.getByTestId("model-btn").click();
+    await page.getByTestId("model-pop-login").click();
     await expect(modal).toBeVisible();
     await page.locator('[data-testid=login-provider-row][data-provider="deepseek"]').click();
     await page.getByTestId("login-key-input").fill("sk-should-reset-on-logout");
@@ -393,11 +396,12 @@ test("D170：/login 与工具栏弹窗支持 44 家服务商、分组过滤、�
     await expect(page.getByTestId("login-logout-confirm")).toBeVisible();
     await page.getByTestId("login-logout-confirm").click();
     await expect(page.getByTestId("login-connected-card")).toHaveCount(0);
-    await expect(page.getByTestId("login-connected-count")).toHaveCount(0);
     await expect(page.getByTestId("login-key-input")).toHaveValue("");
     await page.getByTestId("login-close-btn").click();
+    await expect(page.getByTestId("login-btn")).toBeVisible();
 
     await page.getByTestId("model-btn").click();
+    await expect(page.getByTestId("login-connected-count")).toHaveCount(0);
     await expect(page.locator('[data-testid=model-row][data-model="deepseek/deepseek-chat"]')).toHaveCount(0);
   } finally {
     await stubQuit(L, "quit").catch(() => undefined);

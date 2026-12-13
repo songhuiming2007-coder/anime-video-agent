@@ -5,7 +5,7 @@ import { activeJobs, elapsedText, jobLabel, jobStateLabel } from "../shared/jobB
 import type { JobView } from "../shared/protocol";
 import { FloatingTooltip } from "./floating";
 import { Icon } from "./icons";
-import { Disclosure } from "./motion";
+import { Disclosure, IconSwap } from "./motion";
 import { StatusDot } from "./ui";
 
 export function JobBar({ jobs, onShowProgress }: { jobs: readonly JobView[]; onShowProgress: () => void }) {
@@ -29,13 +29,14 @@ export function JobBar({ jobs, onShowProgress }: { jobs: readonly JobView[]; onS
     <Disclosure open={list.length > 0} keepLastContent>
       {head !== null && (
         <div className={gone ? "jobbar jobbar--warn ui-card-enter" : "jobbar ui-card-enter"} data-testid="jobbar" role="status" aria-live="polite">
-          {gone ? (
-            <Icon name="alert" size="sm" />
-          ) : head.state === "running" ? (
-            <span className="ui-spinner" />
-          ) : (
-            <StatusDot tone="wait" />
-          )}
+          <IconSwap
+            active={gone ? "gone" : head.state === "running" ? "running" : "pending"}
+            items={[
+              { key: "gone", icon: <Icon name="alert" size="sm" /> },
+              { key: "running", icon: <span className="ui-spinner" /> },
+              { key: "pending", icon: <StatusDot tone="wait" /> },
+            ]}
+          />
           <span className="jobbar-state">{gone ? "进程已结束，未收到完成事件" : jobStateLabel(head.state)}</span>
           <code className="jobbar-cmd" data-testid="jobbar-cmd" title={`${jobLabel(head.command)} · ${head.command ?? head.jobId}`}>
             {head.command ?? head.jobId}

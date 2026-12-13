@@ -10,7 +10,7 @@ import type { VoiceCheckJson, VoiceInfoJson, VoicePatchJson, VoiceSegmentJson } 
 import { heardKey, lockState, redoSegments, segStatus, synthSummary, type SegStatusKind } from "../shared/voiceInfo";
 import { FloatingTooltip } from "./floating";
 import { Icon } from "./icons";
-import { Collapsible, Disclosure, IconSwap, prefersReducedMotion, SegmentedBar, useCountBump, useSpinPulse } from "./motion";
+import { Collapsible, Disclosure, IconSwap, MOTION_EXIT, prefersReducedMotion, SegmentedBar, useCountBump, usePresence, useSpinPulse } from "./motion";
 import { errText, type RpcClient } from "./rpc";
 import { Badge, StateView } from "./ui";
 
@@ -214,7 +214,7 @@ function NowPlayingBar({
                 ]}
               />
             </button>
-            <span className="voice-nowplaying-name">段 {current.label}</span>
+            <span key={current.label} className="voice-nowplaying-name ui-fade-swap">段 {current.label}</span>
             {remainingCount > 0 && <span className="ui-badge">余 {remainingCount} 段</span>}
             <input
               ref={seekRef}
@@ -378,6 +378,7 @@ export function VoicePanel({ epKey, rpc, onReady, live = false }: { epKey: strin
   }, [revertArmed]);
 
   const current = queue[0] ?? null;
+  const stopBtn = usePresence(current !== null, MOTION_EXIT);
 
   // D87：放到哪段就把那段「这一版重配」记为已复听（开播即算）
   const curLabel = current?.label ?? null;
@@ -498,7 +499,7 @@ export function VoicePanel({ epKey, rpc, onReady, live = false }: { epKey: strin
       setMsg(null);
       try {
         const entry = (await call) as Record<string, unknown>;
-        pushMsg("ok", `已落盘 #${String(entry.id)} 段${String(entry.segment)}：回滚按段号，撤回按条目 id`);
+        pushMsg("ok", `已落盘 #${String(entry.id)}（段 ${String(entry.segment)}），可在下方待应用列表撤回`);
         setCard(null);
         setRaw("");
         await load();
@@ -584,6 +585,12 @@ export function VoicePanel({ epKey, rpc, onReady, live = false }: { epKey: strin
   }
 
   const pending = info.pending_corrections;
+  const reseedPendingBySeg = new Map<string, string>();
+  for (const c of pending) {
+    if (!c.word && c.segment !== undefined && c.segment !== null) {
+      reseedPendingBySeg.set(String(c.segment), String(c.id));
+    }
+  }
   const lock = info.apply_patch_lock;
   const lockKind = lockState(lock);
   const lockStale = lockKind === "stale";
@@ -614,7 +621,7 @@ export function VoicePanel({ epKey, rpc, onReady, live = false }: { epKey: strin
   const visibleCardFields = card !== null ? PATCH_FIELDS.filter(([k]) => card[k] !== null && card[k] !== undefined && String(card[k]) !== "") : [];
 
   return (
-    <div className="seg-panel voice-panel" data-testid="voice-panel">
+    <div className="seg-panel voice-panel ui-fade-swap" data-testid="voice-panel">
       <div className="toolbar" data-testid="voice-toolbar">
         <button
           type="button"
@@ -640,23 +647,28 @@ export function VoicePanel({ epKey, rpc, onReady, live = false }: { epKey: strin
             只播待复听（{unheardSegs.length}）
           </button>
         )}
-        <FloatingTooltip
-          label="停止播放"
-          renderTrigger={(t) => (
-            <button
-              type="button"
-              ref={t.ref}
-              {...t.props}
-              className="ui-btn ui-btn--ghost ui-btn--sm ui-btn--icon"
-              data-testid="voice-stop"
-              disabled={busy || current === null}
-              onClick={stop}
-              aria-label="停"
-            >
-              <Icon name="stop" size="sm" />
-            </button>
-          )}
-        />
+        {stopBtn.mounted && (
+          <span ref={stopBtn.ref} className="voice-stop-wrap" data-status={stopBtn.status} inert={current === null}>
+            <FloatingTooltip
+              label="停止播放"
+              disabled={current === null}
+              renderTrigger={(t) => (
+                <button
+                  type="button"
+                  ref={t.ref}
+                  {...t.props}
+                  className="ui-btn ui-btn--ghost ui-btn--sm ui-btn--icon"
+                  data-testid={current !== null ? "voice-stop" : undefined}
+                  disabled={busy || current === null}
+                  onClick={stop}
+                  aria-label="停"
+                >
+                  <Icon name="stop" size="sm" />
+                </button>
+              )}
+            />
+          </span>
+        )}
         <FloatingTooltip
           label="刷新配音状态"
           renderTrigger={(t) => (
@@ -760,8 +772,16 @@ export function VoicePanel({ epKey, rpc, onReady, live = false }: { epKey: strin
             const isCurrent = current?.label === s.label && current.mtime === s.mtime;
             const isPlayingThis = isCurrent && !paused;
             const armed = revertArmed === s.label;
+            const reseedId = reseedPendingBySeg.get(s.label);
             return (
-              <div className="voice-row" key={s.label} data-testid="seg-row" data-label={s.label} aria-current={isCurrent ? "true" : undefined}>
+              <div
+                className="voice-row"
+                key={s.label}
+                data-testid="seg-row"
+                data-label={s.label}
+                data-reseeded={reseedId !== undefined ? "1" : undefined}
+                aria-current={isCurrent ? "true" : undefined}
+              >
                 <button
                   type="button"
                   className="ui-btn ui-btn--ghost ui-btn--sm ui-btn--icon"
@@ -788,21 +808,41 @@ export function VoicePanel({ epKey, rpc, onReady, live = false }: { epKey: strin
                     )}
                     {!s.wav_exists && <span className="muted">（音频缺席）</span>}
                     <span className="seg-actions">
-                      <button
-                        type="button"
-                        className="ui-btn ui-btn--ghost ui-btn--sm"
-                        data-testid="seg-reseed"
-                        disabled={busy}
-                        title="听感不对（发飘、断层、吞字…）：换一个种子重配这一段"
-                        onClick={(e) => {
-                          if (!e.nativeEvent.isTrusted) return;
-                          if (busyRef.current) return;
-                          void doAdd(rpc.call("voice.add", { epKey, text: `段${s.label} 换种子` }), "reseed", s.label);
-                        }}
-                      >
-                        {isBusy("reseed", s.label) && <span className="ui-spinner" />}
-                        换种子
-                      </button>
+                      {reseedId !== undefined ? (
+                        <button
+                          type="button"
+                          className="ui-btn ui-btn--ghost ui-btn--sm"
+                          data-testid="seg-reseed"
+                          aria-pressed={true}
+                          disabled={busy}
+                          title="已加入待重配，再次点击可收回这条换种子"
+                          onClick={(e) => {
+                            if (!e.nativeEvent.isTrusted) return;
+                            if (busyRef.current) return;
+                            void doAction(rpc.call("voice.retract", { epKey, id: reseedId }), `已收回段 ${s.label} 换种子`, "retract", reseedId);
+                          }}
+                        >
+                          {isBusy("retract", reseedId) ? <span className="ui-spinner" /> : <Icon name="undo" size="sm" />}
+                          已记换种子
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="ui-btn ui-btn--ghost ui-btn--sm"
+                          data-testid="seg-reseed"
+                          aria-pressed={false}
+                          disabled={busy}
+                          title="听感不对（发飘、断层、吞字…）：换一个种子重配这一段"
+                          onClick={(e) => {
+                            if (!e.nativeEvent.isTrusted) return;
+                            if (busyRef.current) return;
+                            void doAdd(rpc.call("voice.add", { epKey, text: `段${s.label} 换种子` }), "reseed", s.label);
+                          }}
+                        >
+                          {isBusy("reseed", s.label) && <span className="ui-spinner" />}
+                          换种子
+                        </button>
+                      )}
                       {s.has_attic && (
                         armed ? (
                           <span className="head-end-confirm ui-confirm-enter">

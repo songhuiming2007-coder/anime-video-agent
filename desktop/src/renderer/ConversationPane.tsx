@@ -613,6 +613,7 @@ export function ConversationPane({
         data-testid="conv-stream"
         data-tools-expanded={toolsExpanded ? "1" : "0"}
         data-thinking-expanded={thinkingExpanded ? "1" : "0"}
+        data-user-scrolled={showJump ? "1" : "0"}
         ref={ref}
         onWheel={() => cancelJump(true)}
         onPointerDown={(e) => {
@@ -958,8 +959,13 @@ const ThinkingBlock = memo(function ThinkingBlock({
         <span className={`conv-think-label${streaming ? " conv-shimmer" : ""}`}>
           {streaming ? "正在思考" : "思考过程"}
         </span>
-        {!open && headline !== "" && (
-          <span className="conv-think-headline" data-testid="thinking-headline">
+        {headline !== "" && (
+          <span
+            className="conv-think-headline"
+            data-testid={open ? undefined : "thinking-headline"}
+            data-hidden={open ? "1" : "0"}
+            aria-hidden={open || undefined}
+          >
             {headline}
           </span>
         )}
@@ -1018,7 +1024,7 @@ const ToolLine = memo(function ToolLine({
   const sub = ticker ? lastLog : subText(row);
   const dur = durText(row.durationMs);
   const fail = status === "fail" ? firstLine(row.resultPreview ?? row.observation) : "";
-  const preview = !open ? compactPreview(row, turnRunning) : null;
+  const rawPreview = compactPreview(row, turnRunning);
   const argEntries = open ? toolArgEntries(row) : [];
   return (
     <div
@@ -1071,25 +1077,27 @@ const ToolLine = memo(function ToolLine({
         </span>
         <Chevron open={open} onToggle={onToggle} />
       </div>
-      {preview !== null && (
-        <div
-          className={`conv-tool-preview${preview.tone === "fail" ? " conv-tool-preview--fail" : ""}`}
-          data-testid="tool-preview"
-          data-tone={preview.tone}
-        >
-          <pre className="conv-tool-preview-pre">{preview.text}</pre>
-          {preview.truncated && (
-            <button
-              type="button"
-              className="conv-tool-more"
-              title="点击展开，或按 Ctrl+O 切换全部工具详情"
-              onClick={onToggle}
-            >
-              展开更多
-            </button>
-          )}
-        </div>
-      )}
+      <Disclosure open={!open && rawPreview !== null} keepLastContent>
+        {rawPreview !== null && (
+          <div
+            className={`conv-tool-preview${rawPreview.tone === "fail" ? " conv-tool-preview--fail" : ""}`}
+            data-testid={!open ? "tool-preview" : undefined}
+            data-tone={rawPreview.tone}
+          >
+            <pre className="conv-tool-preview-pre">{rawPreview.text}</pre>
+            {rawPreview.truncated && (
+              <button
+                type="button"
+                className="conv-tool-more"
+                title="点击展开，或按 Ctrl+O 切换全部工具详情"
+                onClick={onToggle}
+              >
+                展开更多
+              </button>
+            )}
+          </div>
+        )}
+      </Disclosure>
       <Disclosure open={open}>
         {() => (
           <div className="conv-tool-detail">
@@ -1162,9 +1170,9 @@ const ToolLine = memo(function ToolLine({
 function Activity({ activity }: { activity: ConvActivity | null }) {
   const pres = formatActivity(activity);
   if (pres === null || activity === null) return null;
-  const cls = pres.tone === "warn" ? "conv-activity conv-activity--warn" : "conv-activity";
+  const cls = pres.tone === "warn" ? "conv-activity conv-activity--warn ui-fade-swap" : "conv-activity ui-fade-swap";
   return (
-    <div className={cls} data-testid="conv-activity" data-what={pres.what} data-phase={activity.phase} role="status">
+    <div key={pres.what} className={cls} data-testid="conv-activity" data-what={pres.what} data-phase={activity.phase} role="status">
       {pres.tone === "warn" && <Icon name="alert" size="sm" />}
       <span className={pres.tone === "warn" ? "conv-activity-label" : "conv-shimmer"}>{pres.label}</span>
       {pres.meta !== null && <span className="conv-activity-meta">{pres.meta}</span>}

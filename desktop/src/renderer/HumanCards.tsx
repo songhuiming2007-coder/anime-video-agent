@@ -31,6 +31,13 @@ function formatBytes(n: number): string {
 
 const STOP_NAMES: Record<StopType, string> = { "02.5": "人审改稿", "03.5": "配音顺听", "05": "审时间码", "09": "人工发布" };
 
+const STOP_HINT: Record<StopType, string> = {
+  "02.5": "审阅 02-script.md 定稿并封板后，点批准进入配音阶段",
+  "03.5": "在右侧顺听各段配音并处理读音问题后，点批准进入排片",
+  "05": "核对审片页 04-review.html 的画面与台词对齐后，点批准渲染成片",
+  "09": "确认成片、选定封面并敲定标题后，点批准完成定稿",
+};
+
 const REJECT_PLACEHOLDER: Record<StopType, string> = {
   "02.5": "例如 第 3 段开头",
   "03.5": "例如 第 2 段读音",
@@ -199,8 +206,12 @@ export function StopPointCard({
   const [problem, setProblem] = useState("");
   const [cover, setCover] = useState("");
   const [title, setTitle] = useState("");
+  const [busyAction, setBusyAction] = useState<"approve" | "reject" | null>(null);
   const aligned = obj.status === "approved";
   const off = disabled;
+  useEffect(() => {
+    if (!disabled) setBusyAction(null);
+  }, [disabled]);
 
   // 人时：05/09 的决策卡呈现即计时（Spec 11 §2.4；与编辑器/顺听面板同一 per-stop 单区间机）
   useEffect(() => {
@@ -234,7 +245,7 @@ export function StopPointCard({
           <Badge tone={aligned ? "wait" : undefined}>{aligned ? "待确认" : "停机"}</Badge>
         </>
       }
-      sub={aligned ? "已在终端生成批准文件，待你确认" : undefined}
+      sub={aligned ? "已在终端生成批准文件，待你确认" : STOP_HINT[stop]}
     >
       {missingArtifacts.map((f) => (
         <div className="warn" key={f.path}>
@@ -273,9 +284,11 @@ export function StopPointCard({
           title={approveTitle}
           onClick={(e) => {
             if (!e.nativeEvent.isTrusted) return;
+            setBusyAction("approve");
             void run(obj, rpc.call("approval.decide", approveParams), aligned ? "已确认批准" : "已批准");
           }}
         >
+          {busyAction === "approve" && <span className="ui-spinner" />}
           {aligned ? "确认批准" : stop === "03.5" ? "顺听无误，进入排片" : "批准"}
         </button>
         {!aligned && stop !== "03.5" && (
@@ -335,9 +348,11 @@ export function StopPointCard({
               title={rejectSubmitTitle}
               onClick={(e) => {
                 if (!e.nativeEvent.isTrusted) return;
+                setBusyAction("reject");
                 void run(obj, rpc.call("approval.decide", { ...base, decision: "reject", feedback: { target, problem } }), "已打回");
               }}
             >
+              {busyAction === "reject" && <span className="ui-spinner" />}
               提交打回
             </button>
           </div>
@@ -383,7 +398,10 @@ export function FinalizeInputs({
       if (!live) return;
       const topFiles = root.filter(isImg).sort(byName);
       const importedFiles = imported.filter(isImg).sort(byName);
-      setCovers([...topFiles, ...importedFiles]);
+      const all = [...topFiles, ...importedFiles];
+      setCovers(all);
+      // 只有唯一一张封面且尚未选择时自动替人选中；多张时不替人做创意决策
+      if (all.length === 1 && cover === "") onCover(all[0].rel);
     });
     return () => {
       live = false;
@@ -498,12 +516,16 @@ function ReviewPageAge({ epKey, rpc, eventsCount }: { epKey: string; rpc: RpcCli
       live = false;
     };
   }, [epKey, rpc, eventsCount]);
-  return older ? (
-    <div className="notice notice--warn" data-testid="review-page-older">
-      <Icon name="alert" size="sm" />
-      审片页生成时间早于排片文件最后修改时间
-    </div>
-  ) : null;
+  return (
+    <Disclosure open={older} keepLastContent>
+      {older && (
+        <div className="notice notice--warn" data-testid="review-page-older">
+          <Icon name="alert" size="sm" />
+          审片页生成时间早于排片文件最后修改时间
+        </div>
+      )}
+    </Disclosure>
+  );
 }
 
 // ---------------- Spec 9 的四种人审请求卡（Spec 10 §2.4；PR3） ----------------
@@ -587,8 +609,11 @@ export function RequestCard({ convKey, req, rpc, disabled, focusApprove = false,
   useEffect(() => {
     if (!focusApprove) return;
     const active = document.activeElement;
-    // 人正在输入框、侧栏、右侧编辑器/顺听面板、或弹窗/浮层里操作就不抢焦点，不打断手上正在做的事
+    const stream = approveRef.current?.closest('[data-testid="conv-stream"]');
+    const readingHistory = stream instanceof HTMLElement && stream.dataset.userScrolled === "1";
+    // 人正在输入框、侧栏、右侧编辑器/顺听面板、弹窗/浮层里操作，或正在上翻阅读历史消息时，绝不抢焦点/强拉滚动条
     if (
+      readingHistory ||
       document.querySelector('.ui-modal-backdrop:not([data-status="close"])') !== null ||
       active instanceof HTMLInputElement ||
       (active instanceof HTMLTextAreaElement && active.value.trim() !== "") ||

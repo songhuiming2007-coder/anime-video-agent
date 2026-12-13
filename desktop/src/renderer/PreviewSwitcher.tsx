@@ -13,6 +13,19 @@ import { Badge } from "./ui";
 
 const KIND_ICON: Record<string, IconName> = { video: "film", audio: "wave", image: "image", html: "file" };
 
+const FILE_HINT: Readonly<Record<string, string>> = {
+  "01-topic.md": "选题",
+  "02-script.md": "文稿",
+  "02-script.draft.md": "文稿草稿",
+  "03-audio": "配音顺听",
+  "04-clips.json": "排片",
+  "04-review.html": "审片页",
+  "05-final.mp4": "成片",
+  "06-check.log": "质检日志",
+  "07-cover": "封面目录",
+  "07-titles.md": "发布标题",
+};
+
 export function PreviewSwitcher({
   epKey,
   rpc,
@@ -291,9 +304,10 @@ export function PreviewSwitcher({
                 type="button"
                 className="ui-row preview-switch-row"
                 aria-current={curRel === sub.rel ? "true" : undefined}
+                aria-expanded={sub.kind === "dir" ? !!subOpen[sub.rel] : undefined}
                 data-testid={open ? "preview-switch-row" : undefined}
                 data-rel={sub.rel}
-                onClick={() => pickItem(sub)}
+                onClick={() => (sub.kind === "dir" ? toggleSubdir(sub.rel) : pickItem(sub))}
               >
                 <Icon name={sub.kind === "dir" ? "folder" : (KIND_ICON[previewKind(sub.name)] ?? "file")} size="sm" />
                 <span className="ui-row-title">{sub.name}</span>
@@ -402,15 +416,20 @@ export function PreviewSwitcher({
                               type="button"
                               className="ui-row preview-switch-row"
                               aria-current={curRel === it.rel ? "true" : undefined}
+                              aria-expanded={it.kind === "dir" && it.rel !== "03-audio" && !it.missing ? !!subOpen[it.rel] : undefined}
                               disabled={it.missing && !it.fromDraft}
                               data-testid={open ? "preview-switch-row" : undefined}
                               data-rel={it.rel}
-                              onClick={() => pickItem(it)}
+                              onClick={() =>
+                                it.kind === "dir" && it.rel !== "03-audio" && !it.missing
+                                  ? toggleSubdir(it.rel)
+                                  : pickItem(it)
+                              }
                             >
                               <Icon name={it.kind === "dir" ? "folder" : (KIND_ICON[previewKind(it.name)] ?? "file")} size="sm" />
                               <span className="ui-row-title">{it.name}</span>
                               <span className="preview-switch-meta">
-                                {it.fromDraft ? "✎ 从草稿新建" : it.missing ? "未生成" : it.generating ? <Badge tone="wait">生成中</Badge> : it.editable ? "✎ 可在此编辑" : ""}
+                                {it.fromDraft ? "✎ 从草稿新建" : it.missing ? "未生成" : it.generating ? <Badge tone="wait">生成中</Badge> : it.editable ? "✎ 可在此编辑" : (FILE_HINT[it.name] ?? "")}
                               </span>
                             </button>
                             {it.kind === "dir" && !it.missing && (

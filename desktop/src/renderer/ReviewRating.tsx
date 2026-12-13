@@ -53,7 +53,14 @@ export function ReviewRating({ epKey, rpc, disabled }: { epKey: string; rpc: Rpc
                 data-testid={`review-${k}-${n}`}
                 onClick={() => {
                   setMsg(null);
-                  setScore((s) => ({ ...s, [k]: n }));
+                  setScore((s) => {
+                    if (s[k] === n) {
+                      const next = { ...s };
+                      delete next[k];
+                      return next;
+                    }
+                    return { ...s, [k]: n };
+                  });
                 }}
               >
                 {n}

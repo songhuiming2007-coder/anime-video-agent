@@ -49,9 +49,9 @@
 .ui-search > .ui-icon { position: absolute; left: var(--space-2); top: 50%; transform: translateY(-50%); color: var(--fg-muted); pointer-events: none; }
 .ui-search .ui-input { padding-left: calc(var(--space-2) + var(--icon-sm) + var(--space-1)); height: var(--control-h); }
 .ui-search--clearable .ui-input { padding-right: calc(var(--space-2) + var(--control-h-sm)); }
-.ui-search-clear { position: absolute; right: 2px; top: 50%; transform: translateY(-50%); animation: ui-opacity-in var(--dur-press) var(--ease-out) both, ui-clear-pop var(--dur-base) var(--ease-spring-snappy) both; }
-.ui-search-clear:active:not(:disabled) { transform: translateY(-50%) scale(0.92); }
-@keyframes ui-clear-pop { from { transform: translateY(-50%) scale(0.76); } to { transform: translateY(-50%) scale(1); } }
+.ui-search-clear { position: absolute; right: 2px; top: 50%; transform: translateY(-50%) scale(1); opacity: 1; visibility: visible; transition: opacity var(--dur-press) var(--ease-out), transform var(--dur-base) var(--ease-spring-snappy), visibility 0s; }
+.ui-search-clear[data-visible="0"] { opacity: 0; visibility: hidden; pointer-events: none; transform: translateY(-50%) scale(0.76); transition: opacity var(--dur-press) var(--ease-in), transform var(--dur-exit) var(--ease-in), visibility 0s linear var(--dur-press); }
+.ui-search-clear:active:not(:disabled) { transform: translateY(-50%) scale(0.92); transition-duration: var(--dur-press); }
 .ui-seg { position: relative; display: inline-flex; padding: 2px; gap: 2px; background: var(--bg-subtle); border: 1px solid var(--border); border-radius: var(--radius-lg); }
 .ui-seg > button { position: relative; z-index: 1; height: calc(var(--control-h-sm) - 2px); padding: 0 var(--space-2); border: 0; border-radius: var(--radius-md); background: transparent; color: var(--fg-muted); font-size: var(--text-sm); cursor: pointer; transition: color var(--dur-fast) var(--ease), background-color var(--dur-fast) var(--ease), transform var(--dur-press) var(--ease); }
 .ui-seg > button:hover:not(:disabled) { color: var(--fg); }
@@ -60,7 +60,7 @@
 .ui-seg > button[aria-pressed="true"], .ui-seg > button[aria-selected="true"] { background: var(--bg-card); color: var(--fg); box-shadow: 0 0 0 1px var(--border); font-weight: var(--weight-medium); }
 .ui-seg--slide > button[aria-pressed="true"], .ui-seg--slide > button[aria-selected="true"] { background: transparent; box-shadow: none; }
 .ui-seg-thumb { position: absolute; top: 0; left: 0; border-radius: var(--radius-md); background: var(--bg-card); box-shadow: 0 0 0 1px var(--border), var(--shadow-card); pointer-events: none; z-index: 0; will-change: transform, opacity; transition: opacity var(--dur-press) var(--ease-out); }
-.ui-seg-thumb[data-ready="1"] { transition: transform var(--dur-enter) var(--ease-spring), width var(--dur-enter) var(--ease-spring), height var(--dur-enter) var(--ease-spring), opacity var(--dur-press) var(--ease-out); }
+.ui-seg-thumb[data-ready="1"] { transition: transform var(--dur-base) var(--ease-spring-snappy), width var(--dur-base) var(--ease-spring-snappy), height var(--dur-base) var(--ease-spring-snappy), opacity var(--dur-press) var(--ease-out); }
 .ui-seg-thumb[data-hidden="1"] { opacity: 0; }
 .ui-icon { width: var(--icon); height: var(--icon); flex: none; }
 .ui-icon--sm { width: var(--icon-sm); height: var(--icon-sm); }
@@ -132,7 +132,7 @@
 .ui-state--error .ui-state-detail { max-width: 48ch; font-family: var(--font-mono); color: var(--danger); overflow-wrap: anywhere; }
 .ui-state--inline { flex-direction: row; justify-content: flex-start; padding: var(--space-2) var(--space-3); text-align: left; }
 .ui-state--inline .ui-icon { width: var(--icon-sm); height: var(--icon-sm); }
-.ui-skeleton { height: 12px; border-radius: var(--radius-sm); background: var(--bg-hover); animation: ui-pulse 1.4s ease-in-out infinite; }
+.ui-skeleton { height: 12px; border-radius: var(--radius-sm); background: var(--bg-hover); animation: ui-pulse 1.5s var(--ease) infinite; }
 .ui-skeleton--sm { height: 10px; width: 42%; }
 .ui-skeleton--md { height: 12px; width: 68%; }
 .ui-skeleton--lg { height: 14px; width: 92%; }

@@ -218,7 +218,7 @@ export function PreviewPane({
       body = <TextPreview key={url} url={url} name={name} size={size} />;
       break;
     default:
-      body = <DirMeta key={url} rel={name} size={size} entries={[]} note="该类型只显示元数据" />;
+      body = <DirMeta key={url} rel={name} size={size} entries={[]} note="该类型暂不支持直接预览，只显示元数据" />;
   }
   return (
     <>
@@ -1036,7 +1036,7 @@ function ImagePreview({
                     setActivePinId((cur) => (cur === item.id ? null : item.id));
                   }}
                 >
-                  #{globalIdx}
+                  <span className="image-annot-pin-inner">#{globalIdx}</span>
                 </button>
               );
             })}

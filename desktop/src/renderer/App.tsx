@@ -62,7 +62,7 @@ import { approvalsOf, emptyStore, reduce, select, type Action, type EpisodeState
 import { CrashProbe, installTestHooks } from "./testHooks";
 import { PaneBoundary } from "./PaneBoundary";
 import { JobBar } from "./JobBar";
-import { activeJobs, isCheckNotPassed, jobStateLabel } from "../shared/jobBar";
+import { activeJobs, isCheckNotPassed, jobLabel, jobStateLabel } from "../shared/jobBar";
 import { Badge, StatusDot } from "./ui";
 
 const rpc = new RpcClient(window);
@@ -690,21 +690,24 @@ function Main() {
     if (showIdea || active === null || preview !== null || epRootEntries.length === 0) return [];
     const byName = new Map(epRootEntries.map((e) => [e.name, e]));
     const stepStr = ep?.status.ok ? ep.status.value.current_step : "";
-    const wantOrder: readonly string[] =
-      /^(06|07|08|09)/.test(stepStr)
-        ? ["06-final.mp4", "07-titles.md", "04-review.html", "02-script.md"]
-        : /^(04|05)/.test(stepStr)
+    const pendingStop = ep ? approvalsOf(ep).find((a) => a.status === "pending" && isStopType(a.type)) : undefined;
+    const stopFile = pendingStop && isStopType(pendingStop.type) ? STOP_PREVIEW[pendingStop.type].rel : null;
+    const baseOrder: readonly string[] =
+      /^(05|06|07|08|09)/.test(stepStr)
+        ? ["05-final.mp4", "07-titles.md", "04-review.html", "02-script.md"]
+        : /^(04)/.test(stepStr)
           ? ["04-review.html", "04-clips.json", "03-audio", "02-script.md"]
           : /^(03)/.test(stepStr)
             ? ["03-audio", "02-script.md", "01-topic.md"]
             : ["02-script.md", "01-topic.md", "03-audio", "04-review.html"];
+    const wantOrder: readonly string[] = stopFile ? [stopFile, ...baseOrder.filter((n) => n !== stopFile)] : baseOrder;
     const meta: Record<string, { label: string; icon: IconName; kind: "file" | "dir" }> = {
       "01-topic.md": { label: "选题 01-topic.md", icon: "file", kind: "file" },
       "02-script.md": { label: "文稿 02-script.md", icon: "pen", kind: "file" },
       "03-audio": { label: "顺听配音 03-audio", icon: "wave", kind: "dir" },
       "04-review.html": { label: "审看页 04-review.html", icon: "file", kind: "file" },
       "04-clips.json": { label: "排片 04-clips.json", icon: "file", kind: "file" },
-      "06-final.mp4": { label: "成片 06-final.mp4", icon: "film", kind: "file" },
+      "05-final.mp4": { label: "成片 05-final.mp4", icon: "film", kind: "file" },
       "07-titles.md": { label: "标题 07-titles.md", icon: "file", kind: "file" },
     };
     const out: PreviewQuickAction[] = [];
@@ -716,9 +719,10 @@ function Main() {
       if (!entry && !fromDraft) continue;
       const m = meta[name];
       if (!m) continue;
+      const stopPrefix = pendingStop && stopFile === name ? `待处理 ${pendingStop.type} · ` : "";
       out.push({
         id: name,
-        label: fromDraft ? "从草稿编辑文稿" : m.label,
+        label: fromDraft ? `${stopPrefix}从草稿编辑文稿` : `${stopPrefix}${m.label}`,
         icon: m.icon,
         onClick: () => {
           if (m.kind === "dir") {
@@ -1007,6 +1011,7 @@ function Main() {
               <>
                 <ThemeMenu
                   onChangeRepo={changeRepo}
+                  onOpenLogin={openLogin}
                   showHealthEntry={!healthSurfaced}
                   showHealth={showHealth}
                   onToggleHealth={() => setShowHealth((v) => !v)}
@@ -1099,39 +1104,51 @@ function Main() {
               rows={rows}
               onCompact={() => setPrefillReq((p) => ({ text: "/compact", n: (p?.n ?? 0) + 1 }))}
             />
-            <Composer
+            <ModelControls
               rpc={rpc}
               convKey={convKey}
-              repoGen={repoGen}
-              running={conv?.phase === "running"}
-              turnId={conv?.turnId ?? null}
-              queued={folded.queued}
-              returned={folded.returned}
-              prefillReq={prefillReq}
-              quotes={quotesByConv[convKey] ?? EMPTY_QUOTES}
-              onRemoveQuote={removeQuote}
-              onClearQuotes={clearQuotes}
-              onRestoreQuotes={restoreQuotes}
-              regionComments={regionCommentsByConv[convKey] ?? EMPTY_REGION_COMMENTS}
-              onRemoveRegionComment={removeRegionComment}
-              onClearRegionComments={clearRegionComments}
-              onRestoreRegionComments={restoreRegionComments}
-              onJumpToImage={jumpToImage}
-              focusNonce={composerFocusNonce}
-              toolbar={<ModelControls rpc={rpc} convKey={convKey} phase={conv?.phase ?? "none"} info={modelInfo(conv?.entries ?? [])} openReq={modelOpenReq} pending={conv?.pending ?? null} />}
-              onSlash={(cmd) => {
-                if (cmd === "/login") {
-                  setModelOpenReq((r) => ({ which: "login", n: (r?.n ?? 0) + 1 }));
-                  return true;
-                }
-                // D147/D149：none（存 pending）与 running（排队到回合收尾）也展开下拉；只有 starting/ending/exited 才照常发给 core
-                if (conv?.phase !== "idle" && conv?.phase !== "none" && conv?.phase !== "running") return false;
-                setModelOpenReq((r) => ({ which: cmd === "/model" ? "model" : "effort", n: (r?.n ?? 0) + 1 }));
-                return true;
-              }}
-              disabled={health?.reach !== "ok"}
-              placeholder={convKey === "idea" ? "描述本期想做什么（Enter 发送，Shift+Enter 换行）" : convKey.startsWith("proj:") ? "和 ava 定总纲与卷表、跨卷审查、总装（Enter 发送，Shift+Enter 换行）" : "告诉 ava 要做什么（Enter 发送，Shift+Enter 换行）"}
-            />
+              phase={conv?.phase ?? "none"}
+              info={modelInfo(conv?.entries ?? [])}
+              openReq={modelOpenReq}
+              pending={conv?.pending ?? null}
+              llmDegraded={readyInfo(conv?.entries ?? []).llm === "degraded"}
+            >
+              {(toolbar) => (
+                <Composer
+                  rpc={rpc}
+                  convKey={convKey}
+                  repoGen={repoGen}
+                  running={conv?.phase === "running"}
+                  turnId={conv?.turnId ?? null}
+                  queued={folded.queued}
+                  returned={folded.returned}
+                  prefillReq={prefillReq}
+                  quotes={quotesByConv[convKey] ?? EMPTY_QUOTES}
+                  onRemoveQuote={removeQuote}
+                  onClearQuotes={clearQuotes}
+                  onRestoreQuotes={restoreQuotes}
+                  regionComments={regionCommentsByConv[convKey] ?? EMPTY_REGION_COMMENTS}
+                  onRemoveRegionComment={removeRegionComment}
+                  onClearRegionComments={clearRegionComments}
+                  onRestoreRegionComments={restoreRegionComments}
+                  onJumpToImage={jumpToImage}
+                  focusNonce={composerFocusNonce}
+                  toolbar={toolbar}
+                  onSlash={(cmd) => {
+                    if (cmd === "/login") {
+                      setModelOpenReq((r) => ({ which: "login", n: (r?.n ?? 0) + 1 }));
+                      return true;
+                    }
+                    // D147/D149：none（存 pending）与 running（排队到回合收尾）也展开下拉；只有 starting/ending/exited 才照常发给 core
+                    if (conv?.phase !== "idle" && conv?.phase !== "none" && conv?.phase !== "running") return false;
+                    setModelOpenReq((r) => ({ which: cmd === "/model" ? "model" : "effort", n: (r?.n ?? 0) + 1 }));
+                    return true;
+                  }}
+                  disabled={health?.reach !== "ok"}
+                  placeholder={convKey === "idea" ? "描述本期想做什么（Enter 发送，Shift+Enter 换行）" : convKey.startsWith("proj:") ? "和 ava 定总纲与卷表、跨卷审查、总装（Enter 发送，Shift+Enter 换行）" : "告诉 ava 要做什么（Enter 发送，Shift+Enter 换行）"}
+                />
+              )}
+            </ModelControls>
           </div>
         </section>
         <Splitter
@@ -1312,7 +1329,7 @@ function HealthPanel({ health, diags, linked, onChangeRepo, onClose }: { health:
     ["纳秒无损解析", "高精度文件校验", health.losslessJson ? "正常" : "不支持（决策条只读）"],
     ["core Code Freeze", "代码写保护", health.codeFreeze.detail],
     ["UI 构建溯源", "界面构建状态", provenanceDetail(health.buildProvenance)],
-    ["数据可达性", "数据目录状态", `${health.reach}${health.reachDetail ? `：${health.reachDetail}` : ""}`],
+    ["数据可达性", "数据目录状态", `${reachLabel(health.reach)}${health.reachDetail ? `：${health.reachDetail}` : ""}`],
   ];
   return (
     <div className="health" data-testid="health-panel">
@@ -1345,6 +1362,7 @@ function HealthPanel({ health, diags, linked, onChangeRepo, onClose }: { health:
 /** 偏好设置浮层（Floating UI）：主题三档 + 6 套强调色 + 切换仓库 + 常态诊断入口；Esc 关闭且焦点回到触发按钮 */
 function ThemeMenu({
   onChangeRepo,
+  onOpenLogin,
   showHealthEntry,
   showHealth,
   onToggleHealth,
@@ -1354,6 +1372,7 @@ function ThemeMenu({
   onToggleThinkingExpanded,
 }: {
   onChangeRepo: () => void;
+  onOpenLogin: () => void;
   showHealthEntry: boolean;
   showHealth: boolean;
   onToggleHealth: () => void;
@@ -1477,6 +1496,18 @@ function ThemeMenu({
             <button
               type="button"
               className="ui-row"
+              data-testid="menu-open-login"
+              onClick={() => {
+                close();
+                onOpenLogin();
+              }}
+            >
+              <Icon name="globe" size="sm" />
+              <span className="ui-row-title">服务商登录…</span>
+            </button>
+            <button
+              type="button"
+              className="ui-row"
               data-testid="change-repo"
               onClick={() => {
                 close();
@@ -1559,6 +1590,15 @@ function PreviewRail({
 }
 
 // ---------------- 期列表 ----------------
+
+function GroupCount({ value }: { value: number }) {
+  const bump = useCountBump(value);
+  return (
+    <span className="ui-count" data-bump={bump ? "1" : undefined}>
+      {value}
+    </span>
+  );
+}
 
 /** 侧栏头部（D4）：搜索框 + 视图切换 + 期总数；视图偏好与主题同一份 localStorage 纪律（§3.3） */
 function EpisodeList({ list, active, activeProject, showIdea, onOpen, onOpenProject, onCreatedVolume, onIdea, stale, convPhase, titles, openCards, onConvChanged, onIdeaSavedCount, onIdeaFresh, onIdeaEntered }: { list: EpisodesList | null; active: string | null; activeProject: string | null; showIdea: boolean; onOpen: (k: string) => void; onOpenProject: (projKey: string) => void; onCreatedVolume: (created: CreatedEpisode) => void; onIdea: () => void; stale: boolean; convPhase: ConvSnapshot["phase"]; titles: number; openCards: number; onConvChanged: () => void; onIdeaSavedCount: (n: number) => void; onIdeaFresh: () => void; onIdeaEntered: () => void }) {
@@ -1730,7 +1770,7 @@ function EpisodeList({ list, active, activeProject, showIdea, onOpen, onOpenProj
   return (
     <div className="episodes" data-testid="episodes">
       <div className="side-head">
-        <div className={`ui-search${query ? " ui-search--clearable" : ""}`}>
+        <div className="ui-search ui-search--clearable">
           <Icon name="search" size="sm" />
           <input
             className="ui-input"
@@ -1745,17 +1785,18 @@ function EpisodeList({ list, active, activeProject, showIdea, onOpen, onOpenProj
             }}
             data-testid="ep-search"
           />
-          {query !== "" && (
-            <button
-              type="button"
-              className="ui-btn ui-btn--ghost ui-btn--sm ui-btn--icon ui-search-clear"
-              aria-label="清空搜索"
-              onClick={() => setQuery("")}
-              data-testid="ep-search-clear"
-            >
-              <Icon name="close" size="sm" />
-            </button>
-          )}
+          <button
+            type="button"
+            className="ui-btn ui-btn--ghost ui-btn--sm ui-btn--icon ui-search-clear"
+            data-visible={query !== "" ? "1" : "0"}
+            tabIndex={query !== "" ? undefined : -1}
+            aria-hidden={query === "" || undefined}
+            aria-label="清空搜索"
+            onClick={() => setQuery("")}
+            data-testid="ep-search-clear"
+          >
+            <Icon name="close" size="sm" />
+          </button>
         </div>
         <div className="side-head-row">
           <SegmentedBar activeKey={view} label="期列表视图">
@@ -1820,7 +1861,10 @@ function EpisodeList({ list, active, activeProject, showIdea, onOpen, onOpenProj
           <div className="ui-skeleton ui-skeleton--sm" />
         </div>
       )}
-      {list && query.trim() !== "" && nothing && <div className="muted">没有匹配的期</div>}
+      {list && query.trim() !== "" && nothing && <div className="side-empty">没有匹配的期或企划</div>}
+      {list && query.trim() === "" && nothing && (
+        <div className="side-empty">还没有期目：可以先在「选题」聊聊想法，或点上方「新建一期」开工。</div>
+      )}
       <div key={view} className="ui-fade-swap">
         {view === "time" && timeline(plain, projects).map((i) => (i.kind === "episode" ? row(i.e) : card(i.p)))}
         {view === "step" && (
@@ -1832,7 +1876,7 @@ function EpisodeList({ list, active, activeProject, showIdea, onOpen, onOpenProj
                     <Icon name="chevron-right" size="sm" />
                   </span>
                   {g.label}
-                  <span className="ui-count">{g.items.length}</span>
+                  <GroupCount value={g.items.length} />
                 </button>
                 <Disclosure open={!collapsed[g.key]}>
                   <div>{g.items.map((x) => row(x.e, x.label))}</div>
@@ -1846,7 +1890,7 @@ function EpisodeList({ list, active, activeProject, showIdea, onOpen, onOpenProj
                     <Icon name="chevron-right" size="sm" />
                   </span>
                   未建卷企划
-                  <span className="ui-count">{emptyProjects.length}</span>
+                  <GroupCount value={emptyProjects.length} />
                 </button>
                 <Disclosure open={!collapsed.emptyProj}>
                   <div>{emptyProjects.map((p) => card(p))}</div>
@@ -1960,7 +2004,8 @@ function Timeline({ ep, open, onToggle }: { ep: EpisodeState; open: boolean; onT
                 <span className="job-state">
                   {isCheckNotPassed(j) ? <Badge tone="warn">未通过</Badge> : <Badge tone={JOB_TONE[j.state]}>{jobStateLabel(j.state)}</Badge>}
                 </span>
-                <code>{j.command ?? j.jobId}</code>
+                <span>{jobLabel(j.command)}</span>
+                <code className="muted">{j.command ?? j.jobId}</code>
                 {j.returncode !== null && j.returncode !== 0 && <span className="muted">退出码 {j.returncode}</span>}
                 {j.durationS !== null && <span className="muted">{j.durationS}s</span>}
                 {j.noFollowupEvents && <span className="warn">未见后续进度</span>}

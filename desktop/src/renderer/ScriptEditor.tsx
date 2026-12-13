@@ -447,6 +447,7 @@ export function ScriptEditor({
 
   const doSeal = useCallback(async (call: Promise<unknown>) => {
     setBusyAction("seal");
+    setSaveMsg(null);
     setSealMsg(null);
     try {
       const r = (await call) as { bytes: number };
@@ -482,7 +483,7 @@ export function ScriptEditor({
 
   return (
     <div
-      className="editor-shell"
+      className="editor-shell ui-fade-swap"
       ref={shellRef}
       data-testid="script-editor"
       data-dirty={dirty ? "1" : "0"}
@@ -648,32 +649,40 @@ export function ScriptEditor({
           <div className="notice notice--warn voice-msg-bar ui-error-shake" data-testid="save-conflict">
             <Icon name="alert" size="sm" />
             <span>{ed.conflict ? "磁盘版本已变（可能已在别处修改），未保存。本地内容仍在编辑器里。" : "磁盘上的版本已变（agent 或别处改过）。你有未保存改动，没有自动载入。"}</span>
-            <button
-              type="button"
-              className={reloadArm ? "ui-btn ui-btn--danger ui-btn--sm" : "ui-btn ui-btn--sm"}
-              data-testid="reload-script"
-              disabled={busy || !loaded}
-              onClick={() => {
-                if (!reloadArm) {
-                  setReloadArm(true);
-                  return;
-                }
-                clearStash(epKey);
-                setStashOffer(null);
-                void load();
-              }}
-            >
-              {reloadArm ? "确认丢弃本地改动并重新载入？" : "重新载入磁盘版本"}
-            </button>
-            {reloadArm && (
+            {reloadArm ? (
+              <span className="head-end-confirm ui-confirm-enter">
+                <button
+                  type="button"
+                  className="ui-btn ui-btn--danger ui-btn--sm"
+                  data-testid="reload-script"
+                  disabled={busy || !loaded}
+                  onClick={() => {
+                    clearStash(epKey);
+                    setStashOffer(null);
+                    void load();
+                  }}
+                >
+                  确认丢弃并重读
+                </button>
+                <button
+                  type="button"
+                  className="ui-btn ui-btn--ghost ui-btn--sm"
+                  data-testid="reload-script-cancel"
+                  disabled={busy || !loaded}
+                  onClick={() => setReloadArm(false)}
+                >
+                  取消
+                </button>
+              </span>
+            ) : (
               <button
                 type="button"
-                className="ui-btn ui-btn--ghost ui-btn--sm"
-                data-testid="reload-script-cancel"
+                className="ui-btn ui-btn--sm"
+                data-testid="reload-script"
                 disabled={busy || !loaded}
-                onClick={() => setReloadArm(false)}
+                onClick={() => setReloadArm(true)}
               >
-                取消
+                重新载入磁盘版本
               </button>
             )}
           </div>
@@ -772,16 +781,7 @@ export function ScriptEditor({
         <div className="confirm-modal-actions">
           <button
             type="button"
-            className="ui-btn ui-btn--ghost ui-btn--sm"
-            data-testid="dirty-cancel"
-            disabled={busy}
-            onClick={() => onResolveSwitch?.("cancel")}
-          >
-            取消
-          </button>
-          <button
-            type="button"
-            className="ui-btn ui-btn--danger ui-btn--sm"
+            className="ui-btn ui-btn--danger ui-btn--sm confirm-modal-danger-left"
             data-testid="dirty-discard"
             disabled={busy}
             onClick={() => {
@@ -791,6 +791,15 @@ export function ScriptEditor({
             }}
           >
             丢弃改动
+          </button>
+          <button
+            type="button"
+            className="ui-btn ui-btn--ghost ui-btn--sm"
+            data-testid="dirty-cancel"
+            disabled={busy}
+            onClick={() => onResolveSwitch?.("cancel")}
+          >
+            取消
           </button>
           <button
             type="button"

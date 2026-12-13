@@ -6,7 +6,7 @@ import type { AppPrefs, AuthStatusResult, ConvEntry, ConvKey, ConvPhase, Created
 import { contextText, type ContextReading } from "../shared/convFold";
 import { CopyButton } from "./copy";
 import { FloatingPopover, FloatingTooltip } from "./floating";
-import { CheckMark, Disclosure, SegmentedBar, useCountBump, useSpinPulse } from "./motion";
+import { CheckMark, Disclosure, MOTION_EXIT, SegmentedBar, useCountBump, usePresence, useSpinPulse } from "./motion";
 import { HumanTimeReadout } from "./HumanTimeReadout";
 import { LoginModal } from "./LoginModal";
 import { NewEpisodeForm } from "./NewEpisodeForm";
@@ -125,7 +125,8 @@ export function SessionHeader({
   const asset = live ? info.scope === "asset" : pendingScope === "asset";
   const scopePending = !live && pendingScope === "asset";
   const scopeLabel =
-    info.scope === "asset" ? "素材模式" : info.scope === "pipeline" ? "流水线模式" : info.scope === "creative" ? "创作模式" : info.scope === "project" ? "企划模式" : null;
+    info.scope === "asset" ? "素材模式" : info.scope === "creative" ? "创作模式" : info.scope === "project" ? "企划模式" : null;
+  const runPresence = usePresence(running, MOTION_EXIT);
   const contextReadout = context === null ? null : contextText(context);
   const [statusOpen, setStatusOpen] = useState(false);
   const [endArmed, setEndArmed] = useState(false);
@@ -180,23 +181,11 @@ export function SessionHeader({
             )}
           />
         </span>
-        <strong className="head-title">{title}</strong>
+        <strong key={title} className="head-title ui-fade-swap">{title}</strong>
         {statusVal !== null && (
           <>
             <span className="head-sep" aria-hidden="true">·</span>
-            <span className="head-step" data-testid="current-step">{statusVal.current_step}</span>
-            {statusVal.advisories.length > 0 && (
-              <button
-                type="button"
-                className="ui-badge ui-badge--warn head-badge-btn"
-                aria-expanded={statusOpen}
-                aria-controls={detailsId}
-                onClick={() => setStatusOpen((o) => !o)}
-                data-testid="status-advisory-count"
-              >
-                {statusVal.advisories.length} 条提示
-              </button>
-            )}
+            <span key={statusVal.current_step} className="head-step ui-fade-swap" data-testid="current-step">{statusVal.current_step}</span>
             <button
               type="button"
               className="ui-btn ui-btn--ghost ui-btn--sm"
@@ -205,6 +194,11 @@ export function SessionHeader({
               onClick={() => setStatusOpen((o) => !o)}
               data-testid="status-toggle"
             >
+              {statusVal.advisories.length > 0 && (
+                <span className="ui-badge ui-badge--warn" data-testid="status-advisory-count">
+                  {statusVal.advisories.length} 条提示
+                </span>
+              )}
               详情
               <span className="ui-chev" data-open={statusOpen ? "1" : "0"}>
                 <Icon name="chevron-right" size="sm" />
@@ -217,13 +211,13 @@ export function SessionHeader({
             {scopeLabel}
           </span>
         )}
-        {info.otherSessions > 0 && (
+        {!leftOpen && info.otherSessions > 0 && (
           onShowSessions ? (
             <button
               type="button"
               className="ui-btn ui-btn--ghost ui-btn--sm head-other-sessions"
               data-testid="other-sessions"
-              title="在侧栏查看该期的全部历史会话"
+              title="展开侧栏查看该期的全部历史会话"
               onClick={onShowSessions}
             >
               该期还有 {info.otherSessions} 个会话
@@ -251,7 +245,11 @@ export function SessionHeader({
             </span>
           )
         )}
-        {running && <span className="ui-spinner" data-testid="session-running" />}
+        {runPresence.mounted && (
+          <span ref={runPresence.ref} className="head-running-wrap" data-status={runPresence.status}>
+            <span className="ui-spinner" data-testid={running ? "session-running" : undefined} />
+          </span>
+        )}
         <span className="spacer" />
         {contextReadout !== null && (
           <FloatingPopover
@@ -297,7 +295,7 @@ export function SessionHeader({
                       onCompact();
                     }}
                   >
-                    压缩上下文（/compact）
+                    填入 /compact
                   </button>
                 )}
               </>
@@ -446,9 +444,14 @@ export function SessionHeader({
           )
         )}
         {health && !health.isPackaged && (
-          <span className="ui-badge ui-badge--warn" data-testid="dev-build">
-            DEV
-          </span>
+          <FloatingTooltip
+            label="开发构建（未打包），可按 ⌘⌥I 打开开发者工具"
+            renderTrigger={(tip) => (
+              <span ref={tip.ref} {...tip.props} className="ui-badge ui-badge--warn" data-testid="dev-build">
+                DEV
+              </span>
+            )}
+          />
         )}
         {canRefresh && (
           <FloatingTooltip
@@ -967,7 +970,26 @@ export function groupModelsBySource(
   return { allGroups, filteredGroups };
 }
 
-export function ModelControls({ rpc, convKey, phase, info, openReq = null, pending = null }: { rpc: RpcClient; convKey: ConvKey; phase: ConvPhase; info: ModelInfo | null; openReq?: ModelOpenReq | null; pending?: { model?: string; effort?: string } | null }) {
+export function ModelControls({
+  rpc,
+  convKey,
+  phase,
+  info,
+  openReq = null,
+  pending = null,
+  llmDegraded = false,
+  children,
+}: {
+  rpc: RpcClient;
+  convKey: ConvKey;
+  phase: ConvPhase;
+  info: ModelInfo | null;
+  openReq?: ModelOpenReq | null;
+  pending?: { model?: string; effort?: string } | null;
+  llmDegraded?: boolean;
+  /** 可选 render prop：包裹 Composer 使输入框内 Shift+Tab 原生冒泡至此处循环推理强度（100% 遵守 TG-10） */
+  children?: (toolbar: ReactNode) => ReactNode;
+}) {
   // D149：running 也可用（core 排队到回合收尾执行，下个回合生效）；D147：none 也可用（存 pending，首条消息带出）。
   const usable = modelCtlUsable(phase);
   const rawPendingModel = pending?.model ?? null;
@@ -994,6 +1016,20 @@ export function ModelControls({ rpc, convKey, phase, info, openReq = null, pendi
   const [sourceFilter, setSourceFilter] = useState<string | null>(null);
   const [warn, setWarn] = useState<string | null>(null);
   const [hoverEffort, setHoverEffort] = useState<string | null>(null);
+  const [switching, setSwitching] = useState<"model" | "effort" | null>(null);
+  const [effortPulse, setEffortPulse] = useState(false);
+  const effortPulseRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => {
+    if (effortPulseRef.current !== null) clearTimeout(effortPulseRef.current);
+  }, []);
+  const pulseEffort = () => {
+    setEffortPulse(true);
+    if (effortPulseRef.current !== null) clearTimeout(effortPulseRef.current);
+    effortPulseRef.current = setTimeout(() => {
+      effortPulseRef.current = null;
+      setEffortPulse(false);
+    }, 220);
+  };
   // A2：用户显式通过「设为默认」持久化的跨会话默认配置
   const [prefs, setPrefs] = useState<AppPrefs>({ defaultModel: null, defaultEffort: null });
   const [prefNotice, setPrefNotice] = useState<string | null>(null);
@@ -1109,9 +1145,14 @@ export function ModelControls({ rpc, convKey, phase, info, openReq = null, pendi
   const hint = modelCtlHint(phase);
   const popNote = modelPopNote(phase);
   const after = (r: unknown) => {
+    setSwitching(null);
     const res = r as { ok?: boolean; text?: string; warn?: string } | null;
     if (res && res.ok === false) { setErr(res.text ?? "切换失败"); setWarn(null); }
     else { setErr(null); setWarn(res?.warn ?? null); }  // D148：不在代理列表的模型切换成功也带回 warn
+  };
+  const onCmdErr = (e2: unknown) => {
+    setSwitching(null);
+    setErr(errText(e2));
   };
   const openModel = () => {
     setEffortOpen(false);
@@ -1148,21 +1189,11 @@ export function ModelControls({ rpc, convKey, phase, info, openReq = null, pendi
     `${activeModel ?? "默认模型"}${activeSource ? ` · 来源：${activeSource.label}` : ""} · ${
       info?.modelSource === "session" || pendingModel !== null ? "本会话生效" : savedDefaultModel !== null ? "新会话默认" : "默认"
     }`;
-  const effortTooltip = hint ?? "推理强度（本会话生效，Shift+Tab 循环）";
+  const effortTooltip = hint ?? "推理强度（本会话生效，输入框按 Shift+Tab 可直接循环）";
   const providerCount = authStatus?.providers.length ?? 0;
-  return (
-    <>
-    <div className="model-controls" data-testid="model-controls" onKeyDown={(e) => {
-      if (!e.nativeEvent.isTrusted) return;
-      if (!usable || e.key !== "Tab" || !e.shiftKey) return;
-      // 仅在推理强度按钮或分段选择器内拦截 Shift+Tab 循环，避免劫持其他按钮/弹层的反向焦点移动
-      const tgt = e.target as HTMLElement | null;
-      if (!tgt?.closest("[data-testid=effort-btn], [data-testid=effort-seg-bar]")) return;
-      const next = nextEffort(supportedEfforts, currentEffort);
-      if (next === null || next === currentEffort) return;
-      e.preventDefault();
-      void rpc.call("conv.command", { convKey, name: "thinking", arg: next }).then(after, (e2) => setErr(errText(e2)));
-    }}>
+  const showToolbarLogin = llmDegraded || (authStatus !== null && authStatus.connected_count === 0);
+  const toolbarNode = (
+    <div className="model-controls" data-testid="model-controls">
       <div className="model-ctl model-ctl--model">
         <FloatingPopover
           open={modelOpen}
@@ -1190,7 +1221,7 @@ export function ModelControls({ rpc, convKey, phase, info, openReq = null, pendi
               disabled={!usable}
               title={modelTooltip}
             >
-              <Icon name="chip" size="sm" />
+              {switching === "model" ? <span className="ui-spinner" /> : <Icon name="chip" size="sm" />}
               {activeSource && activeSource.id !== "default" && (
                 <span className="ui-badge model-ctl-source" data-testid="model-source-badge">
                   {activeSource.shortLabel}
@@ -1219,6 +1250,11 @@ export function ModelControls({ rpc, convKey, phase, info, openReq = null, pendi
                 >
                   <Icon name="globe" size="sm" />
                   服务商登录
+                  {(authStatus?.connected_count ?? 0) > 0 && (
+                    <span className="ui-count" data-testid="login-connected-count" data-bump={loginCountBump ? "1" : undefined}>
+                      {authStatus?.connected_count}
+                    </span>
+                  )}
                 </button>
               </div>
               {popNote !== null && <div className="muted model-pop-note" data-testid="model-pop-note">{popNote}</div>}
@@ -1241,7 +1277,7 @@ export function ModelControls({ rpc, convKey, phase, info, openReq = null, pendi
               )}
               {warn !== null && <div className="warn model-pop-warn" data-testid="model-pop-warn">{warn}</div>}
               {models !== null && models.length > 0 && (
-                <div className={`ui-search model-pop-search${modelQuery ? " ui-search--clearable" : ""}`}>
+                <div className="ui-search ui-search--clearable model-pop-search">
                   <Icon name="search" size="sm" />
                   <input
                     ref={searchRef}
@@ -1269,23 +1305,25 @@ export function ModelControls({ rpc, convKey, phase, info, openReq = null, pendi
                         if (!picked) return;
                         e.preventDefault();
                         setModelOpen(false);
-                        void rpc.call("conv.command", { convKey, name: "model", arg: picked.id }).then(after, (e2) => setErr(errText(e2)));
+                        setSwitching("model");
+                        void rpc.call("conv.command", { convKey, name: "model", arg: picked.id }).then(after, onCmdErr);
                       }
                     }}
                   />
-                  {modelQuery !== "" && (
-                    <button
-                      type="button"
-                      className="ui-btn ui-btn--ghost ui-btn--sm ui-btn--icon ui-search-clear"
-                      aria-label="清空模型筛选"
-                      onClick={() => {
-                        setModelQuery("");
-                        searchRef.current?.focus();
-                      }}
-                    >
-                      <Icon name="close" size="sm" />
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    className="ui-btn ui-btn--ghost ui-btn--sm ui-btn--icon ui-search-clear"
+                    data-visible={modelQuery !== "" ? "1" : "0"}
+                    tabIndex={modelQuery !== "" ? undefined : -1}
+                    aria-hidden={modelQuery === "" || undefined}
+                    aria-label="清空模型筛选"
+                    onClick={() => {
+                      setModelQuery("");
+                      searchRef.current?.focus();
+                    }}
+                  >
+                    <Icon name="close" size="sm" />
+                  </button>
                 </div>
               )}
               {modelGroups.length > 1 && (
@@ -1356,7 +1394,8 @@ export function ModelControls({ rpc, convKey, phase, info, openReq = null, pendi
                               onClick={(e) => {
                                 if (!e.nativeEvent.isTrusted) return;
                                 setModelOpen(false);
-                                void rpc.call("conv.command", { convKey, name: "model", arg: m }).then(after, (e2) => setErr(errText(e2)));
+                                setSwitching("model");
+                                void rpc.call("conv.command", { convKey, name: "model", arg: m }).then(after, onCmdErr);
                               }}
                             >
                               <span className="ui-row-title">{item.displayModel}</span>
@@ -1383,7 +1422,8 @@ export function ModelControls({ rpc, convKey, phase, info, openReq = null, pendi
                             if (!e.nativeEvent.isTrusted) return;
                             const val = modelQuery.trim();
                             setModelOpen(false);
-                            void rpc.call("conv.command", { convKey, name: "model", arg: val }).then(after, (e2) => setErr(errText(e2)));
+                            setSwitching("model");
+                            void rpc.call("conv.command", { convKey, name: "model", arg: val }).then(after, onCmdErr);
                           }}
                         >
                           直接切换为「{modelQuery.trim()}」
@@ -1401,7 +1441,8 @@ export function ModelControls({ rpc, convKey, phase, info, openReq = null, pendi
                   onClick={(e) => {
                     if (!e.nativeEvent.isTrusted) return;
                     setModelOpen(false);
-                    void rpc.call("conv.command", { convKey, name: "model", arg: "default" }).then(after, (e2) => setErr(errText(e2)));
+                    setSwitching("model");
+                    void rpc.call("conv.command", { convKey, name: "model", arg: "default" }).then(after, onCmdErr);
                   }}
                 >
                   <span className="ui-row-title">恢复默认模型</span>
@@ -1423,7 +1464,8 @@ export function ModelControls({ rpc, convKey, phase, info, openReq = null, pendi
                     e.preventDefault();
                     setCustomModel(val);
                     setModelOpen(false);
-                    void rpc.call("conv.command", { convKey, name: "model", arg: val }).then(after, (e2) => setErr(errText(e2)));
+                    setSwitching("model");
+                    void rpc.call("conv.command", { convKey, name: "model", arg: val }).then(after, onCmdErr);
                   }}
                 />
                 <button
@@ -1434,7 +1476,8 @@ export function ModelControls({ rpc, convKey, phase, info, openReq = null, pendi
                   onClick={(e) => {
                     if (!e.nativeEvent.isTrusted) return;
                     setModelOpen(false);
-                    void rpc.call("conv.command", { convKey, name: "model", arg: customModel.trim() }).then(after, (e2) => setErr(errText(e2)));
+                    setSwitching("model");
+                    void rpc.call("conv.command", { convKey, name: "model", arg: customModel.trim() }).then(after, onCmdErr);
                   }}
                 >
                   切换
@@ -1528,16 +1571,21 @@ export function ModelControls({ rpc, convKey, phase, info, openReq = null, pendi
                   className="ui-btn ui-btn--ghost ui-btn--sm model-ctl-btn"
                   data-testid="effort-btn"
                   data-source={pendingEffort !== null ? "session" : savedDefaultEffort !== null ? "default" : info?.effortSource ?? ""}
+                  data-pulse={effortPulse ? "1" : undefined}
                   aria-expanded={effortOpen}
                   disabled={!usable}
                 >
-                  <span className="effort-meter" data-testid="effort-meter" data-level={meterLevel} aria-hidden="true">
-                    <span className="effort-meter-bar effort-meter-bar--1" data-active={meterLevel >= 1 ? "1" : "0"} />
-                    <span className="effort-meter-bar effort-meter-bar--2" data-active={meterLevel >= 2 ? "1" : "0"} />
-                    <span className="effort-meter-bar effort-meter-bar--3" data-active={meterLevel >= 3 ? "1" : "0"} />
-                    <span className="effort-meter-bar effort-meter-bar--4" data-active={meterLevel >= 4 ? "1" : "0"} />
-                    <span className="effort-meter-bar effort-meter-bar--5" data-active={meterLevel >= 5 ? "1" : "0"} />
-                  </span>
+                  {switching === "effort" ? (
+                    <span className="ui-spinner" />
+                  ) : (
+                    <span className="effort-meter" data-testid="effort-meter" data-level={meterLevel} aria-hidden="true">
+                      <span className="effort-meter-bar effort-meter-bar--1" data-active={meterLevel >= 1 ? "1" : "0"} />
+                      <span className="effort-meter-bar effort-meter-bar--2" data-active={meterLevel >= 2 ? "1" : "0"} />
+                      <span className="effort-meter-bar effort-meter-bar--3" data-active={meterLevel >= 3 ? "1" : "0"} />
+                      <span className="effort-meter-bar effort-meter-bar--4" data-active={meterLevel >= 4 ? "1" : "0"} />
+                      <span className="effort-meter-bar effort-meter-bar--5" data-active={meterLevel >= 5 ? "1" : "0"} />
+                    </span>
+                  )}
                   <span
                     key={currentEffort ?? info?.effort ?? "default"}
                     className="model-ctl-label ui-fade-swap"
@@ -1586,7 +1634,9 @@ export function ModelControls({ rpc, convKey, phase, info, openReq = null, pendi
                         onClick={(e) => {
                           if (!e.nativeEvent.isTrusted) return;
                           setEffortOpen(false);
-                          void rpc.call("conv.command", { convKey, name: "thinking", arg: v }).then(after, (e2) => setErr(errText(e2)));
+                          setSwitching("effort");
+                          pulseEffort();
+                          void rpc.call("conv.command", { convKey, name: "thinking", arg: v }).then(after, onCmdErr);
                         }}
                       >
                         {EFFORT_LABELS[v] ?? v}
@@ -1607,7 +1657,9 @@ export function ModelControls({ rpc, convKey, phase, info, openReq = null, pendi
                   onClick={(e) => {
                     if (!e.nativeEvent.isTrusted) return;
                     setEffortOpen(false);
-                    void rpc.call("conv.command", { convKey, name: "thinking", arg: "default" }).then(after, (e2) => setErr(errText(e2)));
+                    setSwitching("effort");
+                    pulseEffort();
+                    void rpc.call("conv.command", { convKey, name: "thinking", arg: "default" }).then(after, onCmdErr);
                   }}
                 >
                   <span className="ui-row-title">跟随模型默认</span>
@@ -1664,34 +1716,36 @@ export function ModelControls({ rpc, convKey, phase, info, openReq = null, pendi
           }}
         />
       </div>
-      <div className="model-ctl model-ctl--login">
-        <FloatingTooltip
-          label={providerCount > 0 ? `模型服务商登录（已支持 ${providerCount} 家服务商）` : "模型服务商登录"}
-          renderTrigger={(tip) => (
-            <button
-              type="button"
-              ref={tip.ref}
-              {...tip.props}
-              className="ui-btn ui-btn--ghost ui-btn--sm model-ctl-btn login-ctl-btn"
-              data-testid="login-btn"
-              onClick={(e) => {
-                if (!e.nativeEvent.isTrusted) return;
-                setModelOpen(false);
-                setEffortOpen(false);
-                setLoginOpen(true);
-              }}
-            >
-              <Icon name="globe" size="sm" />
-              <span className="model-ctl-label">登录</span>
-              {(authStatus?.connected_count ?? 0) > 0 && (
-                <span className="ui-count" data-testid="login-connected-count" data-bump={loginCountBump ? "1" : undefined}>
-                  {authStatus?.connected_count}
-                </span>
-              )}
-            </button>
-          )}
-        />
-      </div>
+      {showToolbarLogin && (
+        <div className="model-ctl model-ctl--login ui-confirm-enter">
+          <FloatingTooltip
+            label={providerCount > 0 ? `模型服务商登录（已支持 ${providerCount} 家服务商）` : "模型服务商登录"}
+            renderTrigger={(tip) => (
+              <button
+                type="button"
+                ref={tip.ref}
+                {...tip.props}
+                className="ui-btn ui-btn--ghost ui-btn--sm model-ctl-btn login-ctl-btn"
+                data-testid="login-btn"
+                onClick={(e) => {
+                  if (!e.nativeEvent.isTrusted) return;
+                  setModelOpen(false);
+                  setEffortOpen(false);
+                  setLoginOpen(true);
+                }}
+              >
+                <Icon name="globe" size="sm" />
+                <span className="model-ctl-label">登录</span>
+                {(authStatus?.connected_count ?? 0) > 0 && (
+                  <span className="ui-count" data-testid="login-connected-count" data-bump={loginCountBump ? "1" : undefined}>
+                    {authStatus?.connected_count}
+                  </span>
+                )}
+              </button>
+            )}
+          />
+        </div>
+      )}
       {err !== null && !modelOpen && (
         <span className="warn model-ctl-err ui-error-shake" data-testid="model-ctl-err" title={err}>
           <span>{err}</span>
@@ -1709,17 +1763,37 @@ export function ModelControls({ rpc, convKey, phase, info, openReq = null, pendi
         </span>
       )}
     </div>
-    <LoginModal
-      open={loginOpen}
-      rpc={rpc}
-      initialStatus={authStatus}
-      preferredProvider={activeSource?.id && !activeSource.id.startsWith("default") ? activeSource.id : undefined}
-      onClose={() => setLoginOpen(false)}
-      onAuthChanged={(next) => {
-        setAuthStatus(next);
-        if (usable) fetchModels();
-      }}
-    />
+  );
+  return (
+    <>
+      <div
+        className="model-controls-scope"
+        onKeyDown={(e) => {
+          if (!e.nativeEvent.isTrusted) return;
+          if (!usable || e.key !== "Tab" || !e.shiftKey) return;
+          const tgt = e.target as HTMLElement | null;
+          if (!tgt?.closest("[data-testid=composer-input], [data-testid=effort-btn], [data-testid=effort-seg-bar]")) return;
+          const next = nextEffort(supportedEfforts, currentEffort);
+          if (next === null || next === currentEffort) return;
+          e.preventDefault();
+          setSwitching("effort");
+          pulseEffort();
+          void rpc.call("conv.command", { convKey, name: "thinking", arg: next }).then(after, onCmdErr);
+        }}
+      >
+        {children ? children(toolbarNode) : toolbarNode}
+      </div>
+      <LoginModal
+        open={loginOpen}
+        rpc={rpc}
+        initialStatus={authStatus}
+        preferredProvider={activeSource?.id && !activeSource.id.startsWith("default") ? activeSource.id : undefined}
+        onClose={() => setLoginOpen(false)}
+        onAuthChanged={(next) => {
+          setAuthStatus(next);
+          if (usable) fetchModels();
+        }}
+      />
     </>
   );
 }

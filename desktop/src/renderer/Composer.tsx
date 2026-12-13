@@ -113,7 +113,7 @@ export function Composer({
   /** UX：防误丢——/compact 预填覆写前保留原草稿、清空引用或批注后提供 5 秒行内撤销 */
   const [undoBanner, setUndoBanner] = useState<
     | { kind: "draft"; text: string }
-    | { kind: "quotes"; convKey: ConvKey; items: readonly QuoteDraft[] }
+    | { kind: "quotes"; convKey: ConvKey; items: readonly QuoteDraft[]; single?: boolean }
     | { kind: "annots"; convKey: ConvKey; items: readonly DraftRegionComment[]; single?: boolean }
     | null
   >(null);
@@ -303,7 +303,10 @@ export function Composer({
                   className="ui-btn ui-btn--ghost ui-btn--sm ui-btn--icon composer-quote-del"
                   aria-label="移除该条引用"
                   data-testid="composer-quote-remove"
-                  onClick={() => onRemoveQuote?.(q.id)}
+                  onClick={() => {
+                    onRemoveQuote?.(q.id);
+                    armUndo({ kind: "quotes", convKey, items: [q], single: true });
+                  }}
                 >
                   <Icon name="close" size="sm" />
                 </button>
@@ -380,7 +383,9 @@ export function Composer({
               {undoBanner.kind === "draft"
                 ? "已暂存之前的未发送草稿"
                 : undoBanner.kind === "quotes"
-                  ? `已清空 ${undoBanner.items.length} 段引用`
+                  ? undoBanner.single
+                    ? "已移除 1 段引用"
+                    : `已清空 ${undoBanner.items.length} 段引用`
                   : undoBanner.single
                     ? "已移除 1 处图片批注"
                     : `已清空 ${undoBanner.items.length} 处图片批注`}
