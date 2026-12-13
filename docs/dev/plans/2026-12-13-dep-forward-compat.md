@@ -2,7 +2,7 @@
 
 > 对应问题单：`D184`（`openrsync` 中文路径 `UnicodeDecodeError`）、`N4`（ONNX 固定 CPU）、`N11`（Python 3.15 上界）  
 > 关联 ADR：`ADR-0001`、`ADR-0002`、`ADR-0003`、`ADR-0006`、`ADR-0014`、`ADR-0021`  
-> 状态：施工中（2026-12-13）
+> 状态：已施工·机检通过（待独立 Review 与文档人审，2026-12-13）
 
 ---
 
@@ -184,9 +184,9 @@ cd desktop && npm ci && npm run typecheck && npm run test && npm run build
 
 ## 九、完成判定
 
-- [ ] 阶段 A–F 全部落地并按职责拆分为原子提交
-- [ ] 所有新增/修改纯函数测试完成变异检验且全绿
-- [ ] `uv lock --check` 与全量 `uv run pytest -q` 通过
-- [ ] `cd desktop && npm run typecheck && npm run test && npm run build` 通过
-- [ ] `./pipeline/preflight.sh` 与 `./pipeline/preflight.sh --tools` 实跑并核对探针输出
-- [ ] `docs/dev/DEPENDENCY-SOP.md` 与所有文档改动列明待人审清单
+- [x] 阶段 A–F 全部落地并按职责拆分为原子提交
+- [x] 所有新增/修改纯函数测试完成变异检验且全绿
+- [x] `uv lock --check` 与全量 `uv run pytest -q` 通过
+- [x] `cd desktop && npm run typecheck && npm run test && npm run build` 通过
+- [x] `./pipeline/preflight.sh` 与 `./pipeline/preflight.sh --tools` 实跑并核对探针输出
+- [x] `docs/dev/DEPENDENCY-SOP.md` 与所有文档改动列明待人审清单
