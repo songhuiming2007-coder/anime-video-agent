@@ -2,7 +2,7 @@
 
 > 对应问题单：`D184`（`openrsync` 中文路径 `UnicodeDecodeError`）、`N4`（ONNX 固定 CPU）、`N11`（Python 3.15 上界）  
 > 关联 ADR：`ADR-0001`、`ADR-0002`、`ADR-0003`、`ADR-0006`、`ADR-0014`、`ADR-0021`  
-> 状态：已施工·机检通过（待独立 Review 与文档人审，2026-12-13）
+> 状态：已施工·完成红队整改复验（待复审与文档人审，2026-12-13）
 
 ---
 
@@ -44,7 +44,7 @@
 | **`mlx-audio`（ADR-0002）** | PyPI 最新 `0.6.10`（依赖 `transformers>=5.14.0`），`uv.lock` 为 `0.4.6`；ADR-0002 已被 ADR-0006 取代（主用 Qwen3-TTS），本地无 MLX 权重实测 | 缺 Apple Silicon 真机配音回读实测 | 维持 `mlx-audio>=0.4.6` 与锁版本，SOP 明确升级验真门禁 |
 | **ONNX CPU 绑定（N4）** | `faces.py`、`vindex.py`、`tools/motion_decompose.py` 均显式传 `providers=["CPUExecutionProvider"]` | 若将来误启 CoreML 会使标定阈值静默失效 | 增加静态守卫禁止源码引入 `CoreMLExecutionProvider` |
 | **Pillow 13 弃用/移除 API** | PyPI `pillow 13.0.0` 已发布；仓内发现 7 处已弃用/待移除调用：`Image.LANCZOS` / `Image.BILINEAR`（`vision.py`×3、`cover.py`、`vindex.py`）与 `Image.fromarray(..., mode=...)`（`motion_decompose.py`×2） | 升 Pillow 13 即崩或报大量弃用告警 | 本轮全部迁移至 `Image.Resampling.*` 与无 `mode=` 形态，并加静态守卫 |
-| **`paths.py` HF 缓存检查** | `huggingface-hub 2.7.0` 已发布（`uv.lock` 为 `1.26.0`）；`paths.py` 直接访问 `_hf.HF_HUB_CACHE`，若未来重命名会抛无指引 `AttributeError` | 私有常量直接属性访问缺乏防御 | 改为 `getattr` + 明确告警/校验 |
+| **`paths.py` HF 缓存检查** | `huggingface-hub 2.7.0` 已发布（`uv.lock` 为 `1.26.0`）；`paths.py` 直接访问 `_hf.HF_HUB_CACHE`，若未来重命名会抛无指引 `AttributeError` | 私有常量直接属性访问缺乏防御 | 改为 `_check_hf_cache_guard`：属性缺失或为空时当场 `SystemExit`（绝不静默放行），并补 `tests/test_paths.py` 三态单测 |
 
 ### 3.2 系统二进制与本机工具链
 
@@ -99,17 +99,14 @@
 ## 四、分步改造清单（文件与原文锚点）
 
 ### 阶段 A：FFmpeg 运行时能力探测与桌面 PATH 适配
-- **新增** `pipeline/ffmpeg_env.py`（`resolve_ffmpeg`、`resolve_ffprobe`、`has_filter`、`filter_script_flag`、`ffmpeg_binary_sig`、`probe_toolchain_capabilities`、CLI `--check` / `--json`）。
-- `pipeline/shots.py`：锚点 `def _extract_cmd(` 与 `"-/filter:v", str(filter_script),` → 支持注入 `filter_flag`，默认按 `ffmpeg_env.filter_script_flag()` 探测。
-- `pipeline/subtitle_metrics.py`：锚点 `def _ffmpeg_sig() -> str:` 与 `subprocess.run(["ffmpeg", "-nostdin"` → 改为调用 `ffmpeg_env.resolve_ffmpeg(require_libass=True)` 与 `ffmpeg_binary_sig()`。
-- `pipeline/check_script.py`：锚点 `def _subtitle_px_fn():` → 使用 `ffmpeg_env.resolve_ffmpeg(require_libass=True)` 判断 `libass` 能力。
-- `pipeline/render.py`：锚点 `def _extract_loudnorm_json(stderr: str) -> dict:` 改为匹配含 `"input_i"` 的 JSON 块；终混 `ass=` 路径调用 `ffmpeg_env.resolve_ffmpeg(require_libass=True)`。
-- `pipeline/qc.py` 与 `tools/motion_render.py`：锚点 `r"black_start:([\d.]+) black_end:([\d.]+)"` → 改为 `r"black_start:\s*([\d.]+)\s+black_end:\s*([\d.]+)"`。
+- **新增** `pipeline/ffmpeg_env.py`（`resolve_ffmpeg`、`resolve_ffprobe`、`ffmpeg_cmd_name`、`ffprobe_cmd_name`、`has_filter`、`filter_script_flag`、`ffmpeg_binary_sig`、`extract_loudnorm_json`、`parse_blackdetect`、`probe_toolchain_capabilities`、CLI `--check` / `--json`）；混装场景对 `default_ff` 与 `libass_ff` 双端验真，滤镜探针免疫前导告警，`extract_loudnorm_json` 支持嵌套 JSON / 必选键校验 / 尾部取块。
+- 全仓运行时接线：`pipeline/shots.py`（`_extract_cmd` 同步使用 `ffmpeg_cmd_name` 与 `filter_script_flag`）、`pipeline/subtitle_metrics.py`、`pipeline/check_script.py`、`pipeline/render.py`、`pipeline/assemble.py`、`pipeline/qc.py`、`pipeline/bgm.py`（含 `extract_loudnorm_json` 迁移）、`pipeline/acquire.py`、`pipeline/asr.py`、`pipeline/cover.py`、`pipeline/ingest.py`、`pipeline/music_sync.py`、`pipeline/review.py`、`pipeline/tts.py`、`tools/motion_render.py` 统一收口 `ffmpeg_cmd_name()` / `ffprobe_cmd_name()` 与 `parse_blackdetect()`。
+- 字幕/章节测试同步接线：`tests/test_subtitle_metrics.py` 与 `tests/test_chapters.py` 改用 `ffmpeg_env.resolve_ffmpeg(require_libass=True)` / `ffmpeg_cmd_name(require_libass=True)`。
 - `desktop/src/host/spawner.ts`：
-  - 锚点 `const path = homebrewPath ? "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin"` → 前置 `/opt/homebrew/opt/ffmpeg-full/bin`（仍在系统四目录之后）以兼容 FFmpeg 9 keg-only `ffmpeg-full`；
+  - 锚点 `const path = homebrewPath ? "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin"` → 前置 `/opt/homebrew/opt/ffmpeg-full/bin`（仍在系统四目录之后；桌面端仅面向 Apple Silicon `mac arm64`）；
   - 锚点 `case "CHECK_SCRIPT":` → 显式设 `homebrewPath: true`，避免桌面端静默跳过 `subtitle_metrics`。
   - 同步更新 `desktop/tests/host/spawner.test.ts` 与 `desktop/tests/host/sessions.test.ts` 的 PATH 断言。
-- **新增测试**：`tests/test_ffmpeg_env.py`；补充 `tests/test_render.py`、`tests/test_qc.py`、`tests/test_shots.py`。
+- **新增/补充测试**：`tests/test_ffmpeg_env.py`、`tests/test_render.py`、`tests/test_bgm.py`、`tests/test_shots.py`。
 
 ### 阶段 B：D184 `openrsync` 修复、YouTube EJS 诊断、Pillow 13 与 OCR 加固
 - `pipeline/cloud.py`：锚点 `return subprocess.run(cmd, capture_output=True, text=True)`（`run_rsync`）与 `_ssh`、`subprocess.run([*ssh_base(), ...])` → 全部显式加 `encoding="utf-8", errors="replace"`。
@@ -117,12 +114,12 @@
 - `pipeline/agent/vision.py`、`pipeline/cover.py`、`pipeline/vindex.py`：所有 `Image.LANCZOS` / `Image.BILINEAR` → `Image.Resampling.*`。
 - `tools/motion_decompose.py`：锚点 `Image.fromarray(np.dstack([rgb_u8, a_u8]), mode="RGBA")` 与 `Image.fromarray(normal_rgb, mode="RGB")` → 移除已弃用 `mode=` 参数。
 - `pipeline/agent/ocr.py` 与 `pipeline/agent/ocr_vision.swift`：补 UTF-8 容错编码与参数个数保护。
-- `pipeline/paths.py`：锚点 `_hf = sys.modules.get("huggingface_hub.constants")` → 安全读取 `getattr(_hf, "HF_HUB_CACHE", None)`。
+- `pipeline/paths.py`：锚点 `_hf = sys.modules.get("huggingface_hub.constants")` → 抽为 `_check_hf_cache_guard`，模块提前导入但属性缺失时当场 `SystemExit`（绝不静默放行）。
 - `tools/motion_render.py`：锚点 `from playwright.sync_api import sync_playwright` → 缺失时给出可执行安装指引。
 - **补充测试**：`tests/test_cloud.py`、`tests/test_acquire.py`、`tests/test_paths.py`（及对应变异检验）。
 
 ### 阶段 C：Colab 云端依赖单一真源与缓存指纹校验
-- `tools/colab_worker.py`：新增 `COLAB_CLOUD_PACKAGES`、`COLAB_VENV_MANIFEST_NAME`、`build_colab_pip_install_argv`、`colab_venv_spec_hash`、`validate_venv_manifest`、`ensure_colab_venv`。
+- `tools/colab_worker.py`：新增 `COLAB_CLOUD_PACKAGES`、`COLAB_VENV_MANIFEST_NAME`、`build_colab_pip_install_argv`、`colab_venv_spec_hash`、`validate_venv_manifest`、`ensure_colab_venv`；`ensure_colab_flash_attn` 无 `uv` 时回落 `venv_python -m pip` 且回滚卸载受异常保护；`probe_host_runtime_abi` 超时 60s 且失败不静默吞错、禁止覆盖 Drive 缓存或空 ABI 判等价；`restore_colab_venv_cache` 透传 `venv_name`；`write_venv_manifest` 置于 `_run_smoke()`（含 `sentence_transformers`/`huggingface_hub`/`pipeline` 与损坏 `flash_attn` 拦截）通过之后。
 - `pipeline/cloud_colab_cli.py`：锚点 `def build_colab_remote_bootstrap_script(` → 委托 `colab_worker.ensure_colab_venv(...)`。
 - `tools/ava_colab_bootstrap.ipynb`：Cell 1 第 3 步恢复/构建 venv 段 → 委托 `colab_worker.ensure_colab_venv(...)`。
 - **补充测试**：`tests/test_colab_worker.py`、`tests/test_cloud_colab_cli.py`（及变异检验）。
@@ -134,10 +131,11 @@
 ### 阶段 E：自动化守卫、`preflight.sh` 与 CI 加固
 - `pipeline/preflight.sh`：修复 `ffmpeg` / `ffmpeg-full` 提示与探测、增加 `fc-match` 检查与 `--tools` 扩展诊断模式。
 - `tests/test_repo_guards.py`：新增 6 项静态守卫（直接第三方导入全覆盖、禁废弃 FFmpeg 参数、禁 Pillow 13 弃用 API、`crawl4ai`/`playwright` 约束一致性、Colab 单一真源、ONNX 禁 CoreML），全部自带正反例自测。
-- `.github/workflows/test.yml`：补 `uv lock --check`、`--frozen`、`ffmpeg_env --check`、新增 `dep-compat`（Python 3.14）job 与 `desktop` 的 `npm run build`。
+- `.github/workflows/test.yml`：补 `uv lock --check`、`--frozen`、`ffmpeg_env --check`、新增 `dep-compat`（Python 3.14，动态跳过 Linux CUDA `torch`/`nvidia-*` 并纳入 `test_paths.py`/`test_ffmpeg_env.py`）与 `desktop` 的轻量同步 + `npm run build`。
 
-### 阶段 F：依赖升级 SOP 与公开账本同步
-- **新增** `docs/dev/DEPENDENCY-SOP.md`（中性规则语气），并在 `docs/INDEX.md` 索引。
+### 阶段 F：依赖升级 SOP、入口文档与公开账本同步
+- **新增** `docs/dev/DEPENDENCY-SOP.md`（中性规则语气，纳入 `OPERATIONAL_DOCS` 与 `docs/INDEX.md`），明确 Python/二进制/桌面端/Colab/AutoDL 边界与门禁。
+- 同步更新 `README.md` 与 `README_EN.md`（`ffmpeg-full`、`uv sync --frozen`、`Node.js >= 22.12.0`）。
 - 更新 `docs/dev/issues/README.md`：`D184` 转入 §二 已施工·待人验收，`N11` 补全 `onnxruntime` 无 `cp315` wheel 实测证据。
 
 ---

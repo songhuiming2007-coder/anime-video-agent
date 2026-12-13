@@ -39,14 +39,14 @@ The 4 **bold** steps are explicit human-in-the-loop checkpoints confirmed inside
 
 ## Installation & Startup
 
-Requirements: macOS, [`uv`](https://github.com/astral-sh/uv), `ffmpeg` built with `libass` (`brew install ffmpeg`), Python `3.12–3.14`, and Node.js.
+Requirements: macOS, [`uv`](https://github.com/astral-sh/uv), `ffmpeg` built with `libass` (since Homebrew FFmpeg 9, install `brew install ffmpeg-full`; the pipeline auto-probes the keg-only prefix), Python `3.12–3.14`, and Node.js `>= 22.12.0`.
 
 ```bash
 # 1. Set up Python environment and data directory
 git clone <repo-url> && cd anime-video-agent-ava
-uv venv && uv pip install -e ".[apple,dev]"
+uv sync --frozen --extra apple --extra dev
 ./pipeline/preflight.sh --init   # Initialize data/ (pass a path to link an external drive)
-./pipeline/preflight.sh          # Verify environment and ffmpeg/libass
+./pipeline/preflight.sh          # Verify environment and ffmpeg/libass (--tools for full toolchain check)
 
 # 2. Launch or package the AVA desktop app
 cd desktop && npm ci

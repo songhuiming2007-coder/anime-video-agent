@@ -39,14 +39,14 @@
 
 ## 安装与启动
 
-环境要求：macOS、[`uv`](https://github.com/astral-sh/uv)、带 libass 的 `ffmpeg`（`brew install ffmpeg`）、Python 3.12–3.14、Node.js。
+环境要求：macOS、[`uv`](https://github.com/astral-sh/uv)、带 libass 的 `ffmpeg`（Homebrew FFmpeg 9 起执行 `brew install ffmpeg-full`，流水线自动回落探测 keg-only 前缀）、Python 3.12–3.14、Node.js >= 22.12.0。
 
 ```bash
 # 1. 初始化 Python 环境与数据目录
 git clone <repo-url> && cd anime-video-agent-ava
-uv venv && uv pip install -e ".[apple,dev]"
+uv sync --frozen --extra apple --extra dev
 ./pipeline/preflight.sh --init   # 创建 data 目录（外置盘可在参数后指定路径）
-./pipeline/preflight.sh          # 检查环境与 ffmpeg
+./pipeline/preflight.sh          # 检查环境与 ffmpeg/libass（加 --tools 看完整工具链诊断）
 
 # 2. 启动或打包桌面端 AVA
 cd desktop && npm ci
