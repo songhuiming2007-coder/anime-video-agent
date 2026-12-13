@@ -83,6 +83,7 @@ _COMPAT_ALIASES = {
     "assert_egress_boundary": (transport, "assert_egress_boundary"),
     "build_tool_schemas": (loop, "build_tool_schemas"),
     "execute_tool": (loop, "execute_tool"),
+    "paths": (settings, "paths"),
 }
 
 install_facade(__name__, build_owner_map(_SUBMODULES, extra=_COMPAT_ALIASES))
