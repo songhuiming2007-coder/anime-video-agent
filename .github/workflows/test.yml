@@ -36,11 +36,8 @@ jobs:
           has_libass() {
             command -v ffmpeg >/dev/null 2>&1 || return 1
             local probe
-            probe=$(ffmpeg -hide_banner -h filter=ass 2>&1 || true)
-            case "$probe" in
-              "Filter ass"*) return 0 ;;
-              *) return 1 ;;
-            esac
+            probe=$(ffmpeg -hide_banner -h filter=ass 2>/dev/null || true)
+            grep -Eq '^[[:space:]]*Filter ass([[:space:]]|$)' <<< "$probe"
           }
           if ! has_libass; then
             # Homebrew 自 ffmpeg 9 起将 libass 移入 keg-only 的 ffmpeg-full
@@ -82,20 +79,37 @@ jobs:
         with:
           enable-cache: true
 
-      - name: 校验锁文件并装 Python 3.14 依赖
+      - name: 校验锁文件并装 Python 3.14 轻量依赖（跳过 Linux CUDA torch/nvidia-*）
+        # `uv lock --check` 仍校验完整锁文件；本 job 仅跑零 GPU 静态/纯函数回归，
+        # 动态跳过 uv.lock 中 ~2.9 GB 的 Linux torch/nvidia-*/cuda-*/triton wheel，避免缓存驱逐。
         run: |
           uv lock --check
-          uv sync --frozen --extra dev --python 3.14
+          SKIP_ARGS=()
+          while IFS= read -r pkg; do
+            [ -n "$pkg" ] && SKIP_ARGS+=(--no-install-package "$pkg")
+          done < <(uv run --no-project --python 3.14 python -c '
+          import tomllib
+          from pathlib import Path
+          lock = tomllib.loads(Path("uv.lock").read_text(encoding="utf-8"))
+          for p in sorted({
+              p["name"] for p in lock["package"]
+              if p["name"] == "torch" or p["name"].startswith(("nvidia-", "cuda-", "triton"))
+          }):
+              print(p)
+          ')
+          uv sync --frozen --extra dev --python 3.14 "${SKIP_ARGS[@]}"
 
       - name: 跑高版本向前兼容与守卫测试
         run: >
-          uv run --frozen --extra dev --python 3.14 pytest -q
+          .venv/bin/python -m pytest -q
           tests/test_static.py
           tests/test_repo_guards.py
           tests/test_docs_invariants.py
           tests/test_colab_worker.py
           tests/test_cloud_colab_cli.py
           tests/test_acquire.py
+          tests/test_paths.py
+          tests/test_ffmpeg_env.py
           tests/test_desktop_core_isolation.py
 
   desktop:
@@ -110,8 +124,23 @@ jobs:
         with:
           enable-cache: true
 
-      - name: 装 Python 依赖（供 desktop host 契约测试 spawn .venv/bin/python）
-        run: uv sync --frozen --python 3.12
+      - name: 装 Python 轻量依赖（供 desktop host 契约测试 spawn .venv/bin/python）
+        # desktop host 契约测试只调 CLI/纯函数，跳过 Linux ~2.9 GB CUDA torch/nvidia-* wheel。
+        run: |
+          SKIP_ARGS=()
+          while IFS= read -r pkg; do
+            [ -n "$pkg" ] && SKIP_ARGS+=(--no-install-package "$pkg")
+          done < <(uv run --no-project --python 3.12 python -c '
+          import tomllib
+          from pathlib import Path
+          lock = tomllib.loads(Path("uv.lock").read_text(encoding="utf-8"))
+          for p in sorted({
+              p["name"] for p in lock["package"]
+              if p["name"] == "torch" or p["name"].startswith(("nvidia-", "cuda-", "triton"))
+          }):
+              print(p)
+          ')
+          uv sync --frozen --python 3.12 "${SKIP_ARGS[@]}"
 
       - name: 装 Node.js
         uses: actions/setup-node@v7

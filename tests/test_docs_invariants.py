@@ -22,6 +22,7 @@ OPERATIONAL_DOCS = [
     "docs/INDEX.md",
     "docs/WORKFLOW.md",
     "docs/dev/STANDARD.md",
+    "docs/dev/DEPENDENCY-SOP.md",
     "docs/runbook/01-topic.md",
     "docs/runbook/02-script.md",
     "docs/runbook/02.5-human-review.md",

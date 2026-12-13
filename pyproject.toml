@@ -31,7 +31,7 @@ dependencies = [
     # （内置 YouTube 签名求解器 yt-dlp-ejs）。YouTube 新 player（65ba00d2）曾致旧版 deno 求解报
     # `a.addOnDisposeCallback is not a function`；当前 2026.12.6 + yt-dlp-ejs 0.9.0 已实测通过。
     # 【升级/验真条件】带 `--no-cache-dir` + 本机 Firefox cookies 实网探针 0 警告解析多档格式后，
-    # 同步更新此处、`uv.lock` 与 `tests/test_acquire.py` 版本断言。
+    # 同步更新此处与 `uv.lock`（`tests/test_acquire.py` 动态读取此处版本号与 venv 实装比对）。
     "yt-dlp[default]==2026.12.6",
 
     # --- 可宽容核心依赖（语义下界 + uv.lock 锁基线）---
