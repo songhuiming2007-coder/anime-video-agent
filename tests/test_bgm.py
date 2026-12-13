@@ -353,3 +353,25 @@ class TestOnset:
 
     def test_解析不了的值跳过(self):
         assert bgm.onset_from_astats(_astats([(0.0, "nan?"), (0.5, "-10")])) == 0.5
+
+
+class TestParseLoudnormLufs:
+    def test_前后夹杂花括号日志仍准确提取响度(self):
+        stderr = (
+            "[info] comment: {title: 'demo'}\n"
+            "[Parsed_loudnorm_0 @ 0xabc] {\n"
+            '  "input_i" : "-14.82",\n'
+            '  "input_tp" : "-1.20",\n'
+            '  "input_lra" : "5.40",\n'
+            '  "input_thresh" : "-25.10",\n'
+            '  "target_offset" : "-0.18"\n'
+            "}\n"
+            "[info] trailing summary {frames: 1200}\n"
+        )
+        assert bgm._parse_loudnorm_lufs(stderr) == pytest.approx(-14.82)
+
+    def test_非法或缺失loudnorm输出返回None(self):
+        assert bgm._parse_loudnorm_lufs("") is None
+        assert bgm._parse_loudnorm_lufs("[info] {not json}\n") is None
+        assert bgm._parse_loudnorm_lufs('{"input_i": "-inf", "input_tp": "-inf", "input_lra": "0", "input_thresh": "-70"}') == float("-inf")
+        assert bgm._parse_loudnorm_lufs('{"input_i": "bad", "input_tp": "-1", "input_lra": "5", "input_thresh": "-20"}') is None

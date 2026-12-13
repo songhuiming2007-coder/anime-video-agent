@@ -3,7 +3,7 @@
 **任何会下载 HuggingFace 模型的模块，`from . import paths` 必须排在所有第三方 import 前面。**
 
 HuggingFace 默认把权重下到 `~/.cache/huggingface`，也就是内置盘——这直接违反
-CLAUDE.md「模型一律不落内置盘」。2026-07-29 检查时 `~/.cache/huggingface`
+`docs/dev/STANDARD.md` E5「模型一律不落内置盘」。2026-07-29 检查时 `~/.cache/huggingface`
 已经积了 1.0G，就是漏在这里。本模块在 import 时把 HF_HOME 指到 SSD，
 并对「已经晚了」的情况当场报错（见下方注释）。
 
@@ -36,15 +36,30 @@ os.environ.setdefault("HF_HUB_CACHE", str(Path(os.environ["HF_HOME"]) / "hub"))
 # 真正会提前触发的是 mlx_audio / sentence_transformers 这类库——它们 import 时就用了
 # hub 的功能。晚于它们 import 本模块等于什么都没做，而且不会报错，模型安安静静写进内置盘。
 # 2026-07-29 就这么漏了 2.6G（whisper 在内置盘重下了一份）。这里把静默泄漏变成当场报错。
-_hf = sys.modules.get("huggingface_hub.constants")
-_hf_cache = getattr(_hf, "HF_HUB_CACHE", None) if _hf is not None else None
-if _hf_cache is not None and os.path.normpath(str(_hf_cache)) != \
-        os.path.normpath(os.environ["HF_HUB_CACHE"]):
-    raise SystemExit(
-        f"FAIL huggingface_hub 的缓存已被钉在 {_hf_cache}，再设 HF_HOME 无效，"
-        f"模型会写错位置。\n"
-        f"     把 `from . import paths` 挪到该文件所有第三方 import 的前面。"
-    )
+def _check_hf_cache_guard(hf_mod: object | None, expected_hub_cache: str) -> None:
+    """E5 守卫：禁止 `huggingface_hub.constants` 先于 `pipeline.paths` 被导入并把缓存钉死在错误位置。
+
+    若模块已被提前导入却读不到 `HF_HUB_CACHE`（例如未来版本重命名常量），绝不静默放行，
+    当场报错要求调整 import 顺序并同步更新此处校验。
+    """
+    if hf_mod is None:
+        return
+    hf_cache = getattr(hf_mod, "HF_HUB_CACHE", None)
+    if not hf_cache:
+        raise SystemExit(
+            "FAIL huggingface_hub.constants 已先于 pipeline.paths 被导入，"
+            "且未能读取 HF_HUB_CACHE（可能为新版本改名）；无法确认模型缓存是否已钉在指定目录。\n"
+            "     请把 `from . import paths` 挪到该文件所有第三方 import 之前，并检查 paths.py 校验。"
+        )
+    if os.path.normpath(str(hf_cache)) != os.path.normpath(expected_hub_cache):
+        raise SystemExit(
+            f"FAIL huggingface_hub 的缓存已被钉在 {hf_cache}，再设 HF_HOME 无效，"
+            f"模型会写错位置。\n"
+            f"     把 `from . import paths` 挪到该文件所有第三方 import 的前面。"
+        )
+
+
+_check_hf_cache_guard(sys.modules.get("huggingface_hub.constants"), os.environ["HF_HUB_CACHE"])
 
 
 def _pipeline_excepthook(exc_type, exc_value, exc_traceback):
@@ -173,7 +188,7 @@ def repo_rel(path: Path) -> str:
 
 
 def require_data_at(data: Path) -> Path:
-    """`data` 不可达就立刻退出，**绝不自动创建**（CLAUDE.md「存储约定」）。
+    """`data` 不可达就立刻退出，**绝不自动创建**（`AGENTS.md` / `docs/dev/STANDARD.md` E5）。
 
     与 preflight.sh 的 require_data 同义，Python 侧的等价物。
 

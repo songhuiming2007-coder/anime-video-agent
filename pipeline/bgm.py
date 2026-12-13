@@ -24,7 +24,7 @@ import subprocess
 import unicodedata
 from pathlib import Path
 
-from . import paths
+from . import ffmpeg_env, paths
 
 # cue 的时间码是 MM:SS:FF，FF 是 CD 帧，一秒 75 帧（红皮书标准，不是视频帧率）。
 CD_FRAMES_PER_SEC = 75
@@ -144,6 +144,17 @@ def extract(cue: Path, out_dir: Path, only_instrumental: bool = True) -> list[Pa
     return made
 
 
+def _parse_loudnorm_lufs(stderr: str) -> float | None:
+    """从 ffmpeg loudnorm stderr 提取综合响度 input_i（统一委托 `ffmpeg_env.extract_loudnorm_json`）。"""
+    doc = ffmpeg_env.extract_loudnorm_json(stderr)
+    if not doc:
+        return None
+    try:
+        return float(doc["input_i"])
+    except (ValueError, TypeError, KeyError):
+        return None
+
+
 def measure(audio: Path) -> dict:
     """量笔记要求记的四项：时长、响度、有没有人声、入声点。
 
@@ -155,21 +166,15 @@ def measure(audio: Path) -> dict:
     dur = float(subprocess.run(
         ["ffprobe", "-v", "error", "-show_entries", "format=duration",
          "-of", "csv=p=0", str(audio)],
-        capture_output=True, text=True, check=True).stdout.strip())
+        capture_output=True, text=True, encoding="utf-8", errors="replace", check=True).stdout.strip())
 
-    # loudnorm 的 print_format=json 把测量结果写在 stderr 里，但**后面还跟着收尾日志**。
-    # 从 `{` 切到 stderr 末尾会带上那些行，json.loads 直接抛异常——初版就这么写的，
-    # 结果整列响度全是「—」而没有任何报错。所以要切到配对的 `}` 为止。
+    # loudnorm 的 print_format=json 把测量结果写在 stderr 里，前后可能夹杂含花括号的日志，
+    # 统一经 ffmpeg_env.extract_loudnorm_json 提取（P0-3）。
     p = subprocess.run(
         ["ffmpeg", "-nostdin", "-v", "info", "-i", str(audio),
          "-af", "loudnorm=print_format=json", "-f", "null", "-"],
-        capture_output=True, text=True)
-    lufs, i, j = None, p.stderr.rfind("{"), p.stderr.rfind("}")
-    if -1 < i < j:
-        try:
-            lufs = float(json.loads(p.stderr[i:j + 1])["input_i"])
-        except (ValueError, KeyError):
-            pass
+        capture_output=True, text=True, encoding="utf-8", errors="replace")
+    lufs = _parse_loudnorm_lufs(p.stderr)
 
     # 入声点：astats 给 RMS（reset=12：每 12 个音频帧复位一次统计，起平滑作用），
     # 找第一个超 -30 dBFS 的时刻。
