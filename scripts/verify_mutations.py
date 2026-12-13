@@ -57,6 +57,7 @@ PROJECT = "pipeline/project.py"  # D81：期名合规与树规则搬到这里（
 LLM_SETTINGS = "pipeline/agent/llm/settings.py"
 LLM_TRANSPORT = "pipeline/agent/llm/transport.py"
 LLM_LOOP_TYPES = "pipeline/agent/llm/loop_types.py"
+LLM_LOOP_CHAT = "pipeline/agent/llm/loop_chat.py"
 LLM_LOOP = "pipeline/agent/llm/loop.py"
 SESSION_TYPES = "pipeline/agent/session/types.py"
 SESSION_GATE = "pipeline/agent/session/gate.py"
@@ -97,11 +98,11 @@ MUTATIONS: list[dict] = [
      "new": '    return "shortcut"'},
     # ---- M3: 审批拦截与结果消费（Spec 9 §6.1 重锚：锚在生产路径 control.review 上，不锚裸循环适配器）----
     {"id": "M3a", "guard": "拒绝被识别（Decision.ok 被消费）", "file": LLM_LOOP,
-     "old": "                if not decision.ok:\n",
-     "new": "                if False:\n"},
+     "old": "    if not decision.ok:\n",
+     "new": "    if False:\n"},
     {"id": "M3b", "guard": "审批结果被消费（非恒放行）", "file": LLM_LOOP,
-     "old": '                decision = control.review(name, args)  # type: ignore[union-attr]\n',
-     "new": '                decision = Decision(ok=True, provenance="auto")  # type: ignore[union-attr]\n'},
+     "old": '    decision = control.review(name, args)\n',
+     "new": '    decision = loop_types.Decision(ok=True, provenance="auto")\n'},
     # ---- M4: CREATIVE_WRITABLE_FILES 精确集合（Spec 12 C12-R1 重锚：白名单增 07-titles.md）----
     # D47（2026-10-08）修订：原护栏「定稿 02-script.md 不可写」改为「只能改不能新建」，另补草稿冻结与全量留底
     {"id": "M4", "guard": "定稿 02-script.md 只能改不能新建（D47）", "file": TOOLS,
@@ -637,58 +638,69 @@ MUTATIONS: list[dict] = [
      "old": ('            calls = reply.get("tool_calls") or []\n'
              '            if not calls:\n'),
      "new": ('            calls = reply.get("tool_calls") or []\n'
-             '            if not calls or llm_calls >= 10:  # MUT-1\n')},
+             '            if not calls or state.llm_calls >= 10:  # MUT-1\n')},
     {"id": "S9-MUT-2", "guard": "裸循环上限恰在第 50 次回复后停（不差一）", "file": LLM_LOOP,
-     "old": "            if bare and (replies_since_cp >= settings.BARE_LOOP_CAP or execs_since_cp >= settings.BARE_LOOP_CAP):\n",
-     "new": "            if bare and (replies_since_cp >= settings.BARE_LOOP_CAP - 1 or execs_since_cp >= settings.BARE_LOOP_CAP):  # MUT-2\n"},
+     "old": ("            if state.bare and (\n"
+             "                state.replies_since_cp >= settings.BARE_LOOP_CAP\n"
+             "                or state.execs_since_cp >= settings.BARE_LOOP_CAP\n"
+             "            ):\n"),
+     "new": ("            if state.bare and (\n"
+             "                state.replies_since_cp >= settings.BARE_LOOP_CAP - 1\n"
+             "                or state.execs_since_cp >= settings.BARE_LOOP_CAP\n"
+             "            ):  # MUT-2\n")},
     {"id": "S9-MUT-3", "guard": "裸循环上限真的被消费（到点即停）", "file": LLM_LOOP,
-     "old": "            if bare and (replies_since_cp >= settings.BARE_LOOP_CAP or execs_since_cp >= settings.BARE_LOOP_CAP):\n",
+     "old": ("            if state.bare and (\n"
+             "                state.replies_since_cp >= settings.BARE_LOOP_CAP\n"
+             "                or state.execs_since_cp >= settings.BARE_LOOP_CAP\n"
+             "            ):\n"),
      "new": "            if False:  # MUT-3\n"},
-    {"id": "S9-MUT-4", "guard": "收尾调用带 tool_choice:\"none\"", "file": LLM_LOOP,
-     "old": ('            reply = _chat(\n'
-             '                tool_choice="none",\n'
-             '                overflow_wrapup=slim_mode,\n'
-             '                timeout_override=settings.WRAPUP_SLIM_TIMEOUT_S if slim_mode else None,\n'
-             '                max_retries_override=0 if slim_mode else None,\n'
-             '                wrapup_reason=reason,\n'
-             '            )\n'),
-     "new": ('            reply = _chat(\n'
-             '                overflow_wrapup=slim_mode,\n'
-             '                timeout_override=settings.WRAPUP_SLIM_TIMEOUT_S if slim_mode else None,\n'
-             '                max_retries_override=0 if slim_mode else None,\n'
-             '                wrapup_reason=reason,\n'
-             '            )  # MUT-4\n')},
+    {"id": "S9-MUT-4", "guard": "收尾调用带 tool_choice:\"none\"", "file": LLM_LOOP_CHAT,
+     "old": ('        reply = chat_with_recovery(\n'
+             '            state,\n'
+             '            tool_choice="none",\n'
+             '            overflow_wrapup=slim_mode,\n'
+             '            timeout_override=settings.WRAPUP_SLIM_TIMEOUT_S if slim_mode else None,\n'
+             '            max_retries_override=0 if slim_mode else None,\n'
+             '            wrapup_reason=reason,\n'
+             '        )\n'),
+     "new": ('        reply = chat_with_recovery(\n'
+             '            state,\n'
+             '            overflow_wrapup=slim_mode,\n'
+             '            timeout_override=settings.WRAPUP_SLIM_TIMEOUT_S if slim_mode else None,\n'
+             '            max_retries_override=0 if slim_mode else None,\n'
+             '            wrapup_reason=reason,\n'
+             '        )  # MUT-4\n')},
     {"id": "S9-MUT-5", "guard": "中断时为未配对的调用补合成结果", "file": LLM_LOOP,
      # D35 在这两行之间插了 `hook` 分支（抓取钩子中断），锚点随之改到新的首个分支
-     "old": ('            if call is not None:\n'
-             '                if live["stage"] == "hook":\n'),
-     "new": ('            if False:  # MUT-5\n'
-             '                if live["stage"] == "hook":\n')},
+     "old": ('        if call is not None:\n'
+             '            if live["stage"] == "hook":\n'),
+     "new": ('        if False:  # MUT-5\n'
+             '            if live["stage"] == "hook":\n')},
     {"id": "S9-MUT-6", "guard": "判重键 sort_keys（参数顺序无关）", "file": LLM_LOOP_TYPES,
      "old": "json.dumps(normalized, sort_keys=True,",
      "new": "json.dumps(normalized, sort_keys=False,"},
     {"id": "S9-MUT-7", "guard": "人批准的副作用执行后清空判重表", "file": LLM_LOOP,
-     "old": '                if decision.provenance == "human" or (name == "write_episode_file" and outcome.get("ok")):',
-     "new": '                if False:  # MUT-7'},
+     "old": '    if decision.provenance == "human" or (name == "write_episode_file" and outcome.get("ok")):',
+     "new": '    if False:  # MUT-7'},
     {"id": "S9-MUT-8", "guard": "只有人批准的执行才清空判重表（只读执行不清）", "file": LLM_LOOP,
-     "old": '                if decision.provenance == "human" or (name == "write_episode_file" and outcome.get("ok")):',
-     "new": '                if True:  # MUT-8'},
+     "old": '    if decision.provenance == "human" or (name == "write_episode_file" and outcome.get("ok")):',
+     "new": '    if True:  # MUT-8'},
     {"id": "S9-MUT-9", "guard": "人拒过的调用也记入判重", "file": LLM_LOOP,
-     "old": "                    rejected = loop_types.reject_outcome(decision)\n",
-     "new": ("                    rejected = loop_types.reject_outcome(decision)\n"
-             "                    if key is not None:\n"
-             "                        dedup.pop(key, None)  # MUT-9\n")},
-    {"id": "S9-MUT-10", "guard": "本地说明不进 messages", "file": LLM_LOOP,
-     "old": "        state, final, note, wrapup_error = _wrapup(reason, overflow=overflow, slim=slim_wrapup)\n",
-     "new": ("        state, final, note, wrapup_error = _wrapup(reason, overflow=overflow, slim=slim_wrapup)\n"
-             "        if note:\n"
-             '            control.commit({"role": "assistant", "content": note}, "assistant")  # MUT-10\n')},
-    {"id": "S9-MUT-11", "guard": "首个模型请求就失败 → 回滚、不收尾", "file": LLM_LOOP,
-     "old": "        if llm_calls == 0:\n",
-     "new": "        if False:  # MUT-11\n"},
+     "old": "        rejected = loop_types.reject_outcome(decision)\n",
+     "new": ("        rejected = loop_types.reject_outcome(decision)\n"
+             "        if key is not None:\n"
+             "            state.dedup.pop(key, None)  # MUT-9\n")},
+    {"id": "S9-MUT-10", "guard": "本地说明不进 messages", "file": LLM_LOOP_CHAT,
+     "old": "    w_state, final, note, wrapup_error = wrapup(state, reason, overflow=overflow, slim=slim_wrapup)\n",
+     "new": ("    w_state, final, note, wrapup_error = wrapup(state, reason, overflow=overflow, slim=slim_wrapup)\n"
+             "    if note:\n"
+             '        state.control.commit({"role": "assistant", "content": note}, "assistant")  # MUT-10\n')},
+    {"id": "S9-MUT-11", "guard": "首个模型请求就失败 → 回滚、不收尾", "file": LLM_LOOP_CHAT,
+     "old": "    if state.llm_calls == 0:\n",
+     "new": "    if False:  # MUT-11\n"},
     {"id": "S9-MUT-12", "guard": "临界区工具执行在延迟区内", "file": LLM_LOOP,
-     "old": "                    with control.interrupt.defer():  # type: ignore[union-attr]\n",
-     "new": "                    with contextlib.nullcontext():  # MUT-12\n"},
+     "old": "            with control.interrupt.defer():\n",
+     "new": '            with __import__("contextlib").nullcontext():  # MUT-12\n'},
     {"id": "S9-MUT-13", "guard": "模型发起的 review 带选项一律拒", "file": SESSION_GATE,
      "old": '        if origin == "model" and _model_argv_has_options(argv, ep_dir):\n',
      "new": '        if False:  # MUT-13\n'},
@@ -773,15 +785,15 @@ MUTATIONS: list[dict] = [
              "            if False:  # MUT-39\n"
              "                return existing\n")},
     {"id": "S9-MUT-40", "guard": "免卡写入不清空判重表", "file": LLM_LOOP,
-     "old": '                if decision.provenance == "human" or (name == "write_episode_file" and outcome.get("ok")):',
-     "new": '                if decision.provenance in ("human", "card_free") or (name == "write_episode_file" and outcome.get("ok")):  # MUT-40'},
+     "old": '    if decision.provenance == "human" or (name == "write_episode_file" and outcome.get("ok")):',
+     "new": '    if decision.provenance in ("human", "card_free") or (name == "write_episode_file" and outcome.get("ok")):  # MUT-40'},
     # ---- D48（2026-10-08）：成功写期文件后清判重（修 D44 回归）、edits 唯一替换、批准 02.5 时自动封板 ----
     {"id": "D48-MUT-1", "guard": "成功写期文件后清空判重表", "file": LLM_LOOP,
-     "old": '                if decision.provenance == "human" or (name == "write_episode_file" and outcome.get("ok")):',
-     "new": '                if decision.provenance == "human":  # D48-MUT-1'},
+     "old": '    if decision.provenance == "human" or (name == "write_episode_file" and outcome.get("ok")):',
+     "new": '    if decision.provenance == "human":  # D48-MUT-1'},
     {"id": "D48-MUT-2", "guard": "只有写入成功才清空判重表", "file": LLM_LOOP,
-     "old": '                if decision.provenance == "human" or (name == "write_episode_file" and outcome.get("ok")):',
-     "new": '                if decision.provenance == "human" or name == "write_episode_file":  # D48-MUT-2'},
+     "old": '    if decision.provenance == "human" or (name == "write_episode_file" and outcome.get("ok")):',
+     "new": '    if decision.provenance == "human" or name == "write_episode_file":  # D48-MUT-2'},
     {"id": "D48-MUT-3", "guard": "edits 的 old 必须恰好出现一次", "file": TOOLS,
      "old": "        if n != 1:\n",
      "new": "        if n == 0:\n"},
@@ -858,9 +870,9 @@ MUTATIONS: list[dict] = [
     {"id": "P-MUT-4", "guard": "vindex who 尾注（覆盖率 + 没列出不等于不在场）", "file": "pipeline/vindex.py",
      "old": '    out.append(f"本集 {len(rows)} 个镜头，{named} 个有已识别角色；只列已贴名、脸被检出的角色——没列出不等于不在场。")\n',
      "new": ""},
-    {"id": "D56-MUT-1", "guard": "_chat 读服务商 usage.prompt_tokens", "file": LLM_LOOP,
-     "old": "        prompt_tokens = loop_types.prompt_tokens_of(settings.LAST_USAGE.get())\n",
-     "new": "        prompt_tokens = None\n"},
+    {"id": "D56-MUT-1", "guard": "_chat 读服务商 usage.prompt_tokens", "file": LLM_LOOP_CHAT,
+     "old": "    state.prompt_tokens = loop_types.prompt_tokens_of(settings.LAST_USAGE.get())\n",
+     "new": "    state.prompt_tokens = None\n"},
     {"id": "D56-MUT-2", "guard": "chat_complete 存下响应里的 usage", "file": LLM_TRANSPORT,
      "old": "    settings.LAST_USAGE.set(usage if isinstance(usage, dict) else None)\n",
      "new": "    settings.LAST_USAGE.set(None)\n"},
@@ -964,8 +976,8 @@ MUTATIONS: list[dict] = [
      "old": "    if active:\n        raise SystemExit(f\"FAIL 远端还有任务在跑（{', '.join(active)}），{label}",
      "new": "    if False:\n        raise SystemExit(f\"FAIL 远端还有任务在跑（{', '.join(active)}），{label}"},
     {"id": "S9-MUT-41", "guard": "检查点同时数工具执行（不只数回复）", "file": LLM_LOOP,
-     "old": "                execs_since_cp += 1\n",
-     "new": "                pass  # MUT-41\n"},
+     "old": "    state.execs_since_cp += 1\n",
+     "new": "    pass  # MUT-41\n"},
     {"id": "S9-MUT-43", "guard": "会话根与素材目录同源才出抓取卡", "file": SESSION_RUNTIME,
      "old": "        if os.path.realpath(data_root) != os.path.realpath(base_data):\n",
      "new": "        if False:  # MUT-43\n"},
@@ -973,8 +985,8 @@ MUTATIONS: list[dict] = [
      "old": "    resumable = [s for s in summaries if s.resumable]\n",
      "new": "    resumable = list(summaries)  # MUT-44\n"},
     {"id": "S9-MUT-46", "guard": "裸循环执行计数在每次执行之前查（并行调用逐个受约束）", "file": LLM_LOOP,
-     "old": "                if bare and execs_since_cp >= settings.BARE_LOOP_CAP:\n",
-     "new": "                if False:  # MUT-46\n"},
+     "old": "    if state.bare and state.execs_since_cp >= settings.BARE_LOOP_CAP:\n",
+     "new": "    if False:  # MUT-46\n"},
     {"id": "S9-MUT-51", "guard": "生产调用点把 control 传给 run_tool_loop", "file": SESSION_RUNTIME,
      "old": ("                    control=self._control(\n"
              "                        turn_id=self._turn_id, status=status, root=root, approve_cb=approve_cb\n"

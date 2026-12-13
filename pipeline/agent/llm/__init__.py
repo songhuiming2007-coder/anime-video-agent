@@ -3,9 +3,33 @@
 from __future__ import annotations
 
 from pipeline.pkg_facade import build_owner_map, install_facade
-from . import settings, wire_openai, wire_anthropic, wire_google, wire_bedrock, transport, loop_types, loop
+from . import (
+    settings,
+    wire_openai,
+    wire_anthropic,
+    wire_google,
+    wire_bedrock,
+    transport,
+    loop_types,
+    loop_state,
+    loop_chat,
+    loop_parallel,
+    loop,
+)
 
-_SUBMODULES = (settings, wire_openai, wire_anthropic, wire_google, wire_bedrock, transport, loop_types, loop)
+_SUBMODULES = (
+    settings,
+    wire_openai,
+    wire_anthropic,
+    wire_google,
+    wire_bedrock,
+    transport,
+    loop_types,
+    loop_state,
+    loop_chat,
+    loop_parallel,
+    loop,
+)
 _BROADCAST_IMPORTS = (
     "MAX_BATCH_TOOL_CHARS",
     "ToolContext",

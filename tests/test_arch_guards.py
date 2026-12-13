@@ -37,7 +37,6 @@ PYTHON_LINE_RATCHET: dict[str, int] = {
     "pipeline/assemble.py": 1712,
     "pipeline/check_script.py": 1707,
     "pipeline/tts_daemon.py": 1690,
-    "pipeline/agent/llm/loop.py": 1665,
     "pipeline/clips.py": 1474,
     "pipeline/agent/status_card.py": 1444,
     "pipeline/agent/memory.py": 1417,
