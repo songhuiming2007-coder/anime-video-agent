@@ -278,17 +278,21 @@ def test_d53_valued_flags_registry_covers_autofill_modules():
 
     boolean = {"store_true", "store_false", "count", "store_const", "version", "help"}
     missing = []
+    root_pipeline = Path(__file__).resolve().parent.parent / "pipeline"
     for module in ("tts", "clips", "review", "render", "qc", "cover", "status", "check_script", "corrections"):
-        tree = ast.parse((Path(__file__).resolve().parent.parent / "pipeline" / f"{module}.py").read_text("utf-8"))
-        for node in ast.walk(tree):
-            if not (isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "add_argument"):
-                continue
-            opts = [a.value for a in node.args
-                    if isinstance(a, ast.Constant) and isinstance(a.value, str) and a.value.startswith("--")]
-            action = next((k.value.value for k in node.keywords
-                           if k.arg == "action" and isinstance(k.value, ast.Constant)), None)
-            if opts and action not in boolean and not any(o in PIPELINE_VALUED_FLAGS for o in opts):
-                missing.append(f"{module}: {opts}")
+        pkg_dir = root_pipeline / module
+        files = sorted(pkg_dir.glob("*.py")) if pkg_dir.is_dir() else [root_pipeline / f"{module}.py"]
+        for src in files:
+            tree = ast.parse(src.read_text("utf-8"))
+            for node in ast.walk(tree):
+                if not (isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "add_argument"):
+                    continue
+                opts = [a.value for a in node.args
+                        if isinstance(a, ast.Constant) and isinstance(a.value, str) and a.value.startswith("--")]
+                action = next((k.value.value for k in node.keywords
+                               if k.arg == "action" and isinstance(k.value, ast.Constant)), None)
+                if opts and action not in boolean and not any(o in PIPELINE_VALUED_FLAGS for o in opts):
+                    missing.append(f"{module}: {opts}")
     assert missing == [], f"带值旗标未登记到 PIPELINE_VALUED_FLAGS: {missing}"
 
 
