@@ -25,14 +25,18 @@ from typing import Any, Callable
 
 from pipeline import paths
 from pipeline.agent.tools import assert_egress_boundary
-from pipeline.agent.web import (
-    _cap_images,
-    _clean_refs,
-    _extract_images,
-    _extract_links,
-    _guard_url,
-    _normalized_for_assert,
-    _scrub,
+from pipeline.agent.web_common import (
+    active_web_config_path as _active_config_path,
+    cap_images as _cap_images,
+    clean_refs as _clean_refs,
+    extract_images as _extract_images,
+    extract_links as _extract_links,
+    guard_url as _guard_url,
+    is_int as _is_int,
+    is_number as _is_number,
+    normalized_for_assert as _normalized_for_assert,
+    parse_trusted_ranges as _parse_trusted_ranges,
+    scrub as _scrub,
 )
 
 
@@ -41,37 +45,6 @@ class CrawlSection:
     timeout_s: float
     max_chars: int
     trusted_fake_ip_ranges: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = ()
-
-
-def _is_number(val: Any) -> bool:
-    return isinstance(val, (int, float)) and not isinstance(val, bool)
-
-
-def _is_int(val: Any) -> bool:
-    return isinstance(val, int) and not isinstance(val, bool)
-
-
-def _parse_trusted_ranges(
-    raw_ranges: Any,
-) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
-    if not isinstance(raw_ranges, list):
-        return ()
-    parsed: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
-    for item in raw_ranges:
-        if not isinstance(item, str) or not item.strip():
-            return ()
-        try:
-            parsed.append(ipaddress.ip_network(item.strip(), strict=False))
-        except ValueError:
-            return ()
-    return tuple(parsed)
-
-
-def _active_config_path(root: Path | None = None) -> Path:
-    """实际生效的配置文件：web.local.json 存在时整份取代 web.json（Spec 4 §3.1 覆盖语义）。"""
-    cfg_dir = Path(root or paths.ROOT) / "config" / "agent"
-    local_cfg = cfg_dir / "web.local.json"
-    return local_cfg if local_cfg.exists() else (cfg_dir / "web.json")
 
 
 def load_crawl_section(root: Path | None = None) -> CrawlSection | None:

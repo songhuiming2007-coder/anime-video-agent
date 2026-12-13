@@ -39,16 +39,17 @@ from urllib.parse import urlparse
 
 from pipeline.agent import vision
 from pipeline.agent.tools import assert_egress_boundary, scrub_secrets
-from pipeline.agent.web import (
-    _clean_refs,
-    _extract_images,
-    _extract_links,
-    _guard_url,
-    _normalized_for_assert,
-    _scrub,
-    _TextExtractor,
+from pipeline.agent.web_browser import browser_env
+from pipeline.agent.web_common import (
+    TextExtractor as _TextExtractor,
+    clean_refs as _clean_refs,
+    extract_images as _extract_images,
+    extract_links as _extract_links,
+    guard_url as _guard_url,
+    normalized_for_assert as _normalized_for_assert,
+    parse_trusted_ranges as _parse_trusted_ranges,
+    scrub as _scrub,
 )
-from pipeline.agent.web_browser import _parse_trusted_ranges, browser_env
 
 CHROME_ACTIONS: tuple[str, ...] = (
     "list_pages",

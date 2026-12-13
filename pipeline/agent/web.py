@@ -24,11 +24,11 @@ import urllib.parse
 import urllib.request
 import zlib
 from dataclasses import dataclass
-from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Callable
 
 from pipeline import paths
+from pipeline.agent import web_common
 from pipeline.agent.tools import assert_egress_boundary, scrub_restricted
 
 # N59（人 2026-10-06 裁决）：默认 = 上限 = 20。原 5 / 10（Spec 4 §3.2）对人物剖析、伏笔考据这类调研
@@ -37,19 +37,11 @@ from pipeline.agent.tools import assert_egress_boundary, scrub_restricted
 # 照给。代价：每条 snippet 封顶 500 字，一次至多约 1 万字进上下文、此后每轮重发（人已知悉）。
 SEARCH_DEFAULT_LIMIT = 20
 SEARCH_MAX_LIMIT = 20
-# Spec 13 §3.2 常量依据：ANCHOR_MAX_CHARS=60（实测四页锚文本绝大多数 <40 字符，
-# 60 容下长句锚并截断异常值）；LINKS_MAX_COUNT/CHARS=200/12000（JSON 口径实测四类
-# 真实页面，内容链接区止于 idx 185 / 累计 11373 字符，覆盖全部样本的最小整百/整千值，
-# 12000 ≈ max_fetch_chars(30000) 的 40%）。调大常量须附新实测表（§10 RF-1）。
-ANCHOR_MAX_CHARS = 60
-LINKS_MAX_COUNT = 200
-LINKS_MAX_CHARS = 12000  # JSON 计长口径（json.dumps(entry, ensure_ascii=False)）
-# D84 图片直链清单（`images`）：同上定法——2026-10-13 实测六类公开页（Commons 文件页 / 媒体搜索、
-# 中英维基「压强」条目、少数派长文、IT 之家），最多 68 条 / 累计 11412 字符（英文维基），
-# 取覆盖全部样本的最小整十 / 整千值。实测表在 D84 spec 施工记录 PR-E。调大常量须附新实测表。
-IMAGES_MAX_COUNT = 80
-IMAGES_MAX_CHARS = 12000  # 同 LINKS_MAX_CHARS 的 JSON 计长口径
-_IMAGE_SIZE_ATTR = re.compile(r"^\d{1,5}$")
+ANCHOR_MAX_CHARS = web_common.ANCHOR_MAX_CHARS
+LINKS_MAX_COUNT = web_common.LINKS_MAX_COUNT
+LINKS_MAX_CHARS = web_common.LINKS_MAX_CHARS
+IMAGES_MAX_COUNT = web_common.IMAGES_MAX_COUNT
+IMAGES_MAX_CHARS = web_common.IMAGES_MAX_CHARS
 _TEXT_CONTENT_TYPES = (
     "text/html",
     "text/plain",
@@ -90,19 +82,9 @@ class WebConfig:
     secret_values: tuple[str, ...] = ()
 
 
-def _is_number(val: Any) -> bool:
-    return isinstance(val, (int, float)) and not isinstance(val, bool)
-
-
-def _is_int(val: Any) -> bool:
-    return isinstance(val, int) and not isinstance(val, bool)
-
-
-def _web_cfg_file(root: Path | None) -> Path:
-    """local 优先（整份取代 web.json）：load_web_config 与 web_key_env_names 共用这一段选择。"""
-    cfg_dir = Path(root or paths.ROOT) / "config" / "agent"
-    local_cfg = cfg_dir / "web.local.json"
-    return local_cfg if local_cfg.exists() else (cfg_dir / "web.json")
+_is_number = web_common.is_number
+_is_int = web_common.is_int
+_web_cfg_file = web_common.active_web_config_path
 
 
 def _parse_web_config(
@@ -254,117 +236,12 @@ def _invalid_config_error(root: Path | None) -> ValueError:
     return ValueError(f"{msg}：{reason}" if reason else msg)
 
 
-def _normalized_for_assert(text: str) -> str:
-    """egress 断言前的归一（v0.2，🟡-7）：迭代 urllib.parse.unquote 至稳定
-    （封顶 5 轮，防 %25 双重编码链死循环）。
-    已知上限：不做 Unicode NFKC / 同形字归一（§10 RF-11）。"""
-    cur = text
-    for _ in range(5):
-        nxt = urllib.parse.unquote(cur)
-        if nxt == cur:
-            break
-        cur = nxt
-    return cur
-
-
-def _scrub(text: str) -> str:
-    """RESTRICTED_EGRESS_PATTERNS 替换为 [已脱敏]（re.IGNORECASE，
-    镜像 status_card.py:113-116 先例，🔵-6 口径登记）。
-
-    模式常量从 tools.py import 复用，严禁复制第二份清单（§2.4③）。
-    """
-    return scrub_restricted(text)
-
-
-def _redact_secret(text: str, api_key: str) -> str:
-    if not api_key or not text:
-        return text
-    out = text.replace(api_key, "***")
-    quoted = urllib.parse.quote(api_key, safe="")
-    if quoted and quoted != api_key:
-        out = out.replace(quoted, "***")
-    return out
-
-
-def _redact_all(text: str, secrets: tuple[str, ...]) -> str:
-    """链上全部非空 key 逐一 _redact_secret（Spec 15 §4.1，v0.2 🟡-4）：任一 key 都可能被
-    页面或 provider 回显，只脱一个等于没脱。"""
-    for secret in secrets:
-        text = _redact_secret(text, secret)
-    return text
-
-
-def _parse_ip_literal(
-    host_clean: str,
-) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
-    """识别 IP 字面量（含十进制/缩写/十六进制/八进制等非标准 IPv4 写法，v0.4 D）。"""
-    try:
-        return ipaddress.ip_address(host_clean)
-    except ValueError:
-        pass
-    try:
-        return ipaddress.IPv4Address(socket.inet_aton(host_clean))
-    except OSError:
-        return None
-
-
-def _guard_url(
-    url: str,
-    *,
-    trusted_ranges: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (),
-) -> None:
-    """出网目标收敛（§2.6）：scheme 白名单 + 私网/保留地址拒连 + 域名 fake-ip 段放行。
-
-    非 http/https → PermissionError；主机为 IP 字面量（含十进制/缩写/十六进制/八进制
-    非标准写法）时永远按原六谓词严格判定（trusted_ranges 不生效）；主机为域名时，
-    解析地址落在任一 trusted_ranges 内则放行，其余地址仍过 is_private/is_loopback/
-    is_link_local/is_multicast/is_reserved/is_unspecified 任一命中 → PermissionError。
-    DNS 解析失败（gaierror，OSError 子类）不捕获，自然传播为断网错误数据。
-    """
-    if "\\" in url:
-        raise PermissionError("拒绝包含反斜杠的 URL（防止浏览器解析差异绕过主机校验）")
-    parsed = urllib.parse.urlparse(url)
-    scheme = (parsed.scheme or "").lower()
-    if scheme not in ("http", "https"):
-        raise PermissionError(f"仅允许 http/https 协议，拒绝 scheme '{parsed.scheme}'")
-    if parsed.username is not None or parsed.password is not None:
-        raise PermissionError("拒绝包含内嵌凭据（userinfo）的 URL")
-    host = parsed.hostname
-    if not host:
-        raise PermissionError("URL 缺少主机名")
-
-    host_clean = host.split("%")[0]
-    literal_ip = _parse_ip_literal(host_clean)
-    if literal_ip is not None:
-        is_ip_literal = True
-        resolved_ips = [literal_ip]
-    else:
-        is_ip_literal = False
-        infos = socket.getaddrinfo(host, None)
-        if not infos:
-            raise PermissionError(f"无法解析主机名 '{host}'")
-        resolved_ips = []
-        for info in infos:
-            raw_ip = str(info[4][0]).split("%")[0]
-            try:
-                resolved_ips.append(ipaddress.ip_address(raw_ip))
-            except ValueError as exc:
-                raise PermissionError(f"非法 IP 地址 '{raw_ip}'") from exc
-
-    for ip in resolved_ips:
-        if not is_ip_literal and any(
-            ip.version == net.version and ip in net for net in trusted_ranges
-        ):
-            continue
-        if (
-            ip.is_private
-            or ip.is_loopback
-            or ip.is_link_local
-            or ip.is_multicast
-            or ip.is_reserved
-            or ip.is_unspecified
-        ):
-            raise PermissionError(f"拒绝访问内网或保留地址: {host} ({ip})")
+_normalized_for_assert = web_common.normalized_for_assert
+_scrub = web_common.scrub
+_redact_secret = web_common.redact_secret
+_redact_all = web_common.redact_all
+_parse_ip_literal = web_common.parse_ip_literal
+_guard_url = web_common.guard_url
 
 
 class _GuardedRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -434,258 +311,14 @@ def _provider_opener(request: urllib.request.Request, timeout: float) -> Any:
     return _PROVIDER_DIRECTOR.open(request, timeout=timeout)
 
 
-class _TextExtractor(HTMLParser):
-    """HTML → 净文：收集文本节点，跳过 script/style/noscript 整块，丢弃全部属性。"""
-
-    _SKIP_TAGS = frozenset({"script", "style", "noscript"})
-
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self._skip_depth = 0
-        self._chunks: list[str] = []
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag.lower() in self._SKIP_TAGS:
-            self._skip_depth += 1
-
-    def handle_endtag(self, tag: str) -> None:
-        if tag.lower() in self._SKIP_TAGS and self._skip_depth > 0:
-            self._skip_depth -= 1
-
-    def handle_data(self, data: str) -> None:
-        if self._skip_depth == 0 and data:
-            cleaned = data.replace("<", " ").replace(">", " ").strip()
-            if cleaned:
-                self._chunks.append(cleaned)
-
-    def get_text(self) -> str:
-        return re.sub(r"\s+", " ", " ".join(self._chunks)).strip()
-
-
-class _LinkExtractor(HTMLParser):
-    """<a> 链接提取：与 _TextExtractor 同款的 stdlib HTMLParser 子类。
-
-    收集 (href, 锚文本) 对；script/style/noscript 内的链接同样跳过
-    （复用 _TextExtractor._SKIP_TAGS，不复制第二份清单）。
-    """
-
-    _SKIP_TAGS = _TextExtractor._SKIP_TAGS
-
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self._skip_depth = 0
-        self._in_anchor = False
-        self._href = ""
-        self._parts: list[str] = []
-        self.pairs: list[tuple[str, str]] = []
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        tag = tag.lower()
-        if tag in self._SKIP_TAGS:
-            self._skip_depth += 1
-            return
-        if self._skip_depth or self._in_anchor or tag != "a":
-            return
-        attr_map = {k.lower(): (v or "") for k, v in attrs}
-        href = attr_map.get("href", "").strip()
-        if href:
-            self._in_anchor = True
-            self._href = href
-            self._parts = []
-
-    def handle_endtag(self, tag: str) -> None:
-        tag = tag.lower()
-        if tag in self._SKIP_TAGS:
-            if self._skip_depth > 0:
-                self._skip_depth -= 1
-            return
-        if tag == "a" and self._in_anchor:
-            anchor = re.sub(r"\s+", " ", "".join(self._parts)).strip()
-            self.pairs.append((self._href, anchor))
-            self._in_anchor = False
-            self._href = ""
-            self._parts = []
-
-    def handle_data(self, data: str) -> None:
-        if self._skip_depth == 0 and self._in_anchor and data:
-            self._parts.append(data)
-
-
-class _ImageExtractor(HTMLParser):
-    """图片直链提取（D84 PR-E）：`og:image` / `twitter:image` meta 与 `<img>`。
-
-    `<img>` 取 srcset 里最大的一档（w 描述符取最大宽，x 描述符取最大倍率），没有 srcset 用 src；
-    src 是 data: 占位（懒加载）时退到 data-src / data-original。script/style/noscript 内跳过。
-    """
-
-    _SKIP_TAGS = _TextExtractor._SKIP_TAGS
-
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self._skip_depth = 0
-        self.meta: list[str] = []
-        self.imgs: list[dict[str, str]] = []
-
-    @staticmethod
-    def _best_srcset(srcset: str) -> str:
-        best, best_score = "", -1.0
-        for part in srcset.split(","):
-            bits = part.strip().split()
-            if not bits:
-                continue
-            score = 1.0
-            if len(bits) > 1:
-                m = re.fullmatch(r"(\d+(?:\.\d+)?)([wx])", bits[1].lower())
-                if m:
-                    score = float(m.group(1))
-            if score > best_score:
-                best, best_score = bits[0], score
-        return best
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        tag = tag.lower()
-        if tag in self._SKIP_TAGS:
-            self._skip_depth += 1
-            return
-        if self._skip_depth:
-            return
-        a = {k.lower(): (v or "").strip() for k, v in attrs}
-        if tag == "meta":
-            key = (a.get("property") or a.get("name") or "").lower()
-            if key in ("og:image", "og:image:url", "og:image:secure_url", "twitter:image") and a.get("content"):
-                self.meta.append(a["content"])
-            return
-        if tag != "img":
-            return
-        src = self._best_srcset(a.get("srcset", "")) if a.get("srcset") else ""
-        if not src:
-            src = a.get("src", "")
-            if not src or src.lower().startswith("data:"):
-                src = a.get("data-src") or a.get("data-original") or ""
-        if src:
-            self.imgs.append({"src": src, "alt": re.sub(r"\s+", " ", a.get("alt", "")).strip(),
-                              "width": a.get("width", ""), "height": a.get("height", "")})
-
-    def handle_endtag(self, tag: str) -> None:
-        if tag.lower() in self._SKIP_TAGS and self._skip_depth > 0:
-            self._skip_depth -= 1
-
-
-def _extract_images(html: str, base_url: str) -> list[dict[str, str]]:
-    """HTML → [{"url", "alt"[, "width", "height"]}]，未 scrub、未截断（D84 PR-E）。
-
-    给写稿期补料用：agent 读页面后拿到图片直链，交 `acquire_propose`（type `scan`）由人审，
-    自己不下载。og:image 等 meta 图排最前（站点自己选的代表图，通常是原图或大图），
-    其后 `<img>` 按文档序；urljoin(base_url) 绝对化，只留 http(s)，去 fragment 去重；
-    width/height 只在 HTML 属性是纯数字时带上（是页面声明的显示尺寸，不是原图实测——
-    原图够不够大由 `acquire gate` 量，转视频要放大的照拒，D123）。
-    """
-    parser = _ImageExtractor()
-    parser.feed(html)
-    seen: dict[str, dict[str, str]] = {}
-    items = [{"src": m, "alt": "", "width": "", "height": ""} for m in parser.meta] + parser.imgs
-    for it in items:
-        absolute = urllib.parse.urljoin(base_url, it["src"])
-        parts = urllib.parse.urlsplit(absolute)
-        if (parts.scheme or "").lower() not in ("http", "https"):
-            continue
-        url = urllib.parse.urlunsplit(parts._replace(fragment=""))
-        entry = seen.get(url)
-        if entry is None:
-            entry = seen[url] = {"url": url, "alt": it["alt"][:ANCHOR_MAX_CHARS]}
-        elif not entry["alt"] and it["alt"]:
-            entry["alt"] = it["alt"][:ANCHOR_MAX_CHARS]
-        for k in ("width", "height"):
-            if k not in entry and _IMAGE_SIZE_ATTR.match(it[k]):
-                entry[k] = it[k]
-    return list(seen.values())
-
-
-def _cap_images(
-    entries: list[dict[str, str]], secrets: tuple[str, ...]
-) -> tuple[list[dict[str, str]], bool]:
-    """同 _cap_links：url 与 alt 逐条 _scrub + _redact_all，再按条数帽 / JSON 字符帽截断。"""
-    images: list[dict[str, str]] = []
-    used_chars = 0
-    for entry in entries:
-        cleaned = {k: (_redact_all(_scrub(v), secrets) if k in ("url", "alt") else v)
-                   for k, v in entry.items()}
-        size = len(json.dumps(cleaned, ensure_ascii=False))
-        if len(images) >= IMAGES_MAX_COUNT or used_chars + size > IMAGES_MAX_CHARS:
-            return images, True
-        used_chars += size
-        images.append(cleaned)
-    return images, False
-
-
-def _clean_refs(entries: list[dict[str, str]], secrets: tuple[str, ...]) -> list[dict[str, str]]:
-    """留档用：与 _cap_images / _cap_links 同样逐条 _scrub + _redact_all，但不截断（D100）。"""
-    return [{k: (_redact_all(_scrub(v), secrets) if k in ("url", "alt", "anchor") else v) for k, v in e.items()}
-            for e in entries]
-
-
-def _extract_links(html: str, base_url: str, *, keep_unanchored: bool = False) -> list[dict[str, str]]:
-    """Spec 13 §3.2 七步管线 → [{"url", "anchor"}]，未 scrub、未做清单双帽截断。
-
-    `keep_unanchored=True`（D100 留档用）不做第 5 步：包着缩略图的 `<a href="原图.jpg">` 没有锚文本，
-    却正是素材候选最常用的原图链接。给模型看的清单照旧丢空锚。
-
-    1 数据源是已抓取的 HTML（零新请求）；2 urljoin(base_url=final_url) 绝对化；
-    3 scheme ∈ {http, https}；4 按去 fragment 的 URL 去重，锚文本回填（首个非空胜出）；
-    5 丢空锚；6 同站（hostname 相等）优先、组内文档序、跨站殿后；7 锚文本封顶 60。
-    纯函数，可单测。
-    """
-    parser = _LinkExtractor()
-    parser.feed(html)
-
-    base_host = (urllib.parse.urlparse(base_url).hostname or "").lower()
-    entries: dict[str, dict[str, str]] = {}
-    for href, anchor in parser.pairs:
-        absolute = urllib.parse.urljoin(base_url, href)
-        parts = urllib.parse.urlsplit(absolute)
-        if (parts.scheme or "").lower() not in ("http", "https"):
-            continue
-        url = urllib.parse.urlunsplit(parts._replace(fragment=""))
-        entry = entries.get(url)
-        if entry is None:
-            entries[url] = {"url": url, "anchor": anchor[:ANCHOR_MAX_CHARS]}
-        elif not entry["anchor"] and anchor:
-            entry["anchor"] = anchor[:ANCHOR_MAX_CHARS]
-
-    same_site: list[dict[str, str]] = []
-    cross_site: list[dict[str, str]] = []
-    for entry in entries.values():
-        if not entry["anchor"] and not keep_unanchored:
-            continue
-        host = (urllib.parse.urlparse(entry["url"]).hostname or "").lower()
-        (same_site if host == base_host else cross_site).append(entry)
-    return same_site + cross_site
-
-
-def _cap_links(
-    entries: list[dict[str, str]], secrets: tuple[str, ...]
-) -> tuple[list[dict[str, str]], bool]:
-    """逐条 _scrub + _redact_all，再双帽截断（条数帽或 JSON 字符帽任一触发即截断）。
-
-    §2.3：url 与 anchor 与正文同纪律过清洗，受限字样进上下文的是 [已脱敏]，会话不炸。
-    §4.1：字符帽按逐条 json.dumps 计长累计，数组括号与条目间分隔符 ~400 字符从简不计
-    （2×(n-1)+2），小于帽余量 12000-11373=627。
-    """
-    links: list[dict[str, str]] = []
-    used_chars = 0
-    truncated = False
-    for entry in entries:
-        cleaned = {
-            "url": _redact_all(_scrub(entry["url"]), secrets),
-            "anchor": _redact_all(_scrub(entry["anchor"]), secrets),
-        }
-        size = len(json.dumps(cleaned, ensure_ascii=False))
-        if len(links) >= LINKS_MAX_COUNT or used_chars + size > LINKS_MAX_CHARS:
-            truncated = True
-            break
-        used_chars += size
-        links.append(cleaned)
-    return links, truncated
+_TextExtractor = web_common.TextExtractor
+_LinkExtractor = web_common.LinkExtractor
+_ImageExtractor = web_common.ImageExtractor
+_extract_images = web_common.extract_images
+_cap_images = web_common.cap_images
+_clean_refs = web_common.clean_refs
+_extract_links = web_common.extract_links
+_cap_links = web_common.cap_links
 
 
 def _extract_charset(content_type: str) -> str:
