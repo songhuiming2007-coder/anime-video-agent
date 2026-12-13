@@ -146,7 +146,7 @@ def load(target: Path) -> list[dict[str, Any]]:
     return out
 
 
-def _save(target: Path, entries: list[dict[str, Any]]) -> None:
+def save_facts(target: Path, entries: list[dict[str, Any]]) -> None:
     paths.atomic_write(facts_path(target), "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries))
 
 
@@ -202,7 +202,7 @@ def add(raw_entries: list[Any], *, target: Path, sid: str | None, root: Path | N
                 entries.append(entry)
                 results.append({"ok": True, "id": entry["id"], "level": entry["level"], "match": check["match"],
                                 "hint": _hint(entry)})
-            _save(target, entries)
+            save_facts(target, entries)
         finally:
             fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
     render(target)
@@ -265,7 +265,7 @@ def promote(target: Path, *, level: str, ids: list[str] | None = None, url: str 
             continue  # 近似命中的先让 AVA 按原文重抄，不替它背书
         e["level"], e["level_by"] = level, "human"
         done.append(str(e["id"]))
-    _save(target, entries)
+    save_facts(target, entries)
     render(target)
     return done
 
@@ -336,8 +336,6 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-# 跨模块公开契约（供 fact_review.py 复用）
-save_facts = _save
 
 
 if __name__ == "__main__":

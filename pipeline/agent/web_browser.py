@@ -26,17 +26,17 @@ from urllib.parse import urlparse
 from pipeline import paths
 from pipeline.agent.tools import assert_egress_boundary
 from pipeline.agent.web_common import (
-    TextExtractor as _TextExtractor,
-    active_web_config_path as _active_config_path,
-    clean_refs as _clean_refs,
-    extract_images as _extract_images,
-    extract_links as _extract_links,
-    guard_url as _guard_url,
-    is_int as _is_int,
-    is_number as _is_number,
-    normalized_for_assert as _normalized_for_assert,
-    parse_trusted_ranges as _parse_trusted_ranges,
-    scrub as _scrub,
+    TextExtractor,
+    active_web_config_path,
+    clean_refs,
+    extract_images,
+    extract_links,
+    guard_url,
+    is_int,
+    is_number,
+    normalized_for_assert,
+    parse_trusted_ranges,
+    scrub,
 )
 
 _ACTIONS = ("navigate", "extract_text", "screenshot")
@@ -128,7 +128,7 @@ def _assert_profile_isolation(profile_dir: str, root: Path) -> Path:
 
 def load_browser_section(root: Path | None = None) -> BrowserSection | None:
     """读 web.local.json（优先）/ web.json 的 browser 段（同 §2.6 独立校验）。"""
-    cfg_file = _active_config_path(root)
+    cfg_file = active_web_config_path(root)
     if not cfg_file.exists():
         return None
     try:
@@ -150,17 +150,17 @@ def load_browser_section(root: Path | None = None) -> BrowserSection | None:
         return None
     if not isinstance(headed, bool):
         return None
-    if not _is_number(timeout_s) or not (0 < float(timeout_s) <= 120):
+    if not is_number(timeout_s) or not (0 < float(timeout_s) <= 120):
         return None
 
     # 配置指向危险位置是对抗性事件，必须抛 PermissionError 而非返回 None（§3.1 / T14b）
     _assert_profile_isolation(profile_dir.strip(), Path(root or paths.ROOT))
 
     max_chars_raw = browser.get("max_chars", 30000)
-    if not _is_int(max_chars_raw) or int(max_chars_raw) < 1000:
+    if not is_int(max_chars_raw) or int(max_chars_raw) < 1000:
         return None
 
-    trusted_ranges = _parse_trusted_ranges(data.get("trusted_fake_ip_ranges", []))
+    trusted_ranges = parse_trusted_ranges(data.get("trusted_fake_ip_ranges", []))
     cookies_for_raw = browser.get("cookies_for", [])
     cookies_for = (
         tuple(d.strip().lower() for d in cookies_for_raw if isinstance(d, str) and d.strip())
@@ -257,7 +257,7 @@ class _PlaywrightSessionAdapter:
     def extract_text(self, *, timeout_s: float = 60.0) -> dict[str, str]:
         page = self._current_page()
         html = str(page.content() or "")
-        parser = _TextExtractor()
+        parser = TextExtractor()
         parser.feed(html)
         return {
             "url": str(page.url or ""),
@@ -288,7 +288,7 @@ class _PlaywrightSessionAdapter:
         box = loc.bounding_box(timeout=ms) or {}
         png = loc.screenshot(scale="device", timeout=ms)
         html = str(page.content() or "")
-        parser = _TextExtractor()
+        parser = TextExtractor()
         parser.feed(html)
         return {
             "final_url": str(page.url or url),
@@ -554,29 +554,29 @@ def _screenshot_action(
             pass
 
     final_url = str(raw.get("final_url") or url).strip() or url
-    _guard_url(final_url, trusted_ranges=cfg.trusted_fake_ip_ranges)
+    guard_url(final_url, trusted_ranges=cfg.trusted_fake_ip_ranges)
     if raw.get("missing") == "big":
         w, h = raw.get("css_size") or [None, None]
         raise ValueError(
             f"包含「{text}」的最小元素有 {w}×{h}（CSS 像素），比一屏半还高：这段文字多半跨了几个元素，"
-            f"换一段在同一行里原样出现的短文字，或给定位到该段 <p>/<tr>/<blockquote> 的精确 selector（不传整页容器）（{_scrub(final_url)}）"
+            f"换一段在同一行里原样出现的短文字，或给定位到该段 <p>/<tr>/<blockquote> 的精确 selector（不传整页容器）（{scrub(final_url)}）"
         )
     if raw.get("missing") == "big_sel":
         w, h = raw.get("css_size") or [None, None]
         raise ValueError(
             f"selector {selector!r} 命中的元素有 {w}×{h}（CSS 像素），超过一屏半高度上限：不截整页或长文外层容器，"
-            f"请改传本段短句 text，或将 selector 收紧到目标段落/表格行（{_scrub(final_url)}）"
+            f"请改传本段短句 text，或将 selector 收紧到目标段落/表格行（{scrub(final_url)}）"
         )
     if raw.get("missing") == "missing_sel":
         raise ValueError(
-            f"页面上找不到可见的 selector {selector!r}（{_scrub(final_url)}）：请核对选择器或改用 text 传页面原句"
+            f"页面上找不到可见的 selector {selector!r}（{scrub(final_url)}）：请核对选择器或改用 text 传页面原句"
         )
     if raw.get("missing"):
         raise ValueError(
-            f"页面上找不到包含「{text}」的元素（{_scrub(final_url)}）：换一段页面上原样出现的文字，"
+            f"页面上找不到包含「{text}」的元素（{scrub(final_url)}）：换一段页面上原样出现的文字，"
             "或给定位到具体段落/表格的 selector"
         )
-    element_text = _scrub(str(raw.get("element_text") or ""))
+    element_text = scrub(str(raw.get("element_text") or ""))
     if expect_text:
         from pipeline.facts import norm_exact
 
@@ -591,7 +591,7 @@ def _screenshot_action(
         png_size = im.size
     issue = screenshot_frame_issue(png_size)
     if issue:
-        raise ValueError(f"截图尺寸不合局部物证要求（{png_size[0]}×{png_size[1]}）：{issue}（{_scrub(final_url)}）")
+        raise ValueError(f"截图尺寸不合局部物证要求（{png_size[0]}×{png_size[1]}）：{issue}（{scrub(final_url)}）")
 
     if expect_text:
         # D141 + 判据 1：先缩进 1080p 成片框尺寸再跑 OCR，范围过大导致成片字糊时直接拒存
@@ -605,18 +605,18 @@ def _screenshot_action(
                 f"可能是截图范围过大导致字太小、页面样式未加载或文字被遮挡。图上认出的最接近一段：{near!r}"
                 "——请只截对应段落/表格（栏窄可加 scale 3 或 4）或换正常显示的版本再截"
             )
-    scrubbed = _scrub(str(raw.get("text") or ""))
+    scrubbed = scrub(str(raw.get("text") or ""))
     refs: dict[str, Any] = {}
     if keep_full:
         raw_html = str(raw.get("html") or "")
         refs = {"full_text": scrubbed,
-                "full_images": _clean_refs(_extract_images(raw_html, final_url), ()),
-                "full_links": _clean_refs(_extract_links(raw_html, final_url, keep_unanchored=True), ())}
+                "full_images": clean_refs(extract_images(raw_html, final_url), ()),
+                "full_links": clean_refs(extract_links(raw_html, final_url, keep_unanchored=True), ())}
     return {
         "action": "screenshot",
         "url": url,
-        "final_url": _scrub(final_url),
-        "title": _scrub(str(raw.get("title") or "")),
+        "final_url": scrub(final_url),
+        "title": scrub(str(raw.get("title") or "")),
         "png": raw["png"],          # tools 包装层落盘后 pop，不进 LLM
         "element_text": element_text,
         # 图上认出 expect_text 的程度：exact 逐字（同 norm_exact）/ approx 只比字母数字（标点、空格有出入）
@@ -664,7 +664,7 @@ def browser_action(
     cfg = section if section is not None else load_browser_section(base_root)
     if cfg is None:
         raise ValueError(
-            f"缺少或损坏 {_active_config_path(base_root)} 的 browser 段"
+            f"缺少或损坏 {active_web_config_path(base_root)} 的 browser 段"
             "（web.local.json 存在时整份取代 web.json）"
         )
 
@@ -696,11 +696,11 @@ def browser_action(
         assert_egress_boundary(
             clean_url,
             {
-                "url": _normalized_for_assert(clean_url),
-                "reason": _normalized_for_assert(clean_reason),
+                "url": normalized_for_assert(clean_url),
+                "reason": normalized_for_assert(clean_reason),
             },
         )
-        _guard_url(clean_url, trusted_ranges=cfg.trusted_fake_ip_ranges)
+        guard_url(clean_url, trusted_ranges=cfg.trusted_fake_ip_ranges)
     else:
         if _SESSION is None:
             raise ValueError("browser 会话未启动，请先使用 action='navigate' 导航至目标页面")
@@ -758,31 +758,31 @@ def browser_action(
 
     if clean_action == "navigate":
         final_url = str(raw_res.get("final_url") or clean_url).strip() or clean_url
-        _guard_url(final_url, trusted_ranges=cfg.trusted_fake_ip_ranges)
-        title = _scrub(str(raw_res.get("title") or ""))
+        guard_url(final_url, trusted_ranges=cfg.trusted_fake_ip_ranges)
+        title = scrub(str(raw_res.get("title") or ""))
         return {
             "action": "navigate",
             "url": clean_url,
-            "final_url": _scrub(final_url),
+            "final_url": scrub(final_url),
             "title": title,
         }
 
     cur_url = str(raw_res.get("url") or "").strip()
     if cur_url:
-        _guard_url(cur_url, trusted_ranges=cfg.trusted_fake_ip_ranges)
+        guard_url(cur_url, trusted_ranges=cfg.trusted_fake_ip_ranges)
     raw_text = str(raw_res.get("text") or "")
-    scrubbed = _scrub(raw_text)
+    scrubbed = scrub(raw_text)
     refs: dict[str, Any] = {}
     if keep_full:
         raw_html = str(raw_res.get("html") or "")
         base = cur_url or clean_url
-        refs = {"full_images": _clean_refs(_extract_images(raw_html, base), ()),
-                "full_links": _clean_refs(_extract_links(raw_html, base, keep_unanchored=True), ())}
+        refs = {"full_images": clean_refs(extract_images(raw_html, base), ()),
+                "full_links": clean_refs(extract_links(raw_html, base, keep_unanchored=True), ())}
     truncated = len(scrubbed) > cfg.max_chars
     capped = scrubbed[: cfg.max_chars] if truncated else scrubbed
     return {
         "action": "extract_text",
-        "url": _scrub(cur_url),
+        "url": scrub(cur_url),
         "text": capped,
         "truncated": truncated,
         # D99：脱敏后、截断前的全文，给抓取留档；tools 包装层记完即 pop（D100 起连同图片 / 链接列表）
@@ -804,7 +804,7 @@ def login_main(argv: list[str], *, root: Path | None = None, launch_fn: Callable
     base_root = Path(root or paths.ROOT)
     cfg = load_browser_section(base_root)
     if cfg is None:
-        print(f"缺少或损坏 {_active_config_path(base_root)} 的 browser 段", flush=True)
+        print(f"缺少或损坏 {active_web_config_path(base_root)} 的 browser 段", flush=True)
         return 1
     profile = _assert_profile_isolation(cfg.profile_dir, base_root)
     if not (base_root / "data").is_dir():

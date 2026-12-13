@@ -26,17 +26,17 @@ from typing import Any, Callable
 from pipeline import paths
 from pipeline.agent.tools import assert_egress_boundary
 from pipeline.agent.web_common import (
-    active_web_config_path as _active_config_path,
-    cap_images as _cap_images,
-    clean_refs as _clean_refs,
-    extract_images as _extract_images,
-    extract_links as _extract_links,
-    guard_url as _guard_url,
-    is_int as _is_int,
-    is_number as _is_number,
-    normalized_for_assert as _normalized_for_assert,
-    parse_trusted_ranges as _parse_trusted_ranges,
-    scrub as _scrub,
+    active_web_config_path,
+    cap_images,
+    clean_refs,
+    extract_images,
+    extract_links,
+    guard_url,
+    is_int,
+    is_number,
+    normalized_for_assert,
+    parse_trusted_ranges,
+    scrub,
 )
 
 
@@ -52,7 +52,7 @@ def load_crawl_section(root: Path | None = None) -> CrawlSection | None:
 
     缺失/损坏/违例 → None（显式降级，不拖垮基座段，§2.6）。
     """
-    cfg_file = _active_config_path(root)
+    cfg_file = active_web_config_path(root)
     if not cfg_file.exists():
         return None
     try:
@@ -68,12 +68,12 @@ def load_crawl_section(root: Path | None = None) -> CrawlSection | None:
 
     timeout_s = crawl.get("timeout_s")
     max_chars = crawl.get("max_chars")
-    if not _is_number(timeout_s) or not (0 < float(timeout_s) <= 120):
+    if not is_number(timeout_s) or not (0 < float(timeout_s) <= 120):
         return None
-    if not _is_int(max_chars) or int(max_chars) < 1000:
+    if not is_int(max_chars) or int(max_chars) < 1000:
         return None
 
-    trusted_ranges = _parse_trusted_ranges(data.get("trusted_fake_ip_ranges", []))
+    trusted_ranges = parse_trusted_ranges(data.get("trusted_fake_ip_ranges", []))
     return CrawlSection(
         timeout_s=float(timeout_s),
         max_chars=int(max_chars),
@@ -419,7 +419,7 @@ def crawl_page(
     cfg = section if section is not None else load_crawl_section(root)
     if cfg is None:
         raise ValueError(
-            f"缺少或损坏 {_active_config_path(root)} 的 crawl 段"
+            f"缺少或损坏 {active_web_config_path(root)} 的 crawl 段"
             "（web.local.json 存在时整份取代 web.json）；"
             "按 STANDARD.md 五节升级链应升级 browser（登录态，需人审卡）；"
             "严禁静默降级为水百科（STANDARD.md:196-199）。"
@@ -428,11 +428,11 @@ def crawl_page(
     assert_egress_boundary(
         clean_url,
         {
-            "url": _normalized_for_assert(clean_url),
-            "reason": _normalized_for_assert(clean_reason),
+            "url": normalized_for_assert(clean_url),
+            "reason": normalized_for_assert(clean_reason),
         },
     )
-    _guard_url(clean_url, trusted_ranges=cfg.trusted_fake_ip_ranges)
+    guard_url(clean_url, trusted_ranges=cfg.trusted_fake_ip_ranges)
 
     fn = _default_crawl_fn if crawl_fn is None else crawl_fn
     try:
@@ -450,21 +450,21 @@ def crawl_page(
 
     final_url = str(raw.get("final_url") or clean_url).strip() or clean_url
     if final_url != clean_url:
-        _guard_url(final_url, trusted_ranges=cfg.trusted_fake_ip_ranges)
+        guard_url(final_url, trusted_ranges=cfg.trusted_fake_ip_ranges)
 
     raw_md = str(raw.get("markdown") or "")
-    scrubbed_md = _scrub(raw_md)
+    scrubbed_md = scrub(raw_md)
     truncated = len(scrubbed_md) > cfg.max_chars
     capped_md = scrubbed_md[: cfg.max_chars] if truncated else scrubbed_md
 
     # 图片直链（D84 PR-E）：与 web_fetch 同一套提取与双帽截断；crawl 段不带密钥表，与正文同样只过 _scrub
     raw_html = str(raw.get("html") or "")
-    all_images = _extract_images(raw_html, final_url)
-    images, images_truncated = _cap_images(all_images, ())
+    all_images = extract_images(raw_html, final_url)
+    images, images_truncated = cap_images(all_images, ())
 
     return {
         "url": clean_url,
-        "final_url": _scrub(final_url),
+        "final_url": scrub(final_url),
         "markdown": capped_md,
         "truncated": truncated,
         "stealth": bool(stealth),
@@ -472,7 +472,7 @@ def crawl_page(
         "images_truncated": images_truncated,
         # D99：脱敏后、截断前的全文，给抓取留档；tools 包装层记完即 pop。
         # D100：同一份 html 的完整图片 / 链接列表一并留档（链接不给模型看，crawl 只给正文与图片）
-        **({"full_text": scrubbed_md, "full_images": _clean_refs(all_images, ()),
-            "full_links": _clean_refs(_extract_links(raw_html, final_url, keep_unanchored=True), ())}
+        **({"full_text": scrubbed_md, "full_images": clean_refs(all_images, ()),
+            "full_links": clean_refs(extract_links(raw_html, final_url, keep_unanchored=True), ())}
            if keep_full else {}),
     }

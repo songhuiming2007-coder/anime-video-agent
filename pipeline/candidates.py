@@ -50,7 +50,7 @@ def ledger_path() -> Path:
     return incoming() / "fetched.json"
 
 
-def _line_of(raw: str, needle: str | None) -> int | None:
+def line_of(raw: str, needle: str | None) -> int | None:
     """在原文里定位某个字符串所在行（1 起）。找不到返回 None。
 
     报错点行号是为了**能直接跳过去改**：这份文件是 agent 写的，说「第 3 条错了」
@@ -75,7 +75,7 @@ def load_candidates(raw: str) -> list[dict]:
 
     bad: list[str] = []
     for i, c in enumerate(data, 1):
-        line = _line_of(raw, (c.get("url") or c.get("title"))
+        line = line_of(raw, (c.get("url") or c.get("title"))
                         if isinstance(c, dict) else None)
         where = f"第 {line} 行" if line else f"第 {i} 条"
         if not isinstance(c, dict):
@@ -361,7 +361,3 @@ def propose_candidates(
                 }
             finally:
                 fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
-
-
-# 跨模块公开契约（供 acquire.py 使用）
-line_of = _line_of

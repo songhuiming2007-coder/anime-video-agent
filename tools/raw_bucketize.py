@@ -33,7 +33,7 @@ if str(ROOT) not in sys.path:
 from pipeline import paths  # noqa: E402
 from pipeline.acquire import RAW_BUCKETS, validate_bucket  # noqa: E402
 from pipeline.keys import key_sort  # noqa: E402
-from pipeline.shots import store_source as _store_source  # noqa: E402
+from pipeline.shots import store_source  # noqa: E402
 
 
 @dataclass(frozen=True)
@@ -107,7 +107,7 @@ def plan_moves(
 
         dest = raw_pool_dir / bucket / src.name
         new_rel = f"data/library/raw/{pool}/{bucket}/{src.name}"
-        shots_source = _store_source(new_rel)
+        shots_source = store_source(new_rel)
         plans.append(
             MovePlan(
                 key=key,

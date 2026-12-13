@@ -17,7 +17,7 @@ from pipeline.agent.aging import (
     age_tool_results,
     age_tool_results_at_indices,
     annotate_assistant_provenance,
-    last_turn_boundary as _last_turn_boundary,
+    last_turn_boundary,
     pinned_budget_chars,
 )
 from pipeline.agent.compact import (
@@ -258,7 +258,7 @@ def run_tool_loop(
             )
 
     def _record_aged_indices(base: list[dict[str, Any]], cand: list[dict[str, Any]]) -> None:
-        boundary = _last_turn_boundary(base)
+        boundary = last_turn_boundary(base)
         for idx, (old_m, new_m) in enumerate(zip(base, cand)):
             if boundary is not None and idx <= boundary:
                 continue

@@ -274,7 +274,7 @@ def pending_motion_requests(
     return pending
 
 
-def _clean_seg_label(raw_seg: object, *, max_len: int = 18) -> str:
+def clean_seg_label(raw_seg: object, *, max_len: int = 18) -> str:
     """单行清洗并截断登记段号标签，避免换行破坏输出并避免重复「段」字。"""
     if raw_seg in (None, ""):
         return "未标段"
@@ -428,7 +428,7 @@ def format_motion_candidates(
 
     body_lines: list[str] = []
     for r in reqs[:4]:
-        seg_lbl = _clean_seg_label(r.get("seg"), max_len=18)
+        seg_lbl = clean_seg_label(r.get("seg"), max_len=18)
         want = re.sub(r"\s+", " ", str(r.get("want") or "")).strip()[:36]
         body_lines.append(f"  [02登记] {seg_lbl} | {want}")
     if len(reqs) > 4:
@@ -840,7 +840,7 @@ def _extract_thumb_batch(batch: ThumbBatch) -> None:
             _fill_slot_single(batch.source, slot)
 
 
-def _frames(clip: dict, dest_dir: Path, tag: str) -> list[Path]:
+def extract_frames(clip: dict, dest_dir: Path, tag: str) -> list[Path]:
     """抽三帧：进点、中间、出点（复用同源合批顺序解码，保持返回顺序与缓存契约不变）。
 
     三帧而不是一帧，是因为一个片段里镜头可能切换——只看中间帧会漏掉
@@ -1399,9 +1399,6 @@ def main() -> int:
     return 0
 
 
-# 跨模块公开契约（供 status.py / recheck.py 复用）
-clean_seg_label = _clean_seg_label
-extract_frames = _frames
 
 
 if __name__ == "__main__":

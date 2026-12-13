@@ -105,11 +105,11 @@ class Scene:
 
 def collect(ep_dir: Path, call_id: str) -> Scene:
     """按 tool_call_id 从 `<期>/session.jsonl` 取现场；五条规则任一不满足 → TicketError（拒因说明是哪条）。"""
-    from pipeline.agent.session_log import find_tool_exchange, parse_lines as _parse_lines, read_log
+    from pipeline.agent.session_log import find_tool_exchange, parse_lines, read_log
 
     if not _CALL_ID.fullmatch(call_id or ""):
         raise TicketError(f"--call 形状不对（[A-Za-z0-9_.:-]，1–128 位）：{call_id!r}")
-    records = [r for _line, r in _parse_lines(read_log(ep_dir))[0] if r is not None]
+    records = [r for _line, r in parse_lines(read_log(ep_dir))[0] if r is not None]
     found = find_tool_exchange(records, call_id)
     if isinstance(found, str):
         raise TicketError(found)

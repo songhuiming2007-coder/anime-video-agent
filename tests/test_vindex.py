@@ -191,14 +191,14 @@ class TestShotsFingerprint:
 
 class TestParseKey:
     def test_正常集号(self):
-        assert vindex._parse_key("S02E07") == (2, 7)
+        assert vindex.parse_episode_key("S02E07") == (2, 7)
 
     def test_OVA_记作_E00(self):
-        assert vindex._parse_key("S01E00") == (1, 0)
+        assert vindex.parse_episode_key("S01E00") == (1, 0)
 
     def test_素材池的_SP_键季是_None(self):
         # 池索引（EGOIST SP01~08）加载要过这一关：看不懂 SP，整池加载不了
-        assert vindex._parse_key("SP05") == (None, 5)
+        assert vindex.parse_episode_key("SP05") == (None, 5)
 
     def test_命中单元能回到集键(self):
         assert vindex.key_of(vindex.Shot("EGOIST", None, 5, 0.0, 1.0, "x")) == "SP05"
@@ -207,7 +207,7 @@ class TestParseKey:
     @pytest.mark.parametrize("bad", ["S1E7", "S02E7", "02E07", "S02E07x", ""])
     def test_格式不对就失败(self, bad):
         with pytest.raises(SystemExit):
-            vindex._parse_key(bad)
+            vindex.parse_episode_key(bad)
 
 
 class TestNoteEpisodes:

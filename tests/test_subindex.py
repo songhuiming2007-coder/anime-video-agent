@@ -67,7 +67,7 @@ class TestDrawingFilter:
         # 守的是修复的**方式**：\p1 藏在 {...} 里，_clean 会把整段剥掉。
         # 如果哪天有人把过滤挪到 _clean 之后，这条会红。
         assert subindex.DRAW.search(PETAL)
-        assert not subindex.DRAW.search(subindex._clean(PETAL))
+        assert not subindex.DRAW.search(subindex.clean_text(PETAL))
 
     def test_p0_是关闭绘图不该误杀(self, tmp_path):
         # \p0 表示「绘图模式到此结束」，后面跟的是真台词
@@ -598,9 +598,9 @@ class TestM1MultilingualAndSRT:
 
     def test_srt听障标签清洗且不误伤正常括号台词与内心独白(self, tmp_path):
         # Blocker 4 回归：正常括号注释/内心独白必须完整保留，不能被 SDH 正则盲删
-        assert subindex._clean("(我真的能做到吗)") == "(我真的能做到吗)"
-        assert subindex._clean("他在1945年(广岛核爆前)辞职了") == "他在1945年(广岛核爆前)辞职了"
-        assert subindex._clean("I told him (and everyone else) to leave.") == "I told him (and everyone else) to leave."
+        assert subindex.clean_text("(我真的能做到吗)") == "(我真的能做到吗)"
+        assert subindex.clean_text("他在1945年(广岛核爆前)辞职了") == "他在1945年(广岛核爆前)辞职了"
+        assert subindex.clean_text("I told him (and everyone else) to leave.") == "I told him (and everyone else) to leave."
 
         srt = tmp_path / "sdh.srt"
         srt.write_text(

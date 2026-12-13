@@ -223,7 +223,7 @@ class TestSealScript:
 
     def test_有草稿无改动显式封板留痕(self, repo, capsys):
         """D182：人确认免改（草稿与终稿一致）时允许显式封板并落清晰留痕，过 02.5 物理闸门。"""
-        from pipeline.approvals import _gate_valid
+        from pipeline.approvals import gate_valid
 
         (repo / "02-script.draft.md").write_text(SCRIPT, encoding="utf-8")   # 与正稿一致
         rc = run_cli(repo, "/seal-script")
@@ -237,11 +237,11 @@ class TestSealScript:
         assert "# reason: no_diff" in text
         assert "# draft: 02-script.draft.md" in text
         assert f"# sha256: {expected_sha}" in text
-        assert _gate_valid(repo, "02.5") is True
+        assert gate_valid(repo, "02.5") is True
 
     def test_无草稿直接定稿显式封板留痕(self, repo, capsys):
         """D182：无 02-script.draft.md（人直接写定稿）时允许显式封板并落清晰留痕。"""
-        from pipeline.approvals import _gate_valid
+        from pipeline.approvals import gate_valid
 
         (repo / "02-script.draft.md").unlink()
         assert run_cli(repo, "/seal-script") == 0
@@ -254,7 +254,7 @@ class TestSealScript:
         assert "# reason: no_draft" in text
         assert "# draft:" not in text
         assert f"# sha256: {expected_sha}" in text
-        assert _gate_valid(repo, "02.5") is True
+        assert gate_valid(repo, "02.5") is True
 
     def test_缺正稿退1(self, repo):
         (repo / "02-script.md").unlink()

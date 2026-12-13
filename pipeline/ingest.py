@@ -40,7 +40,7 @@ from pathlib import Path
 
 from .keys import ep_key, format_key
 from .shots import VFR_TOL, is_vfr_rates
-from .subindex import CJK, INDEX_DIR, build, clean_text as _clean, has_index, sniff_encoding
+from .subindex import CJK, INDEX_DIR, build, clean_text, has_index, sniff_encoding
 
 # 字幕轨优先级：简体 > 未标注中文 > 繁体。日文、位图图形字幕、非中文外语轨与"注释/staff"轨永不选中。
 _LANG_ALIASES = {
@@ -331,7 +331,7 @@ def extract_window_line(raw_text: str, lang: str = "ja") -> str | None:
     """
     if lang not in ("ja", "zh", "en"):
         raise ValueError(f"不支持的对照语言：{lang!r}（仅允许 ja / zh / en）")
-    parts = [_clean(p) for p in _SPLIT_LINE_RE.split(raw_text)]
+    parts = [clean_text(p) for p in _SPLIT_LINE_RE.split(raw_text)]
     parts = [p for p in parts if p]
     if not parts:
         return None

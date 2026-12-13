@@ -20,7 +20,7 @@ import sys
 from pathlib import Path
 
 from . import paths, shots
-from .subindex import INDEX_DIR, fmt_timestamp as _fmt, load_units
+from .subindex import INDEX_DIR, fmt_timestamp, load_units
 
 # 相邻台词间隔小于这个秒数并成同一个对白块。依据：动画正常对话的换气远小于它，
 # 超过它多半是真换场或进沉默段落。按番敏感（对白密度不同），用 --gap 调，
@@ -125,7 +125,7 @@ def render_md(anime: str, key: str, grid: list[dict], gap: float,
     rows = []
     for i, b in enumerate(grid, 1):
         hint = f"{b['first']} 〜 {b['last']}" if b["kind"] == "对白" else ""
-        rows.append(f"| {i} | {_fmt(b['start'])} | {_fmt(b['end'])} "
+        rows.append(f"| {i} | {fmt_timestamp(b['start'])} | {fmt_timestamp(b['end'])} "
                     f"| {b['end'] - b['start']:.0f}s | {b['kind']} | {hint} |")
     return "\n".join(head + rows) + "\n"
 

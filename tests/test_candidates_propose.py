@@ -381,7 +381,7 @@ def test_acquire_reexport_identity(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         "ledger_load",
         "ledger_save",
         "ledger_seen_urls",
-        "_line_of",
+        "line_of",
         "incoming",
         "candidates_path",
         "ledger_path",

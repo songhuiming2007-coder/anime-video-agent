@@ -1348,7 +1348,7 @@ def _log_digest(root: Path | None, result: DigestResult) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _cmd_check(root: Path | None = None, store: MemoryStore | None = None) -> int:
+def cmd_check(root: Path | None = None, store: MemoryStore | None = None) -> int:
     st = store or global_store(root)
     try:
         lib, mem, log, _lock = _require_lib(root, st)
@@ -1371,7 +1371,7 @@ def _cmd_check(root: Path | None = None, store: MemoryStore | None = None) -> in
     return 0
 
 
-def _cmd_show(root: Path | None = None, store: MemoryStore | None = None) -> int:
+def cmd_show(root: Path | None = None, store: MemoryStore | None = None) -> int:
     st = store or global_store(root)
     try:
         lib, mem, log, _lock = _require_lib(root, st)
@@ -1395,9 +1395,9 @@ def main(argv: list[str] | None = None, *, root: Path | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     cmd = args[0] if args else "check"
     if cmd == "check":
-        return _cmd_check(root)
+        return cmd_check(root)
     if cmd == "show":
-        return _cmd_show(root)
+        return cmd_show(root)
     if cmd == "ack":
         print(
             "[memory] ack 只在 REPL 交互终端可用：进 ava 后运行 /memory ack"
@@ -1409,9 +1409,6 @@ def main(argv: list[str] | None = None, *, root: Path | None = None) -> int:
     return 2
 
 
-# 跨模块公开契约（供 cli `/memory --project` 复用）
-cmd_check = _cmd_check
-cmd_show = _cmd_show
 
 if __name__ == "__main__":
     raise SystemExit(main())

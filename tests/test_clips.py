@@ -190,7 +190,7 @@ class TestLadder:
     def _run(self, shot, scores, monkeypatch):
         search, calls = self._fake(scores)
         monkeypatch.setattr(c, "search", search)
-        hits, used, rung, scope, _step = c._ladder(shot, None, None)
+        hits, used, rung, scope, _step = c.ladder(shot, None, None)
         return used, rung, scope, calls
 
     def test_第一级够格就不往下试(self, monkeypatch):
@@ -296,17 +296,17 @@ class TestLadderResume:
     def test_及格停梯后下一步是紧挨着的未试级(self, monkeypatch):
         search, calls = self._fake({"查询语": 0.50, "备选语": 0.60})
         monkeypatch.setattr(c, "search", search)
-        *_, step = c._ladder(self._shot(), None, None)        # 首爬及格停在 rung 1
+        *_, step = c.ladder(self._shot(), None, None)        # 首爬及格停在 rung 1
         assert step == 1
-        _, used, rung, _, step = c._ladder(self._shot(), None, None, step0=step)
+        _, used, rung, _, step = c.ladder(self._shot(), None, None, step0=step)
         assert (used, rung) == ("备选语", 2)
         assert calls == [("查询语", None, None), ("备选语", None, None)]  # 不重查
 
     def test_续爬穷尽返回步数_便于标死(self, monkeypatch):
         search, _ = self._fake({"查询语": 0.50})              # 备选/配音都没命中
         monkeypatch.setattr(c, "search", search)
-        *_, step = c._ladder(self._shot(), None, None)
-        hits, _, _, _, step = c._ladder(self._shot(), None, None, step0=step)
+        *_, step = c.ladder(self._shot(), None, None)
+        hits, _, _, _, step = c.ladder(self._shot(), None, None, step0=step)
         assert not hits and step == len(c._ladder_steps(self._shot()))
 
     def test_步序列顺序_集优先且空查询跳过(self):
@@ -391,7 +391,7 @@ class TestRescueAllocation:
              "episode": None, "person": None, "channel": "line",
              "threshold": c.NO_MATCH, "clips": [], "filter_fell_back": False,
              "duration": 5.0}
-        hits, *_, step = c._ladder(p, None, None)             # rung 1 及格即停
+        hits, *_, step = c.ladder(p, None, None)             # rung 1 及格即停
         p["hits"], p["ladder_step"] = hits, step
         anchor = {"season": 1, "episode": 1, "start": 99.75, "span": 4.25}
         sources = {"S01E01": {"path": "x.mp4", "duration": 1000.0}}

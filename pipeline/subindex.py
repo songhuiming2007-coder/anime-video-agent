@@ -249,7 +249,7 @@ _ASS_DRAW_COORD = re.compile(
 CJK_DOMINANT_RATIO = 0.30
 
 
-def _clean(raw: str) -> str:
+def clean_text(raw: str) -> str:
     """去掉 ASS 覆盖标签、HTML 样式标签、明确 SDH 听障音效标签、换行符与首尾空白。"""
     s = re.sub(r"\{[^}]*\}", "", raw)  # {\an8} 之类
     s = HTML_TAG.sub("", s)
@@ -271,7 +271,7 @@ def _extract_dialogue_text(raw: str) -> tuple[str | None, bool]:
     raw_parts = _SPLIT_EVENT_LINES.split(raw)
     cleaned_parts = []
     for part in raw_parts:
-        c = _clean(part)
+        c = clean_text(part)
         if c and not NOISE.search(c):
             cleaned_parts.append(c)
     if not cleaned_parts:
@@ -824,7 +824,7 @@ def search(
     return [(float(scores[i]), units[i]) for i in top]
 
 
-def _fmt(t: float) -> str:
+def fmt_timestamp(t: float) -> str:
     m, s = divmod(t, 60)
     return f"{int(m):02d}:{s:05.2f}"
 
@@ -869,13 +869,10 @@ def main() -> None:
         for score, u in search(a.query, vecs, units, a.k, model_name=mid):
             print(
                 f"{score:.3f}  {u.anime} {ep_key(u.season, u.episode)} "
-                f"{_fmt(u.start)}-{_fmt(u.end)}  {u.text}"
+                f"{fmt_timestamp(u.start)}-{fmt_timestamp(u.end)}  {u.text}"
             )
 
 
-# 跨模块公开契约（供 ingest / timeline / clips 复用；转发以兼容既有测试 monkeypatch）
-clean_text = _clean
-fmt_timestamp = _fmt
 
 
 def resolve_load_model(*args, **kwargs):

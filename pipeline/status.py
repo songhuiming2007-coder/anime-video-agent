@@ -234,11 +234,11 @@ def _detect_advisories(d: Path) -> list[str]:
                         clips_data = json.loads(clips_path.read_text(encoding="utf-8"))
                     except (OSError, json.JSONDecodeError, UnicodeDecodeError):
                         clips_data = None
-                from .review import clean_seg_label as _clean_seg_label, pending_motion_requests
+                from .review import clean_seg_label, pending_motion_requests
                 pending_reqs = pending_motion_requests(d, clips_data)
                 if pending_reqs:
                     seg_tags = [
-                        _clean_seg_label(r.get("seg"), max_len=14)
+                        clean_seg_label(r.get("seg"), max_len=14)
                         for r in pending_reqs[:4]
                         if r.get("seg") not in (None, "")
                     ]

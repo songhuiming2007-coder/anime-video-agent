@@ -355,7 +355,7 @@ def review_tool_call(
             coerce_page_id,
             is_owned_page,
             is_sensitive_host,
-            url_host as _url_host,
+            url_host,
             known_page_url,
             load_chrome_section,
             page_origin,
@@ -387,7 +387,7 @@ def review_tool_call(
             seen_hosts: set[str] = set()
             for cand in (known_url, str(args.get("url") or "").strip()):
                 if cand and is_sensitive_host(cand, sensitive_hosts):
-                    h = _url_host(cand)
+                    h = url_host(cand)
                     if h and h not in seen_hosts:
                         seen_hosts.add(h)
                         approved_sensitive.append(h)
@@ -531,13 +531,13 @@ def _target_of(memory_plan: Any, argv: list[str] | None, args: dict[str, Any]) -
         return str(memory_plan.summary)
     if argv:
         return " ".join(argv)
-    from pipeline.agent.cli import candidates_brief as _candidates_brief
+    from pipeline.agent.cli import candidates_brief
 
     return str(
         args.get("filename", "")
         or args.get("command", "")
         or args.get("url", "")
-        or _candidates_brief(args.get("candidates"))
+        or candidates_brief(args.get("candidates"))
     )
 
 def _tool_request(

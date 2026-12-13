@@ -41,7 +41,7 @@ SOUNDBITE_LUFS = float(paths.conf("audio.lufs", -16.0))
 # 避免沿用音乐前景 VOL_RAMP=0.5s 吃掉对白首尾音节。
 SOUNDBITE_FADE_S = 0.06
 
-_HEAD = re.compile(r"^##\s*(段落|音乐段|原声段)\s*([^\s·:：]+)", re.M)
+HEAD = re.compile(r"^##\s*(段落|音乐段|原声段)\s*([^\s·:：]+)", re.M)
 _TITLE_ONLY = re.compile(r"^音乐[：:]\s*`(.+?)`", re.M)
 _TIME_RANGE = re.compile(r"`(.+?)`.+?(\d+):(\d{2})-(?:(\d+):(\d{2})|结束)")
 _TRANSITION = re.compile(r"^过渡[：:]\s*(.+)$", re.M)
@@ -527,12 +527,12 @@ def build_timeline(episode: Path, manifest: dict, bgm: dict, script: Path | None
     if dup_labels:
         raise SystemExit(f"FAIL 音乐段与原声段编号冲突：{', '.join(sorted(dup_labels))}")
     segs = {int(m.group(2)): m.group(2)
-            for m in _HEAD.finditer(text) if m.group(1) == "段落"}
+            for m in HEAD.finditer(text) if m.group(1) == "段落"}
 
     # 稿子里段落/音乐段/原声段的出现顺序 → 成片占位
     timeline: list[dict] = []
     t = 0.0
-    for m in _HEAD.finditer(text):
+    for m in HEAD.finditer(text):
         kind, label = m.group(1), m.group(2)
         if kind == "段落":
             n = int(label)
@@ -941,8 +941,6 @@ def describe_gaps(gaps: list[dict]) -> str:
     return "；".join(f"{span(g['segments'])}（{g['dur']:.1f} s）" for g in gaps)
 
 
-# 跨模块公开契约（供 check_script.py 使用；转发以兼容既有测试 monkeypatch）
-HEAD = _HEAD
 
 
 def track_for(*args, **kwargs):

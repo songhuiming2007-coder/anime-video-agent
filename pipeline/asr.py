@@ -184,7 +184,7 @@ def cloud_model_dir(repo_id: str, default_dir: str) -> str:
     return default_dir
 
 
-def _hf_fallback_allowed() -> bool:
+def hf_fallback_allowed() -> bool:
     return (
         os.environ.get("AVA_CLOUD_HF_FALLBACK", "").strip() == "1"
         or _active_cloud_provider().startswith("colab")
@@ -247,7 +247,7 @@ def _get_whisper_pipeline():
     from transformers import pipeline
 
     model_dir = cloud_model_dir("openai/whisper-large-v3", CLOUD_WHISPER_DIR)
-    model_ref = model_dir if Path(model_dir).is_dir() or not _hf_fallback_allowed() else "openai/whisper-large-v3"
+    model_ref = model_dir if Path(model_dir).is_dir() or not hf_fallback_allowed() else "openai/whisper-large-v3"
     params = inspect.signature(pipeline).parameters
     dtype_key = "torch_dtype" if ("torch_dtype" in params and "dtype" not in params) else "dtype"
     whisper_dtype = torch.float16
@@ -295,7 +295,7 @@ def _sensevoice_model_kwargs() -> dict[str, object]:
     路径，避免全期几十段逐段请求 HF API 撞 429。
     """
     model_dir = cloud_model_dir(SENSEVOICE_REPO, CLOUD_SENSEVOICE_DIR)
-    if Path(model_dir).is_dir() or not _hf_fallback_allowed():
+    if Path(model_dir).is_dir() or not hf_fallback_allowed():
         return {"model": model_dir, "disable_update": True}
     cached = _hf_cached_dir(SENSEVOICE_REPO)
     if cached is not None:
@@ -306,7 +306,7 @@ def _sensevoice_model_kwargs() -> dict[str, object]:
 def _sensevoice_cache_key(auto_model_cls: object) -> tuple[object, ...]:
     """为 SenseVoice 生成进程级缓存键，避免 Colab 首段落盘 HF 缓存后第 2 段双载。"""
     model_dir = cloud_model_dir(SENSEVOICE_REPO, CLOUD_SENSEVOICE_DIR)
-    if Path(model_dir).is_dir() or not _hf_fallback_allowed():
+    if Path(model_dir).is_dir() or not hf_fallback_allowed():
         return ("dir", model_dir, auto_model_cls)
     hf_root = str(Path(os.environ.get("HF_HUB_CACHE", str(paths.MODELS / "hub"))))
     return ("hf", SENSEVOICE_REPO, hf_root, auto_model_cls)
@@ -353,14 +353,14 @@ def backend_unavailable_reason(name: str) -> str | None:
         if importlib.util.find_spec("transformers") is None:
             return "未安装 transformers"
         model_dir = cloud_model_dir("openai/whisper-large-v3", CLOUD_WHISPER_DIR)
-        if not Path(model_dir).is_dir() and not _hf_fallback_allowed():
+        if not Path(model_dir).is_dir() and not hf_fallback_allowed():
             return f"模型目录不存在: {model_dir}"
         return None
     if name == "sensevoice_cuda":
         if importlib.util.find_spec("funasr") is None:
             return "未安装 funasr"
         model_dir = cloud_model_dir(SENSEVOICE_REPO, CLOUD_SENSEVOICE_DIR)
-        if not Path(model_dir).is_dir() and not _hf_fallback_allowed():
+        if not Path(model_dir).is_dir() and not hf_fallback_allowed():
             return f"模型目录不存在: {model_dir}"
         # `find_spec` 只回答「包在不在」，不回答「能不能用」。2026-09-11 实测：
         # funasr 装上了，但它依赖的 torch_complex 缺失，`from funasr import
@@ -409,7 +409,3 @@ def transcribe_audio(path: Path, backend: str | None = None) -> tuple[str, str]:
 
     primary, _ = pick_backends()
     return BACKENDS[primary](path), primary
-
-
-# 跨模块公开契约（供 tts.py 复用）
-hf_fallback_allowed = _hf_fallback_allowed

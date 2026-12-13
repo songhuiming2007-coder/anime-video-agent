@@ -1771,7 +1771,7 @@ def test_d47_write_card_truncates_long_diff_and_marks_stale_gates(tmp_path: Path
 def test_d47_agent_write_makes_sealed_gate_stale(tmp_path: Path) -> None:
     import os
 
-    from pipeline.approvals import _gate_valid
+    from pipeline.approvals import gate_valid
 
     root, ep = _d47_ep(tmp_path)
     (ep / "02-script.draft.md").write_text("a\n", encoding="utf-8")
@@ -1779,10 +1779,10 @@ def test_d47_agent_write_makes_sealed_gate_stale(tmp_path: Path) -> None:
     (ep / "02-diff.patch").write_text("-a\n+b\n", encoding="utf-8")
     st = (ep / "02-script.md").stat()
     os.utime(ep / "02-diff.patch", ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
-    assert _gate_valid(ep, "02.5")
+    assert gate_valid(ep, "02.5")
     write_episode_file(ep, "02-script.md", "c\n", root=root)
     os.utime(ep / "02-script.md", ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000))  # 防同一时钟刻度
-    assert not _gate_valid(ep, "02.5"), "agent 改了定稿，旧封板必须失效、人重新封板"
+    assert not gate_valid(ep, "02.5"), "agent 改了定稿，旧封板必须失效、人重新封板"
 
 
 # ---------------------------------------------------------------------------

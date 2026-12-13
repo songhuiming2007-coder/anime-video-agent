@@ -2793,7 +2793,7 @@ def resolve_provider_credential(
     }
 
 
-def _format_channel_label(raw: str) -> str:
+def format_channel_label(raw: str) -> str:
     """将代理通道或 owned_by 标识转为可读标签。"""
     key = raw.strip()
     known = {
@@ -2816,7 +2816,7 @@ def _format_channel_label(raw: str) -> str:
     return key
 
 
-def _url_host(url: str | None) -> str | None:
+def url_host(url: str | None) -> str | None:
     if not url:
         return None
     raw = url.strip()
@@ -3098,7 +3098,7 @@ def _iter_authenticated_model_entries(
             auth_type, base_url, models = env_info
             if refreshed.get(spec.id):
                 models = refreshed[spec.id]
-        endpoint = _url_host(base_url)
+        endpoint = url_host(base_url)
         for m in models:
             if not isinstance(m, str) or not m.strip():
                 continue
@@ -3118,7 +3118,7 @@ def _iter_authenticated_model_entries(
             if endpoint:
                 meta["endpoint"] = endpoint
             if spec.id in ("cliproxyapi", "ollama", "lmstudio") and "/" in wire:
-                meta["channel"] = _format_channel_label(wire.split("/", 1)[0])
+                meta["channel"] = format_channel_label(wire.split("/", 1)[0])
             out.append((full, meta))
     out.sort(key=lambda item: item[0])
     return out
@@ -3171,7 +3171,7 @@ def resolve_model_provider(model_name: str, *, root: Path | None = None) -> tupl
     return spec.id, wire, cred
 
 
-_EXCLUSIVE_API_PROTOCOLS: frozenset[str] = frozenset({
+EXCLUSIVE_API_PROTOCOLS: frozenset[str] = frozenset({
     "google-generative-ai",
     "google-vertex",
     "bedrock-converse-stream",
@@ -3181,19 +3181,19 @@ _EXCLUSIVE_API_PROTOCOLS: frozenset[str] = frozenset({
 })
 
 
-def _accepts_slashed_wire_models(spec: ProviderSpec) -> bool:
+def accepts_slashed_wire_models(spec: ProviderSpec) -> bool:
     """多厂商聚合网关与本地代理（OpenRouter / Cloudflare AI Gateway / Vercel AI Gateway / CLIProxyAPI）：真实 wire 模型名透传 `<vendor>/<model>`。"""
     return spec.multi_vendor_gateway
 
 
-def _url_belongs_to_other_provider(want_url: str, spec: ProviderSpec, own_urls: set[str]) -> bool:
+def url_belongs_to_other_provider(want_url: str, spec: ProviderSpec, own_urls: set[str]) -> bool:
     """want_url 明确指向 PROVIDERS 中别家服务商的端点（含同 host 不同路径，如 opencode vs opencode-go）。"""
     if not want_url or want_url in own_urls:
         return False
     for sp in PROVIDERS:
         if sp.id == spec.id:
             continue
-        other = _norm_base_url(sp.default_base_url)
+        other = norm_base_url(sp.default_base_url)
         if not other or "{" in other or other in own_urls:
             continue
         if want_url == other or want_url.startswith(other + "/"):
@@ -3213,17 +3213,17 @@ def _env_belongs_to_other_provider(env_clean: str, spec: ProviderSpec) -> bool:
     return any(sp.id != spec.id and env_clean in sp.env_vars for sp in PROVIDERS)
 
 
-def _known_providers_for_base_url(base_url: str) -> list[ProviderSpec]:
+def known_providers_for_base_url(base_url: str) -> list[ProviderSpec]:
     """识别 base_url 对应的已知 PROVIDERS 条目（精确路径前缀优先，其次同 host）。"""
-    want_url = _norm_base_url(base_url)
-    want_host = _norm_host(base_url)
+    want_url = norm_base_url(base_url)
+    want_host = norm_host(base_url)
     if not want_url or not want_host:
         return []
     exact: list[ProviderSpec] = []
     by_host: list[ProviderSpec] = []
     for sp in PROVIDERS:
-        sp_url = _norm_base_url(sp.default_base_url)
-        sp_host = _norm_host(sp.default_base_url)
+        sp_url = norm_base_url(sp.default_base_url)
+        sp_host = norm_host(sp.default_base_url)
         if not sp_host or "{" in sp_host:
             continue
         if sp_url and "{" not in sp_url and (want_url == sp_url or want_url.startswith(sp_url + "/")):
@@ -3233,7 +3233,7 @@ def _known_providers_for_base_url(base_url: str) -> list[ProviderSpec]:
     return exact or by_host
 
 
-def _norm_base_url(url: str | None) -> str:
+def norm_base_url(url: str | None) -> str:
     """规范化 base_url（小写 scheme/host、去默认端口与尾斜杠、剥 userinfo）用于等价匹配。"""
     raw = str(url or "").strip()
     if not raw:
@@ -3256,7 +3256,7 @@ def _norm_base_url(url: str | None) -> str:
     return f"{scheme}://{netloc}{path_part}"
 
 
-def _norm_host(url: str | None) -> str | None:
+def norm_host(url: str | None) -> str | None:
     """提取规范化后的 `host[:port]`（小写、去默认端口与 userinfo）。"""
     raw = str(url or "").strip()
     if not raw:
@@ -3317,17 +3317,17 @@ def match_stored_provider_credential(
     model_clean = model.strip()
     base_clean = base_url.strip()
     proto_clean = api_protocol.strip()
-    want_url = _norm_base_url(base_clean)
-    want_host = _norm_host(base_clean)
+    want_url = norm_base_url(base_clean)
+    want_host = norm_host(base_clean)
 
     known_urls_by_id: dict[str, set[str]] = {}
 
     def _entry_signals(spec: ProviderSpec, entry: dict[str, Any]) -> tuple[bool, bool, bool, bool]:
         entry_base = str(entry.get("base_url") or spec.default_base_url)
         entry_proto = str(entry.get("api_protocol") or spec.api_protocol)
-        known_urls = {_norm_base_url(entry_base), _norm_base_url(spec.default_base_url)} - {""}
+        known_urls = {norm_base_url(entry_base), norm_base_url(spec.default_base_url)} - {""}
         known_urls_by_id[spec.id] = known_urls
-        known_hosts = {_norm_host(entry_base), _norm_host(spec.default_base_url)} - {None}
+        known_hosts = {norm_host(entry_base), norm_host(spec.default_base_url)} - {None}
         url_exact = bool(want_url and want_url in known_urls)
         host_match = bool(want_host and want_host in known_hosts)
         env_match = bool(env_clean and env_clean in spec.env_vars)
@@ -3339,7 +3339,7 @@ def match_stored_provider_credential(
     }
 
     def _host_valid_for(sp: ProviderSpec) -> bool:
-        return signals[sp.id][1] and not _url_belongs_to_other_provider(want_url, sp, known_urls_by_id[sp.id])
+        return signals[sp.id][1] and not url_belongs_to_other_provider(want_url, sp, known_urls_by_id[sp.id])
 
     chosen: ProviderSpec | None = None
 
@@ -3352,7 +3352,7 @@ def match_stored_provider_credential(
             pref_explicit = signals[pref_spec.id][0] or _host_valid_for(pref_spec) or signals[pref_spec.id][2]
             slashed_peer_explicit = any(
                 sp.id != pref_spec.id
-                and _accepts_slashed_wire_models(sp)
+                and accepts_slashed_wire_models(sp)
                 and (signals[sp.id][0] or _host_valid_for(sp) or signals[sp.id][2])
                 for sp, _ in connected
             )
@@ -3405,7 +3405,7 @@ def match_stored_provider_credential(
                 chosen = host_cands[0]
 
     # P4: 专属原生 api_protocol 唯一匹配（指定了 base_url 时同样要求命中该候选域名，防陌生中转泄 Key）
-    if chosen is None and proto_clean and proto_clean in _EXCLUSIVE_API_PROTOCOLS:
+    if chosen is None and proto_clean and proto_clean in EXCLUSIVE_API_PROTOCOLS:
         proto_cands = [
             spec
             for spec, _ in connected
@@ -3794,14 +3794,3 @@ def dispatch_auth_cli(
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 1
     return None
-
-
-# 跨模块公开契约（供 llm / model_switch 路由与标签展示，不再跨模块访问私有符号）
-EXCLUSIVE_API_PROTOCOLS = _EXCLUSIVE_API_PROTOCOLS
-accepts_slashed_wire_models = _accepts_slashed_wire_models
-format_channel_label = _format_channel_label
-known_providers_for_base_url = _known_providers_for_base_url
-norm_base_url = _norm_base_url
-norm_host = _norm_host
-url_belongs_to_other_provider = _url_belongs_to_other_provider
-url_host = _url_host

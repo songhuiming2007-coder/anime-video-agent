@@ -25,7 +25,7 @@ from . import paths
 from . import review
 from . import subindex as _subindex_mod
 from . import vindex
-from .clips import NO_MATCH, by_character as _by_character, ladder as _ladder, parse_shots
+from .clips import NO_MATCH, by_character, ladder, parse_shots
 from .ingest import load_sources
 from .keys import ep_key
 from .subindex import INDEX_DIR, load_all
@@ -50,7 +50,7 @@ def _round_clip(c: dict) -> tuple:
             round(c.get("start", 0.0), 3), round(c.get("dur", 0.0), 3))
 
 
-def _annotation_notes(seg: dict) -> dict:
+def annotation_notes(seg: dict) -> dict:
     """段（含其 clips）里所有键名匹配 `ANNOTATION_KEY` 的键值对。
 
     人是在 `04-clips.json` 上就地改的（ADR-0005 先例：改 start + 留 `_manual_fix`
@@ -75,7 +75,7 @@ def bucket_segment(machine_seg: dict, approved_seg: dict) -> tuple[str, dict]:
     start_shifted > dur_changed > unchanged——同一段可能同时满足好几条
     （比如内容变了、时长也变了），取错配主嫌疑最重的那个。
     """
-    notes = {**_annotation_notes(approved_seg), **_annotation_notes(machine_seg)}
+    notes = {**annotation_notes(approved_seg), **annotation_notes(machine_seg)}
     if notes:
         return "annotated_bad", notes
 
@@ -262,16 +262,16 @@ def _rerun_candidates(
     """
     eff_floor = NO_MATCH if floor is None else floor
     if model_name is None and eff_floor == NO_MATCH:
-        hits, used_query, _rung, _scope, _step = _ladder(shot, vecs, units)
+        hits, used_query, _rung, _scope, _step = ladder(shot, vecs, units)
     else:
-        hits, used_query, _rung, _scope, _step = _ladder(
+        hits, used_query, _rung, _scope, _step = ladder(
             shot, vecs, units, floor=eff_floor, model_name=model_name
         )
     if shot.get("person"):
         if eff_floor == NO_MATCH:
-            hits, _fell_back = _by_character(hits, pres, shot["person"])
+            hits, _fell_back = by_character(hits, pres, shot["person"])
         else:
-            hits, _fell_back = _by_character(hits, pres, shot["person"], floor=eff_floor)
+            hits, _fell_back = by_character(hits, pres, shot["person"], floor=eff_floor)
     return hits, used_query
 
 
@@ -645,8 +645,6 @@ def main() -> int:
     return 0
 
 
-# 跨模块公开契约（供 eval.py 复用）
-annotation_notes = _annotation_notes
 
 
 if __name__ == "__main__":

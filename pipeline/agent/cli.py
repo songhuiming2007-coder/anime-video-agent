@@ -56,7 +56,7 @@ from pipeline.agent.session_log import (
     acquire_idea_lease,
     list_sessions,
     move_session_to_trash,
-    parse_lines as _parse_lines,
+    parse_lines,
     purge_trash_file,
     read_log,
     restore_trash_file,
@@ -1424,7 +1424,7 @@ def _trash_rows(trash_dir: Path) -> list[dict[str, Any]]:
             row["empty"] = True
         else:
             raw = file.read_bytes()
-            entries, torn = _parse_lines(raw)
+            entries, torn = parse_lines(raw)
             summaries = list_sessions(raw)
             if not summaries:
                 row["parse_error"] = True
@@ -1570,7 +1570,7 @@ def _cmd_save_script(ep_dir: Path | str, expect_size: int, expect_mtime_ns: int,
     指纹不符退 1 且**一字不写**：并发编辑没有安全出路，拒存让人看见冲突后自己决定。
     `--expect-size=-1 --expect-mtime-ns=-1` 表示断言文件**不存在**（「从草稿新建」）。
     """
-    from pipeline.agent.tools import SCRIPT_HISTORY_DIR, keep_history as _keep_history
+    from pipeline.agent.tools import SCRIPT_HISTORY_DIR, keep_history
     from pipeline.jobs import EventType, get_publisher
 
     target = _episode_file(ep_dir, "02-script.md")
@@ -1597,7 +1597,7 @@ def _cmd_save_script(ep_dir: Path | str, expect_size: int, expect_mtime_ns: int,
             )
 
     # D116：与 agent 写 02-script.md 同口径，覆盖前留底到 _agent/script-history/
-    history = _keep_history(ep, target, SCRIPT_HISTORY_DIR, None) if old is not None else None
+    history = keep_history(ep, target, SCRIPT_HISTORY_DIR, None) if old is not None else None
     paths.atomic_write(target, stdin_text)
     st = target.stat()
     new = {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
@@ -1667,9 +1667,9 @@ def _cmd_seal_script(ep_dir: Path | str) -> int:
         return 1
 
     # D104：封板即过 02.5（status 凭 02-diff.patch 进 03），无论有无草稿，稿里还有待办标记一律拒封
-    from pipeline.approvals import pending_marks_error as _pending_marks_error
+    from pipeline.approvals import pending_marks_error
 
-    marks_err = _pending_marks_error(script.parent, "02.5")
+    marks_err = pending_marks_error(script.parent, "02.5")
     if marks_err:
         print(f"[ERROR] {marks_err}", file=sys.stderr)
         return 1
@@ -2053,7 +2053,7 @@ def assemble_system_prompt(
     return assemble_resident_prompt(scope, root=root, extra_prompt=extra_prompt).content
 
 
-def _candidates_brief(raw: Any) -> str:
+def candidates_brief(raw: Any) -> str:
     """提取 candidates 数组中的 title 摘要（以「、」拼接，截断 120 字符，不含 URL）。"""
     if not isinstance(raw, list):
         return ""
@@ -3530,7 +3530,6 @@ def main(argv: list[str] | None = None) -> int:
     return run_repl(ep_dir)
 
 
-candidates_brief = _candidates_brief
 
 
 if __name__ == "__main__":

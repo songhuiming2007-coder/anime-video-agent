@@ -642,9 +642,9 @@ class TestCheckScriptGeneralized:
 
 class TestSpRegistration:
     def test_shots键(self):
-        assert shots._key(None, 1) == "SP01"
-        assert shots._key(1, 1) == "S01E01"
-        assert shots._key(0, 1) == "S00E01"          # OVA 既有登记不撞
+        assert shots.episode_key(None, 1) == "SP01"
+        assert shots.episode_key(1, 1) == "S01E01"
+        assert shots.episode_key(0, 1) == "S00E01"          # OVA 既有登记不撞
 
     def test_register落SP键(self, tmp_path, monkeypatch):
         monkeypatch.setattr(ingest, "intact", lambda v: (True, ""))

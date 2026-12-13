@@ -115,7 +115,7 @@ def _meta_detector_id(detector: str) -> str:
     raise SystemExit(f"FAIL 不认识的切镜后端：{detector!r}（可选：{'、'.join(VALID_SHOT_DETECTORS)}）")
 
 
-def _detector_from_meta(raw: str | None) -> str:
+def detector_from_meta(raw: str | None) -> str:
     """`meta.detector` → 规范配置后端名（旧镜头表缺省无 detector 字段时按 `scdet` 兼容）。"""
     if raw is None or raw in ("ffmpeg-scdet", "scdet"):
         return "scdet"
@@ -590,7 +590,7 @@ def cut(cuts: list[tuple[float, float]], thr: float, duration: float,
             for i, (a, b) in enumerate(shots)]
 
 
-def _key(season: int | None, episode: int) -> str:
+def episode_key(season: int | None, episode: int) -> str:
     # season=None 是 SP 特典集（ADR-0010 决策二）；season=0 已被 OVA（S00E0x）占用，别拿它占 SP
     return format_key(season, episode)
 
@@ -713,10 +713,10 @@ def build(video: Path, anime: str, season: int | None, episode: int,
     """
     from .ingest import load_sources      # 延迟 import，理由见文件顶部的注释
 
-    src = load_sources(anime).get(_key(season, episode))
+    src = load_sources(anime).get(episode_key(season, episode))
     if src is None:
         raise SystemExit(
-            f"FAIL 片源登记表里没有 {anime} {_key(season, episode)}，先跑 `ingest phase0`")
+            f"FAIL 片源登记表里没有 {anime} {episode_key(season, episode)}，先跑 `ingest phase0`")
     if src.get("is_vfr"):
         check_cfr(video, src.get("fps"), is_vfr=True)
     elif "is_vfr" not in src and (scan is _DEFAULT_SCAN or _probe_vfr is not _DEFAULT_PROBE_VFR):
@@ -727,7 +727,7 @@ def build(video: Path, anime: str, season: int | None, episode: int,
     # 切分阈值与后端从 meta 拿，不在此处另调一次 threshold()/shot_detector()：
     # 两个调用点各调一次的下场就是集键覆盖只改了 meta 的记录而实际切分仍用番键
     # （2026-09-07 SP04 踩过）——meta 是唯一的取值点，同时在解码前就校验阈值合法性。
-    det = shot_detector(anime, _key(season, episode))
+    det = shot_detector(anime, episode_key(season, episode))
     m = meta(anime, season, episode, src, detector=det)
     if det == "scdet":
         cuts = scan(video) if scan_threads is None else scan(video, threads=scan_threads)
@@ -737,7 +737,7 @@ def build(video: Path, anime: str, season: int | None, episode: int,
     elapsed = time.perf_counter() - t0
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    dest = out_dir / f"{anime}_{_key(season, episode)}.json"
+    dest = out_dir / f"{anime}_{episode_key(season, episode)}.json"
     paths.atomic_write(dest, json.dumps({
         "meta": m,
         # 全部候选切点（scdet >= 3.0 / transnetv2 >= 0.1），供改阈值时免解码重算
@@ -1016,7 +1016,7 @@ def rebuild(anime: str, key: str, out_dir: Path = SHOTS_DIR,
         raise SystemExit(f"FAIL 没有 {dest}，先跑 `shots build`")
     d = json.loads(dest.read_text(encoding="utf-8"))
     want_det = shot_detector(anime, key)
-    file_det = _detector_from_meta(d["meta"].get("detector"))
+    file_det = detector_from_meta(d["meta"].get("detector"))
     if file_det != want_det:
         raise SystemExit(
             f"FAIL {dest.name} 是 {d['meta'].get('detector', 'ffmpeg-scdet')} 扫描的，"
@@ -1052,7 +1052,7 @@ def _mmss(text: str) -> list[float]:
     return out
 
 
-def _store_source(raw: str) -> str:
+def store_source(raw: str) -> str:
     """meta.source 的现行落盘形态：相对 data 根（D24③，2026-09-28 拍板）。
 
     存量有三种形态：相对仓库根（`data/library/...`，216 个）、绝对路径（15 个，
@@ -1104,7 +1104,7 @@ def meta(anime: str, season: int | None, episode: int, src: dict,
     视觉索引加载时拿它对账：**切分参数或切镜后端变了，索引里的镜头编号就不再指向同一段时间**，
     而这种错不会崩——余弦照样算得出来，分数照样正常，切出来的画面对不上。
     """
-    key = _key(season, episode)
+    key = episode_key(season, episode)
     det = detector if detector is not None else shot_detector(anime, key)
     thr = threshold(anime, key)
     _validate_detector_threshold(anime, det, thr)
@@ -1118,7 +1118,7 @@ def meta(anime: str, season: int | None, episode: int, src: dict,
         "duration": src["duration"],
         "fps": src["fps"],
         "is_vfr": bool(src.get("is_vfr", False)),
-        "source": _store_source(src["path"]),
+        "source": store_source(src["path"]),
     }
 
 
@@ -1133,7 +1133,7 @@ def load(anime: str, key: str, out_dir: Path = SHOTS_DIR, check_config: bool = T
     m = d["meta"]
     if check_config:
         want_det = shot_detector(anime, key)
-        file_det = _detector_from_meta(m.get("detector"))
+        file_det = detector_from_meta(m.get("detector"))
         if file_det != want_det:
             raise SystemExit(
                 f"FAIL {dest.name} 的切镜后端与当前配置不一致："
@@ -1968,10 +1968,6 @@ def main() -> int:
     return 0
 
 
-# 跨模块公开契约（供 calibration / clips / vindex / tools.raw_bucketize 复用）
-detector_from_meta = _detector_from_meta
-episode_key = _key
-store_source = _store_source
 
 
 if __name__ == "__main__":

@@ -649,7 +649,7 @@ def _ladder_steps(shot: dict) -> list[tuple[int, int | None, int | None, int, st
             if q]
 
 
-def _ladder(
+def ladder(
     shot: dict, vecs, units, step0: int = 0,
     *, floor: float = NO_MATCH, model_name: str | None = None,
 ) -> tuple[list, str, int, int, int]:
@@ -833,9 +833,9 @@ def _rescue_starved(
         if step >= len(_ladder_steps(p)):
             continue                        # 阶梯已爬完，不再发搜索
         if model_name is None and p["threshold"] == NO_MATCH:
-            hits, q, rung, scope, step = _ladder(p, vecs, units, step0=step)
+            hits, q, rung, scope, step = ladder(p, vecs, units, step0=step)
         else:
-            hits, q, rung, scope, step = _ladder(
+            hits, q, rung, scope, step = ladder(
                 p, vecs, units, step0=step, floor=p["threshold"], model_name=model_name
             )
         p["ladder_step"] = step
@@ -1011,9 +1011,9 @@ def run(episode: Path, index_dir: Path = INDEX_DIR,
             channel = "scene"
         else:                                   # 台词通道（现状）
             if line_model is None and line_floor == NO_MATCH:
-                hits, used_query, rung, scope, ladder_step = _ladder(shot, vecs, units)
+                hits, used_query, rung, scope, ladder_step = ladder(shot, vecs, units)
             else:
-                hits, used_query, rung, scope, ladder_step = _ladder(
+                hits, used_query, rung, scope, ladder_step = ladder(
                     shot, vecs, units, floor=line_floor, model_name=line_model
                 )
             channel, floor = "line", line_floor
@@ -1462,12 +1462,9 @@ def main() -> int:
     return 1 if bad else 0
 
 
-# 跨模块公开契约（供 recheck.py 使用；转发以兼容既有测试 monkeypatch）
+# 跨模块公开契约（供 recheck.py 使用；转发至 `_by_character` 保持既有测试 monkeypatch 兼容）
 def by_character(*args, **kwargs):
     return _by_character(*args, **kwargs)
-
-
-ladder = _ladder
 
 
 if __name__ == "__main__":

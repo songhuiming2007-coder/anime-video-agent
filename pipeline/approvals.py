@@ -329,7 +329,7 @@ def _fingerprints_equal(
     )
 
 
-def _gate_valid(ep_dir: Path, stop: str) -> bool:
+def gate_valid(ep_dir: Path, stop: str) -> bool:
     """§2.3 B1 解封物对齐双闸：时序单调性 ∧ 内容一致性。"""
     gate_rel = _STOP_GATE.get(stop)
     if gate_rel is None:
@@ -349,7 +349,7 @@ def _gate_valid(ep_dir: Path, stop: str) -> bool:
 
         if stop == "02.5":
             # D104：带着【待核】【待你定】的封板不算数（否则自愈会凭解封物把 02.5 记成已批准）
-            return gate_st.st_size > 0 and _pending_marks_error(ep_dir, stop) is None
+            return gate_st.st_size > 0 and pending_marks_error(ep_dir, stop) is None
         if stop == "05":
             clips_path = ep_dir / "04-clips.json"
             json.loads(clips_path.read_text(encoding="utf-8"))
@@ -360,7 +360,7 @@ def _gate_valid(ep_dir: Path, stop: str) -> bool:
         return False
 
 
-def _pending_marks_error(ep_dir: Path, stop: str) -> str | None:
+def pending_marks_error(ep_dir: Path, stop: str) -> str | None:
     """D104：02.5 稿里还留着【待核】【待你定】就不许批准；与 check_script 同一个扫描。"""
     if stop != "02.5":
         return None
@@ -787,7 +787,7 @@ def _self_heal_locked(
     for item in state.items:
         if item.status != ApprovalStatus.PENDING:
             continue
-        if _STOP_GATE.get(item.type) is not None and _gate_valid(ep_dir, item.type):
+        if _STOP_GATE.get(item.type) is not None and gate_valid(ep_dir, item.type):
             item.status = ApprovalStatus.APPROVED
             item.resolved_at = _utc_now_iso()
             item.resolved_by = "artifact"
@@ -1085,12 +1085,12 @@ def approve(
                 state.dirty = True
                 raise ApprovalError("对象已被替换（关联产物已变更），请重新审阅")
 
-            marks_err = _pending_marks_error(ep_path, stop)
+            marks_err = pending_marks_error(ep_path, stop)
             if marks_err:
                 raise ApprovalError(marks_err)
-            if before_gate is not None and _STOP_GATE.get(stop) is not None and not _gate_valid(ep_path, stop):
+            if before_gate is not None and _STOP_GATE.get(stop) is not None and not gate_valid(ep_path, stop):
                 before_gate(ep_path)
-            if _STOP_GATE.get(stop) is not None and not _gate_valid(ep_path, stop):
+            if _STOP_GATE.get(stop) is not None and not gate_valid(ep_path, stop):
                 raise ApprovalError(_gate_error_message(ep_path, stop))
 
             now_iso = _utc_now_iso()
@@ -1139,12 +1139,12 @@ def approve(
             and target_obj.resolved_by == "artifact"
             and target_obj.confirmed_by is None
         ):
-            marks_err = _pending_marks_error(ep_path, stop)
+            marks_err = pending_marks_error(ep_path, stop)
             if marks_err:
                 raise ApprovalError(marks_err)
             curr_fp = _fingerprint(ep_path, _STOP_ARTIFACTS[stop])
             if not _fingerprints_equal(target_obj.artifacts, curr_fp) or (
-                _STOP_GATE.get(stop) is not None and not _gate_valid(ep_path, stop)
+                _STOP_GATE.get(stop) is not None and not gate_valid(ep_path, stop)
             ):
                 raise ApprovalError(_gate_error_message(ep_path, stop))
 
@@ -1324,8 +1324,3 @@ def get(approval_id: str, ep_dir: Path | str) -> Approval | None:
             if item.approval_id == approval_id:
                 return item
         return None
-
-
-# 跨模块公开契约（供 agent/cli.py 使用）
-gate_valid = _gate_valid
-pending_marks_error = _pending_marks_error

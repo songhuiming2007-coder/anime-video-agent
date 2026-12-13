@@ -50,11 +50,11 @@ class TestParseSites:
     """施工图第二节表里的每一处解析点。"""
 
     def test_vindex_parse_key(self):
-        assert vindex._parse_key("SP100") == (None, 100)
-        assert vindex._parse_key("SP05") == (None, 5)
+        assert vindex.parse_episode_key("SP100") == (None, 100)
+        assert vindex.parse_episode_key("SP05") == (None, 5)
         for bad in ("SP001", "SP5", "SP1000"):
             with pytest.raises(SystemExit):
-                vindex._parse_key(bad)
+                vindex.parse_episode_key(bad)
 
     def test_cloud_lib_target(self):
         assert cloud.validate_lib_target("supercell", ["SP99,SP100", "SP105"]) == ["SP99", "SP100", "SP105"]
@@ -91,14 +91,14 @@ class TestParseSites:
         assert render._resolve_tag(tmp_path, "S01E105") == ("supercell", "S01E105")
 
     def test_三位数集号S01E100全调用方收口(self):
-        assert vindex._parse_key("S01E100") == (1, 100)
-        assert vindex._parse_key("S01E999") == (1, 999)
+        assert vindex.parse_episode_key("S01E100") == (1, 100)
+        assert vindex.parse_episode_key("S01E999") == (1, 999)
         with pytest.raises(SystemExit):
-            vindex._parse_key("S01E001")
+            vindex.parse_episode_key("S01E001")
         with pytest.raises(SystemExit):
-            vindex._parse_key("S01E1000")
+            vindex.parse_episode_key("S01E1000")
 
-        assert shots._key(1, 100) == "S01E100"
+        assert shots.episode_key(1, 100) == "S01E100"
         assert cloud.validate_lib_target("长篇剧", ["S01E99", "S01E100"]) == ["S01E99", "S01E100"]
         with pytest.raises(ValueError):
             cloud.validate_lib_target("长篇剧", ["S01E1000"])

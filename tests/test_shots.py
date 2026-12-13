@@ -461,12 +461,12 @@ class TestSourcePathPortability:
         src = tmp_path / "data" / "library" / "raw" / "番" / "ep01.mkv"
         src.parent.mkdir(parents=True)
         src.touch()
-        assert shots._store_source(str(src)) == "library/raw/番/ep01.mkv"
+        assert shots.store_source(str(src)) == "library/raw/番/ep01.mkv"
 
     def test_store_仓库根相对形态改存data根相对(self, tmp_path, monkeypatch):
         monkeypatch.setattr(shots.paths, "DATA", tmp_path / "data")
-        assert shots._store_source("data/library/raw/番/ep01.mkv") == "library/raw/番/ep01.mkv"
-        assert shots._store_source("library/raw/番/ep01.mkv") == "library/raw/番/ep01.mkv"
+        assert shots.store_source("data/library/raw/番/ep01.mkv") == "library/raw/番/ep01.mkv"
+        assert shots.store_source("library/raw/番/ep01.mkv") == "library/raw/番/ep01.mkv"
 
     def test_resolve_data根相对与仓库根相对(self, tmp_path, monkeypatch):
         monkeypatch.setattr(shots.paths, "DATA", tmp_path / "data")

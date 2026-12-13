@@ -56,12 +56,12 @@ CHARACTERS = paths.CONFIG / "characters.json"
 SCENES = paths.CONFIG / "scenes.json"
 
 
-def _atomic_write(dest: Path, data: str) -> None:
+def atomic_write(dest: Path, data: str) -> None:
     """统一走 paths.atomic_write（理由见 subindex._atomic_write）。"""
     paths.atomic_write(dest, data)
 
 
-def _atomic_save(dest: Path, vecs: np.ndarray) -> None:
+def atomic_save(dest: Path, vecs: np.ndarray) -> None:
     tmp = dest.with_name(dest.name + ".tmp")
     with open(tmp, "wb") as f:
         np.save(f, vecs)
@@ -332,7 +332,7 @@ def write_presence(anime: str, key: str, rows: list[dict], producer: str,
     dest = presence_path(anime, key, out_dir)
     # 原子写（2026-10-13 中断审计）：同文件其余产物都走 _atomic_write，唯独这里直写，
     # 写一半被打断会留下截断的 JSON，下次加载在 json.loads 上裸抛
-    _atomic_write(dest, json.dumps({
+    atomic_write(dest, json.dumps({
         "meta": {
             "kind": "presence", "producer": producer,
             "anime": anime, "episode": key,
@@ -699,7 +699,7 @@ def load_scene(anime: str, out_dir: Path | None = None,
             raise SystemExit(
                 f"FAIL {npy.name} 的维度 {v.shape[1]} / 元信息 {m['dim']} / 当前 "
                 f"{EMBED_DIM} 三者不一致")
-        season, ep = _parse_key(m["episode"])
+        season, ep = parse_episode_key(m["episode"])
         vecs.append(v)
         keys.append(m["episode"])
         # 说明里**总是带时间码**：`04-clips.json` 交给人抽检时，画面通道的命中
@@ -749,7 +749,7 @@ def _require_full_index(anime: str, have: set[str], what: str) -> None:
               f"成片照常渲染。\n     Phase 0 一次做完全集（ADR-0003）")
 
 
-def _parse_key(key: str) -> tuple[int | None, int]:
+def parse_episode_key(key: str) -> tuple[int | None, int]:
     """集键 → (季, 集)。**`SPxx` 的季是 None**（ADR-0010 决策二：特典集不属于某一季）。
 
     **`anime` 与集键的真实语义是「素材池 + 池里的一个单元」**（2026-09-11 裁决）：
@@ -1352,7 +1352,7 @@ def build_captions(anime: str, key: str, out_dir: Path = VINDEX_DIR,
             )
 
     def save() -> None:
-        _atomic_write(dest, json.dumps({"meta": meta, "captions": rows},
+        atomic_write(dest, json.dumps({"meta": meta, "captions": rows},
                                        ensure_ascii=False, indent=1))
 
     def _call_gen(req_batch: list[list[Path]], temp: float, seed_val: int) -> list[str]:
@@ -1555,8 +1555,8 @@ def build_embed(anime: str, out_dir: Path = VINDEX_DIR, batch: int = 64,
                 raise SystemExit(
                     f"FAIL {EMBED_REPO} 出来的维度是 {v.shape[1]}，期望 {EMBED_DIM}")
             vecs[ok_idx] = v
-        _atomic_save(out_dir / f"{anime}_{key}.scene.npy", vecs)
-        _atomic_write(scene_path(anime, key, out_dir), json.dumps({
+        atomic_save(out_dir / f"{anime}_{key}.scene.npy", vecs)
+        atomic_write(scene_path(anime, key, out_dir), json.dumps({
             "meta": {
                 "kind": "scene", "producer": "captions",
                 "anime": anime, "episode": key,
@@ -1856,7 +1856,7 @@ def main() -> int:
         pres = load_presence(a.anime)
         names = display_names(a.anime)
         key = a.episode.strip().upper()
-        _parse_key(key)
+        parse_episode_key(key)
         for line in who_lines(pres.by_ep.get(key), names, a.start, a.end):
             print(line)
         return 0
@@ -1929,10 +1929,6 @@ def main() -> int:
     return 1
 
 
-# 跨模块公开契约（供 faces / cover 复用；转发以兼容既有测试 monkeypatch）
-atomic_save = _atomic_save
-atomic_write = _atomic_write
-parse_episode_key = _parse_key
 
 
 def check_meta_shots(*args, **kwargs):

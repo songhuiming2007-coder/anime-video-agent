@@ -75,7 +75,7 @@ def tc_seconds(tc: str) -> float:
     return parts[0] * 3600 + parts[1] * 60 + parts[2] if len(parts) == 3 else parts[0] * 60 + parts[1]
 
 
-def _mmss(t: float) -> str:
+def fmt_hms(t: float) -> str:
     total = int(t)
     h, rem = divmod(total, 3600)
     return f"{h}:{rem // 60:02d}:{rem % 60:02d}"
@@ -183,7 +183,7 @@ class Check:
     detail: str = ""
 
 
-def _find_all(lines: list[tuple[float, str]], needle: str) -> list[float]:
+def find_all_matches(lines: list[tuple[float, str]], needle: str) -> list[float]:
     """needle（已归一化）在连续字幕里每一次出现时，起始那句的时间（同一句台词全片可能出现多次）。"""
     joined, starts = "", []
     for t, text in lines:
@@ -209,17 +209,17 @@ def check_quote(q: Quote, lines: list[tuple[float, str]] | None) -> Check:
         return Check(q, "字幕里找不到", "引文归一化后为空")
     # 判据看「引文从哪一句起头」：起头那句落在 [t−3 s, t_end+5 s] 就算行级对准（S12）——
     # 长引文跨好几句、往后延伸多远不影响
-    hits = _find_all(lines, needle)
+    hits = find_all_matches(lines, needle)
     if any(q.start - WINDOW_BEFORE_S <= at <= q.end + WINDOW_AFTER_S for at in hits):
         return Check(q, "通过")
     if hits:
-        return Check(q, "时间码错", "字幕里在 " + "、".join(_mmss(at) for at in hits[:3]))
+        return Check(q, "时间码错", "字幕里在 " + "、".join(fmt_hms(at) for at in hits[:3]))
     # 原样找不到，折叠简繁再找一次：命中单独报「简繁差异」，不判通过（判据 S5）
-    fhits = _find_all([(t, t2s(s)) for t, s in lines], norm(t2s(q.text)))
+    fhits = find_all_matches([(t, t2s(s)) for t, s in lines], norm(t2s(q.text)))
     if fhits:
         orig = next((s for t, s in lines if t == fhits[0]), "")
         return Check(q, "简繁差异",
-                     "字幕里在 " + "、".join(_mmss(at) for at in fhits[:3])
+                     "字幕里在 " + "、".join(fmt_hms(at) for at in fhits[:3])
                      + f"（原字形：{orig[:20]}），引文改回字幕原字形")
     return Check(q, "字幕里找不到", "可能是转述或省略号拼接，待复核")
 
@@ -242,7 +242,7 @@ SYSTEM_PROMPT = """你是零上下文的番剧笔记审查者。你没看过写�
 
 
 def build_user_prompt(anime: str, sec: Section, lines: list[tuple[float, str]]) -> str:
-    subs = "\n".join(f"{_mmss(t)} {s}" for t, s in lines)
+    subs = "\n".join(f"{fmt_hms(t)} {s}" for t, s in lines)
     return f"番：{anime}\n集：{sec.key}\n\n## 笔记小节（{sec.title}）\n{sec.text.strip()}\n\n## 整集字幕\n{subs}\n"
 
 
@@ -471,9 +471,6 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-# 跨模块公开契约（供 subgrep.py 复用）
-find_all_matches = _find_all
-fmt_hms = _mmss
 
 
 if __name__ == "__main__":

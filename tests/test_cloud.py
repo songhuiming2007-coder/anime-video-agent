@@ -2518,7 +2518,7 @@ def test_远端模型路径在Colab可直落HF或AVA_REMOTE_MODELS(monkeypatch, 
     monkeypatch.setenv("AVA_CLOUD_PROVIDER", "colab")
     local_w = tmp_path / "openai" / "whisper-large-v3"
     assert asr.cloud_model_dir("openai/whisper-large-v3", asr.CLOUD_WHISPER_DIR) == str(local_w)
-    assert asr._hf_fallback_allowed() is True
+    assert asr.hf_fallback_allowed() is True
     # 本地目录存在非空权重时直接命中该目录
     local_w.mkdir(parents=True)
     (local_w / "config.json").write_text("{}", encoding="utf-8")

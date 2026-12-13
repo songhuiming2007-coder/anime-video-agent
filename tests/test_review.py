@@ -171,7 +171,7 @@ class TestThumbPath:
     def test_frames_wires_source_and_fp_cache_and_handles_missing_source(self, tmp_path):
         """P2-3 / P2-4：零 mock 验证 `_frames` 确实向 `_thumb_path` 传入 `source` 与 `source_fp`，且缺 `source` 不抛 KeyError。"""
         # 1. 缺 source 键 → 返回空列表而不裸抛 KeyError
-        assert review._frames({"start": 1.0, "dur": 4.0}, tmp_path, "s01c0") == []
+        assert review.extract_frames({"start": 1.0, "dur": 4.0}, tmp_path, "s01c0") == []
 
         # 2. 真实片源文件预置缓存：命中精确 (source, source_fp) 路径即零 ffmpeg 直接返回 3 张图
         src = tmp_path / "SP01.mp4"
@@ -185,7 +185,7 @@ class TestThumbPath:
             p = _thumb_path(thumbs_dir, "s01c0", 10.0, 4.0, n, src, source_fp=fp)
             p.write_bytes(b"jpg")
             expected.append(p)
-        got = review._frames({"source": str(src), "start": 10.0, "dur": 4.0}, thumbs_dir, "s01c0")
+        got = review.extract_frames({"source": str(src), "start": 10.0, "dur": 4.0}, thumbs_dir, "s01c0")
         assert got == expected
 
 
@@ -756,7 +756,7 @@ class TestBatchExtractionEndToEnd:
         fdir = tmp_path / "direct_frames"
         fdir.mkdir()
         clip = {"source": str(vid), "start": 0.5, "dur": 4.0}
-        got = review._frames(clip, fdir, "01-1")
+        got = review.extract_frames(clip, fdir, "01-1")
         assert len(run_cmds) == 1
         assert single_calls == []
         assert len(got) == 3
@@ -764,7 +764,7 @@ class TestBatchExtractionEndToEnd:
         assert all(Image.open(p).width == THUMB_W for p in got)
         # 极短片段（dur=0.5 < 2*EDGE=0.8）：start+EDGE == start+max(EDGE, dur-EDGE)，合为 2 槽仍仅 1 次 ffmpeg
         run_cmds.clear()
-        short_got = review._frames({"source": str(vid), "start": 1.0, "dur": 0.5}, fdir, "01-2")
+        short_got = review.extract_frames({"source": str(vid), "start": 1.0, "dur": 0.5}, fdir, "01-2")
         assert len(run_cmds) == 1
         assert single_calls == []
         assert len(short_got) == 3

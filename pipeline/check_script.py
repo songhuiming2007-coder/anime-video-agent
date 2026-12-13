@@ -187,7 +187,7 @@ _ANCHOR_FIELD = re.compile(
     re.M)
 
 
-def _anchor_items(raw_field: str) -> list[str]:
+def anchor_items(raw_field: str) -> list[str]:
     """锚点字段原文 → 条目列表：逗号（半/全角）与续行都是分隔符（同 clips）。"""
     return [x.strip()
             for line in raw_field.splitlines()
@@ -348,7 +348,7 @@ def still_sp_uses(episode: Path) -> StillUses:
     for label, raw in parse_anchors(text):
         if not raw or raw.startswith("无"):
             continue
-        for item in _anchor_items(raw):
+        for item in anchor_items(raw):
             m = ANCHOR_TC.fullmatch(item)
             if not m or m.group("sp") is None:
                 continue
@@ -637,7 +637,7 @@ def _has_visual_source(block: str) -> bool:
         return True
     anc = _ANCHOR_FIELD.search(block)
     return bool(anc and any(ANCHOR_TC.fullmatch(x)
-                            for x in _anchor_items(anc.group(1).strip())))
+                            for x in anchor_items(anc.group(1).strip())))
 
 
 def parse_emotion_fields(text: str) -> list[tuple[str, str | None, str | None]]:
@@ -892,7 +892,7 @@ def run(path: Path) -> list[Check]:
     # 期内补丁池（D84 PR-B）：只收 SP 键，锚点写 `<池名> SPxx mm:ss`，与 clips 的 extra_pools 同口径
     patch_name = _patch_pool_name(path.parent)
     # 多锚点（2026-09-07）：段的锚点字段可写逗号/续行列表，逐条校验
-    anc_match = {label: [(x, ANCHOR_TC.fullmatch(x)) for x in _anchor_items(raw)]
+    anc_match = {label: [(x, ANCHOR_TC.fullmatch(x)) for x in anchor_items(raw)]
                  for label, raw in parse_anchors(text)
                  if raw and not raw.startswith("无")}
 
@@ -1256,7 +1256,7 @@ def _check_soundbites(path: Path, add) -> None:
     if not re.search(r"^##\s*原声段", text, re.M):
         return
     from . import music, subcues
-    from .render import MAX_SLOW, hhmmss_to_sec as _hhmmss_to_sec, resolve_tag as _resolve_tag
+    from .render import MAX_SLOW, hhmmss_to_sec, resolve_tag
 
     try:
         sbs = music.parse_script_soundbites(path)
@@ -1290,7 +1290,7 @@ def _check_soundbites(path: Path, add) -> None:
 
         for sb in sbs:
             try:
-                pool, key = _resolve_tag(ep, sb.source)
+                pool, key = resolve_tag(ep, sb.source)
             except SystemExit as e:
                 bad_src.append(f"{sb.label}：{str(e).removeprefix('FAIL ')}")
                 continue
@@ -1306,8 +1306,8 @@ def _check_soundbites(path: Path, add) -> None:
             if sb.visual:
                 ep_tag, start_s = sb.visual.rsplit(None, 1)
                 try:
-                    vpool, vkey = _resolve_tag(ep, ep_tag)
-                    vstart = _hhmmss_to_sec(start_s)
+                    vpool, vkey = resolve_tag(ep, ep_tag)
+                    vstart = hhmmss_to_sec(start_s)
                 except SystemExit as e:
                     bad_src.append(f"{sb.label} 画面：{str(e).removeprefix('FAIL ')}")
                     continue
@@ -1341,7 +1341,7 @@ def _check_soundbites(path: Path, add) -> None:
             rows.append(f"{sb.label}：已关（原声字幕: 关）")
             continue
         try:
-            anime, key = _resolve_tag(ep, sb.source)
+            anime, key = resolve_tag(ep, sb.source)
         except SystemExit as e:
             bad_sub.append(f"{sb.label}：{str(e).removeprefix('FAIL ')}")
             continue
@@ -1370,14 +1370,14 @@ def _check_soundbites(path: Path, add) -> None:
 def _check_avsync_subs(path: Path, add) -> None:
     """D86 + M2「试看字幕」：音画同源音乐段窗口内的原片台词校验（放开有索引或显式开的 SPxx）。"""
     from . import music, subcues
-    from .render import resolve_tag as _resolve_tag
+    from .render import resolve_tag
 
     rows, bad = [], []
     for b in music.parse_script_music(path):
         if not b.avsync:
             continue
         try:
-            anime, key = _resolve_tag(path.parent, b.avsync)
+            anime, key = resolve_tag(path.parent, b.avsync)
         except SystemExit as e:
             msg = str(e).removeprefix("FAIL ").strip()
             # 仅在未建 01-topic.md 的 `番:` 字段且为未显式开字幕的老 SP 夹具时跳过；
@@ -1699,8 +1699,6 @@ def main() -> int:
     return 1 if failed else 0
 
 
-# 跨模块公开契约（供 adversarial.py 复用）
-anchor_items = _anchor_items
 
 
 if __name__ == "__main__":

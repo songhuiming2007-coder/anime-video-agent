@@ -1258,11 +1258,11 @@ def _send_history(
             # 延迟 import：协议进程 fd 隔离（main ②）必须先于任何 pipeline.* import，
             # 本函数是模块级的，拿不到 main() 里的局部 import（N48 实测 NameError）
             from pipeline.agent.session import (
-                clean as _clean,
+                clean,
                 is_duplicate_tool_result,
                 is_human_rejected_tool_result,
-                scrub_raw as _scrub_raw,
-                scrub_str as _scrub_str,
+                scrub_raw,
+                scrub_str,
                 tool_args_view,
                 tool_flags,
                 tool_result_preview,
@@ -1276,7 +1276,7 @@ def _send_history(
                 cached_secrets = _get_secret_values(root)
             ok, text = tool_flags(message.get("content"))
             frame["ok"] = ok
-            frame["text"] = "" if ok else (_scrub_raw(text, root, cached_secrets) if text else "")
+            frame["text"] = "" if ok else (scrub_raw(text, root, cached_secrets) if text else "")
             if ok is False and is_duplicate_tool_result(origin_str, message.get("content")):
                 # D174：与实时 tool 帧的 duplicate 同口径透传（条件键，仅 True 时带出，过 TX-0 双向对拍）
                 frame["duplicate"] = True
@@ -1296,12 +1296,12 @@ def _send_history(
             if name == "bash":
                 command = args.get("command") if isinstance(args, dict) else None
                 frame["command"] = (
-                    _scrub_raw(command, root, cached_secrets) if isinstance(command, str) else ""
+                    scrub_raw(command, root, cached_secrets) if isinstance(command, str) else ""
                 )
                 # D80：用途同 tool 帧的条件键（工具行主文本），剥控制字符并脱敏
                 description = args.get("description") if isinstance(args, dict) else None
                 frame["description"] = (
-                    _clean(_scrub_raw(description, root, cached_secrets)).strip()
+                    clean(scrub_raw(description, root, cached_secrets)).strip()
                     if isinstance(description, str)
                     else ""
                 )
@@ -1316,9 +1316,9 @@ def _send_history(
                     secret_values=cached_secrets,
                 )
                 if r_meta is not None:
-                    frame["result_meta"] = _clean(_scrub_raw(r_meta, root, cached_secrets))
+                    frame["result_meta"] = clean(scrub_raw(r_meta, root, cached_secrets))
                 if r_preview is not None:
-                    frame["result_preview"] = _scrub_str(r_preview, root, cached_secrets)
+                    frame["result_preview"] = scrub_str(r_preview, root, cached_secrets)
             if ok is False and isinstance(name, str):
                 # D118 + D176：历史重建的工具行同样带状态词（与 tool 帧同一条件键）
                 command = args.get("command") if isinstance(args, dict) else None

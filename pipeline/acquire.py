@@ -56,7 +56,7 @@ from .candidates import (
     ledger_path,
     ledger_save,
     ledger_seen_urls,
-    line_of as _line_of,
+    line_of,
     load_candidates,
     slugify,
 )

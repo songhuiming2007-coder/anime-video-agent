@@ -570,18 +570,18 @@ def write_episode_file(
 
     # 5. 覆盖前留底：草稿保留最近 DRAFT_HISTORY_KEEP 份，定稿全量保留
     if clean_name == DRAFT_FILENAME and target_resolved.exists():
-        _keep_history(resolved_ep, target_resolved, DRAFT_HISTORY_DIR, DRAFT_HISTORY_KEEP)
+        keep_history(resolved_ep, target_resolved, DRAFT_HISTORY_DIR, DRAFT_HISTORY_KEEP)
     elif clean_name == SCRIPT_FILENAME and target_resolved.exists():
-        _keep_history(resolved_ep, target_resolved, SCRIPT_HISTORY_DIR, None)
+        keep_history(resolved_ep, target_resolved, SCRIPT_HISTORY_DIR, None)
     elif target_resolved.exists():
-        _keep_history(resolved_ep, target_resolved, FILE_HISTORY_DIR, None)
+        keep_history(resolved_ep, target_resolved, FILE_HISTORY_DIR, None)
 
     # 6. 原子落盘
     paths.atomic_write(target_resolved, content)
     return target_resolved
 
 
-def _keep_history(ep_dir: Path, target: Path, sub: tuple[str, ...], keep: int | None) -> Path:
+def keep_history(ep_dir: Path, target: Path, sub: tuple[str, ...], keep: int | None) -> Path:
     """把即将被覆盖的文件存进 `<期>/<sub>/<UTC 纳秒>-<文件名>`，返回留底路径；keep=None 不修剪，否则只留最近 keep 份。"""
     hist = ep_dir.joinpath(*sub)
     hist.mkdir(parents=True, exist_ok=True)
@@ -2455,7 +2455,7 @@ def _write_project_file(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
         if not isinstance(ctx.bound, dict) or ctx.bound.get("base_sha") != plan.base_sha:
             raise PermissionError(f"{PROJECT_FILE} 在你看卡之后变了，重新提交")
     if plan.before is not None:
-        _keep_history(plan.project_dir, plan.target, FILE_HISTORY_DIR, None)
+        keep_history(plan.project_dir, plan.target, FILE_HISTORY_DIR, None)
     paths.atomic_write(plan.target, plan.after)
     return {"written": str(plan.target), "bytes": len(plan.after.encode("utf-8")),
             "machine_fields_changed": bool(plan.machine_diff)}
@@ -3410,15 +3410,11 @@ def execute_tool(name: str, args: dict[str, Any] | None, ctx: ToolContext) -> di
     return {"ok": True, "result": result}
 
 
-from pipeline.jobs import TailBuffer as _TailBuffer  # noqa: E402
-
-
 def secret_values(root: Path | None = None) -> list[str]:
     """公开入口：返回已知密钥值列表（转发至 `_secret_values` 保持既有测试注入兼容）。"""
     return _secret_values(root)
 
 
-keep_history = _keep_history
 
 
 def run_pipeline(

@@ -17,7 +17,7 @@ import re
 import sys
 
 from . import paths
-from .notes_review import find_all_matches as _find_all, fmt_hms as _mmss, norm, subtitle_lines, t2s, tc_seconds
+from .notes_review import find_all_matches, fmt_hms, norm, subtitle_lines, t2s, tc_seconds
 
 _TC = re.compile(r"^\d{1,2}:\d{2}(:\d{2})?$")
 
@@ -30,10 +30,10 @@ def hits_with_context(lines: list[tuple[float, str]], needle: str, ctx: int = 3
     上下文重叠时合并成一组（「祈是 我的…」一集三命中那种裁定场景，免得同一幕重复打印）；
     folded=True 表示命中来自简繁折叠，展示仍用字幕原字形。
     """
-    hits = _find_all(lines, norm(needle))
+    hits = find_all_matches(lines, norm(needle))
     folded = False
     if not hits:
-        hits = _find_all([(t, t2s(s)) for t, s in lines], norm(t2s(needle)))
+        hits = find_all_matches([(t, t2s(s)) for t, s in lines], norm(t2s(needle)))
         folded = bool(hits)
     idx_of: dict[float, int] = {}
     for i, (t, _s) in enumerate(lines):
@@ -70,7 +70,7 @@ def main(argv: list[str] | None = None) -> int:
     if _TC.match(a.query):
         rows = window(lines, tc_seconds(a.query), a.extra if a.extra is not None else 15)
         for t, s in rows:
-            print(f"{_mmss(t)} {s}")
+            print(f"{fmt_hms(t)} {s}")
         return 0 if rows else 1
     ctx = int(a.extra) if a.extra is not None else 3
     groups, folded = hits_with_context(lines, a.query, ctx)
@@ -83,7 +83,7 @@ def main(argv: list[str] | None = None) -> int:
         print("——")
         for i in range(lo, hi + 1):
             t, s = lines[i]
-            print(("* " if i in marks else "  ") + f"{_mmss(t)} {s}")
+            print(("* " if i in marks else "  ") + f"{fmt_hms(t)} {s}")
     return 0
 
 

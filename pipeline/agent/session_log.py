@@ -82,7 +82,7 @@ def dumps(record: dict[str, Any]) -> bytes:
     return (json.dumps(record, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
 
 
-def _parse_lines(raw: bytes) -> tuple[list[tuple[int, dict[str, Any] | None]], int]:
+def parse_lines(raw: bytes) -> tuple[list[tuple[int, dict[str, Any] | None]], int]:
     """切成带行号的条目（`None` = 无法解析的完整行）。返回 (entries, 残行字节数)。
 
     末尾没有换行的碎片是**未提交记录**：只忽略、不截断（截断要持锁，见 `truncate_torn_tail`）。
@@ -140,7 +140,7 @@ class LoadedSession:
 
 def list_sessions(raw: bytes) -> list[SessionSummary]:
     """按 sid 聚合（记录可以交错：恢复较早会话时段尾追加）。末尾残行只忽略。"""
-    entries, _torn = _parse_lines(raw)
+    entries, _torn = parse_lines(raw)
     order: list[str] = []
     counters: dict[str, dict[str, Any]] = {}
     for _index, record in entries:
@@ -308,7 +308,7 @@ def restore_trash_file(lease: "EpisodeLease", name: str) -> tuple[str, int, Path
         if resolved.parent != trash_dir.resolve():
             raise ValueError(f"目标路径越界：{resolved} 不在回收站 {trash_dir.resolve()} 内")
         raw = target.read_bytes()
-        entries, _torn = _parse_lines(raw)
+        entries, _torn = parse_lines(raw)
         summaries = list_sessions(raw)
         if not summaries:
             raise ValueError("回收站文件为空或无法解析，无法还原")
@@ -426,7 +426,7 @@ def restore_trash_file(lease: "EpisodeLease", name: str) -> tuple[str, int, Path
 
 def load_session(raw: bytes, sid: str) -> LoadedSession:
     """取某个会话的记录（文件序）。坏行归属判断见 §2.8 第 2 步。"""
-    entries, torn = _parse_lines(raw)
+    entries, torn = parse_lines(raw)
     mine: list[dict[str, Any]] = []
     start_index: int | None = None
     for index, record in entries:
@@ -1014,7 +1014,3 @@ def read_log(ep_dir: Path | str) -> bytes:
             return handle.read()
     except OSError:
         return b""
-
-
-# 跨模块公开契约（供 cli / tickets 复用会话日志解析）
-parse_lines = _parse_lines

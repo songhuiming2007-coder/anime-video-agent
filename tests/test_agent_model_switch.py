@@ -755,10 +755,10 @@ def test_model_sources_distinguish_proxy_channels_and_auth_providers(
 def test_url_host_strips_userinfo_and_handles_remote_generic_owned_by(monkeypatch: pytest.MonkeyPatch) -> None:
     from pipeline.agent import auth as auth_mod
 
-    assert auth_mod._url_host("http://sk-KEY@127.0.0.1:8317/v1") == "127.0.0.1:8317"
-    assert auth_mod._url_host("https://user:pass@api.example.com/v1") == "api.example.com"
-    assert auth_mod._url_host("http://sk-KEY@[::1]:8317/v1") == "[::1]:8317"
-    assert auth_mod._url_host("127.0.0.1:8317/v1") == "127.0.0.1:8317"
+    assert auth_mod.url_host("http://sk-KEY@127.0.0.1:8317/v1") == "127.0.0.1:8317"
+    assert auth_mod.url_host("https://user:pass@api.example.com/v1") == "api.example.com"
+    assert auth_mod.url_host("http://sk-KEY@[::1]:8317/v1") == "[::1]:8317"
+    assert auth_mod.url_host("127.0.0.1:8317/v1") == "127.0.0.1:8317"
 
     local_meta = ms._proxy_source_meta("kimi-k3", base_url="http://sk-SECRET@127.0.0.1:8317/v1")
     assert local_meta["source_kind"] == "proxy"

@@ -41,14 +41,14 @@ from pipeline.agent import vision
 from pipeline.agent.tools import assert_egress_boundary, scrub_secrets
 from pipeline.agent.web_browser import browser_env
 from pipeline.agent.web_common import (
-    TextExtractor as _TextExtractor,
-    clean_refs as _clean_refs,
-    extract_images as _extract_images,
-    extract_links as _extract_links,
-    guard_url as _guard_url,
-    normalized_for_assert as _normalized_for_assert,
-    parse_trusted_ranges as _parse_trusted_ranges,
-    scrub as _scrub,
+    TextExtractor,
+    clean_refs,
+    extract_images,
+    extract_links,
+    guard_url,
+    normalized_for_assert,
+    parse_trusted_ranges,
+    scrub,
 )
 
 CHROME_ACTIONS: tuple[str, ...] = (
@@ -454,7 +454,7 @@ def _load_trusted_fake_ip_ranges(
         if "trusted_fake_ip_ranges" in primary_data
         else fallback_data.get("trusted_fake_ip_ranges", [])
     )
-    return _parse_trusted_ranges(merged_ranges_raw)
+    return parse_trusted_ranges(merged_ranges_raw)
 
 
 def load_chrome_section(root: Path | None = None) -> ChromeSection:
@@ -482,7 +482,7 @@ def load_chrome_section(root: Path | None = None) -> ChromeSection:
         if "trusted_fake_ip_ranges" in primary_data
         else fallback_data.get("trusted_fake_ip_ranges", [])
     )
-    trusted_ranges = _parse_trusted_ranges(merged_ranges_raw)
+    trusted_ranges = parse_trusted_ranges(merged_ranges_raw)
 
     has_local_chrome = "chrome" in primary_data
     chrome_src_path = local_path if has_local_chrome else base_path
@@ -598,7 +598,7 @@ def _scrub_url(url: str) -> str:
         return ""
     cleaned = _SENSITIVE_QUERY_RE.sub(r"\1[已剥离敏感参数]", raw)
     cleaned = _JWT_TOKEN_RE.sub("[已剥离敏感令牌]", cleaned)
-    return _scrub(cleaned)
+    return scrub(cleaned)
 
 
 def is_sensitive_host(url_or_host: str, sensitive_hosts: Sequence[str] | None = None) -> bool:
@@ -670,8 +670,8 @@ def _check_target_url_allowed(url: str, *, root: Path | None) -> tuple[str | Non
     except Exception:
         pass
     try:
-        _guard_url(url, trusted_ranges=trusted_ranges)
-        assert_egress_boundary(url, {"url": _normalized_for_assert(url)})
+        guard_url(url, trusted_ranges=trusted_ranges)
+        assert_egress_boundary(url, {"url": normalized_for_assert(url)})
     except PermissionError as exc:
         return str(exc), True
     except Exception as exc:
@@ -1419,7 +1419,7 @@ def _strip_sensitive_headers_text(raw: str) -> str:
 
 
 def _sanitize_text(text: str, *, root: Path | None, max_chars: int) -> tuple[str, bool]:
-    scrubbed = scrub_secrets(_scrub(text), root)
+    scrubbed = scrub_secrets(scrub(text), root)
     return _cap_text(scrubbed, max_chars)
 
 
@@ -1464,7 +1464,7 @@ def _norm_url_key(url: str) -> str:
     return f"{scheme}://{netloc}{path}{query}" if netloc else raw
 
 
-def _url_host(url: str) -> str:
+def url_host(url: str) -> str:
     try:
         raw = str(url or "").strip().replace("\\", "/")
         return (urlparse(raw).hostname or "").lower().rstrip(".")
@@ -1481,7 +1481,7 @@ def _resolve_opened_page_id(
     new_pages = [p for p in after_pages if p["page_id"] not in before_ids]
     new_id_set = {p["page_id"] for p in new_pages}
     target_key = _norm_url_key(target_url)
-    target_host = _url_host(target_url)
+    target_host = url_host(target_url)
 
     # 1) 在新建差集中优先按精确/归一 URL 匹配，防并发手开用户页误登记为自有页
     for p in reversed(new_pages):
@@ -1512,10 +1512,10 @@ def _resolve_opened_page_id(
     # 3) 次优先：同主机名或父/子域关系匹配（兼容 example.org → www.example.org 重定向）
     if target_host:
         for p in reversed(new_pages):
-            if _url_host(p["url"]) == target_host:
+            if url_host(p["url"]) == target_host:
                 return p["page_id"]
         for p in reversed(new_pages):
-            cand_host = _url_host(p["url"])
+            cand_host = url_host(p["url"])
             if cand_host and (cand_host.endswith("." + target_host) or target_host.endswith("." + cand_host)):
                 return p["page_id"]
 
@@ -1574,7 +1574,7 @@ def _extract_dom_snapshot(
 def _normalize_extracted_text(raw_text: str, raw_html: str) -> str:
     text = raw_text.strip()
     if not text and raw_html:
-        ext = _TextExtractor()
+        ext = TextExtractor()
         ext.feed(raw_html)
         text = ext.text()
     return "\n".join(line.strip() for line in text.splitlines() if line.strip())
@@ -1588,7 +1588,7 @@ def _guard_url_and_cleanup_on_fail(
     close_pid_on_fail: int | None = None,
 ) -> None:
     try:
-        _guard_url(url, trusted_ranges=trusted_ranges)
+        guard_url(url, trusted_ranges=trusted_ranges)
     except Exception:
         if sess is not None and close_pid_on_fail is not None:
             try:
@@ -1617,7 +1617,7 @@ def _is_sensitive_url_approved(
     if not url or not is_sensitive_host(url, cfg.sensitive_hosts):
         return True
     if approved_sensitive_hosts is not None:
-        live_host = _url_host(url)
+        live_host = url_host(url)
         allowed = {str(h).strip().lower().rstrip(".") for h in approved_sensitive_hosts if str(h).strip()}
         return bool(live_host and live_host in allowed)
     return bool(human_approved)
@@ -1802,7 +1802,7 @@ def _handle_list_pages(sess: Any, cfg: ChromeSection) -> dict[str, Any]:
             "owned": p["page_id"] in owned_snapshot,
             "selected": p["selected"],
             "url": _scrub_url(p["url"]),
-            "title": _scrub(p["title"]),
+            "title": scrub(p["title"]),
         }
         for p in pages
     ]
@@ -1821,8 +1821,8 @@ def _handle_open(
     human_approved: bool = False,
     approved_sensitive_hosts: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    _guard_url(url, trusted_ranges=cfg.trusted_fake_ip_ranges)
-    assert_egress_boundary(url, {"url": _normalized_for_assert(url)})
+    guard_url(url, trusted_ranges=cfg.trusted_fake_ip_ranges)
+    assert_egress_boundary(url, {"url": normalized_for_assert(url)})
     _guard_sensitive_host_live(
         url,
         cfg,
@@ -1876,7 +1876,7 @@ def _handle_open(
         "background": True,
         "url": _scrub_url(url),
         "final_url": _scrub_url(final_url),
-        "title": _scrub(title),
+        "title": scrub(title),
     }
 
 
@@ -1892,8 +1892,8 @@ def _handle_navigate(
 ) -> dict[str, Any]:
     if nav_type == "url":
         assert url is not None
-        _guard_url(url, trusted_ranges=cfg.trusted_fake_ip_ranges)
-        assert_egress_boundary(url, {"url": _normalized_for_assert(url)})
+        guard_url(url, trusted_ranges=cfg.trusted_fake_ip_ranges)
+        assert_egress_boundary(url, {"url": normalized_for_assert(url)})
         _guard_sensitive_host_live(
             url,
             cfg,
@@ -1933,8 +1933,8 @@ def _handle_navigate(
         "page_id": page_id,
         "owned": is_owned_page(page_id),
         "final_url": _scrub_url(final_url),
-        "title": _scrub(title),
-        "text": _scrub(_extract_mcp_text(nav_res)),
+        "title": scrub(title),
+        "text": scrub(_extract_mcp_text(nav_res)),
     }
 
 
@@ -2005,17 +2005,17 @@ def _handle_extract_text(
             _PAGE_URLS[page_id] = final_url
 
     normalized = _normalize_extracted_text(raw_text, raw_html)
-    scrubbed = scrub_secrets(_scrub(normalized), root)
+    scrubbed = scrub_secrets(scrub(normalized), root)
     capped, truncated = _cap_text(scrubbed, cfg.max_chars)
-    images = _clean_refs(_extract_images(raw_html, final_url), ()) if raw_html and final_url else []
-    links = _clean_refs(_extract_links(raw_html, final_url, keep_unanchored=True), ()) if raw_html and final_url else []
+    images = clean_refs(extract_images(raw_html, final_url), ()) if raw_html and final_url else []
+    links = clean_refs(extract_links(raw_html, final_url, keep_unanchored=True), ()) if raw_html and final_url else []
 
     out: dict[str, Any] = {
         "action": "extract_text",
         "page_id": page_id,
         "url": _scrub_url(final_url),
         "final_url": _scrub_url(final_url),
-        "title": _scrub(title),
+        "title": scrub(title),
         "text": capped,
         "truncated": truncated,
         "image_count": len(images),
@@ -2146,7 +2146,7 @@ def _handle_screenshot(
             "action": "screenshot",
             "page_id": page_id,
             "final_url": _scrub_url(cur_url),
-            "title": _scrub(title),
+            "title": scrub(title),
             "file": str(saved_path),
             "size": size,
             vision.OUTCOME_IMAGE_KEY: {"abs_path": str(saved_path), "sha256": digest},
@@ -2186,7 +2186,7 @@ def _handle_screenshot(
     except Exception:
         saved_path.unlink(missing_ok=True)
         raise
-    normalized = scrub_secrets(_scrub(_normalize_extracted_text(raw_text, raw_html)), base_root)
+    normalized = scrub_secrets(scrub(_normalize_extracted_text(raw_text, raw_html)), base_root)
 
     ocr_match: str | None = None
     if expect_text:
@@ -2207,8 +2207,8 @@ def _handle_screenshot(
 
     refs: dict[str, Any] = {}
     if keep_full:
-        images = _clean_refs(_extract_images(raw_html, final_url), ()) if raw_html and final_url else []
-        links = _clean_refs(_extract_links(raw_html, final_url, keep_unanchored=True), ()) if raw_html and final_url else []
+        images = clean_refs(extract_images(raw_html, final_url), ()) if raw_html and final_url else []
+        links = clean_refs(extract_links(raw_html, final_url, keep_unanchored=True), ()) if raw_html and final_url else []
         refs = {"full_text": normalized, "full_images": images, "full_links": links}
 
     return {
@@ -2216,7 +2216,7 @@ def _handle_screenshot(
         "page_id": page_id,
         "url": _scrub_url(final_url),
         "final_url": _scrub_url(final_url),
-        "title": _scrub(title),
+        "title": scrub(title),
         "png": png_bytes,
         "element_text": normalized[:500],
         **({"ocr_match": ocr_match} if ocr_match else {}),
@@ -2548,7 +2548,3 @@ def chrome_action(
         "text": clean,
         "truncated": truncated,
     }
-
-
-# 跨模块公开契约（供 session.py Chrome 域名审查使用）
-url_host = _url_host

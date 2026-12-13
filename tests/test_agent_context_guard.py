@@ -678,7 +678,7 @@ def test_spilled_preview_not_pinned_dedup_released_and_interleaved_batch_budget(
         {"ok": True, "result": {"path": "/ep/02-script.md", "truncated": False, "spilled": True, "preview_head": "X" * 5000}},
         ensure_ascii=False,
     )
-    assert aging_mod._read_artifact_full_path(spilled_json, {"path": "02-script.md"}) is None
+    assert aging_mod.read_artifact_full_path(spilled_json, {"path": "02-script.md"}) is None
 
     # 2) tool_result_preview 对 spilled 预览不渲染 0 B · 0 行
     meta, preview = session_mod.tool_result_preview("read_artifact", {"path": "02-script.md"}, spilled_json)

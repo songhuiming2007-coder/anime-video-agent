@@ -65,7 +65,7 @@ def _steer_key() -> str:
     return llm.STEER_KEY
 
 
-def _tool_calls_meta_by_tool_index(
+def tool_calls_meta_by_tool_index(
     messages: list[Any], limit: int | None = None
 ) -> dict[int, tuple[str, dict[str, Any]]]:
     """按消息顺向扫描，为每条 `tool` 消息绑定紧邻此前最近一次同名 `tool_call_id` 的 `(工具名, 参数)`。
@@ -137,7 +137,7 @@ def _is_sliced_read_args(args: dict[str, Any]) -> bool:
     return any(args.get(k) is not None for k in _SLICE_ARG_KEYS)
 
 
-def _read_artifact_full_path(content: str, args: dict[str, Any]) -> str | None:
+def read_artifact_full_path(content: str, args: dict[str, Any]) -> str | None:
     """解析全量 `read_artifact` 成功结果中的规范文件路径；切片/截断/失败/非 JSON 一律返回 None。"""
     if _is_sliced_read_args(args):
         return None
@@ -253,7 +253,7 @@ def _placeholder(tool_name: str | None, content: str) -> str:
     )
 
 
-def _last_turn_boundary(messages: list[Any]) -> int | None:
+def last_turn_boundary(messages: list[Any]) -> int | None:
     """最后一条不带 wrapup / steer（D79）/ file_sync（D172）/ model_handoff（D106）标记的 user 消息下标（兼容 summary / card 作为起点）。"""
     wrapup_key = _wrapup_key()
     steer_key = _steer_key()
@@ -291,8 +291,8 @@ def age_tool_results(
       未在当前回合重读、未落入 `stale_paths`）原样保留以保前缀缓存并避免模型跨 1 轮失明；同路径更早的副本照常老化。
     - `stale_paths` 中的规范路径（磁盘被外部大幅编辑或累计漂移超限），边界之前的全量读本换为明确的 `[文件已过期]` 占位。
     """
-    boundary = _last_turn_boundary(messages) if exempt_last_turn else None
-    meta_by_idx = _tool_calls_meta_by_tool_index(messages)
+    boundary = last_turn_boundary(messages) if exempt_last_turn else None
+    meta_by_idx = tool_calls_meta_by_tool_index(messages)
     pin_set = frozenset(p for p in pin_latest_paths if p) if exempt_last_turn else frozenset()
     stale_set = frozenset(p for p in stale_paths if p) if exempt_last_turn else frozenset()
 
@@ -312,7 +312,7 @@ def age_tool_results(
             tool_name, call_args = meta_by_idx.get(i, ("", {}))
             if tool_name != "read_artifact":
                 continue
-            res_path = _read_artifact_full_path(message["content"], call_args)
+            res_path = read_artifact_full_path(message["content"], call_args)
             if res_path not in watch:
                 continue
             if boundary is not None and i >= boundary:
@@ -366,7 +366,7 @@ def age_tool_results_at_indices(
     """
     if not indices:
         return messages
-    meta_by_idx = _tool_calls_meta_by_tool_index(messages)
+    meta_by_idx = tool_calls_meta_by_tool_index(messages)
     out = list(messages)
     for i in indices:
         if not (0 <= i < len(out)):
@@ -406,7 +406,7 @@ def age_current_turn_tool_results(
         stale_paths=stale_paths,
         max_pinned_chars=max_pinned_chars,
     )
-    boundary = _last_turn_boundary(aged)
+    boundary = last_turn_boundary(aged)
     if boundary is None:
         return aged, 0
     total_chars = sum(message_chars(m) for m in aged)
@@ -450,7 +450,7 @@ def age_current_turn_tool_results(
     if not candidate_batches:
         return aged, 0
 
-    meta_by_idx = _tool_calls_meta_by_tool_index(aged)
+    meta_by_idx = tool_calls_meta_by_tool_index(aged)
     aged_count = 0
     for batch in candidate_batches:
         for i in batch:
@@ -681,14 +681,14 @@ def turn_provenance_by_index(
         if aged_messages is not None and len(aged_messages) == len(messages)
         else messages
     )
-    boundary = _last_turn_boundary(messages) if exempt_last_turn else None
+    boundary = last_turn_boundary(messages) if exempt_last_turn else None
     limit = boundary if boundary is not None else len(messages)
     if limit <= 0:
         return {}
 
     wrapup_key = _wrapup_key()
     steer_key = _steer_key()
-    call_meta_by_idx = _tool_calls_meta_by_tool_index(messages, limit=limit)
+    call_meta_by_idx = tool_calls_meta_by_tool_index(messages, limit=limit)
 
     turns: list[list[int]] = []
     cur: list[int] = []
@@ -782,9 +782,3 @@ def annotate_assistant_provenance(
         out[idx] = {**msg, "content": updated}
         changed = True
     return out if changed else base
-
-
-# 跨模块公开契约（供 llm / session 使用）
-last_turn_boundary = _last_turn_boundary
-read_artifact_full_path = _read_artifact_full_path
-tool_calls_meta_by_tool_index = _tool_calls_meta_by_tool_index
