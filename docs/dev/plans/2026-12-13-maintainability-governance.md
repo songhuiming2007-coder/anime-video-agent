@@ -135,7 +135,7 @@ Python 侧共检出 **142 个 ≥100 行函数**（其中 35 个 ≥200 行）�
 | 批次 | 类型标签 | 改动范围与目标模块边界 | 验收判据 |
 |---|---|---|---|
 | **P0-1** | `[文档]` | 落盘本方案并登记进 `docs/dev/plans/README.md` | `test_repo_guards.py` + `test_docs_invariants.py` 全绿 |
-| **P0-2** | `[纯重构]` | 新增 `pipeline/pkg_facade.py`（约 55 行零依赖子包门面同步工具，支持读写穿透与 `monkeypatch` 完美回滚）+ `tests/test_pkg_facade.py`（含变异检验） | 新单测全绿、零循环依赖 |
+| **P0-2** | `[纯重构]` | 新增 `pipeline/pkg_facade.py`（零依赖子包门面同步工具，基于 AST 本地定义发现 + 多槽位广播穿透，支持 `monkeypatch` 完美回滚、零符号丢失）+ `tests/test_pkg_facade.py` | 新单测与五包符号完整性回归全绿、零循环依赖 |
 | **P0-3** | `[去重]` | 抽出 `pipeline/agent/web_common.py`，收敛 `web`/`web_browser`/`web_crawl`/`web_chrome` 共有清洗/SSRF/配置助手，消除 22 处跨模块私有导入与 4 份重复实现 | `test_agent_web*`、`test_agent_crawl_browser`、`test_agent_chrome` 全绿 |
 | **P0-4** | `[去重]` | 全仓生产跨模块私有符号解耦（95 条边 → **0 条**）+ `pid_alive` 收口 + 清理 8 处零引用私有死函数（`TailBuffer` 归位 `pipeline/jobs.py`） | 全仓 `pipeline/`+`tools/` 跨模块私有导入/属性访问 = **0** |
 | **P0-5** | `[纯重构]` | `pipeline/cloud.py`（7,550L）→ `pipeline/cloud/` 严格 DAG 子包：`config` ← `ssh_plan` / `task_plan` ← `transport` ← `setup_ops` / `lifecycle` / `status_ops` / `ops` ← `cli` ← `__init__` + `__main__`（拆解 `cmd_up`/`cmd_down` 巨型函数） | `test_cloud.py`、`test_colab_boot.py`、`test_ux_step5.py` 全绿；全子模块 ≤1,200L（零入存量棘轮） |
@@ -153,7 +153,7 @@ Python 侧共检出 **142 个 ≥100 行函数**（其中 35 个 ≥200 行）�
 | 优先级 | 事项 | 暂留原因与触发/切入条件 |
 |---|---|---|
 | **P1-1** | 拆解剩余 3 个 >3,500 行 agent 文件：`pipeline/agent/auth.py`（3,796L → `registry/store/flows/resolve/commands`）、`pipeline/agent/cli.py`（3,544L → `stop_commands/session_admin/voice_repl/repl/main`）、`pipeline/agent/tools.py`（3,537L → `guards/schemas/read_write/media_web/bash/dispatch`） | 已被 P0-13 行数棘轮锁住上限只降不升；各自测试耦合面与 D170/D176 待人验收期重叠，适合独立 PR 逐个拆包 |
-| **P1-2** | 拆解 `pipeline/agent/web_chrome.py`（2,554L）、`pipeline/agent/protocol.py`（2,261L）与 `desktop/src/host/service.ts`（1,871L，承接剩余 `HostService` 主体）、`desktop/src/host/sessions.ts`（1,703L）、`desktop/src/renderer/ConversationPane.tsx`（1,563L） | `service.ts` 受 `TG-2/TG-3/TG-9` 约束、`sessions.ts` 受 `TG-11` 入站帧唯一落点锁约束，需同步评审守卫扩展；均已进棘轮防膨胀 |
+| **P1-2** | 拆解 `pipeline/agent/web_chrome.py`（2,550L）、`pipeline/agent/protocol.py`（2,261L）与 `desktop/src/host/service.ts`（1,871L，承接剩余 `HostService` 主体）、`desktop/src/host/sessions.ts`（1,703L）、`desktop/src/renderer/ConversationPane.tsx`（1,563L） | `service.ts` 受 `TG-2/TG-3/TG-9` 约束、`sessions.ts` 受 `TG-11` 入站帧唯一落点锁约束，需同步评审守卫扩展；均已进棘轮防膨胀 |
 | **P1-3** | 彻底理清 11 处 `pipeline/<核心>` → `pipeline/agent/*` 延迟导入（如抽取 `pipeline/fetch_common.py`、`pipeline/llm_client` 最小接口）以消除 45 节点懒导入 SCC | 涉及 `adversarial`/`notes_review`/`fact_review`/`approvals`/`tickets` 跨层调用协议调整，适合作为独立架构 PR 推进 |
 | **P2-1** | 拆分超 3,500 行单测大文件（`test_tts.py` 5,266L、`test_cloud.py` 4,600L、`test_agent_auth.py` 3,665L）按子域归档到 `tests/cloud/`、`tests/tts/`、`tests/auth/` | 优先级低于源码边界与耗时优化；可在 P1 稳定后按子包结构镜像拆测 |
 | **P2-2** | 评估将 `test_assemble.py` / `test_render.py` 公共真实 ffmpeg 小样片工厂抽为 `tests/fixtures_media.py` 跨文件 session 级缓存 | 当前单文件 `_CACHE` 已覆盖主要重复耗时，若后续新增更多真实 ffmpeg 测试再跨文件共享 |
@@ -165,15 +165,17 @@ Python 侧共检出 **142 个 ≥100 行函数**（其中 35 个 ≥200 行）�
 ### 5.1 Python 守卫（`tests/test_arch_guards.py`）
 
 1. **文件行数棘轮（`PYTHON_LINE_RATCHET`）**：
-   - 新建 `.py` 文件（`pipeline/`、`tools/`）硬上限 **`≤ 1,200` 行**（依据：本次拆包后全部新子模块稳居 200–1,450 行区间，1,200 行足够承载完整深模块且远低于上帝文件拐点）。
-   - 存量超限文件逐一登记在 `PYTHON_LINE_RATCHET` 基线表（基线值为本轮收口后实测行数，**只降不升**）；若某存量文件降至 ≤1,200 行或被删除，守卫自动报错催促移出基线表（防止死条目占位）。
-2. **零生产跨模块私有耦合**：
-   - AST 扫描 `pipeline/` 与 `tools/`，禁止跨模块 `from mod import _private` 及 `mod._private` 属性访问（放行 dunder `__x__` 与同子包内部无循环显式协作或统一为公开名——本轮收口后生产代码跨模块私有访问 = **0**）。
-3. **零顶层运行时循环依赖 & 新子包内部零循环**：
-   - AST 构图（正确忽略 `if TYPE_CHECKING:` 静态类型块）：全仓顶层运行时 SCC = **0**；新建深模块子包（`pipeline.cloud`、`pipeline.agent.llm`、`pipeline.tts`、`pipeline.agent.session`、`pipeline.render`）内部即便计入函数内延迟导入也强制 SCC = **0**。
-4. **导航文档与 Python↔Desktop 帧协议一致**：
-   - 校验 `docs/dev/ARCHITECTURE.md` 引用的全部仓内模块路径真实存在，且 `pipeline/` 顶层模块/子包均已登记；
-   - 校验 `pipeline/agent/protocol.py` 发出的核心出站帧类型 `t` 全部在 `desktop/src/shared/` 协议定义中出现。
+   - 新建 `.py` 文件（`pipeline/`、`tools/`）硬上限 **`≤ 1,200` 行**（依据：本次拆包并拆解巨型函数后全部 46 个子包文件稳居 `<= 1,186` 行，零入存量棘轮；1,200 行足够承载完整深模块且远低于上帝文件拐点）。
+   - 存量超限文件（23 项）逐一登记在 `PYTHON_LINE_RATCHET` 基线表（基线值为本轮收口后精确行数，**只降不升**）；若某存量文件降至 ≤1,200 行或被删除，守卫自动报错催促移出基线表（防止死条目占位）。
+2. **零生产跨模块私有耦合（完整词法作用域 AST Visitor）**：
+   - 扫描 `pipeline/` 与 `tools/`，禁止跨模块 `from mod import _private`、链式 `pipeline.a._private` 属性访问（覆盖 `if`/`for`/`while`/`with` 头部、默认参数、装饰器、注解、推导式、内嵌函数作用域隔离）与字面量 `getattr`/`setattr`/`hasattr`/`delattr(mod, "_private")`，放行 dunder `__x__` 与局部遮蔽——本轮收口后生产代码跨模块私有访问 = **0**。
+3. **零顶层运行时循环依赖 & 新子包内部/跨桥零循环**：
+   - AST 构图（忽略 `if TYPE_CHECKING:`）：全仓顶层运行时 SCC = **0**；五大深模块子包（`pipeline.cloud`、`pipeline.agent.llm`、`pipeline.tts`、`pipeline.agent.session`、`pipeline.render`）含门面 `__init__.py` 延迟反导与经包外模块跨桥回指均强制 SCC = **0**。
+4. **五大深模块子包零未用死 import（`F401` 门禁）**：
+   - 调用 `ruff check --select F401` 守卫全部 5 个新建深模块子包，强制 0 条未用 import 防回归。
+5. **导航文档与 Python↔Desktop 帧协议一致**：
+   - 校验 `docs/dev/ARCHITECTURE.md` 引用的全部仓内模块路径真实存在，且 `pipeline/`、`pipeline/agent/` 与 `tools/` 全部现役模块均已登记；
+   - 校验 `pipeline/agent/protocol.py` 发出的核心出站帧类型 `t` 与 `desktop/src/shared/convFrames.ts` `OUT_TYPES` 双向完全一致。
 
 ### 5.2 Desktop 守卫（`desktop/tests/static/architecture.test.ts`）
 
