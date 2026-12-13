@@ -1245,7 +1245,7 @@ MUTATIONS: list[dict] = [
              '                return False, cli_err, []\n')},
     {"id": "MUT-CL9", "guard": "cloud down 成功后 _on_tool_committed 立即撤销云端槽位会话授权", "file": SESSION_CONTEXT_OPS,
      "old": ('                    elif sub_done == "down" and cmd_ok:\n'
-             '                        self.host.cloud_session_authorized.discard((eff_prov, norm_slot))\n'),
+             '                        host.cloud_session_authorized.discard((eff_prov, norm_slot))\n'),
      "new": ('                    elif False and sub_done == "down" and cmd_ok:  # MUT-CL9\n'
              '                        pass\n')},
     {"id": "MUT-CL10", "guard": "cloud up --slot auto 与 --help 禁用 cloud_scope 防套取授权", "file": SESSION_GATE,

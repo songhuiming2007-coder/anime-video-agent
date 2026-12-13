@@ -6,7 +6,7 @@ import os
 import secrets
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 from pipeline import paths
 from pipeline.agent import llm as llm_module  # 晚绑定：测试打桩 pipeline.agent.llm.run_tool_loop 要生效
 from pipeline.agent.llm import Decision, LoopControl
@@ -16,13 +16,16 @@ from pipeline.agent.session_log import (
 )
 from . import types, presentation, gate, script_sync, context_ops
 
+if TYPE_CHECKING:
+    from .host import SessionHost
 
-class AgentSession(context_ops.SessionContextMixin):
+
+class AgentSession:
     """一条会话线（主会话或子会话）。"""
 
     def __init__(
         self,
-        host: Any,  # SessionHost（单向依赖 host -> runtime，避免反向耦合）
+        host: SessionHost,
         *,
         scope_mode: str,
         persist: bool,
@@ -34,7 +37,7 @@ class AgentSession(context_ops.SessionContextMixin):
         self.extra_prompt = extra_prompt
         self.interrupt = host.interrupt
         self.channel = host.channel
-        self._scope_override = host._scope_override
+        self._scope_override = host.scope_override
         self.messages: list[dict[str, Any]] = []
         self._turn_id = ""
         self._draft_writes = 0  # 本轮已放行的草稿写入次数（2026-10-08 spec §A：免卡限次）
@@ -49,15 +52,14 @@ class AgentSession(context_ops.SessionContextMixin):
         self._turn_secrets: list[str] | None = None  # D176：单回合内缓存已知密钥列表，避免每条工具重复扫盘
         # D62 上下文压缩：摘要器失败 / 膨胀 / 压不了之后本会话不再自动压缩（spec §4.5）
         self.auto_compact_disabled = False
-        self._compact_warned: set[str] = set()   # 「自动压缩不可用」只提示一次
         # 本回合最近一次压缩点：(压缩后长度, tracker 快照)。回合要回滚时只回到这里（spec §九 偏离 10）
         self._rollback_mark: tuple[int, Any] | None = None
         self._turn_compaction: dict[str, Any] | None = None  # 本回合压缩记账：首次压缩前、末次压缩后
         self._tracker: Any = None
         self._egress_trusted: list[str] = []
-        self._egress_skip_turn = ""   # 本回合已提示过「预检不过、这次不压」
         self._root: Path | None = None
         self._ep_dir: Path | None = host.ep_dir
+        self._context_ops = context_ops.SessionContextOps(self)
         # 流式正文增量聚合缓冲（避免逐 token 发海量 IPC 帧：满 48 字、遇换行或距上次推送 >=50 ms 即刷出）
         self._stream_buf: list[str] = []
         self._stream_buf_chars = 0
@@ -77,6 +79,108 @@ class AgentSession(context_ops.SessionContextMixin):
 
     def set_scope_override(self, value: str | None) -> None:
         self._scope_override = value
+
+    # ---- SessionContextPort 显式端口（供 SessionContextOps 组合协作者调用） ----
+
+    @property
+    def log_broken(self) -> bool:
+        return self._log_broken
+
+    @property
+    def turn_id(self) -> str:
+        return self._turn_id
+
+    @property
+    def current_step(self) -> int:
+        return self._current_step
+
+    @property
+    def current_scope(self) -> str:
+        return self._scope
+
+    @property
+    def active_root(self) -> Path | None:
+        return self._root
+
+    @property
+    def active_ep_dir(self) -> Path | None:
+        return self._ep_dir
+
+    @property
+    def active_tracker(self) -> Any:
+        return self._tracker
+
+    @property
+    def egress_trusted(self) -> list[str]:
+        return self._egress_trusted
+
+    def build_status_card(self, scope: str, status: Any) -> str:
+        return self._status_card(scope, status)
+
+    def commit_message(
+        self, message: dict[str, Any], origin: str, docs: list[dict[str, str]] | None = None
+    ) -> None:
+        self._commit(message, origin, docs=docs)
+
+    def record_event(self, record: dict[str, Any], origin: str | None = None) -> None:
+        self._record(record, origin=origin)
+
+    def ensure_session_opened(self, scope: str, tracker: Any, root: Path | None) -> None:
+        self._open_session(scope, tracker, root)
+
+    def consume_injected_docs(self) -> dict[str, str]:
+        docs = self._injected_docs
+        self._injected_docs = {}
+        return docs
+
+    def record_compaction_mark(
+        self,
+        messages_len: int,
+        tracker_snapshot: Any,
+        tokens_before: int | None,
+        tokens_after: int,
+    ) -> None:
+        self._rollback_mark = (messages_len, tracker_snapshot)
+        first = self._turn_compaction or {"tokens_before": tokens_before}
+        self._turn_compaction = {**first, "tokens_after": tokens_after}
+
+    def compact(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tracker: Any,
+        root: Path | None = None,
+        scope: str | None = None,
+        trigger: str = "manual",
+        status_card: str | None = None,
+        reinject_card: str | None = None,
+        reading: Any = None,
+    ) -> dict[str, Any]:
+        return self._context_ops.compact(
+            messages,
+            tracker=tracker,
+            root=root,
+            scope=scope,
+            trigger=trigger,
+            status_card=status_card,
+            reinject_card=reinject_card,
+            reading=reading,
+        )
+
+    def _status_card(self, scope: str, status: Any) -> str:
+        return context_ops.build_session_status_card(self.host, scope, status)
+
+    def _stale_script_paths(self) -> frozenset[str]:
+        return self._context_ops.stale_script_paths()
+
+    def _has_full_script_read(self, messages: list[dict[str, Any]], target_str: str) -> bool:
+        return self._context_ops.has_full_script_read(messages, target_str)
+
+    def _sync_active_script(self, messages: list[dict[str, Any]], tracker: Any) -> None:
+        self._context_ops.sync_active_script(messages, tracker)
+
+    def _on_tool_committed(self, name: str, args: dict[str, Any], outcome: dict[str, Any]) -> None:
+        self._context_ops.on_tool_committed(name, args, outcome)
 
     def _record(self, record: dict[str, Any], origin: str | None = None) -> None:
         if not self.persist or self._log_broken:
@@ -481,9 +585,9 @@ class AgentSession(context_ops.SessionContextMixin):
             if step_key != tracker.active_step_key:
                 tracker.active_step_key = step_key
 
-        self._inject_memory(messages, tracker, scope, root=root)
-        self._reinject_changed(messages, tracker, scope, status, root=root)
-        self._inject_project(tracker, root=root)
+        self._context_ops.inject_memory(messages, tracker, scope, root=root)
+        self._context_ops.reinject_changed(messages, tracker, scope, status, root=root)
+        self._context_ops.inject_project(tracker, root=root)
         if status_card and status_card.strip():
             # 若最近一张状态卡与本轮完全逐字相同，不再重复追加（保持前缀稳定以命中 Implicit KV Cache，
             # 实测 02-长夜盲行连续 70+ 轮处于同一工序时状态卡字节级不变）。
@@ -588,7 +692,7 @@ class AgentSession(context_ops.SessionContextMixin):
             }),
             critical_tools=types.CRITICAL_TOOLS,
             # D62：子会话（persist=False）不自动压缩（spec §4.8，审查 #15）
-            compact=self._auto_compact if self.persist else None,
+            compact=self._context_ops.auto_compact if self.persist else None,
             # D79：排队消息只属于主会话（子会话没有人在对面打字）
             drain_steer=self.host.steer_source if self.persist else None,
             on_steer=self._on_steer,

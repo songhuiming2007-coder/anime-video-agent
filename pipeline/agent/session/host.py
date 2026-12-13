@@ -166,6 +166,10 @@ class SessionHost:
             self._main = session
         return session
 
+    @property
+    def scope_override(self) -> str | None:
+        return self._scope_override
+
     def set_scope_override(self, value: str | None) -> None:
         self._scope_override = value
         if self._main is not None:
