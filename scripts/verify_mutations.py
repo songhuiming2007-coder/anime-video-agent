@@ -54,25 +54,36 @@ SUITE_TIMEOUT_S = 900
 
 CLI = "pipeline/agent/cli.py"
 PROJECT = "pipeline/project.py"  # D81：期名合规与树规则搬到这里（cli 以原名再导出）
-LLM = "pipeline/agent/llm.py"
+LLM_SETTINGS = "pipeline/agent/llm/settings.py"
+LLM_TRANSPORT = "pipeline/agent/llm/transport.py"
+LLM_LOOP_TYPES = "pipeline/agent/llm/loop_types.py"
+LLM_LOOP = "pipeline/agent/llm/loop.py"
+SESSION_TYPES = "pipeline/agent/session/types.py"
+SESSION_GATE = "pipeline/agent/session/gate.py"
+SESSION_CONTEXT_OPS = "pipeline/agent/session/context_ops.py"
+SESSION_RUNTIME = "pipeline/agent/session/runtime.py"
+SESSION_HOST = "pipeline/agent/session/host.py"
+CLOUD_CONFIG = "pipeline/cloud/config.py"
+CLOUD_SSH_PLAN = "pipeline/cloud/ssh_plan.py"
+CLOUD_TRANSPORT = "pipeline/cloud/transport.py"
+CLOUD_SETUP_OPS = "pipeline/cloud/setup_ops.py"
+CLOUD_OPS = "pipeline/cloud/ops.py"
+TTS_RUNNER = "pipeline/tts/runner.py"
 TOOLS = "pipeline/agent/tools.py"
 JOBS = "pipeline/jobs.py"
 CARD = "pipeline/agent/status_card.py"
 DOC = "config/agent/scopes/director.md"
 TOOLS_JSON = "config/agent/tools.json"
 IDEA_DOC = "config/agent/scopes/idea.md"
-SESSION = "pipeline/agent/session.py"
 SESSION_LOG = "pipeline/agent/session_log.py"
 PROTO = "pipeline/agent/protocol.py"
 COVER_EDIT = "pipeline/cover_edit.py"
 APPROVALS = "pipeline/approvals.py"
 MEMORY = "pipeline/agent/memory.py"
 WEB = "pipeline/agent/web.py"
-CLOUD = "pipeline/cloud.py"
 COLAB_CLI = "pipeline/cloud_colab_cli.py"
 COLAB_BOOT = "pipeline/cloud_colab_boot.py"
 COLAB_WORKER = "tools/colab_worker.py"
-TTS = "pipeline/tts.py"
 
 CLEAN = "    t_out.join()\n    t_err.join()"
 
@@ -85,10 +96,10 @@ MUTATIONS: list[dict] = [
      "old": '    return "shortcut" if line.startswith("/") else "chat"',
      "new": '    return "shortcut"'},
     # ---- M3: 审批拦截与结果消费（Spec 9 §6.1 重锚：锚在生产路径 control.review 上，不锚裸循环适配器）----
-    {"id": "M3a", "guard": "拒绝被识别（Decision.ok 被消费）", "file": LLM,
+    {"id": "M3a", "guard": "拒绝被识别（Decision.ok 被消费）", "file": LLM_LOOP,
      "old": "                if not decision.ok:\n",
      "new": "                if False:\n"},
-    {"id": "M3b", "guard": "审批结果被消费（非恒放行）", "file": LLM,
+    {"id": "M3b", "guard": "审批结果被消费（非恒放行）", "file": LLM_LOOP,
      "old": '                decision = control.review(name, args)  # type: ignore[union-attr]\n',
      "new": '                decision = Decision(ok=True, provenance="auto")  # type: ignore[union-attr]\n'},
     # ---- M4: CREATIVE_WRITABLE_FILES 精确集合（Spec 12 C12-R1 重锚：白名单增 07-titles.md）----
@@ -116,7 +127,7 @@ MUTATIONS: list[dict] = [
              '    return re.sub(r"\\s+", " ", cleaned).strip() or "无"'),
      "new": '    return command'},
     # ---- M7: 降级路径显式可辨 ----
-    {"id": "M7", "guard": "LLM 缺失显式降级", "file": SESSION,
+    {"id": "M7", "guard": "LLM 缺失显式降级", "file": SESSION_RUNTIME,
      # Spec 9 §6.1 重锚：降级分支搬进内核（打印移到 TtyChannel），返回值不再是 dict；
      # D170 重锚：允许已 /model 切至可用服务商并透出 OAuth 过期原因
      # D106 重锚：复用 eff_cfg 提取当前回合模型名
@@ -131,14 +142,14 @@ MUTATIONS: list[dict] = [
      "old": '        "stderr_tail": executed_job.stderr_tail,\n        "truncated": executed_job.truncated,',
      "new": '        "stderr_tail": "",\n        "truncated": executed_job.truncated,'},
     # ---- M9: 尾环 truncated 上界 ----
-    {"id": "M9", "guard": ">4KB 截断 + truncated 标记", "file": TOOLS,
+    {"id": "M9", "guard": ">4KB 截断 + truncated 标记", "file": JOBS,
      "old": ('        truncated = self.total_bytes > self.max_bytes\n'
              '        if len(full) > self.max_bytes:\n'
              '            full = full[-self.max_bytes:]\n'
              '        return full.decode("utf-8", errors="replace"), truncated'),
      "new": '        truncated = False\n        return full.decode("utf-8", errors="replace"), truncated'},
     # ---- M10: 裸循环硬上限（D166 重锚：交互检查点已取消，守「裸循环确实会在 50 处停」）----
-    {"id": "M10", "guard": "BARE_LOOP_CAP=50 真的让裸循环停下", "file": LLM,
+    {"id": "M10", "guard": "BARE_LOOP_CAP=50 真的让裸循环停下", "file": LLM_SETTINGS,
      # 锚点带换行：`= 50` 是 `= 500` 的前缀子串，不带换行会在变异后仍「命中」→ 漏报过期锚点
      "old": "BARE_LOOP_CAP = 50\n", "new": "BARE_LOOP_CAP = 10**9\n"},
     # ---- M11: scope 热推导 ----
@@ -171,24 +182,24 @@ MUTATIONS: list[dict] = [
      "old": '    danger_str = " ".join(danger_tags) if danger_tags else "无"',
      "new": '    danger_tags = []\n    danger_str = " ".join(danger_tags) if danger_tags else "无"'},
     # ---- M15: 预校验优先 + 具体拒因 ----
-    {"id": "M15a", "guard": "run_pipeline 预校验先于弹卡", "file": SESSION,
+    {"id": "M15a", "guard": "run_pipeline 预校验先于弹卡", "file": SESSION_GATE,
      # Spec 9 §6.1 重锚：确定性审查搬进 session.review_tool_call（打印/记账在调用方）
      "old": ('        outcome = run_pipeline(\n'
              '            cmd_str, episode_dir=ep_dir, scope=scope, confirmed=False, project_dir=project_dir, root=root\n'
              '        )\n'
              '        if not outcome["ok"]:\n'
              '            # 先走既有的白名单/dry-run 拒因（--force 全量覆盖等），文案不许被下面的模型规则截走\n'
-             '            return ToolVerdict("reject", reason=outcome["message"])\n'
+             '            return types.ToolVerdict("reject", reason=outcome["message"])\n'
              '        argv = list(outcome["argv"])\n'),
      "new": ''},
-    {"id": "M15b", "guard": "拒因具体回喂（非固定文案）", "file": LLM,
+    {"id": "M15b", "guard": "拒因具体回喂（非固定文案）", "file": LLM_LOOP_TYPES,
      "old": '    out: dict[str, Any] = {"ok": False, "error": decision.reason or "人类拒绝执行该工具调用"}\n',
      "new": '    out: dict[str, Any] = {"ok": False, "error": "人类拒绝执行该工具调用"}\n'},
     # ---- M16: side_effect fail-closed 三层 ----
-    {"id": "M16-1", "guard": "审批分流从注册表读（非枚举拒绝名单，fail-open）", "file": SESSION,
+    {"id": "M16-1", "guard": "审批分流从注册表读（非枚举拒绝名单，fail-open）", "file": SESSION_GATE,
      "old": '    elif not TOOL_SCHEMAS[name].get("side_effect", True):\n',
      "new": '    elif name not in ("run_pipeline", "write_episode_file"):  # MUT\n'},
-    {"id": "M16-2", "guard": "未声明 side_effect 默认弹卡", "file": SESSION,
+    {"id": "M16-2", "guard": "未声明 side_effect 默认弹卡", "file": SESSION_GATE,
      "old": '    elif not TOOL_SCHEMAS[name].get("side_effect", True):\n',
      "new": '    elif not TOOL_SCHEMAS[name].get("side_effect", False):\n'},
     {"id": "M16-3", "guard": "side_effect 不泄进 LLM payload", "file": TOOLS,
@@ -212,9 +223,9 @@ MUTATIONS: list[dict] = [
              '                run_agent_loop(ep_dir, scope_mode="creative", extra_prompt="", root=root)')},
     # ---- M20: 未注册工具预校验（D43 / Spec 17 改锚：原「未注册/超 scope」两半中的「超 scope」
     #      拒绝已随 D43 废除；「未注册名字在弹卡前拒绝」仍是现役护栏，锚缩到剩下的这段）----
-    {"id": "M20", "guard": "未注册工具预校验", "file": SESSION,
+    {"id": "M20", "guard": "未注册工具预校验", "file": SESSION_GATE,
      "old": ('    if name not in TOOL_SCHEMAS:\n'
-             '        return ToolVerdict("reject", reason=f"未注册的工具 \'{name}\'（工具清单不现场发明）")\n'),
+             '        return types.ToolVerdict("reject", reason=f"未注册的工具 \'{name}\'（工具清单不现场发明）")\n'),
      "new": '    pass'},
     # ---- M21: Ctrl-C 中断杀子进程 + 排水线程 daemon（PR6 Popen 化回归 + N28 进程组强杀） ----
     {"id": "M21a", "guard": "Ctrl-C / SIGINT 中断时 kill 子进程组", "file": JOBS,
@@ -352,7 +363,7 @@ MUTATIONS: list[dict] = [
      "new": ('def build_idea_card() -> str:\n'
              '    """构建无期选题会话（idea scope）的静态状态卡（纯函数，目标 ≤ 400 字符）。"""\n'
              '    return "[状态卡]\\n期名: 01-smoke | 工序: 01-topic\\n"')},
-    {"id": "M30", "guard": "local_directive_message idea scope 指引分支", "file": LLM,
+    {"id": "M30", "guard": "local_directive_message idea scope 指引分支", "file": LLM_SETTINGS,
      "old": ('    elif scope == "idea":\n'
              '        steps = (\n'
              '            "  1. 人工阅读 `data/library/notes/` 对应的番剧笔记，梳理候选张力与锚点；\\n"\n'
@@ -392,7 +403,7 @@ MUTATIONS: list[dict] = [
          '        raise SessionLocked(f"{label}（会话 {sid[:8]}… 仍在另一个进程里运行）")\n'
      ),
      "new": '    pass  # MUT-21\n'},
-    {"id": "S9-MUT-30", "guard": "审批记录写 channel 字段", "file": SESSION,
+    {"id": "S9-MUT-30", "guard": "审批记录写 channel 字段", "file": SESSION_RUNTIME,
      "old": '            "y" if approved else "n", latency_s=answer.latency_s, channel=answer.channel,\n',
      "new": '            "y" if approved else "n", latency_s=answer.latency_s, channel=None,  # MUT-30\n'},
     {"id": "S9-MUT-31", "guard": "协议空闲时的 SIGINT 只提示、不退出", "file": PROTO,
@@ -407,7 +418,7 @@ MUTATIONS: list[dict] = [
      "new": ('            "note": item.note,\n'
              '            "answer_via": "decision_bar",\n'
              '            "mtime_ns": 0,  # MUT-32\n')},
-    {"id": "S9-MUT-33", "guard": "请求号不进工具结果（不进请求体）", "file": SESSION,
+    {"id": "S9-MUT-33", "guard": "请求号不进工具结果（不进请求体）", "file": SESSION_RUNTIME,
      "old": '            reason="人类拒绝执行该工具调用",\n',
      "new": '            reason=f"人类拒绝执行该工具调用（请求 {request.request_id}）",  # MUT-33\n'},
     {"id": "S9-MUT-38", "guard": "帧由写线程整帧写出（主线程只入队）", "file": PROTO,
@@ -419,16 +430,16 @@ MUTATIONS: list[dict] = [
              '        while written < len(data):\n'
              '            written += os.write(self._fd, data[written:])\n')},
     # ---- Spec 9 §7.2 门禁 4 的中断配对（MUT-45/47/48/49）----
-    {"id": "S9-MUT-45", "guard": "同一回合内尚未浮出的中断合并为一次", "file": SESSION,
+    {"id": "S9-MUT-45", "guard": "同一回合内尚未浮出的中断合并为一次", "file": SESSION_TYPES,
      "old": '                pending, self._pending = self._pending, 0\n',
      "new": '                pending = self._pending  # MUT-45：不清零 → 后续延迟区还会再浮出\n'},
-    {"id": "S9-MUT-47", "guard": "延迟区深度与待处理中断只属于主线程", "file": SESSION,
+    {"id": "S9-MUT-47", "guard": "延迟区深度与待处理中断只属于主线程", "file": SESSION_TYPES,
      "old": '        if not self._is_main():\n',
      "new": '        if False:  # MUT-47：不分线程 → 非主线程也能污染深度\n'},
-    {"id": "S9-MUT-48", "guard": "「停止中」到达的中断只置标志、不抛", "file": LLM,
+    {"id": "S9-MUT-48", "guard": "「停止中」到达的中断只置标志、不抛", "file": LLM_LOOP_TYPES,
      "old": '    with interrupt.absorb():  # type: ignore[union-attr]\n        yield\n',
      "new": '    yield  # MUT-48：去掉「停止中」的吸收区\n'},
-    {"id": "S9-MUT-49", "guard": "「收尾后」到达的中断被丢弃，不带进空闲态", "file": SESSION,
+    {"id": "S9-MUT-49", "guard": "「收尾后」到达的中断被丢弃，不带进空闲态", "file": SESSION_RUNTIME,
      "old": ('        with self.interrupt.absorbed():\n'
              '            self._record({\n'
              '                "k": "turn_end",\n'),
@@ -446,13 +457,13 @@ MUTATIONS: list[dict] = [
              '        if _log is not None and _log.exists():\n'
              '            extra["session_log_bytes"] = _log.stat().st_size\n'
              '        print(json.dumps({**asdict(status), **extra}, ensure_ascii=False, indent=2))\n')},
-    {"id": "S9-MUT-42", "guard": "回滚丢弃本轮**全部**消息（含注入）", "file": SESSION,
+    {"id": "S9-MUT-42", "guard": "回滚丢弃本轮**全部**消息（含注入）", "file": SESSION_RUNTIME,
      "old": '        del messages[length:]\n',
      "new": '        del messages[length:length + 1]  # MUT-42：只弹用户消息，注入留在内存\n'},
-    {"id": "S9-MUT-53", "guard": "回滚把 memory_warn_injected 也回退（下一轮重新注入）", "file": SESSION,
+    {"id": "S9-MUT-53", "guard": "回滚把 memory_warn_injected 也回退（下一轮重新注入）", "file": SESSION_RUNTIME,
      "old": '            "memory_warn_injected",\n',
      "new": '            # MUT-53：不回退 memory_warn_injected\n'},
-    {"id": "S9-MUT-37", "guard": "commit 的写盘与进内存在同一延迟区", "file": SESSION,
+    {"id": "S9-MUT-37", "guard": "commit 的写盘与进内存在同一延迟区", "file": SESSION_RUNTIME,
      "old": ('        with self.interrupt.defer():\n'
              '            try:\n'
              '                self._record(record, origin)\n'
@@ -574,7 +585,7 @@ MUTATIONS: list[dict] = [
              '        return "不许以 \'-\' 开头（会与命令行开关混淆）"\n'),
      "new": '    pass  # MUT-20\n'},
     {"id": "S10-MUT-21", "guard": "api_key_env_name 只读配置、不读 os.environ（Spec 10 MUT-21）",
-     "file": LLM,
+     "file": LLM_SETTINGS,
      "old": ('    if not (base_url and model and env_name):\n'
              '        return None\n'
              '    return env_name\n'),
@@ -622,83 +633,83 @@ MUTATIONS: list[dict] = [
              '            return True\n'
              '    return not seen\n')},
     # ---- Spec 9 §7.2 矩阵补齐（M9，2026-09-27）：编号加 `S9-` 前缀，避开 Spec 12 的 MUT-1..15 ----
-    {"id": "S9-MUT-1", "guard": "无固定轮数上限（第 10 次回复后不许自停）", "file": LLM,
+    {"id": "S9-MUT-1", "guard": "无固定轮数上限（第 10 次回复后不许自停）", "file": LLM_LOOP,
      "old": ('            calls = reply.get("tool_calls") or []\n'
              '            if not calls:\n'),
      "new": ('            calls = reply.get("tool_calls") or []\n'
              '            if not calls or llm_calls >= 10:  # MUT-1\n')},
-    {"id": "S9-MUT-2", "guard": "裸循环上限恰在第 50 次回复后停（不差一）", "file": LLM,
-     "old": "            if bare and (replies_since_cp >= BARE_LOOP_CAP or execs_since_cp >= BARE_LOOP_CAP):\n",
-     "new": "            if bare and (replies_since_cp >= BARE_LOOP_CAP - 1 or execs_since_cp >= BARE_LOOP_CAP):  # MUT-2\n"},
-    {"id": "S9-MUT-3", "guard": "裸循环上限真的被消费（到点即停）", "file": LLM,
-     "old": "            if bare and (replies_since_cp >= BARE_LOOP_CAP or execs_since_cp >= BARE_LOOP_CAP):\n",
+    {"id": "S9-MUT-2", "guard": "裸循环上限恰在第 50 次回复后停（不差一）", "file": LLM_LOOP,
+     "old": "            if bare and (replies_since_cp >= settings.BARE_LOOP_CAP or execs_since_cp >= settings.BARE_LOOP_CAP):\n",
+     "new": "            if bare and (replies_since_cp >= settings.BARE_LOOP_CAP - 1 or execs_since_cp >= settings.BARE_LOOP_CAP):  # MUT-2\n"},
+    {"id": "S9-MUT-3", "guard": "裸循环上限真的被消费（到点即停）", "file": LLM_LOOP,
+     "old": "            if bare and (replies_since_cp >= settings.BARE_LOOP_CAP or execs_since_cp >= settings.BARE_LOOP_CAP):\n",
      "new": "            if False:  # MUT-3\n"},
-    {"id": "S9-MUT-4", "guard": "收尾调用带 tool_choice:\"none\"", "file": LLM,
+    {"id": "S9-MUT-4", "guard": "收尾调用带 tool_choice:\"none\"", "file": LLM_LOOP,
      "old": ('            reply = _chat(\n'
              '                tool_choice="none",\n'
              '                overflow_wrapup=slim_mode,\n'
-             '                timeout_override=WRAPUP_SLIM_TIMEOUT_S if slim_mode else None,\n'
+             '                timeout_override=settings.WRAPUP_SLIM_TIMEOUT_S if slim_mode else None,\n'
              '                max_retries_override=0 if slim_mode else None,\n'
              '                wrapup_reason=reason,\n'
              '            )\n'),
      "new": ('            reply = _chat(\n'
              '                overflow_wrapup=slim_mode,\n'
-             '                timeout_override=WRAPUP_SLIM_TIMEOUT_S if slim_mode else None,\n'
+             '                timeout_override=settings.WRAPUP_SLIM_TIMEOUT_S if slim_mode else None,\n'
              '                max_retries_override=0 if slim_mode else None,\n'
              '                wrapup_reason=reason,\n'
              '            )  # MUT-4\n')},
-    {"id": "S9-MUT-5", "guard": "中断时为未配对的调用补合成结果", "file": LLM,
+    {"id": "S9-MUT-5", "guard": "中断时为未配对的调用补合成结果", "file": LLM_LOOP,
      # D35 在这两行之间插了 `hook` 分支（抓取钩子中断），锚点随之改到新的首个分支
      "old": ('            if call is not None:\n'
              '                if live["stage"] == "hook":\n'),
      "new": ('            if False:  # MUT-5\n'
              '                if live["stage"] == "hook":\n')},
-    {"id": "S9-MUT-6", "guard": "判重键 sort_keys（参数顺序无关）", "file": LLM,
+    {"id": "S9-MUT-6", "guard": "判重键 sort_keys（参数顺序无关）", "file": LLM_LOOP_TYPES,
      "old": "json.dumps(normalized, sort_keys=True,",
      "new": "json.dumps(normalized, sort_keys=False,"},
-    {"id": "S9-MUT-7", "guard": "人批准的副作用执行后清空判重表", "file": LLM,
+    {"id": "S9-MUT-7", "guard": "人批准的副作用执行后清空判重表", "file": LLM_LOOP,
      "old": '                if decision.provenance == "human" or (name == "write_episode_file" and outcome.get("ok")):',
      "new": '                if False:  # MUT-7'},
-    {"id": "S9-MUT-8", "guard": "只有人批准的执行才清空判重表（只读执行不清）", "file": LLM,
+    {"id": "S9-MUT-8", "guard": "只有人批准的执行才清空判重表（只读执行不清）", "file": LLM_LOOP,
      "old": '                if decision.provenance == "human" or (name == "write_episode_file" and outcome.get("ok")):',
      "new": '                if True:  # MUT-8'},
-    {"id": "S9-MUT-9", "guard": "人拒过的调用也记入判重", "file": LLM,
-     "old": "                    rejected = _reject_outcome(decision)\n",
-     "new": ("                    rejected = _reject_outcome(decision)\n"
+    {"id": "S9-MUT-9", "guard": "人拒过的调用也记入判重", "file": LLM_LOOP,
+     "old": "                    rejected = loop_types.reject_outcome(decision)\n",
+     "new": ("                    rejected = loop_types.reject_outcome(decision)\n"
              "                    if key is not None:\n"
              "                        dedup.pop(key, None)  # MUT-9\n")},
-    {"id": "S9-MUT-10", "guard": "本地说明不进 messages", "file": LLM,
+    {"id": "S9-MUT-10", "guard": "本地说明不进 messages", "file": LLM_LOOP,
      "old": "        state, final, note, wrapup_error = _wrapup(reason, overflow=overflow, slim=slim_wrapup)\n",
      "new": ("        state, final, note, wrapup_error = _wrapup(reason, overflow=overflow, slim=slim_wrapup)\n"
              "        if note:\n"
              '            control.commit({"role": "assistant", "content": note}, "assistant")  # MUT-10\n')},
-    {"id": "S9-MUT-11", "guard": "首个模型请求就失败 → 回滚、不收尾", "file": LLM,
+    {"id": "S9-MUT-11", "guard": "首个模型请求就失败 → 回滚、不收尾", "file": LLM_LOOP,
      "old": "        if llm_calls == 0:\n",
      "new": "        if False:  # MUT-11\n"},
-    {"id": "S9-MUT-12", "guard": "临界区工具执行在延迟区内", "file": LLM,
+    {"id": "S9-MUT-12", "guard": "临界区工具执行在延迟区内", "file": LLM_LOOP,
      "old": "                    with control.interrupt.defer():  # type: ignore[union-attr]\n",
      "new": "                    with contextlib.nullcontext():  # MUT-12\n"},
-    {"id": "S9-MUT-13", "guard": "模型发起的 review 带选项一律拒", "file": SESSION,
+    {"id": "S9-MUT-13", "guard": "模型发起的 review 带选项一律拒", "file": SESSION_GATE,
      "old": '        if origin == "model" and _model_argv_has_options(argv, ep_dir):\n',
      "new": '        if False:  # MUT-13\n'},
     # S9-MUT-14（抓取前复核序号）随 D100 撤销：提议后钩子改为核对、不再抓取。换成 D100 的护栏
-    {"id": "D100-1", "guard": "提议后钩子跑 acquire check，不跑 fetch", "file": SESSION,
+    {"id": "D100-1", "guard": "提议后钩子跑 acquire check，不跑 fetch", "file": SESSION_RUNTIME,
      "old": '            f"acquire check {\',\'.join(str(n) for n in nos)}", episode_dir=self.host.ep_dir, scope="asset",\n',
      "new": '            f"acquire fetch {\',\'.join(str(n) for n in nos)}", episode_dir=self.host.ep_dir, scope="asset",  # MUT D100-1\n'},
     # S9-MUT-15（抓取卡逐条问人）随 ADR-0030 撤销：抓取不再出卡。换成 ADR-0030 新边界的三条护栏
-    {"id": "D78-1", "guard": "bash 命中硬危险才弹卡（未命中免卡、命中不免）", "file": SESSION,
-     "old": "        if not tags:\n            return ToolVerdict(\"allow\", echo=_echo_line(name, args))\n",
-     "new": "        if True:  # MUT D78-1\n            return ToolVerdict(\"allow\", echo=_echo_line(name, args))\n"},
-    {"id": "D78-2", "guard": "「本会话都批准」只放行同类（allow_key 相同）", "file": SESSION,
+    {"id": "D78-1", "guard": "bash 命中硬危险才弹卡（未命中免卡、命中不免）", "file": SESSION_GATE,
+     "old": "        if not tags:\n            return types.ToolVerdict(\"allow\", echo=presentation.echo_line(name, args))\n",
+     "new": "        if True:  # MUT D78-1\n            return types.ToolVerdict(\"allow\", echo=presentation.echo_line(name, args))\n"},
+    {"id": "D78-2", "guard": "「本会话都批准」只放行同类（allow_key 相同）", "file": SESSION_RUNTIME,
      "old": "        if verdict.allow_key is not None and verdict.allow_key in self.host.session_allow:\n",
      "new": "        if verdict.allow_key is not None and self.host.session_allow:  # MUT D78-2\n"},
-    {"id": "D78-3", "guard": "写 config/ 的三条 run_pipeline 命令照旧弹卡（Code Freeze 例外须人审；D82 起经 HUMAN_GATED_COMMANDS）", "file": SESSION,
+    {"id": "D78-3", "guard": "写 config/ 的三条 run_pipeline 命令照旧弹卡（Code Freeze 例外须人审；D82 起经 HUMAN_GATED_COMMANDS）", "file": SESSION_GATE,
      "old": "        elif _human_gated(module, rest):\n",
      "new": "        elif False:  # MUT D78-3\n"},
     {"id": "S9-MUT-22", "guard": "恢复时截断末尾撕裂残行", "file": SESSION_LOG,
      "old": "            os.ftruncate(self._fd, cut)\n",
      "new": "            pass  # MUT-22\n"},
-    {"id": "S9-MUT-23", "guard": "修复只追加、已提交整行一字不改", "file": SESSION,
+    {"id": "S9-MUT-23", "guard": "修复只追加、已提交整行一字不改", "file": SESSION_HOST,
      "old": ("        for record in repairs:\n"
              "            lease.append(record)\n"),
      "new": ("        for record in repairs:\n"
@@ -707,7 +718,7 @@ MUTATIONS: list[dict] = [
              "        os.ftruncate(lease._fd, 0)\n"
              "        os.lseek(lease._fd, 0, 0)\n"
              '        os.write(lease._fd, b"".join(json.dumps(r, ensure_ascii=False).encode("utf-8") + b"\\n" for r in _all))\n')},
-    {"id": "S9-MUT-24", "guard": "恢复后按当前文件重建 messages[0]", "file": SESSION,
+    {"id": "S9-MUT-24", "guard": "恢复后按当前文件重建 messages[0]", "file": SESSION_RUNTIME,
      "old": ("            if messages:\n"
              "                messages[0] = {\n"
              "                    \"role\": \"system\",\n"
@@ -718,18 +729,18 @@ MUTATIONS: list[dict] = [
              "                    \"role\": \"system\",\n"
              "                    \"content\": tracker.get_initial_system_prompt(),\n"
              "                }\n")},
-    {"id": "S9-MUT-25", "guard": "恢复首轮比对注入文档 sha", "file": SESSION,
+    {"id": "S9-MUT-25", "guard": "恢复首轮比对注入文档 sha", "file": SESSION_CONTEXT_OPS,
      "old": ("            if current == recorded:\n"
              "                continue\n"),
      "new": ("            if True:  # MUT-25\n"
              "                continue\n")},
-    {"id": "S9-MUT-27", "guard": "session.py 顶层零重依赖", "file": SESSION,
-     "old": "import contextlib\nimport copy\n",
-     "new": "import contextlib\nimport copy\nimport numpy  # noqa: F401  MUT-27\n"},
-    {"id": "S9-MUT-28", "guard": "终端卡片提示文案与金样本逐字一致", "file": SESSION,
+    {"id": "S9-MUT-27", "guard": "session.py 顶层零重依赖", "file": SESSION_RUNTIME,
+     "old": "import copy\nimport hashlib\nimport json\nimport os\nimport secrets\n",
+     "new": "import copy\nimport hashlib\nimport json\nimport os\nimport secrets\nimport numpy  # noqa: F401  MUT-27\n"},
+    {"id": "S9-MUT-28", "guard": "终端卡片提示文案与金样本逐字一致", "file": SESSION_TYPES,
      "old": '    "tool_call": "└─ 执行? [y/N]: ",\n',
      "new": '    "tool_call": "└─ 执行吗? [y/N]: ",  # MUT-28\n'},
-    {"id": "S9-MUT-29", "guard": "终端 REPL 在回合级接住中断（不退进程）", "file": SESSION,
+    {"id": "S9-MUT-29", "guard": "终端 REPL 在回合级接住中断（不退进程）", "file": SESSION_RUNTIME,
      "old": ("            self._finish_turn(snapshot, tracker, outcome, messages)\n"
              '            if outcome.get("stopped") == "interrupted":\n'),
      "new": ("            self._finish_turn(snapshot, tracker, outcome, messages)\n"
@@ -743,7 +754,7 @@ MUTATIONS: list[dict] = [
      "new": ('    "read_artifact": {\n'
              '        "name": "read_artifact",\n'
              '        "side_effect": True,  # MUT-34\n')},
-    {"id": "S9-MUT-35", "guard": "review 选项拦截按「任何 - 开头」而非只认 --approve", "file": SESSION,
+    {"id": "S9-MUT-35", "guard": "review 选项拦截按「任何 - 开头」而非只认 --approve", "file": SESSION_GATE,
      "old": ('        if token.startswith("-"):\n'
              '            return True\n'),
      "new": ('        if token == "--approve" or token.startswith("--approve="):  # MUT-35\n'
@@ -761,14 +772,14 @@ MUTATIONS: list[dict] = [
      "new": ("            existing = _LEASES.get(key)\n"
              "            if False:  # MUT-39\n"
              "                return existing\n")},
-    {"id": "S9-MUT-40", "guard": "免卡写入不清空判重表", "file": LLM,
+    {"id": "S9-MUT-40", "guard": "免卡写入不清空判重表", "file": LLM_LOOP,
      "old": '                if decision.provenance == "human" or (name == "write_episode_file" and outcome.get("ok")):',
      "new": '                if decision.provenance in ("human", "card_free") or (name == "write_episode_file" and outcome.get("ok")):  # MUT-40'},
     # ---- D48（2026-10-08）：成功写期文件后清判重（修 D44 回归）、edits 唯一替换、批准 02.5 时自动封板 ----
-    {"id": "D48-MUT-1", "guard": "成功写期文件后清空判重表", "file": LLM,
+    {"id": "D48-MUT-1", "guard": "成功写期文件后清空判重表", "file": LLM_LOOP,
      "old": '                if decision.provenance == "human" or (name == "write_episode_file" and outcome.get("ok")):',
      "new": '                if decision.provenance == "human":  # D48-MUT-1'},
-    {"id": "D48-MUT-2", "guard": "只有写入成功才清空判重表", "file": LLM,
+    {"id": "D48-MUT-2", "guard": "只有写入成功才清空判重表", "file": LLM_LOOP,
      "old": '                if decision.provenance == "human" or (name == "write_episode_file" and outcome.get("ok")):',
      "new": '                if decision.provenance == "human" or name == "write_episode_file":  # D48-MUT-2'},
     {"id": "D48-MUT-3", "guard": "edits 的 old 必须恰好出现一次", "file": TOOLS,
@@ -781,16 +792,16 @@ MUTATIONS: list[dict] = [
      "old": '        if rc != 0:\n            err_msg = err_buf.getvalue().strip()\n',
      "new": '        if False:\n            err_msg = err_buf.getvalue().strip()\n'},
     # ---- D52（2026-10-08）：工具结果进会话前脱敏受限字样；被拦回合发带模式名的 notice ----
-    {"id": "D52-MUT-1", "guard": "工具结果脱敏受限字样", "file": LLM,
+    {"id": "D52-MUT-1", "guard": "工具结果脱敏受限字样", "file": LLM_LOOP_TYPES,
      "old": '        "content": scrub_restricted(json.dumps(outcome, ensure_ascii=False)),\n',
      "new": '        "content": json.dumps(outcome, ensure_ascii=False),\n'},
     {"id": "D52-MUT-2", "guard": "脱敏大小写不敏感", "file": TOOLS,
      "old": '        text = re.sub(re.escape(pattern), "[已脱敏]", text, flags=re.IGNORECASE)\n',
      "new": '        text = re.sub(re.escape(pattern), "[已脱敏]", text)\n'},
-    {"id": "D52-MUT-3", "guard": "只脱敏工具结果，不脱敏 assistant 的工具参数（双保险）", "file": LLM,
+    {"id": "D52-MUT-3", "guard": "只脱敏工具结果，不脱敏 assistant 的工具参数（双保险）", "file": LLM_LOOP_TYPES,
      "old": '        "content": scrub_restricted(json.dumps(outcome, ensure_ascii=False)),\n',
      "new": '        "content": json.dumps(outcome, ensure_ascii=False),\n',
-     "also": [{"file": LLM,
+     "also": [{"file": LLM_SETTINGS,
                "old": "    if not any(isinstance(m, dict) and not _INTERNAL_KEYS.isdisjoint(m) for m in messages):\n        return messages\n",
                "new": ("    messages = json.loads(scrub_restricted(json.dumps(messages, ensure_ascii=False)))\n"
                        "    if not any(isinstance(m, dict) and not _INTERNAL_KEYS.isdisjoint(m) for m in messages):\n        return messages\n")}]},
@@ -817,9 +828,9 @@ MUTATIONS: list[dict] = [
     {"id": "D51-MUT-3", "guard": "全局两表同键冲突须 --supersede", "file": "pipeline/corrections.py",
      "old": "        if not supersede:\n",
      "new": "        if False:\n"},
-    {"id": "D51-MUT-4", "guard": "纠错写入弹卡前预检", "file": SESSION,
-     "old": "        if not ok:\n            return ToolVerdict(\"reject\", reason=\"\\n\".join(command_preview))\n",
-     "new": "        if False:\n            return ToolVerdict(\"reject\", reason=\"\\n\".join(command_preview))\n"},
+    {"id": "D51-MUT-4", "guard": "纠错写入弹卡前预检", "file": SESSION_GATE,
+     "old": "        if not ok:\n            return types.ToolVerdict(\"reject\", reason=\"\\n\".join(command_preview))\n",
+     "new": "        if False:\n            return types.ToolVerdict(\"reject\", reason=\"\\n\".join(command_preview))\n"},
     {"id": "D51-MUT-5", "guard": "全局写入防并发覆盖", "file": "pipeline/corrections.py",
      "old": "    if _digest(path.read_bytes()) != _digest(raw):\n",
      "new": "    if False:\n"},
@@ -829,14 +840,14 @@ MUTATIONS: list[dict] = [
     {"id": "N55-MUT-2", "guard": "常驻层读域外拒载", "file": "pipeline/agent/assembly.py",
      "old": "    if director_p.exists() and _readable_doc(base_root, resident_map[\"director\"], director_p):\n",
      "new": "    if director_p.exists():\n"},
-    {"id": "N56-MUT-1", "guard": "首轮注入记下文档 sha（恢复后据此重注入）", "file": SESSION,
-     "old": '"injection", docs=_doc_shas(step_docs))\n',
+    {"id": "N56-MUT-1", "guard": "首轮注入记下文档 sha（恢复后据此重注入）", "file": SESSION_RUNTIME,
+     "old": '"injection", docs=script_sync.doc_shas(step_docs))\n',
      "new": '"injection")\n'},
     {"id": "N57-MUT-1", "guard": "可信集 (b) 收常驻三件（会话外预置常驻层的生产入口）", "file": "pipeline/agent/assembly.py",
      "old": "    for rel in resident_paths(scope, config_path, root).values():\n        target = base_root / rel\n",
      "new": "    for rel in []:\n        target = base_root / rel\n"},
-    {"id": "P-MUT-1", "guard": "vindex who 免卡", "file": SESSION,
-     "old": "    if argv is not None and _readonly_asset_subcommand(argv):\n        return ToolVerdict(\"allow\", echo=_echo_line(name, args))\n",
+    {"id": "P-MUT-1", "guard": "vindex who 免卡", "file": SESSION_GATE,
+     "old": "    if argv is not None and _readonly_asset_subcommand(argv):\n        return types.ToolVerdict(\"allow\", echo=presentation.echo_line(name, args))\n",
      "new": ""},
     {"id": "P-MUT-2", "guard": "vindex who 在 asset 放行集", "file": "pipeline/agent/tools.py",
      "old": '    "vindex": {"captions", "embed", "who", "presence", "search", "status"},\n',
@@ -847,13 +858,13 @@ MUTATIONS: list[dict] = [
     {"id": "P-MUT-4", "guard": "vindex who 尾注（覆盖率 + 没列出不等于不在场）", "file": "pipeline/vindex.py",
      "old": '    out.append(f"本集 {len(rows)} 个镜头，{named} 个有已识别角色；只列已贴名、脸被检出的角色——没列出不等于不在场。")\n',
      "new": ""},
-    {"id": "D56-MUT-1", "guard": "_chat 读服务商 usage.prompt_tokens", "file": LLM,
-     "old": "        prompt_tokens = _prompt_tokens_of(_LAST_USAGE.get())\n",
+    {"id": "D56-MUT-1", "guard": "_chat 读服务商 usage.prompt_tokens", "file": LLM_LOOP,
+     "old": "        prompt_tokens = loop_types.prompt_tokens_of(settings.LAST_USAGE_impl.get())\n",
      "new": "        prompt_tokens = None\n"},
-    {"id": "D56-MUT-2", "guard": "chat_complete 存下响应里的 usage", "file": LLM,
-     "old": "    _LAST_USAGE.set(usage if isinstance(usage, dict) else None)\n",
-     "new": "    _LAST_USAGE.set(None)\n"},
-    {"id": "D56-MUT-3", "guard": "prompt_tokens 只收非负整数（bool 不算）", "file": LLM,
+    {"id": "D56-MUT-2", "guard": "chat_complete 存下响应里的 usage", "file": LLM_TRANSPORT,
+     "old": "    settings.LAST_USAGE_impl.set(usage if isinstance(usage, dict) else None)\n",
+     "new": "    settings.LAST_USAGE_impl.set(None)\n"},
+    {"id": "D56-MUT-3", "guard": "prompt_tokens 只收非负整数（bool 不算）", "file": LLM_LOOP_TYPES,
      "old": "    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None\n",
      "new": "    return v if v is not None else None\n"},
     {"id": "N12-MUT-1", "guard": "全局读音写入时记来历", "file": "pipeline/corrections.py",
@@ -940,36 +951,36 @@ MUTATIONS: list[dict] = [
     {"id": "CAL-MUT-2", "guard": "标定实录追加进 _note（D60）", "file": "pipeline/calibration.py",
      "old": "    _set(cfg, note_keys, str(_get(cfg, note_keys) or \"\") + p[\"note\"])\n",
      "new": "    pass\n"},
-    {"id": "AO-MUT-12", "guard": "cloud fix-env 只重下缺 / 小 / 坏的模型（D59）", "file": "pipeline/cloud.py",
+    {"id": "AO-MUT-12", "guard": "cloud fix-env 只重下缺 / 小 / 坏的模型（D59）", "file": CLOUD_SETUP_OPS,
      "old": "        if not ok:\n            bad.append((m_id, m_dir))\n",
      "new": "        bad.append((m_id, m_dir))\n"},
     {"id": "AO-MUT-4", "guard": "清 03.5 残留锁前判 pid 存活（D59）", "file": "pipeline/corrections.py",
      "old": "        os.kill(pid, 0)\n",
      "new": "        raise ProcessLookupError\n"},
-    {"id": "AO-MUT-10", "guard": "远端改道幂等：已是软链在任何写命令前退出（D59）", "file": "pipeline/cloud.py",
+    {"id": "AO-MUT-10", "guard": "远端改道幂等：已是软链在任何写命令前退出（D59）", "file": CLOUD_SSH_PLAN,
      "old": '        f"if [ -L {src} ]; then echo ALREADY $(readlink {src}); exit 0; fi; "\n',
      "new": '        f""\n'},
-    {"id": "AO-MUT-11", "guard": "远端维护有任务在跑就拒（D59）", "file": "pipeline/cloud.py",
+    {"id": "AO-MUT-11", "guard": "远端维护有任务在跑就拒（D59）", "file": CLOUD_TRANSPORT,
      "old": "    if active:\n        raise SystemExit(f\"FAIL 远端还有任务在跑（{', '.join(active)}），{label}",
      "new": "    if False:\n        raise SystemExit(f\"FAIL 远端还有任务在跑（{', '.join(active)}），{label}"},
-    {"id": "S9-MUT-41", "guard": "检查点同时数工具执行（不只数回复）", "file": LLM,
+    {"id": "S9-MUT-41", "guard": "检查点同时数工具执行（不只数回复）", "file": LLM_LOOP,
      "old": "                execs_since_cp += 1\n",
      "new": "                pass  # MUT-41\n"},
-    {"id": "S9-MUT-43", "guard": "会话根与素材目录同源才出抓取卡", "file": SESSION,
+    {"id": "S9-MUT-43", "guard": "会话根与素材目录同源才出抓取卡", "file": SESSION_RUNTIME,
      "old": "        if os.path.realpath(data_root) != os.path.realpath(base_data):\n",
      "new": "        if False:  # MUT-43\n"},
     {"id": "S9-MUT-44", "guard": "--continue 默认只取含 assistant 消息的会话", "file": SESSION_LOG,
      "old": "    resumable = [s for s in summaries if s.resumable]\n",
      "new": "    resumable = list(summaries)  # MUT-44\n"},
-    {"id": "S9-MUT-46", "guard": "裸循环执行计数在每次执行之前查（并行调用逐个受约束）", "file": LLM,
-     "old": "                if bare and execs_since_cp >= BARE_LOOP_CAP:\n",
+    {"id": "S9-MUT-46", "guard": "裸循环执行计数在每次执行之前查（并行调用逐个受约束）", "file": LLM_LOOP,
+     "old": "                if bare and execs_since_cp >= settings.BARE_LOOP_CAP:\n",
      "new": "                if False:  # MUT-46\n"},
-    {"id": "S9-MUT-51", "guard": "生产调用点把 control 传给 run_tool_loop", "file": SESSION,
+    {"id": "S9-MUT-51", "guard": "生产调用点把 control 传给 run_tool_loop", "file": SESSION_RUNTIME,
      "old": ("                    control=self._control(\n"
              "                        turn_id=self._turn_id, status=status, root=root, approve_cb=approve_cb\n"
              "                    ),\n"),
      "new": "                    # MUT-51：不传 control\n"},
-    {"id": "S9-MUT-52", "guard": "抓取卡的可达性检查不走 require_data()（SystemExit 路径）", "file": SESSION,
+    {"id": "S9-MUT-52", "guard": "抓取卡的可达性检查不走 require_data()（SystemExit 路径）", "file": SESSION_RUNTIME,
      "old": ("        if not data_root.exists():\n"
              '            self.channel.show("notice", {\n'
              '                "level": "warn", "code": "fetch_disabled_data_unreachable",\n'),
@@ -977,7 +988,7 @@ MUTATIONS: list[dict] = [
              "        if not data_root.exists():\n"
              '            self.channel.show("notice", {\n'
              '                "level": "warn", "code": "fetch_disabled_data_unreachable",\n')},
-    {"id": "S9-MUT-54", "guard": "是否落盘看 messages 对象同一性（不看有无 SessionHost）", "file": SESSION,
+    {"id": "S9-MUT-54", "guard": "是否落盘看 messages 对象同一性（不看有无 SessionHost）", "file": SESSION_HOST,
      "old": "        persist = messages is self.main_messages\n",
      "new": "        persist = not self.ephemeral  # MUT-54\n"},
     {"id": "S9-MUT-55", "guard": "REPL 回合经模块属性 cli._dispatch_agent_turn（替身可达）", "file": CLI,
@@ -1014,7 +1025,7 @@ MUTATIONS: list[dict] = [
      "file": CLI,
      "old": "    if host is None or not host.matches(ep_dir):\n",
      "new": "    if host is None:  # MUT-60（含 MUT-57）\n",
-     "also": [{"file": "pipeline/agent/session.py",
+     "also": [{"file": SESSION_RUNTIME,
                "old": "            scope=scope, episode_dir=self._ep_dir, root=root,\n",
                "new": "            scope=scope, episode_dir=self.host.ep_dir, root=root,  # MUT-60\n"}]},
     {"id": "S9-MUT-58", "guard": "activate_host 可重入（嵌套退出不注销外层登记）", "file": CLI,
@@ -1054,7 +1065,7 @@ MUTATIONS: list[dict] = [
 
     # ---- MUT-A1～A11：D43 / Spec 17（所有模式开放全部工具，2026-10-08 施工登记）----
     # 指定杀手均指 tests/test_d43_all_scopes.py 及改写后的既有用例；逐条复跑见 Spec 17 §11 回填表。
-    {"id": "MUT-A1", "guard": "请求层工具表不按 scope 过滤（植在 llm.py 调用点）", "file": LLM,
+    {"id": "MUT-A1", "guard": "请求层工具表不按 scope 过滤（植在 llm.py 调用点）", "file": LLM_LOOP,
      "old": '    tools = build_tool_schemas(effective_root)\n',
      "new": ('    tools = build_tool_schemas(effective_root)\n'
              '    if context.scope == "idea":  # MUT-A1\n'
@@ -1107,21 +1118,21 @@ MUTATIONS: list[dict] = [
              '    """唯一写入口。"""\n'
              '    if scope != "creative":  # MUT-A8\n'
              '        raise PermissionError(f"scope \'{scope}\' 没有记忆写权限（只有 creative 挂了 write_memory）")\n')},
-    {"id": "MUT-A9", "guard": "review 层不残留越 scope 拒绝", "file": SESSION,
+    {"id": "MUT-A9", "guard": "review 层不残留越 scope 拒绝", "file": SESSION_GATE,
      "old": ('    if name not in TOOL_SCHEMAS:\n'
-             '        return ToolVerdict("reject", reason=f"未注册的工具 \'{name}\'（工具清单不现场发明）")\n'
+             '        return types.ToolVerdict("reject", reason=f"未注册的工具 \'{name}\'（工具清单不现场发明）")\n'
              '\n'
              '    # D43 / Spec 17 §3.4：无期会话（idea）调需期工具，在弹卡之前统一报「先建期」。\n'),
      "new": ('    if name not in TOOL_SCHEMAS:\n'
-             '        return ToolVerdict("reject", reason=f"未注册的工具 \'{name}\'（工具清单不现场发明）")\n'
+             '        return types.ToolVerdict("reject", reason=f"未注册的工具 \'{name}\'（工具清单不现场发明）")\n'
              '\n'
              '    if scope == "pipeline" and name in ("web_search", "web_fetch", "crawl", "browser"):  # MUT-A9\n'
-             '        return ToolVerdict("reject", reason="pipeline scope 永不见网络工具")\n'
+             '        return types.ToolVerdict("reject", reason="pipeline scope 永不见网络工具")\n'
              '\n'
              '    # D43 / Spec 17 §3.4：无期会话（idea）调需期工具，在弹卡之前统一报「先建期」。\n')},
-    {"id": "MUT-A10", "guard": "review 层「先建期」拒绝不删（不只剩实现层）", "file": SESSION,
+    {"id": "MUT-A10", "guard": "review 层「先建期」拒绝不删（不只剩实现层）", "file": SESSION_GATE,
      "old": ('    if ep_dir is None and name in NEEDS_EPISODE_TOOLS:\n'
-             '        return ToolVerdict("reject", reason=NO_EPISODE_MESSAGE)\n'),
+             '        return types.ToolVerdict("reject", reason=NO_EPISODE_MESSAGE)\n'),
      "new": ''},
     {"id": "MUT-A11", "guard": "acquire_propose 在需期工具集合内", "file": TOOLS,
      "old": ('NEEDS_EPISODE_TOOLS: frozenset[str] = frozenset(\n'
@@ -1153,7 +1164,7 @@ MUTATIONS: list[dict] = [
              '        visible.append(Path(root or paths.ROOT) / "data" / "_idea")  # MUT-D42-d\n'
              '    visible.sort(key=lambda p: p.stat().st_mtime, reverse=True)\n'
              '    return visible, tree.hidden_underscore\n')},
-    {"id": "MUT-D42-e", "guard": "--idea 启动即恒恢复最近段（T-D42-1）", "file": SESSION,
+    {"id": "MUT-D42-e", "guard": "--idea 启动即恒恢复最近段（T-D42-1）", "file": SESSION_HOST,
      "old": '    target, _candidates = resume_target(list_sessions(host.lease.read()))\n',
      "new": ('    return None  # MUT-D42-e：恒开新段\n'
              '    target, _candidates = resume_target(list_sessions(host.lease.read()))\n')},
@@ -1176,7 +1187,7 @@ MUTATIONS: list[dict] = [
     {"id": "MUT-D42-h", "guard": "清空失败诚实报错非零（T-D42-3b）", "file": CLI,
      "old": '            return RC_CLEAR_FAILED, False\n',
      "new": '            return 0, True  # MUT-D42-h：清空失败静默成功\n'},
-    {"id": "MUT-CL1", "guard": "cloud 多槽位防误覆盖护栏生效", "file": CLOUD,
+    {"id": "MUT-CL1", "guard": "cloud 多槽位防误覆盖护栏生效", "file": CLOUD_SSH_PLAN,
      "old": ('    if not tasks_list and not hold_active and not (action == "connect" and online):\n'
              '        return None\n'),
      "new": '    return None  # MUT-CL1：绕过并发槽位防误覆盖护栏\n'},
@@ -1202,7 +1213,7 @@ MUTATIONS: list[dict] = [
      "new": ('    if False and not session_exists_in_store(sessions_file, session_name):  # MUT-CL5\n'
              '        print(\n'
              '            f"[ava-colab] 会话 {session_name!r} 不存在于 {sessions_file}（可能未开机或已释放），"\n')},
-    {"id": "MUT-CL6", "guard": "is_ssh_reachable 对离线 colab_cli 槽位零网络短路", "file": CLOUD,
+    {"id": "MUT-CL6", "guard": "is_ssh_reachable 对离线 colab_cli 槽位零网络短路", "file": CLOUD_TRANSPORT,
      "old": ('    if proxy_target is not None:\n'
              '        sessions_file, sess_name, _cli_bin = proxy_target\n'
              '        if not cloud_colab_cli.session_exists_in_store(sessions_file, sess_name):\n'
@@ -1220,28 +1231,28 @@ MUTATIONS: list[dict] = [
      "new": ('            ok_cli, cli_err = True, ""  # MUT-CL8\n'
              '            if not ok_cli:\n'
              '                return False, cli_err, []\n')},
-    {"id": "MUT-CL9", "guard": "cloud down 成功后 _on_tool_committed 立即撤销云端槽位会话授权", "file": SESSION,
+    {"id": "MUT-CL9", "guard": "cloud down 成功后 _on_tool_committed 立即撤销云端槽位会话授权", "file": SESSION_CONTEXT_OPS,
      "old": ('                    elif sub_done == "down" and cmd_ok:\n'
              '                        self.host.cloud_session_authorized.discard((eff_prov, norm_slot))\n'),
      "new": ('                    elif False and sub_done == "down" and cmd_ok:  # MUT-CL9\n'
              '                        pass\n')},
-    {"id": "MUT-CL10", "guard": "cloud up --slot auto 与 --help 禁用 cloud_scope 防套取授权", "file": SESSION,
+    {"id": "MUT-CL10", "guard": "cloud up --slot auto 与 --help 禁用 cloud_scope 防套取授权", "file": SESSION_GATE,
      "old": ('            if not is_help and not (sub == "up" and norm_slot == "auto"):\n'
              '                cloud_scope = (sub, eff_prov, norm_slot)\n'),
      "new": '            cloud_scope = (sub, eff_prov, norm_slot)  # MUT-CL10\n'},
-    {"id": "MUT-CL11", "guard": "llm._reject_outcome 对 precheck 拒收写 precheck=True", "file": LLM,
+    {"id": "MUT-CL11", "guard": "llm._reject_outcome 对 precheck 拒收写 precheck=True", "file": LLM_LOOP_TYPES,
      "old": ('    if decision.provenance == "precheck":\n'
              '        out["precheck"] = True\n'),
      "new": ('    if False and decision.provenance == "precheck":  # MUT-CL11\n'
              '        out["precheck"] = True\n')},
-    {"id": "MUT-CL12", "guard": "cmd_run 启动后存活探针拦截 state=unknown 秒挂不假报 OK", "file": CLOUD,
+    {"id": "MUT-CL12", "guard": "cmd_run 启动后存活探针拦截 state=unknown 秒挂不假报 OK", "file": CLOUD_OPS,
      "old": ('    if snap["state"] == "unknown":\n'
              '        print(\n'
              '            f"FAIL 远端任务 {session_name} 启动后未在 tmux 存活且无退出码（state=unknown），疑似秒挂：",\n'),
      "new": ('    if False and snap["state"] == "unknown":  # MUT-CL12\n'
              '        print(\n'
              '            f"FAIL 远端任务 {session_name} 启动后未在 tmux 存活且无退出码（state=unknown），疑似秒挂：",\n')},
-    {"id": "MUT-CL13", "guard": "resolve_episode_rel_path 拦截 data/episodes/ 内部符号链接逃逸", "file": CLOUD,
+    {"id": "MUT-CL13", "guard": "resolve_episode_rel_path 拦截 data/episodes/ 内部符号链接逃逸", "file": CLOUD_CONFIG,
      "old": ('        if rel.parts[:2] == ("data", "episodes") and (data_link / "episodes").exists():\n'
              '            ep_root_real = (data_link / "episodes").resolve()\n'
              '            try:\n'
@@ -1250,8 +1261,8 @@ MUTATIONS: list[dict] = [
              '            ep_root_real = (data_link / "episodes").resolve()\n'
              '            try:\n'
              '                cand_real.relative_to(ep_root_real)\n')},
-    {"id": "MUT-CL14", "guard": "tts 载入日志打印解析后的云端模型路径 _display_model_ref", "file": TTS,
-     "old": '                    print(f"载入 {_display_model_ref(cfg)} …")\n',
+    {"id": "MUT-CL14", "guard": "tts 载入日志打印解析后的云端模型路径 _display_model_ref", "file": TTS_RUNNER,
+     "old": '                    print(f"载入 {backend.display_model_ref(cfg)} …")\n',
      "new": '                    print(f"载入 {cfg[\'model\']} …")  # MUT-CL14\n'},
 ]
 
