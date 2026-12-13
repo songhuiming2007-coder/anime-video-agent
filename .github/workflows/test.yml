@@ -70,6 +70,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: 装 uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: true
+
+      - name: 装 Python 依赖（供 desktop host 契约测试 spawn .venv/bin/python）
+        run: uv sync --python 3.12
+
       - name: 装 Node.js
         uses: actions/setup-node@v7
         with:

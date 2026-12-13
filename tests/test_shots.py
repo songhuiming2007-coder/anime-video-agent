@@ -716,7 +716,7 @@ class TestExtractHelpers:
         hw = shots._extract_cmd(vid, flt, out, "tmp-%05d.jpg", hwaccel="videotoolbox", threads=2)
         assert "-hwaccel" in hw and hw[hw.index("-hwaccel") + 1] == "videotoolbox"
         assert hw[hw.index("-threads") + 1] == "2"
-        assert "-filter_script:v" in hw and hw[hw.index("-filter_script:v") + 1] == str(flt)
+        assert "-/filter:v" in hw and hw[hw.index("-/filter:v") + 1] == str(flt)
         assert "-vf" not in hw
         # -hwaccel 与 -threads 必须位于 -i 之前（输入选项）
         assert hw.index("-hwaccel") < hw.index("-i")

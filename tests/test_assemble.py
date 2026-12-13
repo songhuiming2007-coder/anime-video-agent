@@ -78,6 +78,34 @@ def ffmpeg(*args: str) -> None:
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", *args], check=True)
 
 
+def _ensure_test_hud_fonts(root: Path) -> None:
+    """复用仓库 data/fonts；无本地 data/ 时（如 CI）用系统自带字体补齐必需文件名。"""
+    dst = root / "data" / "fonts"
+    if dst.exists() or dst.is_symlink():
+        return
+    required = list(paths.conf("hud.required_files", ["Songti.ttc", "SourceHanSansSC-Bold.otf"]))
+    real_fonts = Path(__file__).resolve().parents[1] / "data" / "fonts"
+    if real_fonts.is_dir() and all((real_fonts / f).is_file() for f in required):
+        dst.symlink_to(real_fonts.resolve())
+        return
+    dst.mkdir(parents=True, exist_ok=True)
+    fallback = next(
+        (p for p in (
+            Path("/System/Library/Fonts/Supplemental/Songti.ttc"),
+            Path("/System/Library/Fonts/Hiragino Sans GB.ttc"),
+            Path("/System/Library/Fonts/STHeiti Medium.ttc"),
+            Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+        ) if p.is_file()),
+        None,
+    )
+    for name in required:
+        target = dst / name
+        if fallback is not None:
+            target.symlink_to(fallback)
+        else:
+            target.write_bytes(b"stub-font")
+
+
 _CACHE: dict[tuple, bytes] = {}
 
 
@@ -843,8 +871,8 @@ class TestSmartSplice:
         kf_frame_idx = win0_want + (round(34.034 * fps) - win1_start_idx)
         f_prev = c / "work" / "f_prev.png"
         f_kf = c / "work" / "f_kf.png"
-        ffmpeg("-i", str(part_cut), "-vf", f"select=eq(n\\,{kf_frame_idx - 1})", "-vsync", "0", "-frames:v", "1", str(f_prev))
-        ffmpeg("-i", str(part_cut), "-vf", f"select=eq(n\\,{kf_frame_idx})", "-vsync", "0", "-frames:v", "1", str(f_kf))
+        ffmpeg("-i", str(part_cut), "-vf", f"select=eq(n\\,{kf_frame_idx - 1})", "-fps_mode", "passthrough", "-frames:v", "1", str(f_prev))
+        ffmpeg("-i", str(part_cut), "-vf", f"select=eq(n\\,{kf_frame_idx})", "-fps_mode", "passthrough", "-frames:v", "1", str(f_kf))
         diff = float(np.abs(np.asarray(Image.open(f_prev), float) - np.asarray(Image.open(f_kf), float)).mean())
         assert diff > 2.0
 
@@ -901,9 +929,7 @@ class TestSmartSplice:
         import numpy as np
         from PIL import Image
 
-        real_fonts = Path(__file__).resolve().parents[1] / "data" / "fonts"
-        if real_fonts.is_dir():
-            (root / "data" / "fonts").symlink_to(real_fonts.resolve())
+        _ensure_test_hud_fonts(root)
 
         p = root / "data" / "episodes" / "P-reburn"
         v1_name = "2026-08-12-初音编年"
@@ -1042,9 +1068,7 @@ class TestSmartSplice:
         ffmpeg("-f", "lavfi", "-i", "color=c=#183070:s=640x32:r=24000/1001:d=26.0",
                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-r", "24000/1001", str(v1 / "_agent" / "hud_clean_top.mp4"))
 
-        real_fonts = Path(__file__).resolve().parents[1] / "data" / "fonts"
-        if real_fonts.is_dir():
-            (root / "data" / "fonts").symlink_to(real_fonts.resolve())
+        _ensure_test_hud_fonts(root)
 
         base = asm.Base(640, 360, "24000/1001", "yuv420p", 2, "stereo", "48000")
         part = asm.Part(1, "01-a", v1, v1 / "05-final.mp4", v1 / "08-cover.jpg", None, kept=[(8.0, 22.0)], seam=0.5, tail_cut=True)
@@ -1460,9 +1484,7 @@ class TestPerfV2P5:
     ) -> None:
         import threading
 
-        real_fonts = Path(__file__).resolve().parents[1] / "data" / "fonts"
-        if real_fonts.is_dir():
-            (root / "data" / "fonts").symlink_to(real_fonts.resolve())
+        _ensure_test_hud_fonts(root)
 
         p = root / "data" / "episodes" / "P-p5-fail-cancel"
         # 卷 1 带章节与净顶条（产出 part1_hud.ass），卷 2 在 card_part2 失败，卷 3 排队等待启动

@@ -1672,7 +1672,7 @@ def _extract_cmd(
         "-threads", str(threads),
         "-i", str(video),
         "-an", "-sn", "-dn",
-        "-filter_script:v", str(filter_script),
+        "-/filter:v", str(filter_script),
         "-fps_mode", "passthrough",
         "-q:v", "3",
         str(out / pattern),
