@@ -16,7 +16,9 @@ import json
 import os
 import sys
 import threading
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
@@ -240,3 +242,49 @@ def pid_alive(pid: int) -> bool:
     except OSError:
         return True
     return True
+
+
+VALID_CLOUD_PROVIDERS: tuple[str, ...] = ("autodl", "colab", "colab-drive")
+
+
+def detect_active_cloud_provider(
+    config_dir: Path | None = None,
+    *,
+    global_cfg: Mapping[str, Any] | None = None,
+) -> str:
+    """只读探测当前激活的云端算力后端（零重依赖叶子实现，绝不加载 `pipeline.cloud` 或读凭据值）。
+
+    优先级与 `pipeline.cloud.resolve_provider` 同源：
+    `AVA_CLOUD_PROVIDER` > `cloud.local.json["active_provider"]`（兼容旧键 `default_provider`）
+    > `cloud.json["provider"]`（兼容旧键 `default_provider`）> `"autodl"`。
+    """
+    env_p = os.environ.get("AVA_CLOUD_PROVIDER", "").strip().lower()
+    if env_p in VALID_CLOUD_PROVIDERS:
+        return env_p
+    cfg_dir = config_dir if config_dir is not None else CONFIG
+    local_p = cfg_dir / "cloud.local.json"
+    if local_p.is_file():
+        try:
+            ldata = json.loads(local_p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            ldata = None
+        if isinstance(ldata, dict):
+            for key in ("active_provider", "default_provider"):
+                prov = str(ldata.get(key) or "").strip().lower()
+                if prov in VALID_CLOUD_PROVIDERS:
+                    return prov
+    gdata: Mapping[str, Any] | None = global_cfg
+    if gdata is None:
+        global_p = cfg_dir / "cloud.json"
+        if global_p.is_file():
+            try:
+                loaded = json.loads(global_p.read_text(encoding="utf-8"))
+                gdata = loaded if isinstance(loaded, dict) else None
+            except (OSError, json.JSONDecodeError):
+                gdata = None
+    if isinstance(gdata, Mapping):
+        for key in ("provider", "default_provider"):
+            prov = str(gdata.get(key) or "").strip().lower()
+            if prov in VALID_CLOUD_PROVIDERS:
+                return prov
+    return "autodl"

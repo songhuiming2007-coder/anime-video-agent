@@ -159,9 +159,7 @@ PRIMARY_ORDER = ("sensevoice_cuda", "whisper_large_v3_cuda", "mlx_whisper_local"
 
 
 def _active_cloud_provider() -> str:
-    from .cloud.config import detect_active_cloud_provider
-
-    return detect_active_cloud_provider(paths.CONFIG)
+    return paths.detect_active_cloud_provider(paths.CONFIG)
 
 
 def cloud_model_dir(repo_id: str, default_dir: str) -> str:

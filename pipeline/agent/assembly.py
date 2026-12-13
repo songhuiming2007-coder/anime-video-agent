@@ -95,11 +95,9 @@ def _is_stop_035_approved(ep_dir: Path | str | None) -> bool:
 
 
 def _active_cloud_provider(root: Path | None = None) -> str:
-    """只读探测当前激活云端后端（`autodl` / `colab` / `colab-drive`），绝不读取凭据值。"""
-    from pipeline.cloud.config import detect_active_cloud_provider
-
+    """只读探测当前激活云端后端（`autodl` / `colab` / `colab-drive`），绝不读取凭据值或加载 `pipeline.cloud`。"""
     cfg_dir = (Path(root) / "config") if root is not None else paths.CONFIG
-    return detect_active_cloud_provider(cfg_dir)
+    return paths.detect_active_cloud_provider(cfg_dir)
 
 
 def _tts_backend_bucket(ep_dir: Path | str | None, root: Path | None = None) -> str:

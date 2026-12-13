@@ -398,6 +398,24 @@ class TestConditionalRouting:
         assert Path("docs/runbook/cloud-autodl.md") in docs_env
         assert Path("docs/runbook/cloud-colab.md") not in docs_env
 
+    def test_active_cloud_provider_does_not_eager_load_cloud_package(self, tmp_path: Path) -> None:
+        """回归：热路径轻量云后端探测不得急切加载 `pipeline.cloud` 整包。"""
+        import subprocess
+        import sys
+
+        (tmp_path / "config").mkdir()
+        (tmp_path / "config" / "cloud.json").write_text(json.dumps({"provider": "colab"}), encoding="utf-8")
+        code = (
+            "import sys; from pathlib import Path; "
+            "from pipeline.agent.assembly import _active_cloud_provider; "
+            f"p = _active_cloud_provider(Path({str(tmp_path)!r})); "
+            "loaded = [m for m in sys.modules if m == 'pipeline.cloud' or m.startswith('pipeline.cloud.')]; "
+            "assert p == 'colab', p; "
+            "assert loaded == [], loaded"
+        )
+        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, proc.stderr or proc.stdout
+
     def test_step_035_defers_04_clips_until_approved(self, tmp_path: Path) -> None:
         root = _make_cond_repo(tmp_path)
         ep = root / "data" / "episodes" / "ep1"

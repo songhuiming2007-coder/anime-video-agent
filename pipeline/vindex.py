@@ -968,9 +968,7 @@ def captions_path(anime: str, key: str, out_dir: Path = VINDEX_DIR) -> Path:
 
 
 def _active_cloud_provider(cf: dict) -> str:
-    from .cloud.config import detect_active_cloud_provider
-
-    return detect_active_cloud_provider(paths.CONFIG, global_cfg=cf)
+    return paths.detect_active_cloud_provider(paths.CONFIG, global_cfg=cf)
 
 
 def caption_model_ref() -> str:
