@@ -353,3 +353,110 @@ def test_parse_captions_extra_tokens_拒绝tts专用shard参数():
         with pytest.raises(ValueError, match="仅支持 tts"):
             colab_worker._parse_captions_extra_tokens(raw, "data/episodes/01-test")
 
+
+def test_colab_cloud_packages_与_venv_manifest指纹契约(tmp_path: Path):
+    """Colab 装包单一真源须锁住 qwen-tts/transformers/sentence-transformers 跨栈边界且不覆写宿主 torch。"""
+    pkgs = colab_worker.COLAB_CLOUD_PACKAGES
+    assert any(p.startswith("qwen-tts") and "<0.2" in p for p in pkgs)
+    assert any(p.startswith("transformers") and "<5" in p for p in pkgs)
+    assert any(p.startswith("sentence-transformers") and "<6" in p for p in pkgs)
+    assert not any(p == "torch" or p.startswith("torch==") or p.startswith("torch>") for p in pkgs)
+
+    argv = colab_worker.build_colab_pip_install_argv(Path("/content/venv/bin/python"), Path("/content/repo"))
+    assert argv[:7] == ["uv", "pip", "install", "--python", "/content/venv/bin/python", "-e", "/content/repo"]
+    assert tuple(argv[7:]) == pkgs
+
+    # 规格指纹对 py / host_torch / host_cuda / packages 任一变动均敏感
+    base = colab_worker.build_venv_manifest(py_tag="py312", host_torch="2.8.0+cu128", host_cuda="12.8")
+    diff_torch = colab_worker.build_venv_manifest(py_tag="py312", host_torch="2.9.0+cu128", host_cuda="12.8")
+    diff_cuda = colab_worker.build_venv_manifest(py_tag="py312", host_torch="2.8.0+cu128", host_cuda="12.9")
+    diff_pkgs = colab_worker.build_venv_manifest(
+        py_tag="py312", host_torch="2.8.0+cu128", host_cuda="12.8", packages=(*pkgs, "extra==1.0")
+    )
+    assert len({base["spec_hash"], diff_torch["spec_hash"], diff_cuda["spec_hash"], diff_pkgs["spec_hash"]}) == 4
+
+    venv_dir = tmp_path / "venv"
+    venv_dir.mkdir()
+    ok_missing, reason_missing = colab_worker.validate_venv_manifest(venv_dir, base)
+    assert ok_missing is False and "缺少" in reason_missing
+
+    colab_worker.write_venv_manifest(venv_dir, base)
+    assert colab_worker.validate_venv_manifest(venv_dir, base)[0] is True
+
+    ok_drift, reason_drift = colab_worker.validate_venv_manifest(venv_dir, diff_torch)
+    assert ok_drift is False and "host_torch" in reason_drift
+
+
+def test_ensure_colab_venv_缓存命中与宿主ABI漂移自动重建(tmp_path: Path, monkeypatch):
+    import subprocess
+
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    venv_dir = tmp_path / "venv"
+    cmds: list[list[str]] = []
+    abi_state = {"py": "py312", "host_torch": "2.8.0+cu128", "host_cuda": "12.8"}
+
+    def _fake_runner(cmd, **_kw):
+        cmds.append(list(cmd))
+        if len(cmd) >= 3 and cmd[1] == "-c" and "host_torch" in cmd[2]:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(abi_state) + "\n", "")
+        if cmd[:3] == ["uv", "venv", "--system-site-packages"]:
+            py = Path(cmd[-1]) / "bin" / "python"
+            py.parent.mkdir(parents=True, exist_ok=True)
+            py.write_text("#!/bin/sh\n", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(colab_worker.shutil, "which", lambda n: "/usr/bin/uv" if n == "uv" else None)
+    monkeypatch.setattr(colab_worker, "ensure_colab_flash_attn", lambda *_a, **_kw: (False, False))
+    monkeypatch.setattr(colab_worker, "try_install_flash_attn_wheel", lambda *_a, **_kw: False)
+
+    # 1. 首次冷构建：执行 uv venv --system-site-packages + uv pip install，落盘 manifest
+    out_py = colab_worker.ensure_colab_venv(repo_dir, venv_dir, use_drive_cache=False, runner=_fake_runner)
+    assert out_py == venv_dir / "bin" / "python"
+    assert any(c[:3] == ["uv", "venv", "--system-site-packages"] for c in cmds)
+    assert any(c[:3] == ["uv", "pip", "install"] for c in cmds)
+    assert (venv_dir / colab_worker.COLAB_VENV_MANIFEST_NAME).is_file()
+
+    # 2. 同 ABI 二次进入：命中已有 venv，零重装
+    cmds.clear()
+    colab_worker.ensure_colab_venv(repo_dir, venv_dir, use_drive_cache=False, runner=_fake_runner)
+    assert not any(c[:2] == ["uv", "venv"] or c[:3] == ["uv", "pip", "install"] for c in cmds)
+
+    # 3. Colab 宿主升级 PyTorch ABI → 识别指纹失配，自动清理并重建
+    abi_state["host_torch"] = "2.9.0+cu128"
+    cmds.clear()
+    colab_worker.ensure_colab_venv(repo_dir, venv_dir, use_drive_cache=False, runner=_fake_runner)
+    assert any(c[:3] == ["uv", "venv", "--system-site-packages"] for c in cmds)
+    assert any(c[:3] == ["uv", "pip", "install"] for c in cmds)
+
+    # 4. Drive 缓存存在但宿主 CUDA 升级 → 恢复后识别旧清单失配，重建并刷新缓存
+    drive_cache = tmp_path / "drive_cache"
+    drive_cache.mkdir()
+    tar_path = drive_cache / "ava_venv_py312.tar.gz"
+    assert colab_worker.publish_colab_venv_cache(venv_dir, tar_path, scratch_dir=tmp_path / "scratch", force=True)
+    import shutil
+    shutil.rmtree(venv_dir)
+    abi_state["host_cuda"] = "12.9"
+    cmds.clear()
+    colab_worker.ensure_colab_venv(
+        repo_dir, venv_dir, drive_cache_dir=drive_cache, use_drive_cache=True, runner=_fake_runner
+    )
+    assert any(c[:3] == ["uv", "pip", "install"] for c in cmds)
+    new_mf = json.loads((venv_dir / colab_worker.COLAB_VENV_MANIFEST_NAME).read_text(encoding="utf-8"))
+    assert new_mf["host_cuda"] == "12.9"
+
+
+def test_colab_bootstrap_notebook_语法合法且委托单一真源():
+    import ast
+
+    nb_path = colab_worker.REPO_DIR / "tools" / "ava_colab_bootstrap.ipynb"
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    code_cells = [c for c in nb.get("cells", []) if c.get("cell_type") == "code"]
+    assert len(code_cells) == 1
+    src = "".join(code_cells[0].get("source", []))
+    ast.parse(src, filename=str(nb_path))
+    assert "colab_worker.ensure_colab_venv(" in src
+    assert "qwen-tts" not in src
+
+

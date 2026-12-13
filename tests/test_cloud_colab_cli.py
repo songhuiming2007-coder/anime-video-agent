@@ -238,8 +238,8 @@ def test_bootstrap_script_and_kernel_watcher_contents(tmp_path: Path):
         drive_cache_dir="/content/drive/MyDrive/ava_cache",
         use_drive_cache=False,
     )
-    assert "restore_colab_venv_cache" in script and "publish_colab_venv_cache" in script
-    assert "'uv', 'venv', '--system-site-packages'" in script
+    assert "ensure_colab_venv" in script
+    assert "qwen-tts" not in script  # 装包清单单一真源归 tools/colab_worker.py，不得在脚本里二次硬编码
     assert "tmux" in script
 
     sh_part = script.split("python3 - <<'AVA_PY_BOOT'")[0]

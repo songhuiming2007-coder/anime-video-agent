@@ -22,6 +22,7 @@ import sys
 import tarfile
 import time
 import urllib.request
+from collections.abc import Callable, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -32,6 +33,175 @@ if str(REPO_DIR) not in sys.path:
     sys.path.insert(0, str(REPO_DIR))
 
 from pipeline import cloud, cloud_drive
+
+# ---------------------------------------------------------------------------
+# Colab 云端装包单一真源与 venv 缓存指纹契约（`cloud_colab_cli.py` 与
+# `tools/ava_colab_bootstrap.ipynb` 统一委托本组定义，杜绝双份硬编码漂移）
+# ---------------------------------------------------------------------------
+
+# 依赖带依据（2026-12-13 `uv pip compile` 实测）：
+# - `qwen-tts 0.1.1` 精确钉死 `transformers==4.57.3`，而 `sentence-transformers>=6.0`
+#   要求 `transformers>=5.0.0`；显式设 `sentence-transformers>=5.0,<6` 与 `transformers>=4.57.3,<5`
+#   锁死云端组合可解性，防未来上游发版导致远端构建直接无解；
+# - `huggingface_hub>=0.25,<1.0` 与 `hf_transfer>=0.1.8` 匹配 `transformers 4.57` 生态；
+# - 不在此列出 `torch`：沿用 `--system-site-packages` 继承 Colab 预装 CUDA PyTorch。
+COLAB_CLOUD_PACKAGES: tuple[str, ...] = (
+    "qwen-tts>=0.1.1,<0.2",
+    "funasr>=1.2,<2",
+    "torch_complex",
+    "transformers>=4.57.3,<5",
+    "sentence-transformers>=5.0,<6",
+    "accelerate>=1.0",
+    "soundfile>=0.12",
+    "scipy>=1.13",
+    "huggingface_hub>=0.25,<1.0",
+    "hf_transfer>=0.1.8",
+)
+
+COLAB_VENV_MANIFEST_NAME = ".ava_venv_manifest.json"
+COLAB_SMOKE_CODE = (
+    "import torch, qwen_tts, transformers; "
+    "from funasr import AutoModel; "
+    "print('[OK] VENV CUDA:', torch.cuda.is_available(), "
+    "torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU')"
+)
+
+
+def colab_venv_spec_hash(
+    packages: Sequence[str] = COLAB_CLOUD_PACKAGES,
+    *,
+    py_tag: str = "",
+    host_torch: str = "",
+    host_cuda: str = "",
+) -> str:
+    """计算 Colab 云端 venv 的确定性规格指纹（涵盖装包契约 + Python/宿主 PyTorch+CUDA ABI）。"""
+    payload = {
+        "packages": list(packages),
+        "py": str(py_tag or ""),
+        "host_torch": str(host_torch or ""),
+        "host_cuda": str(host_cuda or ""),
+    }
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=True).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def build_colab_pip_install_argv(
+    venv_python: Path,
+    repo_dir: Path,
+    *,
+    packages: Sequence[str] = COLAB_CLOUD_PACKAGES,
+) -> list[str]:
+    """构建 Colab venv 的 `uv pip install` 参数列表（纯函数，单一真源）。"""
+    return [
+        "uv",
+        "pip",
+        "install",
+        "--python",
+        str(venv_python),
+        "-e",
+        str(repo_dir),
+        *packages,
+    ]
+
+
+def build_venv_manifest(
+    *,
+    py_tag: str,
+    host_torch: str,
+    host_cuda: str,
+    packages: Sequence[str] = COLAB_CLOUD_PACKAGES,
+) -> dict[str, Any]:
+    """构造落盘于 `<venv>/.ava_venv_manifest.json` 的缓存自描述清单（纯函数）。"""
+    return {
+        "schema": 1,
+        "py": str(py_tag),
+        "host_torch": str(host_torch),
+        "host_cuda": str(host_cuda),
+        "packages": list(packages),
+        "spec_hash": colab_venv_spec_hash(
+            packages, py_tag=py_tag, host_torch=host_torch, host_cuda=host_cuda
+        ),
+    }
+
+
+def validate_venv_manifest(venv_dir: Path, expected: dict[str, Any]) -> tuple[bool, str]:
+    """校验已存在或刚恢复的 Colab venv 清单是否匹配当前装包契约与宿主 ABI（纯函数）。"""
+    manifest_path = venv_dir / COLAB_VENV_MANIFEST_NAME
+    if not manifest_path.is_file():
+        return False, "缺少 .ava_venv_manifest.json（旧版缓存，需按当前装包契约重建）"
+    try:
+        actual = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return False, f"venv 清单损坏: {exc}"
+    if not isinstance(actual, dict):
+        return False, "venv 清单格式非法"
+    if actual.get("spec_hash") != expected.get("spec_hash"):
+        diffs: list[str] = []
+        for field in ("py", "host_torch", "host_cuda"):
+            if actual.get(field) != expected.get(field):
+                diffs.append(f"{field}: {actual.get(field)!r} -> {expected.get(field)!r}")
+        if actual.get("packages") != expected.get("packages"):
+            diffs.append("packages 装包清单已变更")
+        detail = "；".join(diffs) or f"spec_hash {actual.get('spec_hash')!r} != {expected.get('spec_hash')!r}"
+        return False, f"venv 缓存指纹失配（{detail}）"
+    return True, "manifest matched"
+
+
+def write_venv_manifest(venv_dir: Path, manifest: dict[str, Any]) -> Path:
+    """将 venv 自描述清单原子写入 `<venv>/.ava_venv_manifest.json`。"""
+    target = venv_dir / COLAB_VENV_MANIFEST_NAME
+    tmp = target.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, target)
+    return target
+
+
+def probe_host_runtime_abi(
+    python_exe: str | Path | None = None,
+    *,
+    runner: Callable[..., Any] = subprocess.run,
+) -> dict[str, str]:
+    """探测 Colab 宿主 Python 版本与预装 PyTorch/CUDA ABI（用于 `--system-site-packages` 缓存失效判定）。"""
+    exe = str(python_exe or sys.executable)
+    code = (
+        "import json, sys\n"
+        "tv, cv = '', ''\n"
+        "try:\n"
+        "    import torch\n"
+        "    tv = str(getattr(torch, '__version__', '') or '')\n"
+        "    cv = str(getattr(getattr(torch, 'version', None), 'cuda', '') or '')\n"
+        "except Exception:\n"
+        "    pass\n"
+        "print(json.dumps({'py': f'py{sys.version_info.major}{sys.version_info.minor}', "
+        "'host_torch': tv, 'host_cuda': cv}))\n"
+    )
+    fallback = {
+        "py": f"py{sys.version_info.major}{sys.version_info.minor}",
+        "host_torch": "",
+        "host_cuda": "",
+    }
+    try:
+        res = runner(
+            [exe, "-c", code],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+            check=False,
+        )
+        if res.returncode != 0 or not (res.stdout or "").strip():
+            return fallback
+        data = json.loads(res.stdout.strip().splitlines()[-1])
+        if isinstance(data, dict):
+            return {
+                "py": str(data.get("py") or fallback["py"]),
+                "host_torch": str(data.get("host_torch") or ""),
+                "host_cuda": str(data.get("host_cuda") or ""),
+            }
+    except Exception:
+        pass
+    return fallback
 
 
 def trigger_colab_unassign() -> bool:
@@ -453,6 +623,102 @@ def ensure_colab_flash_attn(venv_python: Path, *, timeout_s: float = 8.0) -> tup
 def try_install_flash_attn_wheel(venv_python: Path, *, timeout_s: float = 8.0) -> bool:
     """仅当 GitHub Release 存在精确匹配的预编译 wheel 时秒装 `flash-attn`，绝不触发源码编译。"""
     return ensure_colab_flash_attn(venv_python, timeout_s=timeout_s)[0]
+
+
+def ensure_colab_venv(
+    repo_dir: Path,
+    venv_dir: Path,
+    *,
+    drive_cache_dir: Path | None = None,
+    use_drive_cache: bool = True,
+    force_reinstall: bool = False,
+    host_python: str | Path | None = None,
+    packages: Sequence[str] = COLAB_CLOUD_PACKAGES,
+    runner: Callable[..., Any] = subprocess.run,
+) -> Path:
+    """幂等恢复或构建 Colab `/content/venv`（SSH 自举与 Bootstrap Notebook 的唯一执行入口）。
+
+    流程：
+    1. 探测宿主 Python + PyTorch/CUDA ABI，生成期望 `.ava_venv_manifest.json`；
+    2. 若本机已有 `venv` 且清单匹配 + 烟测通过，直接复用（同步清理/对齐 flash-attn）；
+    3. 否则若 Drive 缓存存在且非 `force_reinstall`，原子恢复并校验清单 + 烟测，失配则诚实重建；
+    4. 重建时通过 `uv venv --system-site-packages` + `build_colab_pip_install_argv` 安装单一真源依赖，
+       写入清单、尝试秒装匹配预编译 `flash-attn`、过烟测后再原子回写 Drive 缓存。
+    """
+    host_py = str(host_python or sys.executable)
+    abi = probe_host_runtime_abi(host_py, runner=runner)
+    expected = build_venv_manifest(
+        py_tag=abi["py"],
+        host_torch=abi["host_torch"],
+        host_cuda=abi["host_cuda"],
+        packages=packages,
+    )
+    venv_py = venv_dir / "bin" / "python"
+
+    def _run_smoke() -> bool:
+        res = runner([str(venv_py), "-c", COLAB_SMOKE_CODE], check=False)
+        return res.returncode == 0
+
+    drive_mounted = bool(use_drive_cache and drive_cache_dir is not None and drive_cache_dir.parent.is_dir())
+    venv_tar: Path | None = None
+    if drive_mounted and drive_cache_dir is not None:
+        drive_cache_dir.mkdir(parents=True, exist_ok=True)
+        venv_tar = drive_cache_dir / f"ava_venv_{abi['py']}.tar.gz"
+
+    if force_reinstall and venv_dir.exists():
+        shutil.rmtree(venv_dir, ignore_errors=True)
+
+    force_pub = bool(force_reinstall)
+    if venv_py.is_file():
+        ok_mf, reason_mf = validate_venv_manifest(venv_dir, expected)
+        if ok_mf:
+            _, mutated = ensure_colab_flash_attn(venv_py)
+            if _run_smoke():
+                if mutated and drive_mounted and venv_tar is not None:
+                    publish_colab_venv_cache(venv_dir, venv_tar, force=True)
+                return venv_py
+            print("[!] 现有 venv 烟测未通过，清理并重建环境...", flush=True)
+        else:
+            print(f"[!] 现有 venv 不匹配当前契约（{reason_mf}），清理并重建环境...", flush=True)
+        shutil.rmtree(venv_dir, ignore_errors=True)
+        force_pub = True
+
+    if drive_mounted and venv_tar is not None and venv_tar.is_file() and not force_reinstall:
+        print(f"[*] 从 Drive 缓存校验并恢复 venv: {venv_tar}", flush=True)
+        if restore_colab_venv_cache(venv_tar, venv_dir.parent):
+            ok_mf, reason_mf = validate_venv_manifest(venv_dir, expected)
+            if ok_mf:
+                _, mutated = ensure_colab_flash_attn(venv_py)
+                if _run_smoke():
+                    if mutated:
+                        print(f"[*] 缓存 venv 已更新 flash-attn 状态，原子刷新 Drive 缓存: {venv_tar}", flush=True)
+                        publish_colab_venv_cache(venv_dir, venv_tar, force=True)
+                    return venv_py
+                print("[!] 恢复后的 venv 烟测未通过，清理并重建环境...", flush=True)
+            else:
+                print(f"[!] Drive venv 缓存已过期（{reason_mf}），清理并按当前契约重建...", flush=True)
+            shutil.rmtree(venv_dir, ignore_errors=True)
+        force_pub = True
+
+    print(
+        f"[*] 在线构建 {venv_dir}（复用 Colab 预装 CUDA PyTorch，"
+        f"spec={expected['spec_hash']}）...",
+        flush=True,
+    )
+    if not shutil.which("uv"):
+        runner([host_py, "-m", "pip", "install", "-q", "uv"], check=True)
+    if venv_dir.exists():
+        shutil.rmtree(venv_dir, ignore_errors=True)
+    runner(["uv", "venv", "--system-site-packages", "--python", host_py, str(venv_dir)], check=True)
+    runner(build_colab_pip_install_argv(venv_py, repo_dir, packages=packages), check=True)
+    write_venv_manifest(venv_dir, expected)
+    try_install_flash_attn_wheel(venv_py)
+    if not _run_smoke():
+        raise SystemExit(f"FAIL {venv_dir} 构建后烟测失败")
+    if drive_mounted and venv_tar is not None:
+        print(f"[*] 备份 venv 到 Drive 缓存以便下次秒开: {venv_tar}", flush=True)
+        publish_colab_venv_cache(venv_dir, venv_tar, force=force_pub)
+    return venv_py
 
 
 def _copy_dir_contents(src: Path, dst: Path) -> None:
