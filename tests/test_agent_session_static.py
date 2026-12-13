@@ -45,7 +45,7 @@ HEAVY_MODULES = (
 FORBIDDEN_SOURCES = (
     "socket", "http.server", "socketserver", "start_server", ".bind(", ".listen(", "sqlite3",
 )
-NEW_FILES = ("session_log.py", "session.py", "protocol.py")
+NEW_FILES = ("session_log.py", "session", "protocol.py")
 
 
 def test_tg1_no_heavy_imports_in_new_modules() -> None:
@@ -80,12 +80,13 @@ def test_tg2_no_server_primitives_in_new_modules() -> None:
     hits: list[str] = []
     for name in NEW_FILES:
         path = PIPELINE / "agent" / name
-        if not path.exists():
-            continue
-        text = path.read_text(encoding="utf-8")
-        for needle in FORBIDDEN_SOURCES:
-            if needle in text:
-                hits.append(f"{path.name}: {needle}")
+        assert path.exists(), f"missing expected agent module/package: {path}"
+        files = sorted(path.glob("*.py")) if path.is_dir() else [path]
+        for f in files:
+            text = f.read_text(encoding="utf-8")
+            for needle in FORBIDDEN_SOURCES:
+                if needle in text:
+                    hits.append(f"{f.relative_to(PIPELINE / 'agent')}: {needle}")
     assert not hits, "新模块不许出现 server/DB 原语（Spec 9 §5）：\n" + "\n".join(hits)
 
 
