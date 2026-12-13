@@ -48,7 +48,6 @@ PYTHON_LINE_RATCHET: dict[str, int] = {
     "pipeline/ingest.py": 1334,
     "tools/colab_worker.py": 1333,
     "pipeline/approvals.py": 1331,
-    "pipeline/cloud/lifecycle.py": 1292,
 }
 
 

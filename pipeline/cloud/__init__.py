@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from pipeline.pkg_facade import build_owner_map, install_facade
-from . import config, ssh_plan, task_plan, transport, setup_ops, lifecycle, ops, cli
+from . import config, ssh_plan, task_plan, transport, setup_ops, lifecycle, status_ops, ops, cli
 
-_SUBMODULES = (config, ssh_plan, task_plan, transport, setup_ops, lifecycle, ops, cli)
+_SUBMODULES = (config, ssh_plan, task_plan, transport, setup_ops, lifecycle, status_ops, ops, cli)
 _BROADCAST_IMPORTS = (
     "json",
     "paths",

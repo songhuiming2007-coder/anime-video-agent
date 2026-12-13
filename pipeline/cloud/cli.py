@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 from .. import cloud_colab_cli
-from . import config, task_plan, setup_ops, lifecycle, ops
+from . import config, task_plan, setup_ops, lifecycle, status_ops, ops
 
 
 # ---------------------------------------------------------------------------
@@ -320,9 +320,9 @@ def main() -> int:
         "connect": setup_ops.cmd_connect,
         "up": lifecycle.cmd_up,
         "down": lifecycle.cmd_down,
-        "status": lifecycle.cmd_status,
-        "hold": lifecycle.cmd_hold,
-        "release": lifecycle.cmd_release,
+        "status": status_ops.cmd_status,
+        "hold": status_ops.cmd_hold,
+        "release": status_ops.cmd_release,
         "push": ops.cmd_push,
         "run": ops.cmd_run,
         "pull": ops.cmd_pull,
