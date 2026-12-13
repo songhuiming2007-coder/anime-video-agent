@@ -1663,8 +1663,12 @@ def _extract_cmd(
     *,
     hwaccel: str | None,
     threads: int,
+    filter_flag: str | None = None,
 ) -> list[str]:
     """组装抽帧 ffmpeg 命令（纯函数）：限线程 + filter_script 避免超长命令行与全核抢占。"""
+    from . import ffmpeg_env
+
+    flag = filter_flag or ffmpeg_env.filter_script_flag()
     cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y"]
     if hwaccel:
         cmd += ["-hwaccel", hwaccel]
@@ -1672,7 +1676,7 @@ def _extract_cmd(
         "-threads", str(threads),
         "-i", str(video),
         "-an", "-sn", "-dn",
-        "-/filter:v", str(filter_script),
+        flag, str(filter_script),
         "-fps_mode", "passthrough",
         "-q:v", "3",
         str(out / pattern),

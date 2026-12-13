@@ -362,7 +362,8 @@ export function buildArgv<T extends Template>(t: T, args: TemplateArgs[T], repoR
     }
     case "CHECK_SCRIPT": {
       const { scriptAbs } = args as TemplateArgs["CHECK_SCRIPT"];
-      return { argv: [py, "-m", "pipeline.check_script", scriptAbs], timeoutMs: SPAWN_TIMEOUT_ACK_MS };
+      // D171：check_script 调用 subtitle_metrics（需 ffmpeg + fc-match），在 /opt/homebrew/bin 或 ffmpeg-full 下
+      return { argv: [py, "-m", "pipeline.check_script", scriptAbs], timeoutMs: SPAWN_TIMEOUT_ACK_MS, homebrewPath: true };
     }
     case "VOICE_INFO": {
       const { ep } = args as TemplateArgs["VOICE_INFO"];
@@ -565,7 +566,11 @@ export function sessionArgv(t: SessionTemplate, ep: string | undefined, repoRoot
  * 固定后「将来加了需要 ffmpeg 的模板」会当场失败（RF-3）。明确排除 AVA_EVENTS_ROOT、*_API_KEY、*_TOKEN、NODE_OPTIONS、ELECTRON_*。
  */
 export function childEnv(src: Record<string, string | undefined>, homebrewPath = false): Record<string, string> {
-  const path = homebrewPath ? "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin" : "/usr/bin:/bin:/usr/sbin:/sbin";
+  // 系统目录始终排最前；Homebrew FFmpeg 9+ 将 libass 移至 keg-only 的 ffmpeg-full，
+  // 将其排在 /opt/homebrew/bin 之前（不存在时 POSIX PATH 查找自动跳过，不破无 ffmpeg-full 的环境）。
+  const path = homebrewPath
+    ? "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/opt/ffmpeg-full/bin:/opt/homebrew/bin"
+    : "/usr/bin:/bin:/usr/sbin:/sbin";
   const env: Record<string, string> = {
     PATH: path,
     LANG: src.LANG || "en_US.UTF-8",

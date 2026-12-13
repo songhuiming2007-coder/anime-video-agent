@@ -1351,8 +1351,11 @@ def _hud_reburn_argv(
     if v_tail is not None:
         fc_parts.append(v_tail)
     fc_parts.extend([*a_parts, "".join(f"[a{i}]" for i in range(n)) + f"concat=n={n}:v=0:a=1[a]"])
+    from . import ffmpeg_env
+
+    ff_bin = ffmpeg_env.ffmpeg_cmd_name(require_libass=True) if hud_ass is not None else "ffmpeg"
     return [
-        "ffmpeg", "-y", "-loglevel", "error",
+        ff_bin, "-y", "-loglevel", "error",
         "-i", str(src), "-i", str(clean_top),
         "-filter_complex", ";".join(fc_parts),
         "-map", v_map, "-map", "[a]",

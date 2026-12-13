@@ -727,6 +727,11 @@ class TestExtractHelpers:
         assert sw[sw.index("-threads") + 1] == "4"
         assert sw.index("-threads") < sw.index("-i")
 
+        legacy = shots._extract_cmd(
+            vid, flt, out, "%05d.jpg", hwaccel=None, threads=4, filter_flag="-filter_script:v"
+        )
+        assert "-filter_script:v" in legacy and legacy[legacy.index("-filter_script:v") + 1] == str(flt)
+
     def test_caption_frames_抽帧前清理中断残留tmp(self, tmp_path, monkeypatch):
         shots_dir = tmp_path / "shots"
         shots_dir.mkdir()

@@ -26,7 +26,7 @@ import tempfile
 import threading
 from pathlib import Path
 
-from . import bgm, paths
+from . import bgm, ffmpeg_env, paths
 from .keys import EP_NUM_LOOSE, SP_NUM_LOOSE, ep_key, sp_key
 from .music import FOREGROUND_LUFS, SOUNDBITE_FADE_S, SOUNDBITE_LUFS  # 前景/同期声响度与淡入出，music.py 单源
 from .align import SEG_TOL, has_clips_approved_diff, verify_alignment, verify_script_vo_hash   # 叶子模块，无环；不挂 clips（否则把检索的 ML 栈拖进渲染）
@@ -1845,13 +1845,13 @@ Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
 def _extract_loudnorm_json(stderr: str) -> dict:
     """从 `loudnorm=...:print_format=json` 的 stderr 提取测量 JSON。
 
-    纯函数，好测。ffmpeg 把 JSON 打到 stderr（info 级别），前后混着
-    `[Parsed_loudnorm_0 @ ...]` 前缀和普通日志——取第一个 `{` 到最后一个 `}`。
+    纯函数，好测。委托 `ffmpeg_env.extract_loudnorm_json` 按含 `input_i` 键的独立块定位，
+    免疫前后普通日志/警告中出现其他花括号的干扰。
     """
-    start, end = stderr.find("{"), stderr.rfind("}")
-    if start == -1 or end == -1 or end <= start:
+    doc = ffmpeg_env.extract_loudnorm_json(stderr)
+    if doc is None:
         raise SystemExit("FAIL loudnorm 测量输出里没有 JSON")
-    return json.loads(stderr[start:end + 1])
+    return doc
 
 
 def _measure_loudnorm(path: Path) -> dict:
@@ -3541,6 +3541,7 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
             or any(o.corner for o in resolved_doc)
         )
         clean_top_tmp: Path | None = None
+        final_ffmpeg = ffmpeg_env.ffmpeg_cmd_name(require_libass=True)
         if need_clean_top:
             clean_top_tmp = work / "hud_clean_top.mp4"
             strip_h = chapters_mod.doc_corner_strip_height(
@@ -3559,7 +3560,7 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
                 f"[vhud]crop={W}:{strip_h}:0:0[hout]"
             )
             final_cmd = [
-                "ffmpeg", "-nostdin", "-y", "-loglevel", "error",
+                final_ffmpeg, "-nostdin", "-y", "-loglevel", "error",
                 "-i", str(video.resolve()), "-i", str(voice.resolve()),
                 # ass 滤镜要在工作目录里跑，路径带冒号/方括号会把滤镜串解析炸掉
                 "-filter_complex", fc,
@@ -3582,7 +3583,7 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
             out_video = _write_final(episode, work, final_cmd, extra_args=extra_args)
         else:
             out_video = _write_final(episode, work, [
-                "ffmpeg", "-nostdin", "-y", "-loglevel", "error",
+                final_ffmpeg, "-nostdin", "-y", "-loglevel", "error",
                 "-i", str(video.resolve()), "-i", str(voice.resolve()),
                 # ass 滤镜要在工作目录里跑，路径带冒号/方括号会把滤镜串解析炸掉
                 "-vf", vf_ass,

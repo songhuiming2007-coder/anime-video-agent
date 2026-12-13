@@ -198,7 +198,7 @@ describe("Spec 11 §3.4 / Spec 12 §3.5：停机点模板的 argv 形状、超�
     expect(done.argv).toEqual([pyPath, "-m", "pipeline.agent.cli", "/ep", "/run", "tts", "--apply-patch"]);
     expect(done.timeoutMs).toBeNull();
     expect(done.homebrewPath).toBe(true);
-    expect(childEnv(process.env, true).PATH).toBe("/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin");
+    expect(childEnv(process.env, true).PATH).toBe("/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/opt/ffmpeg-full/bin:/opt/homebrew/bin");
     expect(childEnv(process.env).PATH).toBe("/usr/bin:/bin:/usr/sbin:/sbin");
   });
 
@@ -211,7 +211,9 @@ describe("Spec 11 §3.4 / Spec 12 §3.5：停机点模板的 argv 形状、超�
     expect(buildArgv("RECORD_TIME", { ep: "/ep", stop: "02.5", entered: "1000.000", left: "1060.000" }, "/repo").argv).toEqual([
       pyPath, "-m", "pipeline.agent.cli", "/ep", "/record-time", "02.5", "--entered=1000.000", "--left=1060.000",
     ]);
-    expect(buildArgv("CHECK_SCRIPT", { scriptAbs: "/ep/02-script.md" }, "/repo").argv).toEqual([pyPath, "-m", "pipeline.check_script", "/ep/02-script.md"]);
+    const chk = buildArgv("CHECK_SCRIPT", { scriptAbs: "/ep/02-script.md" }, "/repo");
+    expect(chk.argv).toEqual([pyPath, "-m", "pipeline.check_script", "/ep/02-script.md"]);
+    expect(chk.homebrewPath).toBe(true);
   });
 
   it("D50-A S6：VOICE_CHECK / VOICE_GLOBAL / RUN_TTS 的 argv 形状；用户输入一律 --flag=value 单元素", () => {

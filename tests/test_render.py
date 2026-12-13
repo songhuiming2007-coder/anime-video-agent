@@ -218,6 +218,12 @@ class TestLoudnormTwoPass:
         with pytest.raises(SystemExit):
             _extract_loudnorm_json("ffmpeg 日志，没有 JSON")
 
+    def test_前后夹杂花括号日志仍精准提取(self):
+        noisy = "[warn] codec {foo}\n" + self.STDERR + "\n[info] extra {bar}"
+        m = _extract_loudnorm_json(noisy)
+        assert m["input_i"] == "-22.16"
+        assert m["target_offset"] == "0.16"
+
 
 class TestBgmPlanGuards:
     """配了 BGM 却读不到 `番:` → 报错，不静默渲无 BGM 版（2026-08-16 审计 2-11）。

@@ -1642,10 +1642,11 @@ def check_output(out: Path, n: int) -> None:
                        capture_output=True, text=True)
     if r.returncode != 0:
         problems.append(f"blackdetect 跑不动，退出码 {r.returncode}")
-    blacks = re.findall(r"black_start:([\d.]+) black_end:([\d.]+)", r.stderr)
+    from pipeline.ffmpeg_env import parse_blackdetect
+    blacks = parse_blackdetect(r.stderr)
     if blacks:
         problems.append(
-            "黑场 " + ", ".join(f"{a}–{b}s" for a, b in blacks)
+            "黑场 " + ", ".join(f"{a:g}–{b:g}s" for a, b in blacks)
             + "（暗调底色低于 #1c1e26 / luma<28 且亮像素占比不足 2% 会触发 blackdetect，可抬高底色或加氛围微光）"
         )
     if problems:

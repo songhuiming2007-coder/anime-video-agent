@@ -18,7 +18,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import paths
+from . import ffmpeg_env, paths
 
 # loudnorm 单遍归一的实测残差约 ±1，容差留点余量
 LUFS_TARGET = paths.conf("audio.lufs", -16.0)
@@ -497,8 +497,8 @@ def _probe_source_blacks(
         if rc != 0:
             return src, [], f"{Path(src).name}：ffmpeg 退出码 {rc}（{_tail(err)}）"
         blacks = [
-            (lo + float(a), lo + float(b))
-            for a, b in re.findall(r"black_start:([\d.]+) black_end:([\d.]+)", err)
+            (lo + a, lo + b)
+            for a, b in ffmpeg_env.parse_blackdetect(err)
         ]
         return src, blacks, None
 
@@ -588,7 +588,7 @@ def _music_join_checks(video: Path, mplan: dict) -> list[Check]:
     （24fps 41.7 ms）就报——稿子里的数字对不对不构成证据，只有成片算。
     """
     from . import music_sync as msy
-    from . import paths as paths_mod
+    from . import ffmpeg_env, paths as paths_mod
     joins = [(tr, i, ev) for tr in (mplan.get("tracks") or [])
              for i, ev in enumerate(tr["events"]) if ev.get("join")]
     if not joins:
@@ -753,13 +753,12 @@ def check(video: Path, plan: dict | None = None,
         err_v, rc_v = f_vid.result()
 
     # 响度与削波：用第二遍 loudnorm 的测量结果，不改文件
-    m = re.search(r"\{[^{}]*input_i[^{}]*\}", err_a, re.S)
+    loud_doc = ffmpeg_env.extract_loudnorm_json(err_a) if rc_a == 0 else None
     if rc_a != 0:
         out.append(Check("响度测量", False,
                          f"ffmpeg 退出码 {rc_a}：{_tail(err_a)}"))
-    elif m:
-        d = json.loads(m.group(0))
-        i, tp = float(d["input_i"]), float(d["input_tp"])
+    elif loud_doc is not None:
+        i, tp = float(loud_doc["input_i"]), float(loud_doc["input_tp"])
         out.append(Check(f"响度 {LUFS_TARGET}±{LUFS_TOL} LUFS",
                          abs(i - LUFS_TARGET) <= LUFS_TOL, f"{i:.2f} LUFS"))
         out.append(Check(f"真峰值 ≤ {TRUE_PEAK_MAX} dBTP",
@@ -774,7 +773,7 @@ def check(video: Path, plan: dict | None = None,
     # 所以成片黑帧映射回源区间，源片同样黑 = 内容，通过；成片独有黑 = 渲染
     # 缺陷，拦截。没 plan 时退回旧行为：无源可对照，宁严勿松。
     seg_starts = _seg_starts(mplan, audio)
-    blacks = re.findall(r"black_start:([\d.]+) black_end:([\d.]+)", err_v) if rc_v == 0 else []
+    blacks = ffmpeg_env.parse_blackdetect(err_v) if rc_v == 0 else []
     probe_err = None if rc_v == 0 else f"ffmpeg 退出码 {rc_v}：{_tail(err_v)}"
     defects: list[tuple[str, float, float, float, float]] = []
     src_errs: list[str] = []
@@ -782,10 +781,10 @@ def check(video: Path, plan: dict | None = None,
     if blacks:
         if asm:
             defects, inherited, src_errs = _assembly_black_spans(
-                [(float(a), float(b)) for a, b in blacks], asm)
+                blacks, asm)
         elif plan:
             mapped = _map_black_to_sources(
-                [(float(a), float(b)) for a, b in blacks], plan, seg_starts)
+                blacks, plan, seg_starts)
             by_src: dict[str, list[tuple]] = {}
             for span in mapped:
                 by_src.setdefault(span[0], []).append(span)
@@ -795,7 +794,7 @@ def check(video: Path, plan: dict | None = None,
                        if c.get("sp")}
             defects = _black_defects(mapped, covered, sp_srcs, black_max=black_max)
         else:
-            defects = [(str(video), float(a), float(b), float(a), float(b))
+            defects = [(str(video), a, b, a, b)
                        for a, b in blacks]
     detail = "无" if not (defects or src_errs) else "、".join(
         f"{Path(s).name} 成片 {f0:.1f}-{f1:.1f}s（源 {s0:.1f}-{s1:.1f}s 无黑）"

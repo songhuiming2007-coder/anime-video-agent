@@ -279,9 +279,9 @@ describe("TH-6 密钥全链路", () => {
     expect(env.AVA_TEST_KEY).toBe(marker);
     const extra = Object.keys(env).filter((k) => !["PATH", "HOME", "USER", "TMPDIR", "LANG", "PYTHONUTF8", "PYTHONUNBUFFERED", "__CF_USER_TEXT_ENCODING"].includes(k));
     expect(extra).toEqual(["AVA_TEST_KEY"]);
-    // N49：会话进程实际拿到的 PATH 恰为「系统四段 + /opt/homebrew/bin」（取自子进程内部的 os.environ，不是 spawn 参数）；
-    // 其余白名单项与 childEnv 的产物逐项相同——开 PATH 口子不许顺带改别的
-    expect(env.PATH).toBe("/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin");
+    // N49 + FFmpeg 9 keg-only ffmpeg-full：会话进程实际拿到的 PATH 恰为「系统四段 + ffmpeg-full + /opt/homebrew/bin」
+    // （取自子进程内部的 os.environ，不是 spawn 参数）；其余白名单项与 childEnv 的产物逐项相同——开 PATH 口子不许顺带改别的
+    expect(env.PATH).toBe("/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/opt/ffmpeg-full/bin:/opt/homebrew/bin");
     for (const [k, v] of Object.entries(childEnv(process.env))) if (k !== "PATH") expect(env[k], k).toBe(v);
     expect(JSON.stringify(spawnLog)).not.toContain(marker);
     expect(JSON.stringify(b.pushes)).not.toContain(marker);

@@ -1142,8 +1142,10 @@ _LATIN_CHAR = re.compile(r"[A-Za-z]")
 
 
 def _subtitle_px_fn():
-    """可用时返回真实 libass 像素测量函数；缺 ffmpeg / fc-match（如 CI）时返回 None。"""
-    if not (shutil.which("ffmpeg") and shutil.which("fc-match")):
+    """可用时返回真实 libass 像素测量函数；缺带 libass 的 ffmpeg 或 fc-match 时返回 None。"""
+    from . import ffmpeg_env
+
+    if not (ffmpeg_env.resolve_ffmpeg(require_libass=True) and shutil.which("fc-match")):
         return None
     from . import subtitle_metrics as sm
 

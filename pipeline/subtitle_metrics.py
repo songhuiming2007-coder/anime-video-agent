@@ -24,7 +24,7 @@ import tempfile
 import threading
 from pathlib import Path
 
-from . import paths, render
+from . import ffmpeg_env, paths, render
 
 # 标定用的参照串：同一个汉字 20 个与 40 个，墨迹宽之差 = 20 个汉字的步进宽，两端字侧留白相消
 _REF = "一"
@@ -44,16 +44,8 @@ def _canvas_size(font_size: int) -> tuple[int, int]:
 
 @functools.lru_cache(maxsize=1)
 def _ffmpeg_sig() -> str:
-    """用 ffmpeg 可执行文件的真实路径 + mtime/size 标识版本，避免升版后旧标定缓存不失效且不额外拉子进程。"""
-    exe = shutil.which("ffmpeg")
-    if not exe:
-        return "missing"
-    try:
-        rp = Path(exe).resolve()
-        st = os.stat(rp)
-        return f"{rp}|{st.st_mtime_ns}|{st.st_size}"
-    except OSError:
-        return exe
+    """用带 libass 的 ffmpeg 可执行文件真实路径 + mtime/size 标识版本，避免升版或切 ffmpeg-full 后缓存不失效。"""
+    return ffmpeg_env.ffmpeg_binary_sig(require_libass=True)
 
 
 def _disk_cache_key(font_name: str, font_size: int) -> str | None:
@@ -153,7 +145,8 @@ Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
 Dialogue: 0,0:00:00.00,0:00:01.00,M,,0,0,0,,{text}
 """, encoding="utf-8")
     png = work / "m.png"
-    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi",
+    ff_bin = ffmpeg_env.ffmpeg_cmd_name(require_libass=True)
+    subprocess.run([ff_bin, "-nostdin", "-v", "error", "-y", "-f", "lavfi",
                     "-i", f"color=c=black:s={canvas_w}x{canvas_h}:d=0.1",
                     "-vf", f"ass={ass.name}", "-frames:v", "1", png.name],
                    check=True, capture_output=True, cwd=work)
