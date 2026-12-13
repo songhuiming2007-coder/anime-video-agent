@@ -3,45 +3,50 @@ name = "anime-video-agent"
 version = "0.1.0"
 description = "一条把选题变成动漫二创成片的 agent 流水线：字幕语义索引 → 排片 → 本地 TTS → 渲染 → 自动质检"
 readme = "README.md"
-# 2026-07-30 实测：3.12 / 3.13 / 3.14 三个版本都跑通（测试全绿 + mlx 真算 + numba 真 JIT）。
-# 3.15 还在 beta，没验，所以卡在 <3.15。
-#
-# 原先这里写的是 `<3.13`，理由是「部分 ML 包尚无对应 wheel」——**那句话当初没验，而且是错的**。
-# 全部直接依赖都声明 >=3.10，没有一个有上界；真正的约束在下面 numpy 那一行。
+# Python 版本带（2026-12-13 实测）：
+# - 3.12 / 3.13 / 3.14 全部可解且核心测试通过（CI 增设 3.14 向前兼容门禁）；
+# - <3.15 阻塞原因（N11）：numba 0.68.1 已有 cp315 wheel，但 onnxruntime 截至 1.32.0 仍无 cp315 wheel，
+#   且 Apple Silicon MLX 栈尚未在 3.15 实证。
+# - 解除条件：onnxruntime 发布 cp315 wheel、`uv pip compile --python-version 3.15` 通过，
+#   且在 3.15 上跑通全量 pytest + MLX 真算后方可放开上界（详见 docs/dev/DEPENDENCY-SOP.md）。
 requires-python = ">=3.12,<3.15"
 license = { text = "MIT" }
 
-# 这条流水线依赖若干库的**具体行为**而不只是 API：
-#   - mlx-audio 0.4.6 的 IndexTTS 解码有两处 bug，我们绕开它自己解码（见 ADR-0002），
-#     上游修好之后这段要重测再删
-#   - libass 的中文折行行为决定了 render.wrap 必须自己算宽度
-# 所以升级任何一项之后都要重跑一遍端到端，不要只看能不能 import。
+# 依赖分层契约（详见 docs/dev/DEPENDENCY-SOP.md）：
+#   第一类（严格上界 / 精确钉死）：仅用于存在已实证上游断裂或行为耦合的依赖，逐条写明原因、解除条件与验真命令。
+#   第二类（可宽容范围）：仅设语义下界，由 uv.lock 锁复现基线。
+#   行为耦合提醒：
+#   - mlx-audio（ADR-0002 IndexTTS 解码绕行已被 ADR-0006 默认 Qwen3-TTS 取代，但旧路径仍在，升级前须真机验真）
+#   - libass 的中文折行行为决定了 render.wrap 必须通过真实 libass 像素测量（ffmpeg_env 运行时探测）
 dependencies = [
-    # **上界不能删。** 依赖链是 mlx-whisper → numba → llvmlite，而 numba 0.66 要求
-    # numpy<2.5。numpy 2.5 一出来（requires-python >=3.12，所以 3.12 也拿得到），
-    # 解析器就把 numba 0.66 排除，一路回退到 numba 0.53.1，它的 llvmlite 0.36
-    # 只支持 <3.10，于是转去源码构建并失败。
-    #
-    # 2026-07-30 实测：不写这条上界，**在 3.12 上全新 clone 也装不上**。
-    # 这个坑的坏处在于它只咬新环境——已有的 venv 是 numpy 2.5 发布前建的，一切正常，
-    # 所以「我这儿能跑」完全不构成证据。numba 支持 numpy 2.5 之后再放开。
+    # --- 严格上界 / 精确钉死 ---
+    # 【上界原因】历史故障：mlx-whisper → numba 0.66 要求 numpy<2.5，缺失该上界时 3.12 全新 clone
+    # 会将 numba 回退到 0.53.1 → llvmlite 0.36 源码构建失败。
+    # 【当前状态（2026-12-13）】上游 numba 0.67+/0.68.1 已支持 numpy<2.6，但本工作区未做 Apple Silicon
+    # `--extra apple` + 真音频 mlx-whisper / numba JIT 端到端实证，故暂保持 <2.5。
+    # 【解除条件】本机装 `--extra apple` 实测 `mlx-whisper` + `numba` JIT 与全量 pytest 全绿后，
+    # 同步更新此处与 `tests/test_repo_guards.py` 的 numpy 上界守卫。
     "numpy>=2.0,<2.5",
-    "pysubs2>=1.8",          # ASS/SRT 解析
-    "sentence-transformers>=5.0",  # bge-base-zh-v1.5 向量检索
-    "pillow>=11.0",          # 封面候选的清晰度/去重计算
-    "pypinyin>=0.55.0",
-    # 视觉索引的两个模型都是 ONNX：动漫人脸检测（YOLOv8）与 CCIP 角色嵌入。
-    # **只用 CPUExecutionProvider**——2026-08-03 实测 CoreML 那条路在这些图上跑不通
-    # （onnxruntime 把节点切成几百个 CoreML 分区，其中一个运行时直接报错）。
-    "onnxruntime>=1.28.0",
-    "zhconv>=1.4.3",
-    # D96（2026-10-15）：acquire 用项目环境里的这份 yt-dlp。[default] 带 YouTube 签名求解器
-    # yt-dlp-ejs；全局 pip 装的那份没有它，下载全靠 ~/.cache/yt-dlp 里旧求解脚本，
-    # 探针带 --no-cache-dir 就失败。
-    # 2026-12-09：YouTube 新 player（65ba00d2）导致 2026.8.19 + yt-dlp-ejs 0.8.0 的 deno 求解报
-    # `a.addOnDisposeCallback is not a function`；升级并钉死 2026.12.6（配 yt-dlp-ejs 0.9.0），
-    # 实测带 --no-cache-dir + cookies 探针 0 警告解析 33 种格式至 2160p。后续升级须重测 YouTube 探针。
+    # 【精确钉死原因】D96（2026-10-15）+ 2026-12-09：acquire 使用项目 venv 内的 yt-dlp[default]
+    # （内置 YouTube 签名求解器 yt-dlp-ejs）。YouTube 新 player（65ba00d2）曾致旧版 deno 求解报
+    # `a.addOnDisposeCallback is not a function`；当前 2026.12.6 + yt-dlp-ejs 0.9.0 已实测通过。
+    # 【升级/验真条件】带 `--no-cache-dir` + 本机 Firefox cookies 实网探针 0 警告解析多档格式后，
+    # 同步更新此处、`uv.lock` 与 `tests/test_acquire.py` 版本断言。
     "yt-dlp[default]==2026.12.6",
+
+    # --- 可宽容核心依赖（语义下界 + uv.lock 锁基线）---
+    "pysubs2>=1.8",               # ASS/SRT 解析
+    "sentence-transformers>=5.0", # bge-base-zh-v1.5 向量检索
+    # 显式声明直接导入（faces/shots/subindex/vindex/paths）：下界 >=0.25 兼容本机 1.x 与 Colab transformers 4.57 (<1.0)
+    "huggingface-hub>=0.25",
+    "pillow>=11.0",               # 封面/视觉帧处理（已清除 Pillow 13 弃用 API）
+    "pypinyin>=0.55.0",
+    # 视觉索引的两个模型都是 ONNX（YOLOv8 人脸 + CCIP 角色嵌入）。
+    # N4：**只用 CPUExecutionProvider**——2026-08-03 实测 CoreML 分区运行时报错。
+    "onnxruntime>=1.28.0",
+    "scikit-learn>=1.5",          # 显式声明直接导入（pipeline/faces.py 聚类）
+    "scipy>=1.13",                # 显式声明直接导入（pipeline/tts.py 音频重采样）
+    "zhconv>=1.4.3",
     # D170：Google Vertex AI Service Account JWT (RS256) 签发访问令牌
     "cryptography>=42.0",
 ]
@@ -57,18 +62,16 @@ apple = [
     "mlx-lm>=0.31",
 ]
 # 网络升级链第二、三级（Spec 5 / ADR-0021）：顶层只用 find_spec 探测，未安装时从工具 schema 隐藏。
-# 下界钉死依据（S16 🔵-6 / RF-1）：2026-09 实测 uv.lock 锁定 crawl4ai 0.9.4，
-# AsyncWebCrawler + BrowserConfig/CrawlerRunConfig + fit_markdown API 契约稳定。
-# browser（D96，2026-10-15）：第三级浏览器换 Camoufox（Firefox 内核）。camoufox 0.5.6 / 0.5.8 都要求
-# playwright<1.63，故 playwright 从 1.63.0 降到 1.62；persistent context + context.on("close") 探活
-# 在 1.62.0 上实测用过（docs/dev/plans/2026-10-15-browser-login-options.md）。camoufox 钉 0.5.6：
-# 实测用的就是这一版，本机缓存的浏览器本体也配它。
+# 【crawl 上界原因（2026-12-13 实测）】crawl4ai 0.9.6 将依赖拉高到 playwright>=1.64.1，
+# 与 browser 组 camoufox 0.5.6–0.5.9 的 playwright<1.63 冲突，会导致 `--extra crawl --extra browser` 组合无解。
+# 【browser 钉死原因（D96）】camoufox 0.5.6 对应本机缓存浏览器本体，persistent context + close 探活在 playwright 1.62 实测通过。
+# 【解除条件】camoufox 上游发布支持 playwright>=1.64 的版本后，重跑 `uv run camoufox fetch` + 登录态烟测再放开。
 # 浏览器二进制不进依赖解析，需人工一次性安装：
 #   uv run crawl4ai-setup
 #   uv run playwright install chromium    # crawl4ai 用
 #   uv run camoufox fetch                 # browser 工具用（已缓存则不必）
 crawl = [
-    "crawl4ai>=0.9.4",
+    "crawl4ai>=0.9.4,<0.9.6",
 ]
 browser = [
     "playwright>=1.62.0,<1.63",

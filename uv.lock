@@ -171,11 +171,14 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "cryptography" },
+    { name = "huggingface-hub" },
     { name = "numpy" },
     { name = "onnxruntime" },
     { name = "pillow" },
     { name = "pypinyin" },
     { name = "pysubs2" },
+    { name = "scikit-learn" },
+    { name = "scipy" },
     { name = "sentence-transformers" },
     { name = "yt-dlp", extra = ["default"] },
     { name = "zhconv" },
@@ -203,8 +206,9 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "camoufox", marker = "extra == 'browser'", specifier = "==0.5.6" },
-    { name = "crawl4ai", marker = "extra == 'crawl'", specifier = ">=0.9.4" },
+    { name = "crawl4ai", marker = "extra == 'crawl'", specifier = ">=0.9.4,<0.9.6" },
     { name = "cryptography", specifier = ">=42.0" },
+    { name = "huggingface-hub", specifier = ">=0.25" },
     { name = "mlx", marker = "extra == 'apple'", specifier = ">=0.32" },
     { name = "mlx-audio", marker = "extra == 'apple'", specifier = ">=0.4.6" },
     { name = "mlx-lm", marker = "extra == 'apple'", specifier = ">=0.31" },
@@ -217,6 +221,8 @@ requires-dist = [
     { name = "pysubs2", specifier = ">=1.8" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.15" },
+    { name = "scikit-learn", specifier = ">=1.5" },
+    { name = "scipy", specifier = ">=1.13" },
     { name = "sentence-transformers", specifier = ">=5.0" },
     { name = "yt-dlp", extras = ["default"], specifier = "==2026.12.6" },
     { name = "zhconv", specifier = ">=1.4.3" },

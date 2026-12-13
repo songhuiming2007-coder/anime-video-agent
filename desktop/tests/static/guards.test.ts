@@ -34,17 +34,17 @@ describe("TG-1 npm 依赖精确白名单（§5.1）", () => {
   const pkg = JSON.parse(readFileSync(join(DESKTOP, "package.json"), "utf-8"));
   it("dependencies 恰为 CodeMirror 组 + react/react-dom/markdown-it + lucide-react + @floating-ui/react，精确版本", () => {
     expect(pkg.dependencies).toEqual({
-      "@codemirror/commands": "6.11.1",
-      "@codemirror/lang-markdown": "6.5.2",
-      "@codemirror/language": "6.12.4",
+      "@codemirror/commands": "6.11.2",
+      "@codemirror/lang-markdown": "6.5.3",
+      "@codemirror/language": "6.13.1",
       "@codemirror/state": "6.7.6",
-      "@codemirror/view": "6.43.13",
+      "@codemirror/view": "6.44.3",
       "@floating-ui/react": "0.27.20",
-      "@lezer/highlight": "1.2.4",
+      "@lezer/highlight": "1.2.5",
       "lucide-react": "1.74.0",
-      "markdown-it": "15.0.2",
-      react: "19.3.0",
-      "react-dom": "19.3.0",
+      "markdown-it": "15.0.3",
+      react: "19.3.1",
+      "react-dom": "19.3.1",
     });
   });
   it("devDependencies 恰为 §2.1 其余各包 + 三个 @types", () => {
@@ -52,16 +52,19 @@ describe("TG-1 npm 依赖精确白名单（§5.1）", () => {
       "@electron/fuses": "2.1.3",
       "@playwright/test": "1.63.0",
       "@types/markdown-it": "14.2.0",
-      "@types/react": "19.3.0",
+      "@types/react": "19.3.3",
       "@types/react-dom": "19.3.0",
       "@vitejs/plugin-react": "5.2.0",
-      electron: "44.4.5",
-      "electron-builder": "26.15.3",
+      electron: "44.12.2",
+      "electron-builder": "26.18.0",
       "electron-vite": "5.0.0",
       typescript: "5.9.3",
-      vite: "7.3.6",
-      vitest: "5.0.1",
+      vite: "7.3.8",
+      vitest: "5.1.2",
     });
+  });
+  it("engines.node 显式声明 >=22.12.0（匹配 Electron 44 与 Vitest 5 下界）", () => {
+    expect(pkg.engines).toEqual({ node: ">=22.12.0" });
   });
   it("版本号全部是精确版本", () => {
     for (const v of Object.values({ ...pkg.dependencies, ...pkg.devDependencies })) expect(v).toMatch(/^\d+\.\d+\.\d+$/);
