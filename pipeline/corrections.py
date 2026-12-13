@@ -993,7 +993,7 @@ def retract_correction(episode: Path, item_id: int) -> dict:
 # agent 经人审卡录纠错（D51，plans/2026-10-08-agent-voice-corrections-spec.md）
 #
 # 入口是 `run_pipeline` → `python -m pipeline.corrections …`（不加工具，ADR-0025），
-# 经人审卡批准才执行；弹卡前 `agent/session.py` 用 `preview()` 跑同一组校验，不成立不弹卡。
+# 经人审卡批准才执行；弹卡前 `agent/session/` 用 `preview()` 跑同一组校验，不成立不弹卡。
 # ---------------------------------------------------------------------------
 
 # 全局读音表的唯一位置。CLI 不接受路径参数：否则等于给 agent 一个任意 JSON 写入口。

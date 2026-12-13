@@ -3,7 +3,7 @@
 解决 03.5 顺听修音期间每次点「只重配这 1–2 段」都要冷加载 15–30 秒本地 MLX 权重的等待。
 只承接「常驻单份本地 MLX 模型权重 + 合成单句 wav 到目标临时路径」，上层锁（`_synth_lock`）、
 种子口径（`SYNTH_LOGIC_VERSION`）、读音表/拼音注入、ASR 回读与 `manifest.json` 原子落盘
-全部留在 `pipeline/tts.py` 原封不动。
+全部留在 `pipeline/tts/` 原封不动。
 
 核心不变量：
 1. `from . import paths` 排在任何 HF/ML 导入之前（`test_repo_guards.py` E5），绝不引入 Web 框架；
@@ -1433,7 +1433,7 @@ def create_engine_or_proxy(
     read_timeout_s: float = SYNTH_TIMEOUT_S,
     spawn_fn: Callable[..., subprocess.Popen] | None = None,
 ) -> object:
-    """`tts.py` 引擎创建入口：本地 MLX 路径且启用守护时返回代理，其余直接本地构造。
+    """`pipeline.tts` 引擎创建入口：本地 MLX 路径且启用守护时返回代理，其余直接本地构造。
 
     - 云端引擎（如 `qwen3_tts_cuda`）绝不触碰守护；
     - `voice.daemon_idle_s == 0` 显式关闭守护走直跑；

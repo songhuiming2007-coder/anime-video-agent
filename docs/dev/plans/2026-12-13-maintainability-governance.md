@@ -2,7 +2,7 @@
 
 > 对应问题单：`N1`（WD tagger 保留红线）、`N4`（ONNX 固定 CPU）、`D26`（`SPEED_WORDS` 暂缓保留）  
 > 关联 ADR：`ADR-0003`、`ADR-0014`、`ADR-0015`、`ADR-0018`、`ADR-0020`、`ADR-0021`、`ADR-0022`、`ADR-0024`、`ADR-0025`、`ADR-0030`  
-> 状态：施工中（worktree 分支 `refactor/maintainability`，基线 `main` `0b10c48`，2026-12-13）
+> 状态：P0 已施工并完成红队整改·机检通过，待二审与文档人审（worktree 分支 `refactor/maintainability`，基线 `main` `0b10c48`，2026-12-13）
 
 ---
 
@@ -90,7 +90,7 @@ Python 侧共检出 **142 个 ≥100 行函数**（其中 35 个 ≥200 行）�
 
 | 重复逻辑 | 落点 | 风险定性 | 治理动作 |
 |---|---|---|---|
-| **`_active_cloud_provider`（三份实现，已发生真实漂移 Bug！）** | `pipeline/agent/assembly.py:97`（读 **`default_provider`**）、`pipeline/asr.py:161`（读 `active_provider`/`provider`）、`pipeline/vindex.py:970`（读 `active_provider`/`provider`） | **高危真 Bug**：`pipeline/cloud.py` 实写 `cloud.local.json["active_provider"]` 且 `config/cloud.json` 键名为 `"provider"`，`assembly.py` 读 `"default_provider"` 导致真实环境切 Colab 时上下文装配仍回落 `autodl` | **独立 `[bugfix]` commit**：收口至 `pipeline.cloud` 单一只读解析入口（兼容旧测试键），补单测 + 变异检验 |
+| **`_active_cloud_provider`（三份实现，已发生真实漂移 Bug！）** | `pipeline/agent/assembly.py:97`（读 **`default_provider`**）、`pipeline/asr.py:161`（读 `active_provider`/`provider`）、`pipeline/vindex.py:970`（读 `active_provider`/`provider`） | **高危真 Bug**：`pipeline/cloud/` 实写 `cloud.local.json["active_provider"]` 且 `config/cloud.json` 键名为 `"provider"`，`assembly.py` 读 `"default_provider"` 导致真实环境切 Colab 时上下文装配仍回落 `autodl` | **独立 `[bugfix]` commit**：下沉至零重依赖叶子 `pipeline/paths.py::detect_active_cloud_provider`（不急切加载 `pipeline.cloud`、兼容旧测试键），补单测 + 变异检验 |
 | **`_parse_trusted_ranges`（14 行 AST 逐节点完全相同）** | `web_browser.py:115`、`web_crawl.py:54`（`web_chrome.py:51` 又私有导入前者） | 改一处漏一处，SSRF/假 IP 白名单易漂移 | 收口至 `pipeline/agent/web_common.py` |
 | **`_is_number` / `_is_int` / `_active_config_path`** | `web.py`、`web_browser.py`、`web_crawl.py` | 配置覆盖与类型判断三份平行拷贝 | 收口至 `pipeline/agent/web_common.py` |
 | **`_pid_alive`（4 份）** | `cli.py:1563`、`tts.py:3527`、`tts_daemon.py:507`（另 `session_log.py:891` 带 `ps` 校验，语义不同保留） | `tts.py` 缺 `pid <= 0` 守卫（传 0 会向进程组发信号） | `pid_alive(pid: int)` 收口至 `pipeline/paths.py`（或共用原语），`session_log` 专有进程名验证不动 |
@@ -118,7 +118,7 @@ Python 侧共检出 **142 个 ≥100 行函数**（其中 35 个 ≥200 行）�
 | **`Protocol.drain(0.5)` 无 EOF 哨兵** | **~40s**（69 个协议子进程） | `tests/test_agent_protocol.py` 的 `_pump_stdout` 在子进程关闭管道后不投递 EOF 哨兵，导致每次 `shutdown()` 必死等 `drain(0.5)` 满 0.5–1.0s | `_pump_stdout` 读完流后投递 `_EOF` 哨兵，`drain()` 收到即刻返回（0.1ms vs 500ms） |
 | **`HTTPServer.serve_forever()` 默认 `poll_interval=0.5`** | **~35s**（16+ 处测试 HTTP 服务） | Python `socketserver` 默认 0.5s 轮询，导致每次 `server.shutdown()` 平均白等 0.3–0.5s | 所有测试本地服务器改为 `serve_forever(poll_interval=0.01)` |
 | **`cloud._verify_launched_task_alive` 默认参数绑定** | **~18s**（5 个 `test_cloud.py` 用例各 3.0s） | 函数签名 `wait_s: float = STARTUP_PROBE_WAIT_S` 在定义期求值，导致 `monkeypatch.setattr(cloud, "STARTUP_PROBE_WAIT_S", 0.0)` 完全失效，每次实睡 3.0s | 改为 `wait_s: float | None = None` 运行时读 `STARTUP_PROBE_WAIT_S`，并为 `test_cloud.py` 非计时用例统一置 0 |
-| **`tests/test_assemble.py` 重复现造 26–28s 样片** | **~25–35s** | `TestSmartSplice` / `TestPerfV2P5` 中 7+ 处直接调用 `ffmpeg -f lavfi` 逐个生成 26–28s 640×360 H.264 样片，未复用模块级 `_CACHE` | 按 `(expr, duration, codec_args)` 复用模块级内存字节缓存（同 `make_video` 既有模式），下游所有真实 ffmpeg 裁剪/拼接/QC 丝毫不变 |
+| **`tests/test_assemble.py` 合成样片走 `-preset medium` 编码偏慢** | **~15–20s** | `TestSmartSplice` / `TestPerfV2P5` 中两处合成纯色测试夹具直接套用生产 `-preset medium`（`asm.TRIM_VIDEO_ARGS`），单次造样片耗时偏高 | 仅对测试夹具造纯色样片改用 `-preset ultrafast`（保持真实 ffmpeg 生成真实 H.264 MP4），下游所有真实 ffmpeg 裁剪/拼接/QC 丝毫不变 |
 | **`tests/test_cloud.py::test_d130_写标记命令...` 1s 抖动** | 基线唯一红灯 | 两次 `date +%s` 跨越整秒边界导致 `got[1] - got[2]` 为 `7199` 而断言 `== 7200` | 改为同时校验精确 `got[1] - got[0] == 7200` 与 `7198 <= got[1] - got[2] <= 7200` |
 
 ### 3.6 导航与认知摩擦点
@@ -138,22 +138,22 @@ Python 侧共检出 **142 个 ≥100 行函数**（其中 35 个 ≥200 行）�
 | **P0-2** | `[纯重构]` | 新增 `pipeline/pkg_facade.py`（约 55 行零依赖子包门面同步工具，支持读写穿透与 `monkeypatch` 完美回滚）+ `tests/test_pkg_facade.py`（含变异检验） | 新单测全绿、零循环依赖 |
 | **P0-3** | `[去重]` | 抽出 `pipeline/agent/web_common.py`，收敛 `web`/`web_browser`/`web_crawl`/`web_chrome` 共有清洗/SSRF/配置助手，消除 22 处跨模块私有导入与 4 份重复实现 | `test_agent_web*`、`test_agent_crawl_browser`、`test_agent_chrome` 全绿 |
 | **P0-4** | `[去重]` | 全仓生产跨模块私有符号解耦（95 条边 → **0 条**）+ `pid_alive` 收口 + 清理 8 处零引用私有死函数（`TailBuffer` 归位 `pipeline/jobs.py`） | 全仓 `pipeline/`+`tools/` 跨模块私有导入/属性访问 = **0** |
-| **P0-5** | `[纯重构]` | `pipeline/cloud.py`（7,550L）→ `pipeline/cloud/` 严格 DAG 子包：`config` ← `ssh_plan` / `task_plan` ← `transport` ← `setup_ops` / `lifecycle` / `ops` ← `cli` ← `__init__` + `__main__` | `test_cloud.py`、`test_colab_boot.py`、`test_cloud_colab_cli.py`、`test_ux_step5.py` 全绿；单文件 ≤1,450L |
-| **P0-6** | `[纯重构]` | `pipeline/agent/llm.py`（5,435L）→ `pipeline/agent/llm/` 严格 DAG 子包：`settings` ← `wire_openai` / `wire_anthropic` / `wire_google` / `wire_bedrock` ← `transport` ← `loop_types` ← `loop` ← `__init__` | `test_agent_loop.py`、`test_agent_llm_tiering.py`、`test_llm_*`、`test_agent_session_static.py` 全绿 |
-| **P0-7** | `[纯重构]` | `pipeline/tts.py`（4,788L）→ `pipeline/tts/` 严格 DAG 子包：`settings` ← `qc_readback` / `backend` ← `audio` ← `sharding` ← `runner` ← `__init__` + `__main__` | `test_tts.py`、`test_tts_daemon.py`、`test_corrections.py`、`test_agent_tools.py` 全绿 |
-| **P0-8** | `[纯重构]` | `pipeline/agent/session.py`（4,283L）→ `pipeline/agent/session/` 严格 DAG 子包：`types` ← `presentation` ← `gate` ← `script_sync` ← `context_ops` ← `runtime` ← `host` ← `__init__` | `test_agent_session*.py`、`test_agent_protocol.py`、`test_agent_compact*.py` 全绿 |
-| **P0-9** | `[纯重构]` | `pipeline/render.py`（3,652L）→ `pipeline/render/` 严格 DAG 子包：`probe` ← `video_ops` / `subtitles` / `audio` ← `orchestrator` ← `__init__` + `__main__` | `test_render*.py`、`test_qc.py`、`test_music_sync.py`、`test_assemble.py` 全绿 |
-| **P0-10** | `[纯重构]` | Desktop 高 ROI 热点拆解（严守 `TG-1~TG-17`）：`PreviewPane.tsx` 拆出 `ImagePreview.tsx`、`VoicePanel.tsx` 拆出 `VoiceAudioBar.tsx`、`App.tsx` 拆出 `AppPanels.tsx`、`SessionHeader.tsx` 拆出 `sessionHeaderLogic.tsx`、`host/service.ts` 拆出 `host/serviceOps.ts` | `cd desktop && npm run typecheck && npm run test` 100% 全绿 + `test_agent_auth.py` 全绿 |
-| **P0-11** | `[测试优化]` | 落地 §3.5 全部 6 项测试提速与 1s 边界抖动修复 | 全量 `pytest` 耗时显著下降（目标 ≤250s）且 0 failed |
-| **P0-12** | `[bugfix]` | 修复 `assembly.py::_active_cloud_provider` 误读 `default_provider` 并统一 `asr.py`/`vindex.py`/`assembly.py` 走共享只读解析函数 | 专属回归单测 + 变异检验全绿 |
-| **P0-13** | `[机械守卫]` + `[文档]` | 新增 `tests/test_arch_guards.py`、`desktop/tests/static/architecture.test.ts` 与 `docs/dev/ARCHITECTURE.md`（并挂入 `docs/INDEX.md`） | 全部守卫正反例自测与全仓实扫全绿 |
+| **P0-5** | `[纯重构]` | `pipeline/cloud.py`（7,550L）→ `pipeline/cloud/` 严格 DAG 子包：`config` ← `ssh_plan` / `task_plan` ← `transport` ← `setup_ops` / `lifecycle` / `status_ops` / `ops` ← `cli` ← `__init__` + `__main__`（拆解 `cmd_up`/`cmd_down` 巨型函数） | `test_cloud.py`、`test_colab_boot.py`、`test_ux_step5.py` 全绿；全子模块 ≤1,200L（零入存量棘轮） |
+| **P0-6** | `[纯重构]` | `pipeline/agent/llm.py`（5,435L）→ `pipeline/agent/llm/` 严格 DAG 子包：`settings` ← `wire_openai` / `wire_anthropic` / `wire_google` / `wire_bedrock` ← `transport` ← `loop_types` ← `loop_state` ← `loop_chat` / `loop_parallel` ← `loop` ← `__init__`（拆解 1,613L `run_tool_loop`） | `test_agent_loop.py`、`test_agent_context_guard.py`、`test_agent_protocol.py`、`test_agent_session_static.py` 全绿；全子模块 ≤1,200L（零入存量棘轮） |
+| **P0-7** | `[纯重构]` | `pipeline/tts.py`（4,788L）→ `pipeline/tts/` 严格 DAG 子包：`settings` ← `qc_readback` / `backend` ← `audio` ← `sharding` ← `runner` ← `__init__` + `__main__` | `test_tts.py`、`test_tts_daemon.py`、`test_corrections.py`、`test_agent_tools.py` 全绿；全子模块 ≤1,200L |
+| **P0-8** | `[纯重构]` | `pipeline/agent/session.py`（4,283L）→ `pipeline/agent/session/` 严格 DAG 子包：`types` ← `presentation` ← `gate` ← `script_sync` ← `context_ops`（显式 `SessionContextPort` 组合协作者，非 Mixin）← `runtime` ← `host` ← `__init__` | `test_agent_session*.py`、`test_agent_protocol.py`、`test_agent_compact*.py` 全绿；全子模块 ≤1,200L |
+| **P0-9** | `[纯重构]` | `pipeline/render.py`（3,652L）→ `pipeline/render/` 严格 DAG 子包：`probe` ← `video_ops` / `subtitles` / `audio` ← `orchestrator` ← `__init__` + `__main__` | `test_render*.py`、`test_qc.py`、`test_music_sync.py`、`test_assemble.py` 全绿；全子模块 ≤1,200L |
+| **P0-10** | `[纯重构]` | Desktop 高 ROI 热点拆解（严守 `TG-1~TG-17`）：`PreviewPane.tsx` 拆出 `ImagePreview.tsx`、`VoicePanel.tsx` 拆出 `VoiceAudioBar.tsx`、`App.tsx` 拆出 `AppChromePanels.tsx` + `EpisodeSidebar.tsx`、`SessionHeader.tsx` 拆出纯 `.ts` `sessionHeaderLogic.ts`、`host/service.ts` 拆出 `stopPointOps.ts` + `hostReadUtils.ts`（`HostService` 主体留 P1-2） | `cd desktop && npm run typecheck && npm run test` 100% 全绿 + `test_agent_auth.py` 全绿 |
+| **P0-11** | `[测试优化]` | 落地 §3.5 全部 6 项测试提速与 1s 边界抖动修复（注：`e050686` 含 `pipeline/faces.py` 延迟导入 `OPTICS` 与 `pipeline/cloud/transport.py` 运行时读 `STARTUP_PROBE_WAIT_S` 两处零语义变化辅助改动） | 全量 `pytest` 耗时显著下降（实测 385s → ~224s）且 0 failed |
+| **P0-12** | `[bugfix]` | 修复 `assembly.py::_active_cloud_provider` 误读 `default_provider`，并下沉统一入口 `pipeline/paths.py::detect_active_cloud_provider` 避免热路径加载 `pipeline.cloud` | 专属回归单测（含子进程零加载校验）+ 变异检验全绿 |
+| **P0-13** | `[机械守卫]` + `[文档]` | 新增并加固 `tests/test_arch_guards.py`（词法作用域私有耦合扫描、子包含门面与跨桥零循环、五大子包 F401 门禁、全量模块导航覆盖）、`desktop/tests/static/architecture.test.ts` 与 `docs/dev/ARCHITECTURE.md`（并挂入 `docs/INDEX.md`） | 全部守卫正反例自测（含 10 类绕过反例）与全仓实扫全绿 |
 
 ### P1 / P2（明确暂留后续治理路线图，避免大摊子半成品）
 
 | 优先级 | 事项 | 暂留原因与触发/切入条件 |
 |---|---|---|
 | **P1-1** | 拆解剩余 3 个 >3,500 行 agent 文件：`pipeline/agent/auth.py`（3,796L → `registry/store/flows/resolve/commands`）、`pipeline/agent/cli.py`（3,544L → `stop_commands/session_admin/voice_repl/repl/main`）、`pipeline/agent/tools.py`（3,537L → `guards/schemas/read_write/media_web/bash/dispatch`） | 已被 P0-13 行数棘轮锁住上限只降不升；各自测试耦合面与 D170/D176 待人验收期重叠，适合独立 PR 逐个拆包 |
-| **P1-2** | 拆解 `pipeline/agent/web_chrome.py`（2,549L）、`pipeline/agent/protocol.py`（2,261L）与 `desktop/src/host/sessions.ts`（1,703L）、`desktop/src/renderer/ConversationPane.tsx`（1,563L） | `sessions.ts` 受 `TG-11` 入站帧唯一落点锁约束，需同步评审守卫扩展；已进棘轮防膨胀 |
+| **P1-2** | 拆解 `pipeline/agent/web_chrome.py`（2,554L）、`pipeline/agent/protocol.py`（2,261L）与 `desktop/src/host/service.ts`（1,871L，承接剩余 `HostService` 主体）、`desktop/src/host/sessions.ts`（1,703L）、`desktop/src/renderer/ConversationPane.tsx`（1,563L） | `service.ts` 受 `TG-2/TG-3/TG-9` 约束、`sessions.ts` 受 `TG-11` 入站帧唯一落点锁约束，需同步评审守卫扩展；均已进棘轮防膨胀 |
 | **P1-3** | 彻底理清 11 处 `pipeline/<核心>` → `pipeline/agent/*` 延迟导入（如抽取 `pipeline/fetch_common.py`、`pipeline/llm_client` 最小接口）以消除 45 节点懒导入 SCC | 涉及 `adversarial`/`notes_review`/`fact_review`/`approvals`/`tickets` 跨层调用协议调整，适合作为独立架构 PR 推进 |
 | **P2-1** | 拆分超 3,500 行单测大文件（`test_tts.py` 5,266L、`test_cloud.py` 4,600L、`test_agent_auth.py` 3,665L）按子域归档到 `tests/cloud/`、`tests/tts/`、`tests/auth/` | 优先级低于源码边界与耗时优化；可在 P1 稳定后按子包结构镜像拆测 |
 | **P2-2** | 评估将 `test_assemble.py` / `test_render.py` 公共真实 ffmpeg 小样片工厂抽为 `tests/fixtures_media.py` 跨文件 session 级缓存 | 当前单文件 `_CACHE` 已覆盖主要重复耗时，若后续新增更多真实 ffmpeg 测试再跨文件共享 |
@@ -205,10 +205,10 @@ cd desktop && npm run typecheck && npm run test
 ```
 
 完成判定：
-- [ ] P0-1 ~ P0-13 全部按原子 commit 落地（`git mv` / 清晰类型标签）
-- [ ] 5 大 Python 上帝文件全部子包化，单文件最大值由 7,550 行降至 ≤1,500 行，新建子包内部 0 循环
-- [ ] 生产跨模块私有符号耦合由 120 处（95 条边）清零至 0，由 `test_arch_guards.py` 机械锁死
-- [ ] Python + Desktop 双端行数棘轮与零循环守卫落地且全部带正反例自测
-- [ ] 全量 `uv run pytest -q` 全绿且总耗时较基线 385.13s 显著下降
-- [ ] `cd desktop && npm run typecheck && npm run test` 全绿
-- [ ] `docs/dev/ARCHITECTURE.md`、`docs/INDEX.md`、`docs/dev/plans/README.md` 同步并列入待人审清单
+- [x] P0-1 ~ P0-13 及首轮红队整改项全部按原子 commit 落地（清晰类型标签，零 rebase 改写历史）
+- [x] 5 大 Python 上帝文件全部子包化并拆解超限巨型函数，全部新建子模块严格 ≤1,200 行（零入存量棘轮）、内部及跨桥 0 循环、0 未用死 import
+- [x] 生产跨模块私有符号耦合由 120 处（95 条边）清零至 0（且零末尾直绑别名刷零），由词法作用域 `test_arch_guards.py` 机械锁死
+- [x] Python + Desktop 双端行数棘轮与零循环守卫落地且全部带正反例自测（含 10 类绕过反例）
+- [x] 全量 `uv run pytest -q` 全绿且总耗时较基线 385.13s 显著下降
+- [x] `cd desktop && npm run typecheck && npm run test` 全绿
+- [x] `docs/dev/ARCHITECTURE.md`、`docs/INDEX.md`、`docs/dev/plans/README.md`、`docs/dev/issues/README.md`、`docs/dev/DEPENDENCY-SOP.md` 同步并列入待人审清单

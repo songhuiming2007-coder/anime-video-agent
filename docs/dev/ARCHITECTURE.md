@@ -10,7 +10,7 @@
 |---|---|---|
 | `pipeline/` | 制片核心流水线与共享原语（Phase 0 资产、脚本、配音、排片、渲染、质检、封面、总装、云端） | 禁引入外部 NLE/DB/Web 框架；禁跨模块私有符号导入与属性访问；顶层零循环依赖 |
 | `pipeline/agent/` | AVA 制片运行时 agent（会话状态机、多协议 LLM 循环、人审门控、工具沙箱、四级 Web 通道、CLI/stdio 协议） | 核心模块（`session_log` / `session` / `protocol`）禁加载重 ML 库与 server/DB 原语（`tests/test_agent_session_static.py`、`tests/test_desktop_core_isolation.py`） |
-| `tools/` | 独立工具脚本（如程序化动效渲染 `tools/motion_render.py`、Colab 远端 worker `tools/colab_worker.py`） | 受 Python 行数棘轮与零私有耦合守卫约束 |
+| `tools/` | 独立工具脚本：`tools/motion_render.py`（程序化动效渲染）、`tools/motion_decompose.py`（动效拆解）、`tools/colab_worker.py`（Colab 远端 worker）、`tools/bgm_albumize.py`（BGM 专辑规整）、`tools/link_subs.py`（字幕软链批处理）、`tools/raw_bucketize.py`（源片分桶整理） | 受 Python 行数棘轮与零私有耦合守卫约束 |
 | `desktop/src/shared/` | 前后端共用纯 TypeScript 契约、帧校验、无损 JSON 与视图折叠 | 纯 TS，零 Node 内建与 DOM 全局（`TG-3`） |
 | `desktop/src/host/` | 桌面端宿主服务（只读观测、RPC 分派、子进程托管、人时计时、钥匙串探针） | 对 `data/` 零写操作（写配置仅 `desktop/src/host/settings.ts` `TG-2`）；spawn 仅 `desktop/src/host/spawner.ts`（`TG-3`）；入站帧构造仅 `desktop/src/host/sessions.ts`（`TG-11`） |
 | `desktop/src/main/` | Electron 主进程壳层（窗口、协议网关、原生对话框、熔断） | 禁直接 `child_process`（`TG-3`） |
@@ -27,8 +27,8 @@
 
 | 子包 | 严格 DAG 分层（自底向上，上层仅依赖下层） | CLI / 门面入口 |
 |---|---|---|
-| `pipeline/cloud/` | `config` ← `ssh_plan` / `task_plan` ← `transport` ← `setup_ops` / `lifecycle` / `ops` ← `cli` | `pipeline/cloud/__init__.py`、`pipeline/cloud/__main__.py` |
-| `pipeline/agent/llm/` | `settings` ← `wire_openai` / `wire_anthropic` / `wire_google` / `wire_bedrock` ← `transport` ← `loop_types` ← `loop` | `pipeline/agent/llm/__init__.py` |
+| `pipeline/cloud/` | `config` ← `ssh_plan` / `task_plan` ← `transport` ← `setup_ops` / `lifecycle` / `status_ops` / `ops` ← `cli` | `pipeline/cloud/__init__.py`、`pipeline/cloud/__main__.py` |
+| `pipeline/agent/llm/` | `settings` ← `wire_openai` / `wire_anthropic` / `wire_google` / `wire_bedrock` ← `transport` ← `loop_types` ← `loop_state` ← `loop_chat` / `loop_parallel` ← `loop` | `pipeline/agent/llm/__init__.py` |
 | `pipeline/tts/` | `settings` ← `qc_readback` / `backend` ← `audio` ← `sharding` ← `runner` | `pipeline/tts/__init__.py`、`pipeline/tts/__main__.py` |
 | `pipeline/agent/session/` | `types` ← `presentation` ← `gate` ← `script_sync` ← `context_ops` ← `runtime` ← `host` | `pipeline/agent/session/__init__.py` |
 | `pipeline/render/` | `probe` ← `video_ops` / `subtitles` / `audio` ← `orchestrator` | `pipeline/render/__init__.py`、`pipeline/render/__main__.py` |
@@ -42,8 +42,8 @@
 ## 三、`pipeline/` 全量模块地图
 
 ### 基础原语与工程协同
-- `pipeline/paths.py` — 仓库根、配置读取 `conf()`、原子写 `atomic_write()`、进程存活探测 `pid_alive()`、SSD/HF 缓存锚定
-- `pipeline/pkg_facade.py` — 子包门面动态读写穿透工具（零循环、兼容 `monkeypatch`）
+- `pipeline/paths.py` — 仓库根、配置读取 `conf()`、原子写 `atomic_write()`、进程存活探测 `pid_alive()`、零重依赖云后端探测 `detect_active_cloud_provider()`、SSD/HF 缓存锚定
+- `pipeline/pkg_facade.py` — 子包门面动态读写穿透与共享依赖广播工具（AST 归属、零循环、兼容 `monkeypatch`）
 - `pipeline/ffmpeg_env.py` — ffmpeg/ffprobe 能力探测、libass/VideoToolbox 环境抽象
 - `pipeline/keys.py` — 集号键解析与归一化（`S01E01` / `SP01`）
 - `pipeline/jobs.py` — 后台作业事件流、`events.jsonl` 发布与 `TailBuffer`
@@ -109,10 +109,12 @@
 - `pipeline/cloud_colab_cli.py` — Colab CLI 会话管理与 SSH ProxyCommand 适配
 - `pipeline/cloud_drive.py` — Colab Drive 共享队列传输适配
 - `pipeline/agent/` — 制片运行时 agent 包：
-  - `pipeline/agent/session/`（会话状态机与人审门控）
-  - `pipeline/agent/llm/`（多服务商协议与工具循环）
-  - `pipeline/agent/web_common.py` + `web.py` / `web_crawl.py` / `web_browser.py` / `web_chrome.py`（四级 Web 通道）
-  - `pipeline/agent/protocol.py`（stdio JSONL 协议入口）、`cli.py`（终端 REPL）、`tools.py`（工具路由与白名单）、`auth.py`（多服务商 OAuth/API Key 管理）、`model_switch.py`（模型/推理档位切换）、`compact.py`（历史压缩）、`aging.py`（上下文老化）、`assembly.py`（提示词与手册条件装配）、`status_card.py`（状态卡渲染）、`memory.py`（长期记忆）、`session_log.py`（会话日志与互斥租约）、`session_titles.py`（异步会话起名）、`vision.py`（图像输入与批注校验）
+  - 核心子包：`pipeline/agent/session/`（会话状态机、组合协作者 `SessionContextOps` 与人审门控）、`pipeline/agent/llm/`（多服务商线协议与 `loop_state`/`loop_chat`/`loop_parallel`/`loop` 工具循环）
+  - 四级 Web 通道：`pipeline/agent/web_common.py`、`pipeline/agent/web.py`、`pipeline/agent/web_crawl.py`、`pipeline/agent/web_browser.py`、`pipeline/agent/web_chrome.py`
+  - 入口、工具与协议：`pipeline/agent/protocol.py`（stdio JSONL 协议入口）、`pipeline/agent/cli.py`（终端 REPL 与停机点命令）、`pipeline/agent/tools.py`（工具路由与白名单）、`pipeline/agent/query_worker.py`（桌面端常驻只读查询 worker）、`pipeline/agent/scopes.py`（工序/会话域定义）、`pipeline/agent/resolver.py`（路径与目标解析）
+  - 认证、模型与探针：`pipeline/agent/auth.py`（多服务商 OAuth/API Key 管理）、`pipeline/agent/model_switch.py`（模型/推理档位切换）、`pipeline/agent/probe_efforts.py`（模型推理档位能力探针）、`pipeline/agent/probe_google_thoughts.py`（Google 思维流能力探针）
+  - 上下文、稿件同步与持久化：`pipeline/agent/compact.py`（历史压缩）、`pipeline/agent/aging.py`（上下文老化）、`pipeline/agent/artifact_slice.py`（稿件分片读取与增量漂移对比）、`pipeline/agent/assembly.py`（提示词与手册条件装配）、`pipeline/agent/status_card.py`（状态卡渲染）、`pipeline/agent/memory.py`（长期记忆）、`pipeline/agent/session_log.py`（会话日志与互斥租约）、`pipeline/agent/session_titles.py`（异步会话起名）
+  - 抓取、视觉与 OCR：`pipeline/agent/fetch.py`（外部页面/素材抓取编排）、`pipeline/agent/fetch_log.py`（抓取留档记录）、`pipeline/agent/vision.py`（图像输入与批注校验）、`pipeline/agent/screenshot.py`（原片抽帧截图工具）、`pipeline/agent/ocr.py`（macOS Vision OCR 桥接）
 
 ---
 
@@ -125,9 +127,9 @@
    - TypeScript 帧折叠与展示：`desktop/src/shared/convFold.ts` → `desktop/src/renderer/ConversationPane.tsx`
 2. **宿主 ↔ 渲染器 IPC / RPC 契约**：
    - 方法闭集与类型定义：`desktop/src/shared/protocol.ts`
-   - 宿主分派与生命周期：`desktop/src/host/service.ts` + `desktop/src/host/serviceOps.ts`
+   - 宿主分派与生命周期：`desktop/src/host/service.ts` + `desktop/src/host/stopPointOps.ts` + `desktop/src/host/hostReadUtils.ts`
    - 受控子进程模板与钥匙串探针：`desktop/src/host/spawner.ts` + `desktop/src/host/secrets.ts`
-   - 渲染器热点面板拆解：`App.tsx` + `AppPanels.tsx`、`SessionHeader.tsx` + `sessionHeaderLogic.tsx`、`PreviewPane.tsx` + `ImagePreview.tsx`、`VoicePanel.tsx` + `VoiceAudioBar.tsx`
+   - 渲染器热点面板拆解：`App.tsx` + `AppChromePanels.tsx` + `EpisodeSidebar.tsx`、`SessionHeader.tsx` + `sessionHeaderLogic.ts`、`PreviewPane.tsx` + `ImagePreview.tsx`、`VoicePanel.tsx` + `VoiceAudioBar.tsx`
 
 ---
 

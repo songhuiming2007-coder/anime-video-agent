@@ -56,7 +56,7 @@
   - 多版本混装场景（`PATH` 默认 `ffmpeg` 缺 `libass` 而 `ffmpeg-full` 提供 `libass`）下，`probe_toolchain_capabilities()` 对非字幕路径 `default_ff` 与字幕路径 `libass_ff` 分别验真，禁止单边探针掩盖另一侧缺失滤镜或脚本参数故障。
   - 滤镜帮助探测免疫首行 Fontconfig / dyld 前导警告；滤镜脚本参数通过 1 帧 `lavfi` 真测优先选用 `-/filter:v`，仅老版 FFmpeg 回落 `-filter_script:v`；源码（仅精确豁免 `pipeline/ffmpeg_env.py` 顶层常量 `FILTER_SCRIPT_LEGACY`）禁止硬编码 `-vsync`、`-filter_script`、`-filter_complex_script`（由 `test_no_deprecated_ffmpeg_flags_in_codebase` 拦截）。
   - `loudnorm`（含 `render.py`、`qc.py`、`bgm.py`）与 `blackdetect` stderr 解析统一经 `ffmpeg_env.extract_loudnorm_json`（支持嵌套 JSON、校必需键集、多块取尾）与 `ffmpeg_env.parse_blackdetect`。
-- **`openrsync` / `ssh`**：`pipeline/cloud.py` 所有文本子进程统一显式声明 `encoding="utf-8", errors="replace"`，避免 macOS `openrsync` 输出中文路径时抛 `UnicodeDecodeError`（`D184`）。
+- **`openrsync` / `ssh`**：`pipeline/cloud/transport.py` 所有文本子进程统一显式声明 `encoding="utf-8", errors="replace"`，避免 macOS `openrsync` 输出中文路径时抛 `UnicodeDecodeError`（`D184`）。
 - **工具链自检入口**：
   - 核心自检：`./pipeline/preflight.sh`（检查 `data/`、`ffmpeg`+`libass`、`ffprobe`、`python3`、`fc-match`）。
   - 扩展诊断：`./pipeline/preflight.sh --tools`（追加 `ffmpeg_env --check`、`yt-dlp`/`yt-dlp-ejs`/`deno`/`aria2c`、`rsync`、`swift`、`node` 能力报告；可选工具缺失报 `WARN` 不阻断核心）。
@@ -83,7 +83,7 @@
 1. **Colab 单一真源**：Colab 云端 GPU 依赖清单仅定义在 [`tools/colab_worker.py`](../../tools/colab_worker.py) 的 `COLAB_CLOUD_PACKAGES`，由 `ensure_colab_venv()` 统一负责缓存恢复、装包、烟测与原子发布（`ensure_colab_flash_attn` 无 `uv` 时自动回落 `venv_python -m pip`）。`pipeline/cloud_colab_cli.py` 与 `tools/ava_colab_bootstrap.ipynb` 不得另写第二份装包命令（由 `test_colab_install_single_source_enforced` 经 AST 机械拦截）。
 2. **Colab 跨栈边界**：`qwen-tts 0.1.1` 精确钉死 `transformers==4.57.3`，而 `sentence-transformers>=6.0` 要求 `transformers>=5.0.0`。因此 `COLAB_CLOUD_PACKAGES` 显式锁定 `qwen-tts>=0.1.1,<0.2`、`transformers>=4.57.3,<5`、`sentence-transformers>=5.0,<6`、`huggingface_hub>=0.25,<1.0`，且不列出 `torch`（沿用 `--system-site-packages` 继承 Colab 预装 CUDA PyTorch）。
 3. **Colab 缓存指纹与探测保护**：`ensure_colab_venv()` 在烟测（含 `sentence_transformers`、`huggingface_hub`、`pipeline` 与损坏 `flash_attn` 残留拦截）通过后，才向 `<venv>/.ava_venv_manifest.json` 写入 `spec_hash`（涵盖 `COLAB_CLOUD_PACKAGES`、Python 版本、宿主 `torch` 与 `cuda` 版本）。宿主 ABI 探测失败时禁止凭空 ABI 判定缓存等价，也禁止回写覆盖健康 Drive 缓存。
-4. **AutoDL 远端依赖边界**：AutoDL 后端沿用远端镜像预置的 `/root/it-venv`（由 `pipeline/cloud.py` `DEFAULT_REMOTE_PYTHON` 指向），不经本仓库冷启动装包脚本自动改写；若需升级 AutoDL 远端模型依赖，须在真实 AutoDL 实例上升级验证并重跑 `cloud run ... tts` 实测后单独固化镜像。
+4. **AutoDL 远端依赖边界**：AutoDL 后端沿用远端镜像预置的 `/root/it-venv`（由 `pipeline/cloud/config.py` `DEFAULT_REMOTE_PYTHON` 指向），不经本仓库冷启动装包脚本自动改写；若需升级 AutoDL 远端模型依赖，须在真实 AutoDL 实例上升级验证并重跑 `cloud run ... tts` 实测后单独固化镜像。
 5. **Colab 改包前本地可解性预检**：
    ```bash
    uv run python -c '

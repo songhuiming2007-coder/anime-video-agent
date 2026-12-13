@@ -79,8 +79,8 @@ METRIC_DIRECTIONS: dict[str, str] = {
 # 只有带门限指标在 A 侧及格且 B 侧变差时，才标为阻断级的「✗ 回退」。
 PASSING_THRESHOLDS: dict[str, float | bool] = {
     # 来源 ①：仓库既有硬门禁与判据
-    "tts.cer_median": 0.20,              # 0.20：对齐 pipeline/tts.py 的 MAX_CER 门槛（行 55）
-    "tts.dur_ratio_out_of_band": 0,      # 0：对齐 pipeline/tts.py DUR_BAND 门禁，时长比越界不允许发生
+    "tts.cer_median": 0.20,              # 0.20：对齐 pipeline/tts/settings.py 的 MAX_CER 门槛
+    "tts.dur_ratio_out_of_band": 0,      # 0：对齐 pipeline/tts/settings.py DUR_BAND 门禁，时长比越界不允许发生
     "clips.no_match_count": 0,           # 0：对齐 clips 检索三级阶梯落空即硬失败交 05 人工纪律（CLAUDE.md 第四节）
     "qc.pass": True,                     # True：成片质检门禁 10 项全过为及格
     "qc.violations_count": 0,            # 0：成片质检门禁 0 违规项为及格
