@@ -794,6 +794,21 @@ class TestYtDlpFromProjectEnv:
         login_err = "ERROR: [youtube] Sign in to confirm you're not a bot"
         assert "登录态" in A._ytdlp_error_hint(login_err)
 
+        # P1-7 回归：WARNING 缺 JS runtime 或正常 yt-dlp-ejs 信息行绝不得压过真实 ERROR 登录报错
+        mixed_warn_ejs_and_error_login = (
+            "[jsc:deno] Solving JS challenges using deno (yt-dlp-ejs 0.9.0)\n"
+            "WARNING: [youtube] No supported JavaScript runtime could be found\n"
+            "ERROR: [youtube] Sign in to confirm you're not a bot\n"
+        )
+        mixed_hint = A._ytdlp_error_hint(mixed_warn_ejs_and_error_login)
+        assert "登录态" in mixed_hint and "EJS" not in mixed_hint
+
+        # 正常 yt-dlp-ejs 信息行 + 无关 404 错误不得误报 EJS 故障
+        normal_ejs_with_404 = (
+            "[jsc:deno] Solving JS challenges using deno (yt-dlp-ejs 0.9.0)\n"
+            "ERROR: HTTP Error 404: Not Found\n"
+        )
+        assert A._ytdlp_error_hint(normal_ejs_with_404) == ""
         assert A._ytdlp_error_hint("ERROR: HTTP Error 404: Not Found") == ""
 
     def test_yt_dlp_runtime_status_结构与注入探测(self):
@@ -1415,4 +1430,42 @@ class TestCmdFetchTwoStageD179:
         assert (repo / "曲目乙.mp4").read_bytes() == b"SINGLE_ALSO"
         ledger = J.loads((repo / "fetched.json").read_text(encoding="utf-8"))
         assert len(ledger) == 1 and ledger[0]["url"] == "https://cdn.example.com/single-backup2.mp4"
+
+    def test_fetch单条与批抓失败时输出ytdlp归因提示(self, repo, monkeypatch, capsys):
+        """P1-7 回归：单条 cmd_fetch 与两阶段批抓 Stage 1 遇到 yt-dlp 失败时均输出归因提示。"""
+        import subprocess
+        from pipeline.agent import web_browser
+
+        monkeypatch.setattr(web_browser, "cookies_spec_for", lambda _u: None)
+
+        # 1) 单条抓取失败且 stderr 含登录报错 + WARNING EJS → 打印登录态归因提示
+        def _fail_single(argv, *a, **k):
+            return subprocess.CompletedProcess(
+                argv,
+                1,
+                stdout="",
+                stderr=(
+                    "WARNING: [youtube] No supported JavaScript runtime could be found\n"
+                    "ERROR: [youtube] Sign in to confirm you're not a bot\n"
+                ),
+            )
+
+        monkeypatch.setattr(A.subprocess, "run", _fail_single)
+        assert A.cmd_fetch("1") == 1
+        out_single = capsys.readouterr().out
+        assert "登录态" in out_single and "EJS" not in out_single
+
+        # 2) 两阶段批抓（#1/#2 两条 YouTube 触发 Stage 1）失败 → 输出 EJS 归因提示
+        def _fail_stage1(argv, *a, **k):
+            return subprocess.CompletedProcess(
+                argv,
+                1,
+                stdout="",
+                stderr="ERROR: [youtube] aaaaaaaaaaa: a.addOnDisposeCallback is not a function\n",
+            )
+
+        monkeypatch.setattr(A.subprocess, "run", _fail_stage1)
+        assert A.cmd_fetch("1,2") == 1
+        out_batch = capsys.readouterr().out
+        assert "阶段 1 归因提示" in out_batch and "EJS" in out_batch
 

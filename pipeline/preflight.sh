@@ -12,7 +12,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DATA="$ROOT/data"
 fail=0
 
-# 最重要的一条：data/ 不可达时必须报错退出，**绝不自动创建**（CLAUDE.md「存储约定」）。
+# 最重要的一条：data/ 不可达时必须报错退出，**绝不自动创建**（AGENTS.md / docs/dev/STANDARD.md E5）。
 # 三种失败分开报——修法完全不同，混成一句会让人查错方向。
 require_data() {
   if [ ! -e "$DATA" ]; then
@@ -52,7 +52,7 @@ if [ "${1:-}" = "--init" ]; then
   else
     mkdir -p "$DATA" || exit 1
   fi
-  # 骨架与 CLAUDE.md「目录结构」一致。models/hub 由 HF_HOME 自己建，不预建。
+  # 骨架与 docs/WORKFLOW.md / STANDARD.md 存储约定一致。models/hub 由 HF_HOME 自己建，不预建。
   mkdir -p "$DATA"/library/{raw,subs,index,notes,bgm,shots,vindex} \
            "$DATA"/models/local \
            "$DATA"/voice/{reference,probe} \
@@ -81,28 +81,55 @@ fi
 # 只列流水线真正会调的外部命令。ffmpeg 必须带 libass（烧字幕）。
 # 不列 yt-dlp 之类「拿素材时可能用到」的工具（放到 --tools 按需诊断）——自检里列了用不到的东西，
 # 就会有人为了让它变绿去装一个流水线根本不碰的包。
-for t in ffmpeg ffprobe python3; do
-  if command -v "$t" >/dev/null 2>&1; then
-    echo "OK    $t"
+# 与 pipeline/ffmpeg_env.py 同源：ffmpeg / ffprobe 在 PATH 缺失时自动探测标准 Homebrew keg-only
+# ffmpeg-full 前缀（避免纯 ffmpeg-full 环境下先报 FAIL 再报 OK 的 Split-Brain 矛盾）。
+_find_ff_tool() {
+  local name="$1"
+  if command -v "$name" >/dev/null 2>&1; then
+    printf 'path:%s\n' "$(command -v "$name")"
+    return 0
+  fi
+  local cand
+  for cand in "/opt/homebrew/opt/ffmpeg-full/bin/${name}" "/usr/local/opt/ffmpeg-full/bin/${name}"; do
+    if [ -x "$cand" ]; then
+      printf 'keg:%s\n' "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+for t in ffmpeg ffprobe; do
+  found=$(_find_ff_tool "$t" || true)
+  if [ -n "$found" ]; then
+    case "$found" in
+      path:*) echo "OK    ${t}（${found#path:}）" ;;
+      keg:*)  echo "OK    ${t}（经 keg-only ffmpeg-full：${found#keg:}；pipeline 运行时自动回落）" ;;
+    esac
   else
-    echo "FAIL  缺少 $t" >&2
+    echo "FAIL  缺少 ${t}（macOS 可执行 brew install ffmpeg-full）" >&2
     fail=1
   fi
 done
+
+if command -v python3 >/dev/null 2>&1; then
+  echo "OK    python3"
+else
+  echo "FAIL  缺少 python3" >&2
+  fail=1
+fi
 
 # 有 ffmpeg 不等于能烧字幕：ass 滤镜要编译时链上 libass，缺了整条渲染在最后一步才炸。
 # Homebrew 自 ffmpeg 9 起将 libass 移入 keg-only 的 ffmpeg-full；先探 PATH 中 ffmpeg，
 # 缺失 ass 时再探标准 Homebrew ffmpeg-full 前缀（与 pipeline/ffmpeg_env.py 保持一致）。
 # **别用管道判**：`set -o pipefail` 下 `ffmpeg -filters | grep -q` 会因为 grep 提前
-# 关掉管道让 ffmpeg 吃 SIGPIPE，整条管道判非零——门禁在正确的安装上报 FAIL。
+# 关掉管道让 ffmpeg 吃 SIGPIPE，整条管道判非零；改为 2>/dev/null 隔离 stderr 警告，
+# 再用 herestring `grep -Eq` 逐行精确匹配，彻底免疫首行 Fontconfig/dyld warning。
 _has_ass_filter() {
   local bin="$1"
   local probe
-  probe=$("$bin" -hide_banner -h filter=ass 2>&1 || true)
-  case "$probe" in
-    "Filter ass"*) return 0 ;;
-    *) return 1 ;;
-  esac
+  probe=$("$bin" -hide_banner -h filter=ass 2>/dev/null || true)
+  grep -Eq '^[[:space:]]*Filter ass([[:space:]]|$)' <<< "$probe"
 }
 
 libass_ffmpeg=""
@@ -153,7 +180,7 @@ if [ "$check_tools" -eq 1 ]; then
       fail=1
     fi
 
-    PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}" "$py_bin" - <<'PY' || true
+    if ! PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}" "$py_bin" - <<'PY'; then
 import importlib.metadata as md
 from pipeline.acquire import yt_dlp_runtime_status
 
@@ -167,11 +194,18 @@ if st.get("yt_dlp_ejs"):
         ejs_ver = md.version("yt-dlp-ejs")
     except Exception:
         ejs_ver = "installed"
-fmt(bool(st.get("yt_dlp_version")), f"yt-dlp={st.get('yt_dlp_version') or '未安装'} (venv={st.get('yt_dlp_in_venv')})")
+if st.get("yt_dlp_in_venv"):
+    fmt(bool(st.get("yt_dlp_version")), f"yt-dlp={st.get('yt_dlp_version') or '版本未知'} (venv=True)")
+elif st.get("yt_dlp_path"):
+    fmt(False, f"yt-dlp 仅存在于系统 PATH（{st.get('yt_dlp_path')}），未装入项目 venv（缺少项目内 yt-dlp-ejs）")
+else:
+    fmt(False, "yt-dlp=未安装")
 fmt(bool(st.get("yt_dlp_ejs")), f"yt-dlp-ejs={ejs_ver or '未安装（YouTube 签名求解需要）'}")
 fmt(bool(st.get("deno")), f"deno={st.get('deno') or '未安装（YouTube EJS 推荐）'}")
 fmt(bool(st.get("aria2c")), f"aria2c={st.get('aria2c') or '未安装（可选分段加速）'}")
 PY
+      echo "WARN  yt-dlp 运行时探针执行失败（${py_bin}）" >&2
+    fi
   else
     echo "WARN  无可用 python3，跳过 ffmpeg_env / yt-dlp 探针" >&2
   fi
@@ -192,7 +226,14 @@ PY
 
   if command -v node >/dev/null 2>&1; then
     node_ver=$(node -v 2>&1 || true)
-    echo "OK    node：${node_ver}（桌面端要求 >=22.12.0）"
+    node_clean="${node_ver#v}"
+    IFS='.' read -r node_maj node_min _node_patch <<< "$node_clean"
+    if [[ "${node_maj:-}" =~ ^[0-9]+$ && "${node_min:-}" =~ ^[0-9]+$ ]] && \
+       { [ "$node_maj" -gt 22 ] || { [ "$node_maj" -eq 22 ] && [ "$node_min" -ge 12 ]; }; }; then
+      echo "OK    node：${node_ver}（满足桌面端 >=22.12.0）"
+    else
+      echo "WARN  node 版本过低或无法解析：${node_ver}（桌面端要求 >=22.12.0）" >&2
+    fi
   else
     echo "WARN  缺少 node（桌面端构建与单测需要 >=22.12.0）" >&2
   fi

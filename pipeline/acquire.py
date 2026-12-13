@@ -754,25 +754,50 @@ _LOGIN_HINTS = ("sign in", "log in", "login", "ログイン", "members", "会员
 _EJS_HINTS = (
     "addondisposecallback",
     "no supported javascript runtime",
-    "yt-dlp-ejs",
     "challenge solving failed",
-    "n challenge",
     "signature extraction failed",
-    "js challenge",
+    "sig function possibilities",
+    "js challenge failed",
+    "n challenge failed",
+    "ejs challenge failed",
+)
+# 仅在 yt-dlp-ejs 与明确失败关键词同行/共现时归因，避免正常的
+# `[jsc:deno] Solving JS challenges using deno (yt-dlp-ejs 0.9.0)` 信息行触发误报（P1-7）
+_EJS_FAIL_RE = re.compile(
+    r"yt-dlp-ejs[^\n]*(?:fail|error|missing|not found|unsupported|outdated)"
+    r"|(?:fail|error|missing|not found|unsupported|outdated)[^\n]*yt-dlp-ejs",
+    re.I,
 )
 
 
-def _ytdlp_error_hint(err: str) -> str:
-    """按 yt-dlp stderr 归因常见外部依赖故障（纯函数）：优先区分 EJS/deno 求解失败与登录态缺失。"""
-    low = (err or "").casefold()
-    if any(m in low for m in _EJS_HINTS):
+def _match_ytdlp_hint_text(text: str) -> str:
+    low = text.casefold()
+    if any(m in low for m in _LOGIN_HINTS):
+        return "（疑似需要登录态：先把该站域加进 web.json browser.cookies_for 并 browser 登录）"
+    if any(m in low for m in _EJS_HINTS) or _EJS_FAIL_RE.search(text):
         return (
             "（疑似 YouTube JS/EJS 签名求解失败：先查 `deno --version` 与项目内 `yt-dlp-ejs`，"
             "若 YouTube 更换 player 脚本，请按 docs/dev/DEPENDENCY-SOP.md 升级 `yt-dlp[default]` 并重跑探针）"
         )
-    if any(m in low for m in _LOGIN_HINTS):
-        return "（疑似需要登录态：先把该站域加进 web.json browser.cookies_for 并 browser 登录）"
     return ""
+
+
+def _ytdlp_error_hint(err: str) -> str:
+    """按 yt-dlp stderr 归因常见外部依赖故障（纯函数）：`ERROR:` 行严格优先于 `WARNING:` / 信息行。"""
+    if not err:
+        return ""
+    error_lines: list[str] = []
+    other_lines: list[str] = []
+    for ln in err.splitlines():
+        if ln.lstrip().casefold().startswith("error:"):
+            error_lines.append(ln)
+        else:
+            other_lines.append(ln)
+    if error_lines:
+        hint = _match_ytdlp_hint_text("\n".join(error_lines))
+        if hint:
+            return hint
+    return _match_ytdlp_hint_text("\n".join(other_lines))
 
 
 def yt_dlp_runtime_status(
@@ -1234,7 +1259,16 @@ def _fetch_ready_item(
         planned_any = True
         if dry_run:
             continue
-        proc = subprocess.run(argv)
+        is_ytdlp = pick_fetcher(url) == "yt-dlp"
+        if is_ytdlp:
+            # 仅捕获 stderr 用于失败归因，stdout 保持直通终端以保留实时下载进度条（P1-7）
+            proc = subprocess.run(
+                argv, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace"
+            )
+            if proc.stderr:
+                sys.stderr.write(proc.stderr)
+        else:
+            proc = subprocess.run(argv)
         if proc.returncode == 0:
             made = [f for f in dest.iterdir() if f.stem.startswith(item.slug) and f.suffix.lower() in VIDEO_EXT + IMAGE_EXT]
             if not made:
@@ -1245,7 +1279,8 @@ def _fetch_ready_item(
             _record_fetched(item.no, item.candidate, url, made[0])
             return
         # S9：工具原文照抄，不压成一句「下载失败」；换源信息是给人看的证据
-        last_err = f"{pick_fetcher(url)} 退出码 {proc.returncode}"
+        hint = _ytdlp_error_hint(proc.stderr or "") if is_ytdlp else ""
+        last_err = f"{pick_fetcher(url)} 退出码 {proc.returncode}{hint}"
         print(f"  该源失败（{last_err}）" + ("，换备选源" if idx < len(urls) - 1 else ""))
     if dry_run and planned_any:
         return
@@ -1305,7 +1340,16 @@ def _fetch_youtube_batch(
 
         stage1_argv = batch_resolve_argv(urls_file, info_dir, yt_dlp=yt_dlp, cookies=cookies)
         print("  阶段 1（解析直链）：" + " ".join(stage1_argv))
-        proc1 = subprocess.run(stage1_argv)
+        proc1 = subprocess.run(
+            stage1_argv, capture_output=True, text=True, encoding="utf-8", errors="replace"
+        )
+        if proc1.stdout:
+            sys.stdout.write(proc1.stdout)
+        if proc1.stderr:
+            sys.stderr.write(proc1.stderr)
+        stage1_hint = _ytdlp_error_hint((proc1.stderr or "") + "\n" + (proc1.stdout or "")) if proc1.returncode != 0 else ""
+        if stage1_hint:
+            print(f"  阶段 1 归因提示{stage1_hint}")
 
         info_docs: list[dict] = []
         for jf in sorted(info_dir.glob("*.info.json")):
