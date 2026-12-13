@@ -1,54 +1,86 @@
-# 三平台跑纯函数测试。
+# CI 测试：贴合项目实际运行环境（macOS Python 流水线 + 桌面端类型与单测）。
 #
-# 存在的理由：这个项目至今只在一台 Apple Silicon 上完整跑过，而现在有两个开发者、
-# 两个平台。「功能对齐」不能靠约定，要靠一条会变红的测试。仓库是公开的，
-# GitHub Actions 对公开仓库免费，所以谁都不用为了验证另一个平台去买第二台电脑。
-#
-# **覆盖边界要说清楚**：
-#   覆盖  —— A 层：纯函数测试、平台假设（路径、编码、换行符）、依赖能否全新装上
-#   不覆盖 —— 模型推理（runner 无 CUDA / 无 MPS）、端到端出片、片源与索引
-#
-# 「依赖能否全新装上」这条是有来历的：`numpy<2.5` 那个上界，症状只在**新环境**出现
-# （已有的 venv 是 numpy 2.5 发布前建的，一切正常），所以「我这儿能跑」不构成证据。
-# CI 每次都是全新环境，正好堵这个洞。
+# 覆盖边界：
+#   1. python (macos-latest / py3.12)：全量 pytest 套件（含静态守卫、仓库守卫、文档不变量、
+#      以及需要真实 ffmpeg + libass 与 macOS Vision 的纯函数/微夹具测试）。
+#      不覆盖大模型推理（无本地模型权重/mlx）与真实片源出片。
+#   2. desktop (ubuntu-latest / node 22)：桌面端 TypeScript 类型检查 + Vitest 单测与全部
+#      静态视觉/安全守卫（VS-1~VS-13 / TG-1~TG-17 / TC-13）。
 
 name: tests
 
 on:
   push:
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  test:
-    name: ${{ matrix.os }} / py${{ matrix.python }}
-    runs-on: ${{ matrix.os }}
-
-    strategy:
-      # 一个平台红了，其余照跑完——跨平台对齐要看全貌，不是看谁先崩。
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-        python: ["3.12"]
-        include:
-          # 上界也要有人跑。pyproject 声明 >=3.12,<3.15，
-          # 三平台跑下界、单平台跑上界，够用且省时间。
-          - os: ubuntu-latest
-            python: "3.14"
+  python:
+    name: macos-latest / py3.12
+    runs-on: macos-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+
+      - name: 装 ffmpeg（含 libass）
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          has_libass() {
+            command -v ffmpeg >/dev/null 2>&1 || return 1
+            local probe
+            probe=$(ffmpeg -hide_banner -h filter=ass 2>&1 || true)
+            case "$probe" in
+              "Filter ass"*) return 0 ;;
+              *) return 1 ;;
+            esac
+          }
+          if ! has_libass; then
+            # Homebrew 自 ffmpeg 9 起将 libass 移入 keg-only 的 ffmpeg-full
+            brew install ffmpeg-full
+            FFMPEG_BIN="$(brew --prefix ffmpeg-full)/bin"
+            echo "$FFMPEG_BIN" >> "$GITHUB_PATH"
+            export PATH="$FFMPEG_BIN:$PATH"
+          fi
+          has_libass || { echo "FAIL: ffmpeg 缺少 ass 滤镜（libass）" >&2; exit 1; }
+          ver=$(ffmpeg -version 2>&1)
+          echo "OK: $(command -v ffmpeg) (${ver%%$'\n'*})"
 
       - name: 装 uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
 
       - name: 装依赖
-        # 不带 --extra apple：mlx 只在 Apple Silicon 上装得上，
-        # 而测试用不到它——所有 mlx 的 import 都在函数内部，模块导入不触发。
-        # 也不装 ffmpeg：测试是纯函数，不碰媒体（涉及媒体的正确性交给
-        # 截取守卫和质检门禁在真跑时兜，见 AGENTS.md）。
-        run: uv sync --extra dev --python ${{ matrix.python }}
+        # 不带 --extra apple：mlx 推理不在 CI 覆盖范围，路由测试使用最小替身壳。
+        run: uv sync --extra dev --python 3.12
 
       - name: 跑测试
-        run: uv run pytest -q
+        run: uv run --extra dev --python 3.12 pytest -q
+
+  desktop:
+    name: desktop / typecheck & vitest
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 装 Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: 装依赖
+        working-directory: desktop
+        run: npm ci
+
+      - name: 类型检查与单测
+        working-directory: desktop
+        run: npm run typecheck && npm run test

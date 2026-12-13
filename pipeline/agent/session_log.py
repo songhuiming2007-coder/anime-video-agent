@@ -908,7 +908,7 @@ def _pid_alive(path: Path) -> bool:
         import subprocess
 
         comm = subprocess.run(["ps", "-p", str(pid), "-o", "comm="], capture_output=True, text=True, timeout=5).stdout.strip()
-        return "python" in comm
+        return "python" in comm.lower()
     except Exception:
         return True  # 拿不到进程名时保守按「活」：宁可挡一次删除，不误删活会话
 

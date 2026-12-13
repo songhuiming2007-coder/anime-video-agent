@@ -274,7 +274,7 @@ def test_命令行截图_图上识别结果进台账与回执(root):
     from pipeline.agent import screenshot as S
 
     out = S.shoot("https://example.com/rank", reason="证名次", selector="table", expect_text="週間5位",
-                  root=root, launch_fn=_launcher(_ShotSession(), []))
+                  root=root, launch_fn=_launcher(_ShotSession(element_text="君の知らない物語 週間5位"), []))
     led = json.loads((root / "data" / "library" / "incoming" / "fetched.json").read_text(encoding="utf-8"))
     assert out["ocr_match"] == led[-1]["ocr_match"] == "exact"
 

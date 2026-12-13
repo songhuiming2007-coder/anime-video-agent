@@ -2233,6 +2233,8 @@ class TestP1ClipCacheAndParallelAudio:
 
         monkeypatch.setattr(render, "_prepare_audio", cancelling_audio)
         monkeypatch.setattr(render, "cut", fail_second_cut)
+        # 3 核 CI runner 上 cut_workers = max(1, 3-2) = 1 会退回串行切片，无法触发多 worker 并发竞态
+        monkeypatch.setattr(render.os, "cpu_count", lambda: 6)
         with pytest.raises(SystemExit, match="FAIL second clip boom"):
             render.run(ep_q2)
 

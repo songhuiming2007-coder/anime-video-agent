@@ -236,8 +236,10 @@ class TestInferVocal:
 
     @pytest.mark.parametrize("argv, want", [
         (["--vocal", "yes"], True), (["--vocal", "no"], False), ([], None)])
-    def test_命令行vocal传到register(self, monkeypatch, argv, want):
+    def test_命令行vocal传到register(self, monkeypatch, tmp_path, argv, want):
         got = {}
+        (tmp_path / "library").mkdir()
+        monkeypatch.setattr(bgm.paths, "DATA", tmp_path)
         monkeypatch.setattr(bgm, "register", lambda files, **kw: got.update(kw))
         monkeypatch.setattr(sys, "argv", ["bgm", "register", "a.flac", "--anime", "番", *argv])
         bgm.main()

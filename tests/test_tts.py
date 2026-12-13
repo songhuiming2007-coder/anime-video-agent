@@ -17,6 +17,7 @@ from pathlib import Path
 import numpy as np
 import re
 import struct
+import sys
 import wave
 
 import pytest
@@ -2483,6 +2484,7 @@ class TestSegmentSeedsReachSentenceUnits:
             return "风马牛不相及" if (idx == 2 and att == 1) else TEXTS[idx]
 
         monkeypatch.setattr(t, "transcribe", fake_transcribe)
+        monkeypatch.setattr(t, "_asr_backends", lambda: ("stub", None))
         eng = _SeedEngine()
         take = t.render_segment(eng, t.Segment(21, "21", "第一句。第二句。第三句。"),
                                 tmp_path / "seg-21.wav")
@@ -3132,6 +3134,7 @@ class TestInnerGapGate:
         变异：去掉 _best_take 里的死寂排除 → 不抛错、交出 qc_skip 段。"""
         text = "第一句话。"
         monkeypatch.setattr(t, "transcribe", lambda _p: "完全不对的回读")
+        monkeypatch.setattr(t, "_asr_backends", lambda: ("stub", None))
         monkeypatch.setattr(t, "probe_duration", lambda _p: t.expected_duration(text))
         with pytest.raises(SystemExit, match="句内静音"):
             t._render_one(_GapEngine(lambda *_: True), t.Segment(1, "1", text), tmp_path / "s.wav")
@@ -3268,7 +3271,15 @@ class TestMultiVoiceSupport:
         assert gen_calls[3]["x_vector_only_mode"] is False
 
     def test_mlx多音色切换参考干声且不串默认ICL(self, tmp_path, monkeypatch):
+        import types
         from pathlib import Path
+        if "mlx.core" not in sys.modules:
+            mlx_core = types.ModuleType("mlx.core")
+            mlx_core.random = types.SimpleNamespace(seed=lambda _s: None)
+            mlx_pkg = types.ModuleType("mlx")
+            mlx_pkg.core = mlx_core
+            monkeypatch.setitem(sys.modules, "mlx", mlx_pkg)
+            monkeypatch.setitem(sys.modules, "mlx.core", mlx_core)
         cfg = self._cfg(tmp_path)
         monkeypatch.setattr(t.paths, "ROOT", tmp_path)
         seen: list[dict] = []
@@ -4425,6 +4436,14 @@ class TestEmotionMultiAnchor:
             eng._synthesize_cuda("句六。", attempt=1, seed=7, emo_params=cfg["emotions"]["缺失锚点"])
 
     def test_mlx通道按情绪切换icl锚点并透传S1主子top_p(self, monkeypatch, tmp_path):
+        import types
+        if "mlx.core" not in sys.modules:
+            mlx_core = types.ModuleType("mlx.core")
+            mlx_core.random = types.SimpleNamespace(seed=lambda _s: None)
+            mlx_pkg = types.ModuleType("mlx")
+            mlx_pkg.core = mlx_core
+            monkeypatch.setitem(sys.modules, "mlx", mlx_pkg)
+            monkeypatch.setitem(sys.modules, "mlx.core", mlx_core)
         ref_seg6 = tmp_path / "seg6.wav"
         anc_l1 = tmp_path / "l1.wav"
         ref_seg6.write_bytes(b"RIFF")

@@ -1854,9 +1854,12 @@ def test_google_api_key_syncs_available_models(tmp_path: Path) -> None:
         srv.shutdown()
 
 
-def test_google_request_normalizes_all_tool_schemas() -> None:
+def test_google_request_normalizes_all_tool_schemas(monkeypatch: pytest.MonkeyPatch) -> None:
     """Gemini `functionDeclarations` 必须把联合 type、oneOf 与非字符串 enum 规整为 Protobuf Schema 子集。"""
     from pipeline.agent import tools
+
+    # 本测试校验全量已注册工具（含 browser/chrome）的 schema 规整，不依赖 runner 是否安装可选 browser extra
+    monkeypatch.setattr(tools, "_extra_available", lambda _extra: True)
 
     allowed_schema_keys = {
         "type", "format", "title", "description", "nullable", "enum",

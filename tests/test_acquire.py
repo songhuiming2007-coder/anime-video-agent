@@ -504,6 +504,7 @@ class TestCmdProbe:
         (inc / "candidates.json").write_text(J.dumps(cands, ensure_ascii=False), encoding="utf-8")
         monkeypatch.setattr(paths, "DATA", data)
         monkeypatch.setattr(A, "yt_dlp_argv", lambda: ["yt-dlp"])
+        monkeypatch.setattr("pipeline.agent.web_browser.cookies_spec_for", lambda *a, **k: None)
         return inc
 
     def _fake_run(self, ytdlp_rc=0, ytdlp_out="{}", ytdlp_err=""):

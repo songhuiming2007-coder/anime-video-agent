@@ -215,6 +215,33 @@ def test_claim_sid_lock_message_distinguishes_idea_and_episode(
         assert "另一个选题会话进行中" in str(exc_sym.value)
 
 
+def test_pid_alive_matches_macos_framework_uppercase_python(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """macOS Framework Python 的 `ps -o comm=` 路径含大写 Python，判活必须忽略大小写。"""
+    import subprocess
+    from pipeline.agent import session_log
+
+    pid_file = tmp_path / "sid.pid"
+    pid_file.write_text(str(os.getpid()), encoding="utf-8")
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(
+            a[0], 0,
+            stdout="/Library/Frameworks/Python.framework/Versions/3.12/Resources/Python.app/Contents/MacOS/Python\n",
+            stderr="",
+        ),
+    )
+    assert session_log._pid_alive(pid_file) is True
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, stdout="/usr/sbin/syslogd\n", stderr=""),
+    )
+    assert session_log._pid_alive(pid_file) is False
+
+
 # ---------------------------------------------------------------------------
 # P0-4：bash 硬危险拦截移动/重命名期目录 + 不误伤期目录内文件移动
 # ---------------------------------------------------------------------------
