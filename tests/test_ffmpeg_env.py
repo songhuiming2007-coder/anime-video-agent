@@ -179,7 +179,25 @@ def test_probe_toolchain_capabilities_混装双端验真与main失败退1(tmp_pa
     assert cap_bad_flag["ok"] is False
     assert cap_bad_flag["filter_script_error"] is not None
 
-    # 4. CLI main(["--check"]) 在能力不足时返回退出码 1
+    # 4. 失败态诊断准确性（P2）：default_ff 存在但全仓缺 libass 时，libass_filter_script_flag 须为 None
+    cap_no_libass = fe.probe_toolchain_capabilities(
+        which=_which,
+        extra_dirs=(),
+        has_filter_fn=lambda name, _exe: name != "ass",
+        flag_probe_fn=lambda _exe: fe.FILTER_SCRIPT_MODERN,
+        version_fn=lambda _exe: "ffmpeg version 9.0",
+    )
+    assert cap_no_libass["ok"] is False
+    assert cap_no_libass["ffmpeg_libass"] is None
+    assert cap_no_libass["default_filter_script_flag"] == fe.FILTER_SCRIPT_MODERN
+    assert cap_no_libass["libass_filter_script_flag"] is None
+
+    # 5. 默认 which=None 延迟绑定（P2）：运行期 monkeypatch shutil.which 立即生效
+    monkeypatch.setattr(fe.shutil, "which", lambda _name: None)
+    assert fe.ffmpeg_cmd_name(require_libass=False, extra_dirs=(str(full_dir),)) == str(full_ff)
+    assert fe.ffprobe_cmd_name(extra_dirs=(str(full_dir),)) == str(full_dir / "ffprobe")
+
+    # 6. CLI main(["--check"]) 在能力不足时返回退出码 1
     monkeypatch.setattr(fe, "probe_toolchain_capabilities", lambda: cap_bad_filter)
     assert fe.main(["--check"]) == 1
     monkeypatch.setattr(fe, "probe_toolchain_capabilities", lambda: cap_ok)

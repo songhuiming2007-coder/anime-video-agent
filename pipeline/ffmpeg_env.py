@@ -92,11 +92,12 @@ def parse_filter_help_available(filter_name: str, output: str) -> bool:
 def candidate_bins(
     name: str,
     *,
-    which: Callable[[str], str | None] = shutil.which,
+    which: Callable[[str], str | None] | None = None,
     extra_dirs: Sequence[str] = HOMEBREW_FFMPEG_FULL_DIRS,
     is_exec: Callable[[Path], bool] = _default_is_exec,
 ) -> list[str]:
     """返回指定工具（`ffmpeg` / `ffprobe`）的有序去重候选路径：PATH 优先，其次 Homebrew `ffmpeg-full`。"""
+    _which = shutil.which if which is None else which
     out: list[str] = []
     seen_real: set[str] = set()
 
@@ -109,7 +110,7 @@ def candidate_bins(
             seen_real.add(key)
             out.append(cand)
 
-    from_path = which(name)
+    from_path = _which(name)
     if from_path:
         _add(from_path)
     for d in extra_dirs:
@@ -177,7 +178,7 @@ def has_filter(
 def resolve_ffmpeg(
     *,
     require_libass: bool = False,
-    which: Callable[[str], str | None] = shutil.which,
+    which: Callable[[str], str | None] | None = None,
     extra_dirs: Sequence[str] = HOMEBREW_FFMPEG_FULL_DIRS,
     is_exec: Callable[[Path], bool] = _default_is_exec,
     has_filter_fn: Callable[[str, str], bool] | None = None,
@@ -197,7 +198,7 @@ def resolve_ffmpeg(
 
 def resolve_ffprobe(
     *,
-    which: Callable[[str], str | None] = shutil.which,
+    which: Callable[[str], str | None] | None = None,
     extra_dirs: Sequence[str] = HOMEBREW_FFMPEG_FULL_DIRS,
     is_exec: Callable[[Path], bool] = _default_is_exec,
 ) -> str | None:
@@ -209,7 +210,7 @@ def resolve_ffprobe(
 def ffmpeg_cmd_name(
     *,
     require_libass: bool = False,
-    which: Callable[[str], str | None] = shutil.which,
+    which: Callable[[str], str | None] | None = None,
     extra_dirs: Sequence[str] = HOMEBREW_FFMPEG_FULL_DIRS,
     is_exec: Callable[[Path], bool] = _default_is_exec,
     has_filter_fn: Callable[[str, str], bool] | None = None,
@@ -220,10 +221,11 @@ def ffmpeg_cmd_name(
     - 若仅 keg-only `ffmpeg-full` 满足 `require_libass=True`，返回其绝对路径；
     - 若 `require_libass=True` 且所有候选均缺 `ass` 滤镜，立即 `SystemExit` 报明确修法。
     """
-    from_path = which("ffmpeg")
+    _which = shutil.which if which is None else which
+    from_path = _which("ffmpeg")
     resolved = resolve_ffmpeg(
         require_libass=require_libass,
-        which=which,
+        which=_which,
         extra_dirs=extra_dirs,
         is_exec=is_exec,
         has_filter_fn=has_filter_fn,
@@ -246,13 +248,14 @@ def ffmpeg_cmd_name(
 
 def ffprobe_cmd_name(
     *,
-    which: Callable[[str], str | None] = shutil.which,
+    which: Callable[[str], str | None] | None = None,
     extra_dirs: Sequence[str] = HOMEBREW_FFMPEG_FULL_DIRS,
     is_exec: Callable[[Path], bool] = _default_is_exec,
 ) -> str:
     """返回子进程 argv[0] 应使用的 ffprobe 命令名（PATH 优先，缺省时回落 keg-only `ffmpeg-full`）。"""
-    from_path = which("ffprobe")
-    resolved = resolve_ffprobe(which=which, extra_dirs=extra_dirs, is_exec=is_exec)
+    _which = shutil.which if which is None else which
+    from_path = _which("ffprobe")
+    resolved = resolve_ffprobe(which=_which, extra_dirs=extra_dirs, is_exec=is_exec)
     if resolved is None:
         return "ffprobe"
     if from_path:
@@ -396,7 +399,7 @@ def probe_version_line(ffmpeg_exe: str) -> str:
 
 def probe_toolchain_capabilities(
     *,
-    which: Callable[[str], str | None] = shutil.which,
+    which: Callable[[str], str | None] | None = None,
     extra_dirs: Sequence[str] = HOMEBREW_FFMPEG_FULL_DIRS,
     is_exec: Callable[[Path], bool] = _default_is_exec,
     has_filter_fn: Callable[[str, str], bool] | None = None,
@@ -456,7 +459,7 @@ def probe_toolchain_capabilities(
         except RuntimeError as exc:
             flag_errors.append(f"libass({libass_ff}): {exc}")
     else:
-        flag = default_flag
+        flag = default_flag if libass_ff else None
 
     if flag_errors:
         flag_error = "; ".join(flag_errors)

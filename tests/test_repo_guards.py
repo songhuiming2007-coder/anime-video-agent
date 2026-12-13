@@ -616,7 +616,7 @@ def find_deprecated_ffmpeg_flags(source: str, rel_path: str) -> list[str]:
                 and isinstance(stmt.targets[0], ast.Name)
                 and stmt.targets[0].id == FFMPEG_LEGACY_CONST_TARGET[1]
                 and isinstance(stmt.value, ast.Constant)
-                and isinstance(stmt.value.value, str)
+                and stmt.value.value == "-filter_script:v"
             ):
                 exempt_const_ids.add(id(stmt.value))
             elif (
@@ -624,7 +624,7 @@ def find_deprecated_ffmpeg_flags(source: str, rel_path: str) -> list[str]:
                 and isinstance(stmt.target, ast.Name)
                 and stmt.target.id == FFMPEG_LEGACY_CONST_TARGET[1]
                 and isinstance(stmt.value, ast.Constant)
-                and isinstance(stmt.value.value, str)
+                and stmt.value.value == "-filter_script:v"
             ):
                 exempt_const_ids.add(id(stmt.value))
 
@@ -849,13 +849,19 @@ def find_coreml_provider_literals(source: str, rel_path: str) -> list[str]:
                 hits.append(
                     f"{rel_path}:{node.lineno}: N4 InferenceSession(...) 省略 providers= 参数（默认会尝试非 CPU provider）"
                 )
-            elif isinstance(prov_node, (ast.List, ast.Tuple)):
+            elif not isinstance(prov_node, (ast.List, ast.Tuple)):
+                hits.append(
+                    f"{rel_path}:{node.lineno}: N4 InferenceSession providers 必须显式为字面量列表/元组"
+                    f"（禁止动态表达式绕过 CPUExecutionProvider 约束）"
+                )
+            else:
                 if not prov_node.elts:
                     hits.append(f"{rel_path}:{node.lineno}: N4 InferenceSession providers 列表不得为空")
                 for elt in prov_node.elts:
-                    if isinstance(elt, ast.Constant) and isinstance(elt.value, str) and elt.value != "CPUExecutionProvider":
+                    if not (isinstance(elt, ast.Constant) and elt.value == "CPUExecutionProvider"):
+                        got = repr(elt.value) if isinstance(elt, ast.Constant) else type(elt).__name__
                         hits.append(
-                            f"{rel_path}:{node.lineno}: N4 InferenceSession providers 仅允许 CPUExecutionProvider，实得 {elt.value!r}"
+                            f"{rel_path}:{node.lineno}: N4 InferenceSession providers 仅允许字面量 CPUExecutionProvider，实得 {got}"
                         )
     return hits
 
@@ -893,10 +899,12 @@ def test_deprecated_ffmpeg_flags_checker_self_test() -> None:
         'e = f"-filter_script:{s}"\n'
     )
     bad_in_ffmpeg_env = 'FILTER_SCRIPT_LEGACY = "-filter_script:v"\ncmd = ["ffmpeg", "-vsync", "0"]\n'
+    bad_wrong_exempt = 'FILTER_SCRIPT_LEGACY = "-vsync"\n'
     assert find_deprecated_ffmpeg_flags(ok, "ok.py") == []
     assert find_deprecated_ffmpeg_flags(ok_exempt, "pipeline/ffmpeg_env.py") == []
     assert len(find_deprecated_ffmpeg_flags(bad, "bad.py")) == 5
     assert len(find_deprecated_ffmpeg_flags(bad_in_ffmpeg_env, "pipeline/ffmpeg_env.py")) == 1
+    assert len(find_deprecated_ffmpeg_flags(bad_wrong_exempt, "pipeline/ffmpeg_env.py")) == 1
 
 
 def test_no_deprecated_ffmpeg_flags_in_codebase() -> None:
@@ -1012,9 +1020,11 @@ def test_coreml_provider_checker_self_test() -> None:
         's1 = ort.InferenceSession("m.onnx")\n'
         's2 = ort.InferenceSession("m.onnx", providers=[])\n'
         's3 = InferenceSession("m.onnx", providers=["CUDAExecutionProvider"])\n'
+        's4 = ort.InferenceSession("m.onnx", providers=ort.get_available_providers())\n'
+        's5 = ort.InferenceSession("m.onnx", providers=[prov])\n'
     )
     assert find_coreml_provider_literals(ok, "ok.py") == []
-    assert len(find_coreml_provider_literals(bad, "bad.py")) == 4
+    assert len(find_coreml_provider_literals(bad, "bad.py")) == 6
 
 
 def test_no_coreml_execution_provider_in_codebase() -> None:

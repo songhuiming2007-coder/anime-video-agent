@@ -10,7 +10,7 @@
 仓库依赖按风险特征分为两类，不得混为一谈：
 
 1. **严格上界 / 精确钉死（第一类）**：仅用于存在已实证上游断裂、跨 extra 冲突、外部站点求解器耦合或二进制缓存绑定的依赖。每条约束必须在清单注释与本规程中同时写明**阻塞原因、解除条件、升级后必跑验真命令**。
-2. **可宽容范围（第二类）**：无已知行为耦合的核心库仅声明语义下界（如 `>=1.13`），由 `uv.lock` 锁定复现基线。`pipeline/` 直接导入的第三方包必须显式写入 [`pyproject.toml`](../../pyproject.toml)（或在守卫白名单中注明可选/云端来源），不得隐式依赖传递链。
+2. **可宽容范围（第二类）**：无已知行为耦合的核心库仅声明语义下界（如 `>=1.13`），由 `uv.lock` 锁定复现基线。`pipeline/` 与 `tools/` 直接导入的第三方包必须显式写入 [`pyproject.toml`](../../pyproject.toml)（或在守卫白名单中注明可选/云端来源），不得隐式依赖传递链。
 
 对应机检入口：[`tests/test_repo_guards.py`](../../tests/test_repo_guards.py)（`test_pipeline_direct_third_party_imports_declared_in_pyproject`、`test_pyproject_numpy_upper_bound_and_python_range`、`test_pyproject_crawl_browser_and_desktop_engines_contract`）。
 

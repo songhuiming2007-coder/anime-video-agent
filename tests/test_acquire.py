@@ -1211,7 +1211,7 @@ class TestCmdFetchTwoStageD179:
                     elif ln.startswith("  out=") and cur_dir is not None:
                         (cur_dir / ln.split("=", 1)[1]).write_bytes(b"DATA")
                 return subprocess.CompletedProcess(argv, 0)
-            if argv[0] == "ffmpeg":
+            if Path(argv[0]).name == "ffmpeg":
                 Path(argv[-1]).write_bytes(b"MUXED")
                 return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
             if argv[0] == "curl":
@@ -1222,7 +1222,7 @@ class TestCmdFetchTwoStageD179:
         monkeypatch.setattr(A.subprocess, "run", fake_run)
         assert A.cmd_fetch(["1", "2", "4"]) == 0
         # Stage 1 只启 1 次 yt-dlp，Stage 2 只启 1 次 aria2c，ffmpeg 混流 1 次，curl 1 次
-        assert [c[0] for c in calls] == ["yt-dlp", "aria2c", "ffmpeg", "curl"]
+        assert [Path(c[0]).name for c in calls] == ["yt-dlp", "aria2c", "ffmpeg", "curl"]
         # P1-4：临时目录必须在 incoming/ 同卷下，不落系统内置盘
         assert seen_tmp_parents == [repo]
         assert not list(repo.glob(".ava-yt-batch-*"))
@@ -1323,7 +1323,7 @@ class TestCmdFetchTwoStageD179:
                         if name.startswith("曲目乙"):
                             (cur_dir / f"{name}.aria2").write_bytes(b"CTRL")
                 return subprocess.CompletedProcess(argv, 3)  # aria2c 非零部分失败
-            if argv[0] == "ffmpeg":
+            if Path(argv[0]).name == "ffmpeg":
                 return subprocess.CompletedProcess(argv, 1, stdout="", stderr="mux boom")
             if argv[0] == "yt-dlp":
                 fallback_urls.append(argv[-1])
@@ -1468,4 +1468,23 @@ class TestCmdFetchTwoStageD179:
         assert A.cmd_fetch("1,2") == 1
         out_batch = capsys.readouterr().out
         assert "阶段 1 归因提示" in out_batch and "EJS" in out_batch
+
+        # 3) P1-R2-2 回归：Stage 1 stdout 含 Members/会员视频标题，stderr 为 WARNING EJS 失败 + 通用 ERROR，
+        #    不得因无条件拼接 stdout 把 EJS 故障误归因为登录态缺失
+        def _fail_stage1_members_title(argv, *a, **k):
+            return subprocess.CompletedProcess(
+                argv,
+                1,
+                stdout="[youtube] Downloading webpage: Members Only 会员限定 live\n",
+                stderr=(
+                    "WARNING: [youtube] aaaaaaaaaaa: n challenge solving failed\n"
+                    "ERROR: [youtube] aaaaaaaaaaa: Requested format is not available\n"
+                ),
+            )
+
+        monkeypatch.setattr(A.subprocess, "run", _fail_stage1_members_title)
+        assert A.cmd_fetch("1,2") == 1
+        out_members = capsys.readouterr().out
+        assert "阶段 1 归因提示" in out_members and "EJS" in out_members
+        assert "登录态" not in out_members
 

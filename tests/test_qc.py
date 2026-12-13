@@ -9,6 +9,7 @@ ffmpeg 调用本身不测（要真实片源，按项目约定不进测试）。
 """
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -172,7 +173,7 @@ class TestNoDurationGate:
         import subprocess as sp
 
         def run(cmd, **kw):
-            if cmd[0] == "ffprobe":
+            if Path(cmd[0]).name == "ffprobe":
                 return sp.CompletedProcess(cmd, 0, stdout=f"{dur_s}\n", stderr="")
             if any("loudnorm" in a for a in cmd):
                 return sp.CompletedProcess(
@@ -209,7 +210,7 @@ class TestDetectorFailure:
         import subprocess as sp
 
         def run(cmd, **kw):
-            if cmd[0] == "ffmpeg":
+            if Path(cmd[0]).name == "ffmpeg":
                 return sp.CompletedProcess(cmd, 1, stdout="",
                                            stderr="  [Parsed_blackdetect] 检测失败细节")
             return sp.CompletedProcess(cmd, 0, stdout="60.0\n", stderr="")
@@ -332,7 +333,7 @@ class TestSilenceExempt:
         video.write_text("stub", encoding="utf-8")
 
         def fake_run(cmd, **kw):
-            if cmd[0] == "ffprobe":
+            if Path(cmd[0]).name == "ffprobe":
                 return sp.CompletedProcess(cmd, 0, stdout="27.22\n", stderr="")
             if any("loudnorm" in a for a in cmd):
                 err = (
@@ -388,7 +389,7 @@ class TestQcPerfMerging:
         ff_cmds: list[list[str]] = []
 
         def fake_run(cmd, **kw):
-            if cmd[0] == "ffprobe":
+            if Path(cmd[0]).name == "ffprobe":
                 return sp.CompletedProcess(cmd, 0, stdout="120.0\n", stderr="")
             ff_cmds.append(cmd)
             if any("loudnorm" in a for a in cmd):
@@ -567,7 +568,7 @@ class TestSilenceDetectionAndProfileWhitelist:
         )
 
         def fake_run(cmd, **kw):
-            if cmd[0] == "ffprobe":
+            if Path(cmd[0]).name == "ffprobe":
                 return sp.CompletedProcess(cmd, 0, stdout="100.0\n", stderr="")
             if any("silencedetect" in a for a in cmd):
                 err = (

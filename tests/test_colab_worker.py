@@ -180,6 +180,7 @@ def test_try_install_flash_attn_wheel_精确轮子走only_binary否则秒级跳�
         def __exit__(self, *_args):
             self.close()
 
+    monkeypatch.setattr(colab_worker.shutil, "which", lambda name: "/usr/bin/uv" if name == "uv" else None)
     monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=8.0: _FakeResp(release_payload))
 
     # 1. 匹配到轮子（L4 + CUDA 12.8 + torch 2.8）→ --only-binary :all: 安装并校验
@@ -268,6 +269,7 @@ def test_ensure_colab_flash_attn_回滚损坏清理与T4降级(monkeypatch, tmp_
             return subprocess.CompletedProcess(cmd, 1, "", "ImportError: undefined symbol")
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
+    monkeypatch.setattr(colab_worker.shutil, "which", lambda name: "/usr/bin/uv" if name == "uv" else None)
     monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=8.0: _FakeResp(release_payload))
     monkeypatch.setattr(subprocess, "run", _run_verify_fail)
     assert colab_worker.ensure_colab_flash_attn(venv_py) == (False, False)

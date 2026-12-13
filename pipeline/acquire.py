@@ -1347,7 +1347,7 @@ def _fetch_youtube_batch(
             sys.stdout.write(proc1.stdout)
         if proc1.stderr:
             sys.stderr.write(proc1.stderr)
-        stage1_hint = _ytdlp_error_hint((proc1.stderr or "") + "\n" + (proc1.stdout or "")) if proc1.returncode != 0 else ""
+        stage1_hint = _ytdlp_error_hint(proc1.stderr or proc1.stdout or "") if proc1.returncode != 0 else ""
         if stage1_hint:
             print(f"  阶段 1 归因提示{stage1_hint}")
 

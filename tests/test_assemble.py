@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 
 from pipeline import assemble as asm
-from pipeline import paths
+from pipeline import ffmpeg_env, paths
 
 EGOIST_PROBE = [
     {"codec_name": "h264", "profile": "High", "codec_type": "video", "width": 1920, "height": 1080,
@@ -75,7 +75,7 @@ def table(rows: list[tuple[str, str]], collection: str | None = "00-合集") -> 
 
 
 def ffmpeg(*args: str) -> None:
-    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", *args], check=True)
+    subprocess.run([ffmpeg_env.ffmpeg_cmd_name(), "-y", "-loglevel", "error", *args], check=True)
 
 
 def _ensure_test_hud_fonts(root: Path) -> None:
@@ -198,7 +198,7 @@ class Rec:
         return asm.default_runner(argv, capture=capture)
 
     def ffmpeg_calls(self) -> list[list[str]]:
-        return [c for c in self.calls if c[0] == "ffmpeg"]
+        return [c for c in self.calls if c and Path(c[0]).name == "ffmpeg"]
 
 
 def tree(d: Path) -> dict[str, tuple[int, int]]:
@@ -215,21 +215,38 @@ def run_main(argv: list[str], rec: Rec) -> int:
 def test_黄金_三条ffmpeg命令与assemble_sh逐token相同() -> None:
     """期望 argv 由 assemble.sh 的 gen_card / trim_tail 原文把 ffmpeg 换成打印桩跑出（施工记录有据），路径换成占位。"""
     b = asm.base_from(EGOIST_PROBE)
-    assert asm.card_argv(Path("COVER"), Path("CARDOUT"), b) == [
-        "ffmpeg", "-y", "-loglevel", "error", "-loop", "1", "-t", "3", "-i", "COVER", "-f", "lavfi", "-t", "3",
+    card = asm.card_argv(Path("COVER"), Path("CARDOUT"), b)
+    assert Path(card[0]).name == "ffmpeg" and card[1:] == [
+        "-y", "-loglevel", "error", "-loop", "1", "-t", "3", "-i", "COVER", "-f", "lavfi", "-t", "3",
         "-i", "anullsrc=r=48000:cl=mono", "-map", "0:v", "-map", "1:a", "-vf",
         "scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,fps=24000/1001,format=yuv420p,"
         "fade=t=in:st=0:d=0.5,fade=t=out:st=2.50:d=0.5",
         "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-color_range", "tv",
         "-c:a", "aac", "-b:a", "192k", "-ac", "1", "-ar", "48000", "-shortest", "CARDOUT"]
     for cut, st in (("889.53", "888.53"), ("866.74", "865.74")):
-        assert asm.trim_argv(Path("SRC"), Path("TRIMOUT"), cut, b) == [
-            "ffmpeg", "-y", "-loglevel", "error", "-ss", "0", "-to", cut, "-i", "SRC",
+        trim = asm.trim_argv(Path("SRC"), Path("TRIMOUT"), cut, b)
+        assert Path(trim[0]).name == "ffmpeg" and trim[1:] == [
+            "-y", "-loglevel", "error", "-ss", "0", "-to", cut, "-i", "SRC",
             "-vf", f"fade=t=out:st={st}:d=1.0", "-af", f"afade=t=out:st={st}:d=1.0",
             "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p", "-color_range", "tv",
             "-r", "24000/1001", "-c:a", "aac", "-b:a", "192k", "-ac", "1", "-ar", "48000", "TRIMOUT"]
-    assert asm.concat_argv(Path("LIST"), Path("OUT")) == [
-        "ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", "LIST", "-c", "copy", "OUT"]
+    cat = asm.concat_argv(Path("LIST"), Path("OUT"))
+    assert Path(cat[0]).name == "ffmpeg" and cat[1:] == [
+        "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", "LIST", "-c", "copy", "OUT"]
+
+
+def test_rec_ffmpeg_calls_识别keg_only绝对路径不漏筛() -> None:
+    """P1-R2-1 回归：混装 FFmpeg 9 + keg-only ffmpeg-full 时绝对路径调用不得被 Rec.ffmpeg_calls 漏筛。"""
+    rec = Rec()
+    rec.calls = [
+        ["/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg", "-y", "part1_trimmed.mp4"],
+        ["/opt/homebrew/opt/ffmpeg-full/bin/ffprobe", "-v", "error", "in.mp4"],
+        ["ffmpeg", "-y", "card_part1.mp4"],
+    ]
+    assert rec.ffmpeg_calls() == [
+        ["/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg", "-y", "part1_trimmed.mp4"],
+        ["ffmpeg", "-y", "card_part1.mp4"],
+    ]
 
 
 def test_末卷也可余韵N秒() -> None:
@@ -404,7 +421,7 @@ def test_replace_自证失败_旧成片不变(root: Path) -> None:
     _final(p).write_bytes(b"OLD")
 
     def longer(argv):   # 临时成片的时长比部件之和多 0.2 s
-        if argv[0] == "ffprobe" and argv[-1].endswith(asm.TMP_FINAL):
+        if Path(argv[0]).name == "ffprobe" and argv[-1].endswith(asm.TMP_FINAL):
             real = asm.default_runner(argv)
             return subprocess.CompletedProcess(argv, 0, f"{float(real.stdout) + 0.2}\n", "")
         return None
@@ -435,7 +452,7 @@ def test_输入指纹_总装途中某卷被改_退1(root: Path) -> None:
     p = make_project(root)
 
     def touch_during_concat(argv):
-        if argv[0] == "ffmpeg" and "concat" in argv:
+        if Path(argv[0]).name == "ffmpeg" and "concat" in argv:
             src = p / "02-b" / "05-final.mp4"
             st = src.stat()
             os.utime(src, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
@@ -449,7 +466,7 @@ def test_签名不一致_退1_不拼接(root: Path, capsys: pytest.CaptureFixtur
     p = make_project(root)
 
     def bad_card(argv):
-        if argv[0] == "ffprobe" and "stream=" + ",".join(asm.SIG_FIELDS) in argv and argv[-1].endswith("card_part2.mp4"):
+        if Path(argv[0]).name == "ffprobe" and "stream=" + ",".join(asm.SIG_FIELDS) in argv and argv[-1].endswith("card_part2.mp4"):
             streams = [dict(s, pix_fmt="yuvj420p") if s["codec_type"] == "video" else dict(s, channels=2)
                        for s in json.loads(asm.default_runner(argv).stdout)["streams"]]
             return subprocess.CompletedProcess(argv, 0, json.dumps({"streams": streams}), "")
@@ -724,7 +741,7 @@ def _make_gop_video(dest: Path, seconds: float, *, b_frames: int = 0, src_expr: 
 
 def _probe_pkt_total(path: Path) -> int:
     out = subprocess.check_output(
-        ["ffprobe", "-v", "error", "-count_packets", "-select_streams", "v:0",
+        [ffmpeg_env.ffprobe_cmd_name(), "-v", "error", "-count_packets", "-select_streams", "v:0",
          "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", str(path)],
         text=True,
     )
@@ -898,7 +915,7 @@ class TestSmartSplice:
         (p / "00-project.md").write_text(table([("01-a", "余韵1秒")]), encoding="utf-8")
 
         def fail_head_copy(argv: list[str]):
-            if argv[0] == "ffmpeg" and any("w0_head.mp4" in a for a in argv):
+            if Path(argv[0]).name == "ffmpeg" and any("w0_head.mp4" in a for a in argv):
                 return subprocess.CompletedProcess(argv, 1, "", "simulated head copy failure")
             return None
 
@@ -1387,7 +1404,7 @@ class TestPerfV2P5:
         vost_dts_warnings: list[str] = []
 
         def capture_warnings(argv: list[str]):
-            if argv[0] == "ffmpeg" and "-loglevel" in argv:
+            if Path(argv[0]).name == "ffmpeg" and "-loglevel" in argv:
                 a = list(argv)
                 a[a.index("-loglevel") + 1] = "warning"
                 res = asm.default_runner(a)
@@ -1440,10 +1457,10 @@ class TestPerfV2P5:
 
         def verify_overlap(argv: list[str]):
             nonlocal overlapped
-            if argv[0] == "ffmpeg" and argv[-1].endswith("card_part1.mp4"):
+            if Path(argv[0]).name == "ffmpeg" and argv[-1].endswith("card_part1.mp4"):
                 overlapped = part2_started.wait(timeout=2.0)
                 part2_done.wait(timeout=4.0)
-            elif argv[0] == "ffmpeg" and argv[-1].endswith("card_part2.mp4"):
+            elif Path(argv[0]).name == "ffmpeg" and argv[-1].endswith("card_part2.mp4"):
                 part2_started.set()
                 res = asm.default_runner(argv)
                 part2_done.set()
@@ -1528,12 +1545,12 @@ class TestPerfV2P5:
         part1_hud_checked = threading.Event()
 
         def fail_part2_and_sync(argv: list[str]):
-            if argv[0] == "ffmpeg" and argv[-1].endswith("card_part2.mp4"):
+            if Path(argv[0]).name == "ffmpeg" and argv[-1].endswith("card_part2.mp4"):
                 # 等卷 1 走到 _prepare_hud_reburn 探测净顶条后再触发卷 2 失败，测试取消拦截卷 1 重绘 + 卷 3
                 part1_hud_checked.wait(timeout=3.0)
                 part2_failed.set()
                 return subprocess.CompletedProcess(argv, 1, "", "simulated part2 card failure")
-            if argv[0] == "ffprobe" and argv[-1].endswith("hud_clean_top.mp4"):
+            if Path(argv[0]).name == "ffprobe" and argv[-1].endswith("hud_clean_top.mp4"):
                 res = asm.default_runner(argv)
                 part1_hud_checked.set()
                 part2_failed.wait(timeout=3.0)
@@ -1577,7 +1594,7 @@ class TestPerfV2P5:
         def run_slow() -> None:
             # 真实慢速 ffmpeg 进程（模拟兄弟卷正在重编），应被 abort() 立即 terminate
             box.append(runner([
-                "ffmpeg", "-nostdin", "-v", "error", "-re",
+                ffmpeg_env.ffmpeg_cmd_name(), "-nostdin", "-v", "error", "-re",
                 "-f", "lavfi", "-i", "testsrc=size=160x90:rate=24:d=10", "-f", "null", "-",
             ]))
 
@@ -1592,7 +1609,7 @@ class TestPerfV2P5:
         assert elapsed < 2.0, f"兄弟 ffmpeg 未被及时终止，耗时 {elapsed:.2f}s"
         assert box and box[0].returncode != 0
         # 取消后再次提交不会再启动新子进程
-        after = runner(["ffmpeg", "-version"])
+        after = runner([ffmpeg_env.ffmpeg_cmd_name(), "-version"])
         assert after.returncode != 0 and "cancelled" in after.stderr
 
     def test_自证硬解失败回退软解复核_假硬解故障放行_真坏片定罪(self, root: Path) -> None:
@@ -1603,7 +1620,7 @@ class TestPerfV2P5:
         logs_a: list[str] = []
 
         def quirk_hwdec(argv: list[str]):
-            if argv[0] == "ffmpeg" and "-hwaccel" in argv and "videotoolbox" in argv:
+            if Path(argv[0]).name == "ffmpeg" and "-hwaccel" in argv and "videotoolbox" in argv:
                 return subprocess.CompletedProcess(argv, 1, "", "VTDecompressionSession quirk error")
             return None
 

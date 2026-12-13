@@ -95,7 +95,7 @@ class TestNextKey:
 
 def test_ao3_still_argv_四样锁死():
     argv = A.still_argv(Path("in.png"), Path("out.mp4"))
-    assert argv[0] == "ffmpeg" and argv[-1] == "out.mp4"
+    assert Path(argv[0]).name == "ffmpeg" and argv[-1] == "out.mp4"
     assert "-an" in argv
     assert argv[argv.index("-pix_fmt") + 1] == "yuv420p"
     assert argv[argv.index("-r") + 1] == A.STILL_FPS

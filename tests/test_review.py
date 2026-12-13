@@ -21,7 +21,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from pipeline import align, review
+from pipeline import align, ffmpeg_env, review
 from pipeline.review import (
     REVIEW_BATCH_GAP_S,
     REVIEW_BATCH_MAX_SPAN_S,
@@ -608,7 +608,7 @@ class TestBatchCmdAndMatching:
     def test_build_single_cmd_keeps_scale_and_quality(self, tmp_path):
         out = tmp_path / "one.jpg"
         cmd = _build_single_cmd("/vid/ep01.mkv", 12.3456, out)
-        assert cmd[:4] == ["ffmpeg", "-nostdin", "-v", "error"]
+        assert Path(cmd[0]).name == "ffmpeg" and cmd[1:4] == ["-nostdin", "-v", "error"]
         assert cmd[cmd.index("-ss") + 1] == "12.346"
         assert cmd[cmd.index("-i") + 1] == "/vid/ep01.mkv"
         assert cmd[cmd.index("-map") + 1] == "0:V:0"
@@ -836,7 +836,7 @@ class TestBatchExtractionEndToEnd:
         orig_build = review._build_batch_cmd
         monkeypatch.setattr(
             review, "_build_batch_cmd",
-            lambda b, pat: ["ffmpeg", "-nostdin", "-v", "error", "-invalid_option_force_fail"],
+            lambda b, pat: [ffmpeg_env.ffmpeg_cmd_name(), "-nostdin", "-v", "error", "-invalid_option_force_fail"],
         )
         _extract_thumb_batch(batch_a)
         monkeypatch.setattr(review, "_build_batch_cmd", orig_build)
