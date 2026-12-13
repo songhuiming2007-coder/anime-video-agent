@@ -361,6 +361,43 @@ class TestConditionalRouting:
         assert Path("docs/runbook/cloud-autodl.md") in docs_auto
         assert Path("docs/runbook/cloud-colab.md") not in docs_auto
 
+    def test_tts_backend_routes_real_cloud_config_keys(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """回归：cloud switch 实写 cloud.local.json["active_provider"]、cloud.json 实写 "provider"；
+        assembly 必须识别这两个正式键（而非仅旧测试键 default_provider）。"""
+        monkeypatch.delenv("AVA_CLOUD_PROVIDER", raising=False)
+        root = _make_cond_repo(tmp_path)
+        ep = root / "data" / "episodes" / "ep1"
+        ep.mkdir(parents=True)
+        (ep / "01-topic.md").write_text("番: 春物\n类型: 杂谈\n配音: 云端\n", encoding="utf-8")
+
+        # 1. cloud.json["provider"] = "colab" → 注入 colab 手册
+        (root / "config" / "cloud.json").write_text(json.dumps({"provider": "colab"}), encoding="utf-8")
+        docs_global = resolve_step_docs("pipeline", "03", root=root, ep_dir=ep)
+        assert Path("docs/runbook/cloud-colab.md") in docs_global
+        assert Path("docs/runbook/cloud-autodl.md") not in docs_global
+
+        # 2. cloud.local.json["active_provider"] 覆盖 cloud.json["provider"]
+        (root / "config" / "cloud.local.json").write_text(json.dumps({"active_provider": "autodl"}), encoding="utf-8")
+        docs_local_auto = resolve_step_docs("pipeline", "03", root=root, ep_dir=ep)
+        assert Path("docs/runbook/cloud-autodl.md") in docs_local_auto
+        assert Path("docs/runbook/cloud-colab.md") not in docs_local_auto
+
+        # 3. active_provider = "colab-drive" 归入 colab 手册桶
+        (root / "config" / "cloud.local.json").write_text(
+            json.dumps({"active_provider": "colab-drive"}), encoding="utf-8"
+        )
+        docs_drive = resolve_step_docs("pipeline", "03", root=root, ep_dir=ep)
+        assert Path("docs/runbook/cloud-colab.md") in docs_drive
+        assert Path("docs/runbook/cloud-autodl.md") not in docs_drive
+
+        # 4. 环境变量优先级最高
+        monkeypatch.setenv("AVA_CLOUD_PROVIDER", "autodl")
+        docs_env = resolve_step_docs("pipeline", "03", root=root, ep_dir=ep)
+        assert Path("docs/runbook/cloud-autodl.md") in docs_env
+        assert Path("docs/runbook/cloud-colab.md") not in docs_env
+
     def test_step_035_defers_04_clips_until_approved(self, tmp_path: Path) -> None:
         root = _make_cond_repo(tmp_path)
         ep = root / "data" / "episodes" / "ep1"

@@ -131,6 +131,49 @@ def resolve_provider(
         raise ValueError(f"不支持的云算力后端 {provider!r}，可选: {', '.join(VALID_PROVIDERS)}")
     return provider
 
+
+def detect_active_cloud_provider(
+    config_dir: Path | None = None,
+    *,
+    global_cfg: Mapping[str, Any] | None = None,
+) -> str:
+    """只读探测当前激活的云端算力后端（单源供 assembly / asr / vindex 共用，绝不读凭据值）。
+
+    优先级与 `resolve_provider` 同源：
+    `AVA_CLOUD_PROVIDER` > `cloud.local.json["active_provider"]`（兼容旧键 `default_provider`）
+    > `cloud.json["provider"]`（兼容旧键 `default_provider`）> `"autodl"`。
+    """
+    env_p = os.environ.get("AVA_CLOUD_PROVIDER", "").strip().lower()
+    if env_p in VALID_PROVIDERS:
+        return env_p
+    cfg_dir = config_dir if config_dir is not None else paths.CONFIG
+    local_p = cfg_dir / "cloud.local.json"
+    if local_p.is_file():
+        try:
+            ldata = json.loads(local_p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            ldata = None
+        if isinstance(ldata, dict):
+            for key in ("active_provider", "default_provider"):
+                prov = str(ldata.get(key) or "").strip().lower()
+                if prov in VALID_PROVIDERS:
+                    return prov
+    gdata: Mapping[str, Any] | None = global_cfg
+    if gdata is None:
+        global_p = cfg_dir / "cloud.json"
+        if global_p.is_file():
+            try:
+                loaded = json.loads(global_p.read_text(encoding="utf-8"))
+                gdata = loaded if isinstance(loaded, dict) else None
+            except (OSError, json.JSONDecodeError):
+                gdata = None
+    if isinstance(gdata, Mapping):
+        for key in ("provider", "default_provider"):
+            prov = str(gdata.get(key) or "").strip().lower()
+            if prov in VALID_PROVIDERS:
+                return prov
+    return "autodl"
+
 def provider_settings(cfg_global: dict, provider: str | None = None) -> dict[str, Any]:
     """合并顶层 cloud.json 与 providers.<provider> 配置（纯函数）。"""
     p = provider or str(cfg_global.get("provider") or "autodl")

@@ -159,26 +159,9 @@ PRIMARY_ORDER = ("sensevoice_cuda", "whisper_large_v3_cuda", "mlx_whisper_local"
 
 
 def _active_cloud_provider() -> str:
-    env_p = os.environ.get("AVA_CLOUD_PROVIDER", "").strip()
-    if env_p:
-        return env_p
-    local_cfg = paths.CONFIG / "cloud.local.json"
-    if local_cfg.is_file():
-        try:
-            data = json.loads(local_cfg.read_text(encoding="utf-8"))
-            if data.get("active_provider"):
-                return str(data["active_provider"])
-        except Exception:
-            pass
-    global_cfg = paths.CONFIG / "cloud.json"
-    if global_cfg.is_file():
-        try:
-            data = json.loads(global_cfg.read_text(encoding="utf-8"))
-            if data.get("provider"):
-                return str(data["provider"])
-        except Exception:
-            pass
-    return "autodl"
+    from .cloud.config import detect_active_cloud_provider
+
+    return detect_active_cloud_provider(paths.CONFIG)
 
 
 def cloud_model_dir(repo_id: str, default_dir: str) -> str:

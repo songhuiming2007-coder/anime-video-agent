@@ -96,23 +96,10 @@ def _is_stop_035_approved(ep_dir: Path | str | None) -> bool:
 
 def _active_cloud_provider(root: Path | None = None) -> str:
     """只读探测当前激活云端后端（`autodl` / `colab` / `colab-drive`），绝不读取凭据值。"""
-    env_p = os.environ.get("AVA_CLOUD_PROVIDER", "").strip().lower()
-    if env_p in ("autodl", "colab", "colab-drive"):
-        return env_p
-    base = Path(root or paths.ROOT)
-    for rel in ("config/cloud.local.json", "config/cloud.json"):
-        p = base / rel
-        if not p.is_file():
-            continue
-        try:
-            data = json.loads(p.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        if isinstance(data, dict):
-            prov = str(data.get("default_provider") or "").strip().lower()
-            if prov in ("autodl", "colab", "colab-drive"):
-                return prov
-    return "autodl"
+    from pipeline.cloud.config import detect_active_cloud_provider
+
+    cfg_dir = (Path(root) / "config") if root is not None else paths.CONFIG
+    return detect_active_cloud_provider(cfg_dir)
 
 
 def _tts_backend_bucket(ep_dir: Path | str | None, root: Path | None = None) -> str:

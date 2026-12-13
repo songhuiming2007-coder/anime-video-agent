@@ -968,18 +968,9 @@ def captions_path(anime: str, key: str, out_dir: Path = VINDEX_DIR) -> Path:
 
 
 def _active_cloud_provider(cf: dict) -> str:
-    env_p = os.environ.get("AVA_CLOUD_PROVIDER", "").strip()
-    if env_p:
-        return env_p
-    lp = paths.CONFIG / "cloud.local.json"
-    if lp.is_file():
-        try:
-            ldata = json.loads(lp.read_text(encoding="utf-8"))
-            if ldata.get("active_provider"):
-                return str(ldata["active_provider"])
-        except Exception:
-            pass
-    return str(cf.get("provider") or "autodl")
+    from .cloud.config import detect_active_cloud_provider
+
+    return detect_active_cloud_provider(paths.CONFIG, global_cfg=cf)
 
 
 def caption_model_ref() -> str:
