@@ -20,7 +20,7 @@
 | [真人电影、电视剧与纪录片扩展改造计划](2026-12-10-live-action-film-doc-upgrade.md) | — | ADR-0003, ADR-0007, ADR-0010, ADR-0013, ADR-0015, ADR-0022 | M1–M4 已施工·机检通过（M4 文档人审已过，M1–M3 待真机验收） |
 | [工作流速度与交互响应二期提速计划（Perf v2）](2026-12-12-workflow-speed-perf-v2.md) | — | ADR-0001, ADR-0002, ADR-0016, ADR-0017, ADR-0019, ADR-0020 | P1–P6 已施工·机检通过（待真机验收） |
 | [依赖向前适配专项治理方案](2026-12-13-dep-forward-compat.md) | D184, N4, N11 | ADR-0001, ADR-0002, ADR-0003, ADR-0006, ADR-0014, ADR-0021 | 阶段 A–F 已施工·机检通过（待独立 Review 与文档人审） |
-| [代码膨胀后的可维护性专项治理诊断与分期方案](2026-12-13-maintainability-governance.md) | N1, N4, D26 | ADR-0003, ADR-0014, ADR-0015, ADR-0018, ADR-0020, ADR-0021, ADR-0022, ADR-0024, ADR-0025, ADR-0030 | P0 已施工并完成红队整改·机检通过（待二审与文档人审） |
+| [代码膨胀后的可维护性专项治理诊断与分期方案](2026-12-13-maintainability-governance.md) | N1, N4, D26 | ADR-0003, ADR-0014, ADR-0015, ADR-0018, ADR-0020, ADR-0021, ADR-0022, ADR-0024, ADR-0025, ADR-0030 | P0 已二审 PASS·文档人审通过并合入 main（P1/P2 待排期） |
 | [EGOIST 素材池快照（归档引用）](archive/2026-09-11-egoist-pool-notes.md) | — | — | 被 `skills/acquire-assets/SKILL.md` 引用的历史快照 |
 
 ---

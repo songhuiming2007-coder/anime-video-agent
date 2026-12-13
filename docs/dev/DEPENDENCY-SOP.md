@@ -55,7 +55,7 @@
   - Homebrew 自 FFmpeg 9 起将 `libass` 移入 keg-only 的 `ffmpeg-full`；当 `PATH` 缺失 `ffmpeg`/`ffprobe` 或 `PATH` 中的 `ffmpeg` 缺少 `ass` 滤镜时，Python 侧 `ffmpeg_env` 与 [`pipeline/preflight.sh`](../../pipeline/preflight.sh) 自动回落探测 `/opt/homebrew/opt/ffmpeg-full/bin`（Apple Silicon）与 `/usr/local/opt/ffmpeg-full/bin`（Intel macOS）；桌面端 `desktop/src/host/spawner.ts` 仅面向 Apple Silicon（`mac arm64`）打包，故 `homebrewPath` 仅纳入 `/opt/homebrew/opt/ffmpeg-full/bin` 与 `/opt/homebrew/bin`。
   - 多版本混装场景（`PATH` 默认 `ffmpeg` 缺 `libass` 而 `ffmpeg-full` 提供 `libass`）下，`probe_toolchain_capabilities()` 对非字幕路径 `default_ff` 与字幕路径 `libass_ff` 分别验真，禁止单边探针掩盖另一侧缺失滤镜或脚本参数故障。
   - 滤镜帮助探测免疫首行 Fontconfig / dyld 前导警告；滤镜脚本参数通过 1 帧 `lavfi` 真测优先选用 `-/filter:v`，仅老版 FFmpeg 回落 `-filter_script:v`；源码（仅精确豁免 `pipeline/ffmpeg_env.py` 顶层常量 `FILTER_SCRIPT_LEGACY`）禁止硬编码 `-vsync`、`-filter_script`、`-filter_complex_script`（由 `test_no_deprecated_ffmpeg_flags_in_codebase` 拦截）。
-  - `loudnorm`（含 `render.py`、`qc.py`、`bgm.py`）与 `blackdetect` stderr 解析统一经 `ffmpeg_env.extract_loudnorm_json`（支持嵌套 JSON、校必需键集、多块取尾）与 `ffmpeg_env.parse_blackdetect`。
+  - `loudnorm`（含 `render/audio.py`、`qc.py`、`bgm.py`）与 `blackdetect` stderr 解析统一经 `ffmpeg_env.extract_loudnorm_json`（支持嵌套 JSON、校必需键集、多块取尾）与 `ffmpeg_env.parse_blackdetect`。
 - **`openrsync` / `ssh`**：`pipeline/cloud/transport.py` 所有文本子进程统一显式声明 `encoding="utf-8", errors="replace"`，避免 macOS `openrsync` 输出中文路径时抛 `UnicodeDecodeError`（`D184`）。
 - **工具链自检入口**：
   - 核心自检：`./pipeline/preflight.sh`（检查 `data/`、`ffmpeg`+`libass`、`ffprobe`、`python3`、`fc-match`）。

@@ -372,7 +372,7 @@ def probe_episode(ep_dir: Path, index_dir: Path = INDEX_DIR, n: int = 8) -> Path
     """对已标注（label 非 null）的段生成复核工作单 `04-recheck-worklist.md`。
 
     对每个有 label 的段：`parse_shots` 取该段 → `_rerun_candidates` 复现机器候选
-    序列 → 取前 n 个 → 每个候选造伪 clip、调 `review._frames`（复用，不重写 ffmpeg
+    序列 → 取前 n 个 → 每个候选造伪 clip、调 `review.extract_frames`（复用，不重写 ffmpeg
     逻辑）抽三帧、取同集相邻单元的文本当上下文 → 写进工作单。
 
     同时写 `04-recheck-candidates.json`：记录每段每个候选的 (season, episode,

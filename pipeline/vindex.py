@@ -765,7 +765,7 @@ def parse_episode_key(key: str) -> tuple[int | None, int]:
 def key_of(u: "Shot") -> str:
     """检索命中的集键：番剧 `SxxEyy`、素材池 `SPxx`。
 
-    走 `shots._key` 而不是在这里再写一遍格式——两处各写一份的下场是
+    走 `shots.episode_key` 而不是在这里再写一遍格式——两处各写一份的下场是
     某天其中一处改了（比如 SP 改成三位数），另一处静默按旧格式找文件。
     """
     return shots.episode_key(u.season, u.episode)

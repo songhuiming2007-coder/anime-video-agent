@@ -2,7 +2,7 @@
 
 > 对应问题单：`N1`（WD tagger 保留红线）、`N4`（ONNX 固定 CPU）、`D26`（`SPEED_WORDS` 暂缓保留）  
 > 关联 ADR：`ADR-0003`、`ADR-0014`、`ADR-0015`、`ADR-0018`、`ADR-0020`、`ADR-0021`、`ADR-0022`、`ADR-0024`、`ADR-0025`、`ADR-0030`  
-> 状态：P0 已施工并完成红队整改·机检通过，待二审与文档人审（worktree 分支 `refactor/maintainability`，基线 `main` `0b10c48`，2026-12-13）
+> 状态：P0 已二审 PASS·文档人审通过并合入 `main`（P1/P2 待排期；基线 `0b10c48`，2026-12-13）
 
 ---
 
