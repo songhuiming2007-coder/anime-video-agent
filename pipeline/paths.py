@@ -37,10 +37,11 @@ os.environ.setdefault("HF_HUB_CACHE", str(Path(os.environ["HF_HOME"]) / "hub"))
 # hub 的功能。晚于它们 import 本模块等于什么都没做，而且不会报错，模型安安静静写进内置盘。
 # 2026-07-29 就这么漏了 2.6G（whisper 在内置盘重下了一份）。这里把静默泄漏变成当场报错。
 _hf = sys.modules.get("huggingface_hub.constants")
-if _hf is not None and os.path.normpath(str(_hf.HF_HUB_CACHE)) != \
+_hf_cache = getattr(_hf, "HF_HUB_CACHE", None) if _hf is not None else None
+if _hf_cache is not None and os.path.normpath(str(_hf_cache)) != \
         os.path.normpath(os.environ["HF_HUB_CACHE"]):
     raise SystemExit(
-        f"FAIL huggingface_hub 的缓存已被钉在 {_hf.HF_HUB_CACHE}，再设 HF_HOME 无效，"
+        f"FAIL huggingface_hub 的缓存已被钉在 {_hf_cache}，再设 HF_HOME 无效，"
         f"模型会写错位置。\n"
         f"     把 `from . import paths` 挪到该文件所有第三方 import 的前面。"
     )

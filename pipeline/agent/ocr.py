@@ -47,7 +47,14 @@ def recognize(png: bytes) -> str:
         img = Path(d) / "shot.png"
         img.write_bytes(png)
         try:
-            r = subprocess.run([swift, str(SCRIPT), str(img)], capture_output=True, text=True, timeout=TIMEOUT_S)
+            r = subprocess.run(
+                [swift, str(SCRIPT), str(img)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=TIMEOUT_S,
+            )
         except subprocess.TimeoutExpired:
             raise ValueError(f"截图文字识别超时（{TIMEOUT_S} s）") from None
     if r.returncode != 0:

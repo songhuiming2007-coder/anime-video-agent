@@ -3,6 +3,10 @@
 import Foundation
 import Vision
 
+guard CommandLine.arguments.count >= 2 else {
+    FileHandle.standardError.write("用法：swift ocr_vision.swift <图片路径>\n".data(using: .utf8)!)
+    exit(2)
+}
 let url = URL(fileURLWithPath: CommandLine.arguments[1])
 guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
       let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else {

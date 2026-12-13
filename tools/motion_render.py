@@ -1733,7 +1733,13 @@ def main() -> int:
     )
     n = frame_count(duration)
 
-    from playwright.sync_api import sync_playwright
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError as exc:
+        fail(
+            f"缺少 playwright（{exc}）：请先执行 `uv sync --extra browser` 或 `uv sync --extra crawl`，"
+            "再安装浏览器内核 `uv run playwright install chromium`"
+        )
 
     # 模式 3：关键帧与自动接触表
     if a.stills:

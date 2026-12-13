@@ -404,7 +404,7 @@ def _metrics(p: Path) -> dict | None:
     sat = float(np.mean(np.where(mx > 0, (mx - mn) / np.maximum(mx, 1e-6), 0.0)))
 
     # dHash：缩到 9x8 比较左右相邻像素，得 64 位。同一个镜头的相邻帧哈希几乎相同。
-    small = np.asarray(im.convert("L").resize((9, 8), Image.BILINEAR), dtype=np.float32)
+    small = np.asarray(im.convert("L").resize((9, 8), Image.Resampling.BILINEAR), dtype=np.float32)
     bits = (small[:, 1:] > small[:, :-1]).flatten()
     return {"bright": float(g.mean()), "sharp": float(lap.var()),
             "sat": sat, "hash": np.packbits(bits)}

@@ -4129,6 +4129,46 @@ class TestMultiSlotShardedTtsD178:
         assert "manifest.shard-2-of-2.json" in cmd and "seg-02.wav" in cmd
         assert cmd[-2] == "host:/r/03-audio/"
 
+    def test_D184_run_rsync与_ssh容忍openrsync非法UTF8字节不抛异常(self, tmp_path, monkeypatch):
+        """D184：macOS openrsync 输出中文路径时可能吐出非标准 UTF-8 字节，run_rsync/_ssh 不得抛 UnicodeDecodeError。"""
+        import subprocess
+        import sys
+
+        fake_bin = tmp_path / "bin"
+        fake_bin.mkdir()
+        script = (
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "sys.stdout.buffer.write(b'sending \\xe4\\xb8\\xad\\x80\\xff.json\\n')\n"
+            "sys.stderr.buffer.write(b'warn \\xfe\\x81\\n')\n"
+        )
+        for name in ("rsync", "ssh"):
+            exe = fake_bin / name
+            exe.write_text(script, encoding="utf-8")
+            exe.chmod(0o755)
+
+        monkeypatch.setenv("PATH", f"{fake_bin}:{os.environ.get('PATH', '')}")
+        monkeypatch.setattr(cloud, "ssh_config_file", lambda: tmp_path / "no_ssh_config")
+
+        r_sync = cloud.run_rsync("/src/", "host:/dst/")
+        assert r_sync.returncode == 0
+        assert "\ufffd" in r_sync.stdout and "\ufffd" in r_sync.stderr
+
+        r_ssh = cloud._ssh("echo ok", host="autodl", check=True)
+        assert r_ssh.returncode == 0
+        assert "\ufffd" in r_ssh.stdout and "\ufffd" in r_ssh.stderr
+
+        # 同时核对参数契约（防仅靠 locale 巧合通过）
+        seen_kw: list[dict] = []
+        monkeypatch.setattr(
+            subprocess, "run",
+            lambda cmd, **kw: (seen_kw.append(kw) or subprocess.CompletedProcess(cmd, 0, "", "")),
+        )
+        cloud.run_rsync("a", "b")
+        cloud._ssh("true")
+        for kw in seen_kw:
+            assert kw.get("encoding") == "utf-8" and kw.get("errors") == "replace"
+
     def test_cmd_run与cmd_pull多槽位分片分发拉回与白名单防覆写及自动合并(self, tmp_path, monkeypatch):
         import struct
         import subprocess

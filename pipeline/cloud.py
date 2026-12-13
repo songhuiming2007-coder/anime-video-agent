@@ -2744,6 +2744,8 @@ def _ssh(
         ssh_args,
         capture_output=capture_output,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=timeout,
     )
     if check and res.returncode != 0:
@@ -2894,7 +2896,9 @@ def run_rsync(
         eff_src,
         dst,
     ]
-    return subprocess.run(cmd, capture_output=True, text=True)
+    # D184：macOS 自带 openrsync 输出中文路径时可能吐出非标准 UTF-8 字节序列，
+    # 裸 text=True 会抛 UnicodeDecodeError 中断 lib-push/lib-pull；统一宽容解码不吞退出码。
+    return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
 
 
 _ORIGINAL_RUN_RSYNC = run_rsync
@@ -3542,10 +3546,10 @@ def forget_known_host(conn: dict) -> None:
         return
     if conn.get("proxy_type") == "cloudflared":
         subprocess.run(["ssh-keygen", "-R", conn["server"], "-f", str(kh)],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
     else:
         subprocess.run(["ssh-keygen", "-R", f"[{conn['server']}]:{int(conn['port'])}", "-f", str(kh)],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
 
 
 def _close_ssh_control_master(host: str) -> None:
@@ -3555,7 +3559,7 @@ def _close_ssh_control_master(host: str) -> None:
     try:
         subprocess.run(
             [*ssh_base(), "-O", "exit", host],
-            capture_output=True, text=True, timeout=5,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
         )
     except (OSError, subprocess.SubprocessError):
         pass

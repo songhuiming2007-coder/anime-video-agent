@@ -626,7 +626,7 @@ def decompose_image(
     alpha = _run_birefnet(im)
     rgb_u8 = np.asarray(im, dtype=np.uint8)
     a_u8 = np.clip(np.rint(alpha * 255.0), 0, 255).astype(np.uint8)
-    fg_rgba = Image.fromarray(np.dstack([rgb_u8, a_u8]), mode="RGBA")
+    fg_rgba = Image.fromarray(np.dstack([rgb_u8, a_u8]))
     fg_path = out_dir / "fg.png"
     fg_rgba.save(fg_path, format="PNG")
 
@@ -643,7 +643,7 @@ def decompose_image(
         Image.fromarray(np.clip(np.rint(depth * 255.0), 0, 255).astype(np.uint8)).save(depth_path, format="PNG")
         normal_rgb = depth_to_normal_rgb(depth, strength=normal_strength, sigma=NORMAL_SIGMA)
         normal_path = out_dir / "normal.png"
-        Image.fromarray(normal_rgb, mode="RGB").save(normal_path, format="PNG")
+        Image.fromarray(normal_rgb).save(normal_path, format="PNG")
     else:
         # 覆写同一目录且本次不生成深度时清理旧残余，避免误读上一张图的深度/法线
         _remove_if_exists(out_dir / "depth.png")

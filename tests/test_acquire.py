@@ -783,6 +783,34 @@ class TestYtDlpFromProjectEnv:
         argv = A.probe_argv("https://www.youtube.com/watch?v=x", yt_dlp=[sys.executable, "-m", "yt_dlp"])
         assert argv[:3] == [sys.executable, "-m", "yt_dlp"] and "--no-cache-dir" in argv
 
+    def test_ytdlp错误分类区分EJS求解故障与登录缺失(self):
+        ejs_err = "WARNING: [youtube] n challenge solving failed: TypeError: a.addOnDisposeCallback is not a function"
+        hint_ejs = A._ytdlp_error_hint(ejs_err)
+        assert "EJS" in hint_ejs and "deno" in hint_ejs and "DEPENDENCY-SOP" in hint_ejs
+
+        no_rt_err = "WARNING: [youtube] No supported JavaScript runtime could be found"
+        assert "deno" in A._ytdlp_error_hint(no_rt_err)
+
+        login_err = "ERROR: [youtube] Sign in to confirm you're not a bot"
+        assert "登录态" in A._ytdlp_error_hint(login_err)
+
+        assert A._ytdlp_error_hint("ERROR: HTTP Error 404: Not Found") == ""
+
+    def test_yt_dlp_runtime_status_结构与注入探测(self):
+        st = A.yt_dlp_runtime_status()
+        assert st["yt_dlp_in_venv"] is True
+        assert st["yt_dlp_ejs"] is True
+        assert bool(st["yt_dlp_version"])
+
+        stub = A.yt_dlp_runtime_status(
+            find_spec=lambda name: None,
+            which=lambda name: f"/fake/{name}" if name == "deno" else None,
+        )
+        assert stub["yt_dlp_in_venv"] is False
+        assert stub["yt_dlp_ejs"] is False
+        assert stub["deno"] == "/fake/deno"
+        assert stub["aria2c"] is None
+
 
 def test_番池入库全链写全且写稿侧有指路():
     """D103：写稿会话（creative / project scope、runbook 02）只加载自己那几份说明，入库全链只写在

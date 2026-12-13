@@ -164,7 +164,7 @@ def _encode(abs_path: str, sha: str) -> tuple[str, int, int] | None:
         return None
     sw, sh = _shown_size(*rgb.size)
     if (sw, sh) != rgb.size:
-        rgb = rgb.resize((sw, sh), Image.LANCZOS)
+        rgb = rgb.resize((sw, sh), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
     rgb.save(buf, format="JPEG", quality=JPEG_QUALITY)
     url = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
@@ -714,7 +714,7 @@ def _encode_annotated_overview(
 
     ow, oh = src.size
     sw, sh = _shown_size(ow, oh, ANNOTATION_OVERVIEW_LONG_SIDE)
-    canvas = src.resize((sw, sh), Image.LANCZOS) if (sw, sh) != (ow, oh) else src.copy()
+    canvas = src.resize((sw, sh), Image.Resampling.LANCZOS) if (sw, sh) != (ow, oh) else src.copy()
     draw = ImageDraw.Draw(canvas)
     for k, item in enumerate(items, start=1):
         num = int(item.get("index") or k)
@@ -743,7 +743,7 @@ def _encode_region_crop(
     cw, ch = crop.size
     sw, sh = _shown_size(cw, ch, ANNOTATION_CROP_LONG_SIDE)
     if (sw, sh) != (cw, ch):
-        crop = crop.resize((sw, sh), Image.LANCZOS)
+        crop = crop.resize((sw, sh), Image.Resampling.LANCZOS)
     else:
         crop = crop.copy()
     sx = sw / cw

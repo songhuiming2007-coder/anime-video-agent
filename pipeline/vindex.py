@@ -247,7 +247,7 @@ def preprocess(img_path: Path, prof: dict) -> np.ndarray:
     im = Image.open(img_path).convert("RGB")
     w, h = im.size
     s = min(size / w, size / h)
-    im = im.resize((max(1, round(w * s)), max(1, round(h * s))), Image.LANCZOS)
+    im = im.resize((max(1, round(w * s)), max(1, round(h * s))), Image.Resampling.LANCZOS)
     canvas = Image.new("RGB", (size, size), tuple(prof["pad"]))
     canvas.paste(im, ((size - im.width) // 2, (size - im.height) // 2))
 

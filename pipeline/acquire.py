@@ -749,8 +749,58 @@ def match_info_for_item(url: str, info_docs: Sequence[dict]) -> dict | None:
 # ---------- 可得性探针（只解析不下载，弹卡；B2，2026-10-10） ----------
 
 PROBE_TIMEOUT_S = 150   # yt-dlp -J 解析大站慢一点正常；curl HEAD 由 --max-time 30 自控
-# 登录态缺失的 stderr 特征：命中只改提示语，stderr 原文永远照打（S9）
+# 登录态缺失与 YouTube EJS/JS 求解失败的 stderr 特征：命中只改提示语，stderr 原文永远照打（S9）
 _LOGIN_HINTS = ("sign in", "log in", "login", "ログイン", "members", "会员", "付费")
+_EJS_HINTS = (
+    "addondisposecallback",
+    "no supported javascript runtime",
+    "yt-dlp-ejs",
+    "challenge solving failed",
+    "n challenge",
+    "signature extraction failed",
+    "js challenge",
+)
+
+
+def _ytdlp_error_hint(err: str) -> str:
+    """按 yt-dlp stderr 归因常见外部依赖故障（纯函数）：优先区分 EJS/deno 求解失败与登录态缺失。"""
+    low = (err or "").casefold()
+    if any(m in low for m in _EJS_HINTS):
+        return (
+            "（疑似 YouTube JS/EJS 签名求解失败：先查 `deno --version` 与项目内 `yt-dlp-ejs`，"
+            "若 YouTube 更换 player 脚本，请按 docs/dev/DEPENDENCY-SOP.md 升级 `yt-dlp[default]` 并重跑探针）"
+        )
+    if any(m in low for m in _LOGIN_HINTS):
+        return "（疑似需要登录态：先把该站域加进 web.json browser.cookies_for 并 browser 登录）"
+    return ""
+
+
+def yt_dlp_runtime_status(
+    *,
+    find_spec=None,
+    which=None,
+) -> dict[str, object]:
+    """探测本机 yt-dlp / yt-dlp-ejs / deno / aria2c 运行时能力（供 preflight 与故障诊断消费）。"""
+    _find = importlib.util.find_spec if find_spec is None else find_spec
+    _which = shutil.which if which is None else which
+    in_venv = _find("yt_dlp") is not None
+    has_ejs = _find("yt_dlp_ejs") is not None
+    ver = ""
+    if in_venv:
+        try:
+            import yt_dlp.version
+
+            ver = str(getattr(yt_dlp.version, "__version__", "") or "")
+        except Exception:
+            ver = ""
+    return {
+        "yt_dlp_in_venv": in_venv,
+        "yt_dlp_path": _which("yt-dlp"),
+        "yt_dlp_version": ver,
+        "yt_dlp_ejs": has_ejs,
+        "deno": _which("deno"),
+        "aria2c": _which("aria2c"),
+    }
 
 
 def parse_nos(text: str | int | Sequence[str | int], total: int) -> list[int]:
@@ -807,8 +857,7 @@ def _probe_ytdlp_report(proc, c: dict) -> bool:
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "").strip()
         tail = " / ".join(err.splitlines()[-5:])
-        hint = "（疑似需要登录态：先把该站域加进 web.json browser.cookies_for 并 browser 登录）" \
-            if any(m in err.casefold() for m in _LOGIN_HINTS) else ""
+        hint = _ytdlp_error_hint(err)
         print(f"  → 失败（yt-dlp 退出码 {proc.returncode}）{hint}：{tail}")
         return False
     try:
