@@ -1,360 +1,19 @@
-// App 壳层展示子面板（从 App.tsx 抽离）：致命面板、健康诊断、偏好设置浮层、预览轨道、期/企划侧栏列表、企划头与进度时间轴。
+// 期与企划导航域组件：期/企划侧栏列表（EpisodeList）、企划中栏头（ProjectHeader）与期作业事件时间线（Timeline）。
 import { useEffect, useState } from "react";
-import type { ConvKey, ConvSnapshot, CreatedEpisode, EpisodesList, EpisodeSummary, Health, ProjectSummary, Provenance } from "../shared/protocol";
+import type { ConvKey, ConvSnapshot, CreatedEpisode, EpisodesList, EpisodeSummary, ProjectSummary } from "../shared/protocol";
 import { eventLabel } from "../shared/fold";
 import { formatRelTime } from "../shared/relTime";
 import { filterEpisodes, groupByStep } from "../shared/episodeView";
 import { filterProject, plainEpisodes, progressSegments, projectBadges, projectTitle, timeline, volumeRows, volumeStage } from "../shared/projectView";
 import { isCheckNotPassed, jobLabel, jobStateLabel } from "../shared/jobBar";
-import { CopyButton } from "./copy";
-import { FloatingPopover, FloatingTooltip } from "./floating";
 import { Icon } from "./icons";
-import { CheckMark, Collapsible, Disclosure, SegmentedBar, useCountBump } from "./motion";
+import { Disclosure, SegmentedBar, useCountBump } from "./motion";
 import { NewProjectForm, NewVolumeForm } from "./NewEpisodeForm";
-import type { PreviewTarget } from "./PreviewPane";
 import type { RpcClient } from "./rpc";
 import { SessionList } from "./SessionList";
 import type { EpisodeState } from "./store";
-import {
-  ACCENTS,
-  applyAccent,
-  applyTheme,
-  readAccent,
-  readEpisodeView,
-  readTheme,
-  saveAccent,
-  saveEpisodeView,
-  saveTheme,
-  type Accent,
-  type EpisodeViewPref,
-  type Theme,
-} from "./theme";
+import { readEpisodeView, saveEpisodeView, type EpisodeViewPref } from "./theme";
 import { Badge, StatusDot } from "./ui";
-
-export function FatalPanel({ text }: { text: string }) {
-  const headline = text.split("\n")[0] || "后台服务连续异常退出";
-  return (
-    <div className="fatal" data-testid="fatal">
-      <h2>后台服务连续异常退出，已停止自动重启</h2>
-      <p>{headline}。当前窗口已断开连接，请复制诊断信息排查后完全退出并重新打开 AVA。</p>
-      <div className="ui-card-actions">
-        <CopyButton text={text} label="复制诊断信息" testId="fatal-copy" />
-      </div>
-      <Collapsible summary="查看详细日志" defaultOpen>
-        <pre data-testid="fatal-detail">{text}</pre>
-      </Collapsible>
-    </div>
-  );
-}
-
-
-export function reachLabel(r: Health["reach"]): string {
-  switch (r) {
-    case "ok":
-      return "正常";
-    case "permission-denied":
-      return "数据目录无访问权限";
-    case "volume-unmounted":
-      return "外置数据盘未挂载";
-    case "skeleton-incomplete":
-      return "数据目录结构不完整";
-    case "missing":
-      return "数据目录未找到";
-    default:
-      return "数据目录不可达";
-  }
-}
-
-function provenanceDetail(p: Provenance): string {
-  switch (p.kind) {
-    case "dev":
-      return "开发模式";
-    case "consistent":
-      return `与仓库一致（${p.gitHead.slice(0, 8)}）`;
-    case "dirty":
-      return `含未提交改动（基线 ${p.gitHead.slice(0, 8)}）`;
-    case "stale":
-      return `未按最新源码重建（构建于 ${p.gitHead.slice(0, 8)}）`;
-    case "incomparable":
-      return `构建提交不在本仓库（${p.gitHead.slice(0, 8)}）`;
-    case "unknown":
-      return `未知：${p.message}`;
-  }
-}
-
-export function HealthPanel({ health, diags, linked, onChangeRepo, onClose }: { health: Health; diags: string[]; linked: boolean; onChangeRepo: () => void; onClose: () => void }) {
-  const rows: [string, string, string][] = [
-    ["host 连接", "后台连接", linked ? "在线" : "断开"],
-    ["repoRoot", "仓库目录", health.repoRoot ?? `未就绪：${health.repoRootProblem ?? ""}`],
-    ["HEAD", "代码版本", health.repoHead ? health.repoHead.slice(0, 12) : "—"],
-    ["Python", "Python 解释器", health.python ?? "—"],
-    ["approval 能力", "审批模块", health.capabilities.approvals ? "正常" : `受限：${health.capabilities.approvalsDetail}`],
-    ["纳秒无损解析", "高精度文件校验", health.losslessJson ? "正常" : "不支持（决策条只读）"],
-    ["core Code Freeze", "代码写保护", health.codeFreeze.detail],
-    ["UI 构建溯源", "界面构建状态", provenanceDetail(health.buildProvenance)],
-    ["数据可达性", "数据目录状态", `${reachLabel(health.reach)}${health.reachDetail ? `：${health.reachDetail}` : ""}`],
-  ];
-  return (
-    <div className="health" data-testid="health-panel">
-      <div className="health-head">
-        <strong>诊断与环境</strong>
-        <span className="spacer" />
-        <button type="button" className="ui-btn ui-btn--ghost ui-btn--sm" data-testid="health-change-repo" onClick={onChangeRepo}>
-          <Icon name="repo" size="sm" />
-          切换仓库…
-        </button>
-        <button type="button" className="ui-btn ui-btn--ghost ui-btn--sm ui-btn--icon" aria-label="收起诊断面板" onClick={onClose}>
-          <Icon name="close" size="sm" />
-        </button>
-      </div>
-      <table>
-        <tbody>
-          {rows.map(([rowKey, label, v]) => (
-            <tr key={rowKey} data-row={rowKey}>
-              <th>{label}</th>
-              <td>{v}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-      {[...health.diagnostics, ...diags].length > 0 && <pre className="diag">{[...health.diagnostics, ...diags].join("\n")}</pre>}
-    </div>
-  );
-}
-
-/** 偏好设置浮层（Floating UI）：主题三档 + 6 套强调色 + 切换仓库 + 常态诊断入口；Esc 关闭且焦点回到触发按钮 */
-export function ThemeMenu({
-  rpc,
-  onChangeRepo,
-  onOpenLogin,
-  showHealthEntry,
-  showHealth,
-  onToggleHealth,
-  toolsExpanded,
-  onToggleToolsExpanded,
-  thinkingExpanded,
-  onToggleThinkingExpanded,
-}: {
-  rpc: RpcClient;
-  onChangeRepo: () => void;
-  onOpenLogin: () => void;
-  showHealthEntry: boolean;
-  showHealth: boolean;
-  onToggleHealth: () => void;
-  toolsExpanded: boolean;
-  onToggleToolsExpanded: () => void;
-  thinkingExpanded: boolean;
-  onToggleThinkingExpanded: () => void;
-}) {
-  const [theme, setTheme] = useState<Theme>(() => readTheme());
-  const [accent, setAccent] = useState<Accent>(() => readAccent());
-  const choose = (t: Theme) => {
-    setTheme(t);
-    applyTheme(t, true);
-    saveTheme(t);
-    void rpc.call("app.setThemeSource", { theme: t }).catch(() => undefined);
-  };
-  const chooseAccent = (a: Accent) => {
-    setAccent(a);
-    applyAccent(a, true);
-    saveAccent(a);
-  };
-  const OPTS: [Theme, string][] = [
-    ["system", "跟随系统"],
-    ["light", "浅色"],
-    ["dark", "深色"],
-  ];
-  return (
-    <FloatingPopover
-      placement="bottom-end"
-      role="dialog"
-      initialFocus={0}
-      className="ui-popover theme-pop"
-      testId="theme-menu"
-      renderTrigger={(trigger) => (
-        <FloatingTooltip
-          label="偏好设置"
-          disabled={trigger.open}
-          renderTrigger={(tip) => (
-            <button
-              type="button"
-              ref={(node) => {
-                trigger.ref(node);
-                tip.ref(node);
-              }}
-              {...tip.props}
-              {...trigger.props}
-              className="ui-btn ui-btn--ghost ui-btn--sm ui-btn--icon"
-              aria-label="偏好设置"
-              data-testid="appearance"
-            >
-              <Icon name="appearance" size="sm" />
-            </button>
-          )}
-        />
-      )}
-      renderContent={(close) => (
-        <>
-          <div className="ui-popover-title">外观</div>
-          <SegmentedBar activeKey={theme} label="外观主题">
-            {OPTS.map(([v, label]) => (
-              <button key={v} type="button" aria-pressed={theme === v} onClick={() => choose(v)}>
-                {label}
-              </button>
-            ))}
-          </SegmentedBar>
-          <div className="ui-popover-title">强调色</div>
-          <div className="theme-swatches" role="group" aria-label="强调色">
-            {ACCENTS.map((a) => (
-              <FloatingTooltip
-                key={a.id}
-                label={a.label}
-                placement="top"
-                renderTrigger={(tip) => (
-                  <button
-                    type="button"
-                    ref={tip.ref}
-                    {...tip.props}
-                    className="theme-swatch"
-                    data-swatch={a.id}
-                    data-testid={`accent-${a.id}`}
-                    aria-label={a.label}
-                    aria-pressed={accent === a.id}
-                    onClick={() => chooseAccent(a.id)}
-                  />
-                )}
-              />
-            ))}
-          </div>
-          <div className="theme-pop-foot">
-            <div className="ui-popover-title">对话显示</div>
-            <button
-              type="button"
-              className="ui-row"
-              data-testid="toggle-tools-expanded"
-              aria-pressed={toolsExpanded}
-              onClick={onToggleToolsExpanded}
-            >
-              <Icon name="terminal" size="sm" />
-              <span className="ui-row-title">展开全部工具详情</span>
-              <kbd className="ui-kbd">⌃O</kbd>
-              <span className="model-pop-check">
-                <CheckMark checked={toolsExpanded} />
-              </span>
-            </button>
-            <button
-              type="button"
-              className="ui-row"
-              data-testid="toggle-thinking-expanded"
-              aria-pressed={thinkingExpanded}
-              onClick={onToggleThinkingExpanded}
-            >
-              <Icon name="sparkles" size="sm" />
-              <span className="ui-row-title">常驻展开思考过程</span>
-              <kbd className="ui-kbd">⌃T</kbd>
-              <span className="model-pop-check">
-                <CheckMark checked={thinkingExpanded} />
-              </span>
-            </button>
-          </div>
-          <div className="theme-pop-foot">
-            <button
-              type="button"
-              className="ui-row"
-              data-testid="menu-open-login"
-              onClick={() => {
-                close();
-                onOpenLogin();
-              }}
-            >
-              <Icon name="globe" size="sm" />
-              <span className="ui-row-title">服务商登录…</span>
-            </button>
-            <button
-              type="button"
-              className="ui-row"
-              data-testid="change-repo"
-              onClick={() => {
-                close();
-                onChangeRepo();
-              }}
-            >
-              <Icon name="repo" size="sm" />
-              <span className="ui-row-title">切换仓库…</span>
-            </button>
-            {showHealthEntry && (
-              <button
-                type="button"
-                className="ui-row"
-                data-testid="health-toggle"
-                aria-pressed={showHealth}
-                onClick={() => {
-                  close();
-                  onToggleHealth();
-                }}
-              >
-                <Icon name="pulse" size="sm" />
-                <span className="ui-row-title">诊断与环境</span>
-              </button>
-            )}
-          </div>
-        </>
-      )}
-    />
-  );
-}
-
-// ---------------- 预览收起后的窄条（D39 S2） ----------------
-
-/** 整条是一个按钮：点哪儿都展开。停机点自动呼出（或「已就绪」条）发生在收起期间时亮呼吸脉冲圆点，不自动展开、不动焦点 */
-export function PreviewRail({
-  target,
-  attention,
-  status,
-  railRef,
-  testId,
-  onOpen,
-}: {
-  target: PreviewTarget | null;
-  attention: boolean;
-  status: "open" | "close";
-  railRef: (node: HTMLElement | null) => void;
-  testId?: string;
-  onOpen: () => void;
-}) {
-  const name = target ? target.rel.split("/").pop() : null;
-  return (
-    <FloatingTooltip
-      placement="left"
-      disabled={status === "close"}
-      label={<><span>{attention ? "展开预览（停机点已就绪）" : "展开预览"}</span><kbd className="ui-kbd">⌘J</kbd></>}
-      renderTrigger={(trigger) => (
-        <button
-          ref={(node) => {
-            railRef(node);
-            trigger.ref(node);
-          }}
-          {...trigger.props}
-          className="preview-rail"
-          aria-controls="ava-preview"
-          aria-expanded={false}
-          aria-label={attention ? "展开预览（停机点已就绪）" : "展开预览"}
-          onClick={onOpen}
-          data-testid={testId}
-          data-status={status}
-          data-attention={attention ? "1" : "0"}
-          inert={status === "close" ? true : undefined}
-        >
-          <Icon name="chevron-left" size="sm" />
-          {attention && <span className="preview-rail-dot" aria-hidden="true" />}
-          <span className="preview-rail-label">预览{name ? ` · ${name}` : ""}</span>
-        </button>
-      )}
-    />
-  );
-}
-
-// ---------------- 期列表 ----------------
 
 function GroupCount({ value }: { value: number }) {
   const bump = useCountBump(value);
@@ -371,13 +30,10 @@ export function EpisodeList({ rpc, list, active, activeProject, showIdea, onOpen
   const [query, setQuery] = useState("");
   const [view, setView] = useState<EpisodeViewPref>(() => readEpisodeView());
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
-  /** D81：企划卡展开状态（人点过的才记；没点过的按「含当前卷 / 当前企划」决定） */
   const [projOpen, setProjOpen] = useState<Record<string, boolean>>({});
-  /** D158：期行 / 选题 / 企划会话子列表的本地收起态（再点当前项 = 收起）。纯显示，不结束会话；切换后自动复位。 */
   const [sessCollapsed, setSessCollapsed] = useState<Record<string, boolean>>({});
   const [ideaCollapsed, setIdeaCollapsed] = useState(false);
   const [projSessCollapsed, setProjSessCollapsed] = useState<Record<string, boolean>>({});
-  /** 相对时间每 60 s 与回到前台时重算（RF-11） */
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     const tick = () => setNow(Date.now());
@@ -393,10 +49,8 @@ export function EpisodeList({ rpc, list, active, activeProject, showIdea, onOpen
     saveEpisodeView(v);
   };
   const eps = list ? filterEpisodes(list.episodes, query) : [];
-  // D81（人 2026-10-13 选方案 B「分组卡片」）：企划成员不进平铺列表，归到企划卡里；搜索命中卷名时企划连带显示、只列命中的卷
   const projects = list ? list.projects.map((p) => filterProject(p, query)).filter((p): p is ProjectSummary => p !== null) : [];
   const plain = list ? plainEpisodes(eps, list.projects) : [];
-  // D45：当前期下面展开它的会话子列表（人 2026-10-08 选方案 B）
   const row = (e: EpisodeSummary, label: string = e.epKey) => {
     const sessOpen = !showIdea && e.epKey === active && !stale && !sessCollapsed[e.epKey];
     return (
@@ -411,39 +65,39 @@ export function EpisodeList({ rpc, list, active, activeProject, showIdea, onOpen
   const epRow = (e: EpisodeSummary, label: string) => {
     const isActive = !showIdea && e.epKey === active;
     return (
-    <button
-      className="ui-row ep"
-      aria-current={isActive ? "true" : undefined}
-      aria-expanded={isActive && !sessCollapsed[e.epKey] ? "true" : undefined}
-      onClick={() => {
-        if (isActive) setSessCollapsed((c) => ({ ...c, [e.epKey]: !c[e.epKey] })); // D158 ②：再点当前期只收/展会话子列表
-        else { setSessCollapsed((c) => ({ ...c, [e.epKey]: false })); onOpen(e.epKey); }
-      }}
-      title={label !== e.epKey ? e.epKey : undefined}
-      data-testid="episode"
-      data-ep={e.epKey}
-    >
-      <span className="ep-line">
-        <span className="ep-name">{label}</span>
-        <span className="ep-time" title="期目录顶层最近变动">
-          {formatRelTime(e.mtimeMs, now)}
+      <button
+        className="ui-row ep"
+        aria-current={isActive ? "true" : undefined}
+        aria-expanded={isActive && !sessCollapsed[e.epKey] ? "true" : undefined}
+        onClick={() => {
+          if (isActive) setSessCollapsed((c) => ({ ...c, [e.epKey]: !c[e.epKey] }));
+          else { setSessCollapsed((c) => ({ ...c, [e.epKey]: false })); onOpen(e.epKey); }
+        }}
+        title={label !== e.epKey ? e.epKey : undefined}
+        data-testid="episode"
+        data-ep={e.epKey}
+      >
+        <span className="ep-line">
+          <span className="ep-name">{label}</span>
+          <span className="ep-time" title="期目录顶层最近变动">
+            {formatRelTime(e.mtimeMs, now)}
+          </span>
         </span>
-      </span>
-      <span className="ep-step">
-        {e.conv?.running && (
-          <span className="ui-badge ui-badge--wait" data-testid="conv-running">
-            运行中
-          </span>
-        )}
-        {e.conv && e.conv.openRequests > 0 && (
-          <span className="ui-badge ui-badge--wait" data-testid="conv-open">
-            {e.conv.openRequests} 张卡待答
-          </span>
-        )}
-        {e.currentStep === null && <StatusDot tone="unknown" />}
-        <span className="ep-step-text">{e.currentStep ?? "…"}</span>
-      </span>
-    </button>
+        <span className="ep-step">
+          {e.conv?.running && (
+            <span className="ui-badge ui-badge--wait" data-testid="conv-running">
+              运行中
+            </span>
+          )}
+          {e.conv && e.conv.openRequests > 0 && (
+            <span className="ui-badge ui-badge--wait" data-testid="conv-open">
+              {e.conv.openRequests} 张卡待答
+            </span>
+          )}
+          {e.currentStep === null && <StatusDot tone="unknown" />}
+          <span className="ep-step-text">{e.currentStep ?? "…"}</span>
+        </span>
+      </button>
     );
   };
   const isOpen = (p: ProjectSummary): boolean =>
@@ -523,7 +177,6 @@ export function EpisodeList({ rpc, list, active, activeProject, showIdea, onOpen
       </div>
     );
   };
-  /** 「按工序」（方案 B 散开）：各卷与普通期统一按 待你处理 / 进行中 / 待发布 / 状态未取到 分组；含待答卡的也进待你处理 */
   const stepItems = [
     ...plain.map((e) => ({ e, label: e.epKey, isBlocked: e.isBlocked, currentStep: e.currentStep, conv: e.conv })),
     ...projects.flatMap((p) => volumeRows(p).map((r) => ({ e: r.e, label: `${projectTitle(p)} · ${r.label}`, isBlocked: r.e.isBlocked, currentStep: r.e.currentStep, conv: r.e.conv }))),
@@ -614,7 +267,6 @@ export function EpisodeList({ rpc, list, active, activeProject, showIdea, onOpen
           )}
         </span>
       </button>
-      {/* D58：选题会话与期会话同一个会话列表（看 / 进 / 新开 / 删），选中「选题」时展开 */}
       <Disclosure open={showIdea && !stale && !ideaCollapsed}>
         <SessionList rpc={rpc} convKey="idea" phase={convPhase} titles={titles} openCards={openCards} active={showIdea && !stale && !ideaCollapsed} now={now} onChanged={onConvChanged} onRowsLoaded={onIdeaSavedCount} onFresh={onIdeaFresh} onEntered={onIdeaEntered} />
       </Disclosure>
@@ -670,8 +322,7 @@ export function EpisodeList({ rpc, list, active, activeProject, showIdea, onOpen
   );
 }
 
-// ---------------- D81：企划会话的中栏头部（只展示相对顶部会话头的增量信息：合集/未立项/卷表/提示） ----------------
-
+/** D81：企划会话的中栏头部（只展示相对顶部会话头的增量信息：合集/未立项/卷表/提示） */
 export function ProjectHeader({ p, projKey }: { p: ProjectSummary | null; projKey: string }) {
   const m = p?.meta ?? null;
   const rows = p ? volumeRows(p) : [];
@@ -716,8 +367,6 @@ export function ProjectHeader({ p, projKey }: { p: ProjectSummary | null; projKe
   );
 }
 
-// ---------------- 事件时间线（有损观测） ----------------
-
 const JOB_TONE: Record<string, "ok" | "danger" | "warn" | "wait" | undefined> = {
   succeeded: "ok",
   failed: "danger",
@@ -726,12 +375,9 @@ const JOB_TONE: Record<string, "ok" | "danger" | "warn" | "wait" | undefined> = 
   pending: undefined,
 };
 
-/**
- * D39 C4：时间线收成预览列底部的一行摘要（作业 / 失败 / 事件计数），点开才展开（上限 40vh）。
- */
+/** D39 C4：时间线收成预览列底部的一行摘要（作业 / 失败 / 事件计数），点开才展开（上限 40vh）。 */
 export function Timeline({ ep, open, onToggle }: { ep: EpisodeState; open: boolean; onToggle: () => void }) {
   const nonJob = ep.events.filter((e) => e.kind.startsWith("approval_") || e.kind === "unknown" || e.kind === "human_time_recorded" || e.kind.startsWith("script_save"));
-  // D71：机检退出码 1 是「稿件没过」，不是作业故障，不计入失败
   const failed = ep.jobs.filter((j) => j.state === "failed" && !isCheckNotPassed(j)).length;
   const jobsBump = useCountBump(ep.jobs.length);
   const failedBump = useCountBump(failed);

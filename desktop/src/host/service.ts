@@ -69,12 +69,11 @@ import {
   listShots,
   listTree,
   normalizeHttpsUrl,
-  readingOf,
   relTimeOfIso,
   RpcFail,
-  StopPointOps,
   validateRepoRoot,
-} from "./serviceOps";
+} from "./hostReadUtils";
+import { readingOf, StopPointOps } from "./stopPointOps";
 export { RpcFail, validateRepoRoot };
 
 export interface HostConfig {

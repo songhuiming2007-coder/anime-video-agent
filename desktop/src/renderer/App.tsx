@@ -14,8 +14,7 @@ import {
   type DraftRegionComment,
   type ImageAnnotation,
 } from "../shared/regionComments";
-import type { ConvDelta, ConvKey, ConvSnapshot, CreatedEpisode, EpisodeDelta, EpisodeSnapshot, EpisodesList, Health, SessionRow, TreeEntry } from "../shared/protocol";
-import type { ConvEntry } from "../shared/protocol";
+import type { ConvDelta, ConvEntry, ConvKey, ConvSnapshot, CreatedEpisode, EpisodeDelta, EpisodeSnapshot, EpisodesList, Health, SessionRow, TreeEntry } from "../shared/protocol";
 import { STOP_PREVIEW } from "../shared/stopPreview";
 import { initialAutoOpen, step, type AutoOpenState } from "./autoOpen";
 import { projectTitle } from "../shared/projectView";
@@ -24,12 +23,13 @@ import { clearComposerState, Composer } from "./Composer";
 import { CompactSuggestStrip, ConversationPane, HandoffStrip } from "./ConversationPane";
 import { isScriptDirty, ScriptEditor } from "./ScriptEditor";
 import { VoicePanel } from "./VoicePanel";
-import { healthAlerts, ModelControls, modelInfo, readyInfo, SessionHeader, SessionNotes, type ModelOpenReq } from "./SessionHeader";
+import { healthAlerts, ModelControls, modelInfo, readyInfo, SessionHeader, type ModelOpenReq } from "./SessionHeader";
 import { FloatingTooltip, TooltipGroup } from "./floating";
 import { Disclosure, MOTION_ENTER, MOTION_EXIT, usePaneTransition, usePresence } from "./motion";
 import { Icon, type IconName } from "./icons";
 import { NewEpisodeForm } from "./NewEpisodeForm";
-import { EpisodeList, FatalPanel, HealthPanel, PreviewRail, ProjectHeader, reachLabel, ThemeMenu, Timeline } from "./AppPanels";
+import { FatalPanel, HealthPanel, PreviewRail, reachLabel, SessionNotes, ThemeMenu } from "./AppChromePanels";
+import { EpisodeList, ProjectHeader, Timeline } from "./EpisodeSidebar";
 import { clampLeft, effectivePreviewW, gridColumns, LEFT_DEFAULT, LEFT_MAX, LEFT_MIN, previewMax, PREVIEW_MIN, type Layout } from "./layout";
 import { Splitter } from "./Splitter";
 import { titleTick } from "./SessionList";

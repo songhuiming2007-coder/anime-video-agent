@@ -1,5 +1,5 @@
-// 会话头纯逻辑与只读提示组件（从 SessionHeader.tsx 抽离）：ready/model 状态归约、推理档位启发式、模型源分组与 SessionNotes。
-// 无任何 RPC 写调用（受 TG-4′/TG-10 保护的 conv.command / conv.end / conv.resume / app.setDefaults 全部保留在 SessionHeader.tsx）。
+// 会话头纯逻辑模块（纯 .ts，零 JSX、零 RPC 写调用）：ready/model 状态归约、推理档位启发式与模型源分组。
+// 受 TG-4′/TG-10 保护的 conv.command / conv.end / conv.resume / app.setDefaults 全部保留在 SessionHeader.tsx。
 import type { AuthStatusResult, ConvEntry, ConvPhase, Health, ModelSourceInfo } from "../shared/protocol";
 
 export interface ReadyInfo {
@@ -28,11 +28,6 @@ export function readyInfo(entries: readonly ConvEntry[]): ReadyInfo {
   return out;
 }
 
-/** D41：读数的悬停说明——精炼 3 句说明口径与压缩手段 */
-export const CONTEXT_READOUT_TITLE =
-  "当前上下文占用（含提示词、工具与历史消息），斜杠后为模型标称窗口；服务商未返回 token 数时按正文字数估算（带「约」）。" +
-  "觉得太长可在输入框发 /compact 压缩早期对话，或从左侧点「＋ 新会话」轻装继续（进度都在文件里）。";
-
 export function healthAlerts(health: Health | null): string[] {
   if (!health) return [];
   const alerts: string[] = [];
@@ -45,34 +40,7 @@ export function healthAlerts(health: Health | null): string[] {
   return alerts;
 }
 
-
-export function SessionNotes({ info, keyProblem, onOpenLogin }: { info: ReadyInfo; keyProblem: string | null; onOpenLogin?: () => void }) {
-  const showKeyProblem = keyProblem !== null && info.llm === "degraded";
-  if (info.llm !== "degraded" && !showKeyProblem) return null;
-  return (
-    <div className="session-notes ui-card-enter" data-testid="session-notes">
-      {info.llm === "degraded" && (
-        <div className="session-notes-row">
-          <div className="warn" data-testid="llm-degraded">
-            模型未就绪：{info.degradeReason ?? "未知原因"}
-          </div>
-          {onOpenLogin && (
-            <button type="button" className="ui-btn ui-btn--sm" onClick={onOpenLogin}>
-              配置登录
-            </button>
-          )}
-        </div>
-      )}
-      {showKeyProblem && (
-        <div className="muted" data-testid="key-problem">
-          {keyProblem}
-        </div>
-      )}
-    </div>
-  );
-}
-
-// ---------------- D91：本会话模型与推理强度（照 ZCode 输入框工具栏） ----------------
+// ---------------- D91：本会话模型与推理强度 ----------------
 
 export interface ModelInfo {
   model: string | null;
@@ -87,7 +55,7 @@ export function modelInfo(entries: readonly ConvEntry[]): ModelInfo | null {
   for (const e of entries) {
     if (e.k !== "frame" || (e.frame.t !== "model_config" && e.frame.t !== "ready")) continue;
     const f = e.frame;
-    if (!("model" in f)) continue; // 旧 core 的 ready 不带这几个键
+    if (!("model" in f)) continue;
     out = {
       model: typeof f.model === "string" ? f.model : null,
       effort: typeof f.reasoning_effort === "string" ? f.reasoning_effort : null,
@@ -102,6 +70,7 @@ export function modelInfo(entries: readonly ConvEntry[]): ModelInfo | null {
 export const EFFORT_LABELS: Readonly<Record<string, string>> = {
   none: "关", minimal: "极低", low: "低", medium: "中", high: "高", xhigh: "超高", auto: "自动", max: "最大",
 };
+
 export function effortText(effort: string | null): string {
   return effort === null ? "默认" : EFFORT_LABELS[effort] ?? effort;
 }
@@ -118,9 +87,8 @@ export const EFFORT_DESCRIPTIONS: Readonly<Record<string, string>> = {
   auto: "由模型自行决定",
 };
 
-/** 档位循环次序（Shift+Tab 按此走；与 model_switch.py 的 EFFORT_ORDER 同序）。 */
-export const EFFORT_ORDER: readonly string[] = ["none", "minimal", "low", "medium", "high", "xhigh", "auto", "max"];
-export const EFFORT_DEFAULT_LIST: readonly string[] = ["none", "minimal", "low", "medium", "high", "xhigh", "auto"];
+const EFFORT_ORDER: readonly string[] = ["none", "minimal", "low", "medium", "high", "xhigh", "auto", "max"];
+const EFFORT_DEFAULT_LIST: readonly string[] = ["none", "minimal", "low", "medium", "high", "xhigh", "auto"];
 
 /** D168：按模型家族推断客户端兜底推理档位（与服务端 _family_heuristic_efforts 同源，永不锁死）。 */
 export function clientFamilyEfforts(model: string | null): string[] {
@@ -142,10 +110,7 @@ export function clientFamilyEfforts(model: string | null): string[] {
   return [...EFFORT_DEFAULT_LIST];
 }
 
-/**
- * D168：三层前端支持集解析：model_efforts[model] > 服务端 directEfforts > 模型家族启发式兜底。
- * 确保新会话（phase === "none"）或未入 compact.json 探针表的模型也始终可调推理强度。
- */
+/** D168：三层前端支持集解析：model_efforts[model] > 服务端 directEfforts > 模型家族启发式兜底。 */
 export function resolveSupportedEfforts(
   model: string | null,
   modelEfforts: Readonly<Record<string, readonly string[]>> | null | undefined,
@@ -189,41 +154,27 @@ export function effortBarLevel(effort: string | null): number {
   }
 }
 
-/**
- * D156：Shift+Tab 循环档位的纯函数——从 efforts 支持集里挑出当前档的下一档。
- * @param efforts 该模型实测支持集（不含 "default"，default 用 null 态表示）；null/空 = 不支持循环（只有默认）。
- * @param current 当前档（null = 默认态）
- * @returns 下一档名；支持集为空/未拉到时回 null（不动）。
- */
+/** D156：Shift+Tab 循环档位的纯函数——从 efforts 支持集里挑出当前档的下一档。 */
 export function nextEffort(efforts: readonly string[] | null, current: string | null): string | null {
   if (!efforts || efforts.length === 0) return null;
-  // 只循环实测支持集（D155 诚实纪律：没实测的档不轮进去）
   const order = EFFORT_ORDER.filter((lv) => efforts.includes(lv));
   if (order.length === 0) return null;
   const idx = current === null ? -1 : order.indexOf(current);
   return order[(idx + 1) % order.length];
 }
 
-/** 输入框工具栏上的两个按钮：模型（点开列出代理的模型）、推理强度（点开选档位）。只改本会话。
- * 会话还没起（还没发过消息）时显示「—」并提示：先发一条消息，或直接发 /model。回合在跑时置灰。
- */
-/** 输入框发裸 `/model`、`/thinking`、`/login` 时由 App 递进来：n 每次加一，展开对应浮层 */
 export type ModelOpenReq = { which: "model" | "effort" | "login"; n: number };
 
-/** D149/D147：按钮是否可用。可用 = none（存 pending）/ idle / running（core 排队）；
- * 禁 = starting（proc 未 ready）/ ending（收尾）/ exited（进程没了）。 */
 export function modelCtlUsable(phase: ConvPhase): boolean {
   return phase === "none" || phase === "idle" || phase === "running";
 }
 
-/** 悬停提示：running 时如实说生效时机（core 回合收尾才执行 override）；none 时说 pending 语义；其余 undefined（用默认 title） */
 export function modelCtlHint(phase: ConvPhase): string | undefined {
   if (phase === "running") return "当前正在跑，切换在下个回合生效";
   if (phase === "none") return "会话未启动：选择后存下，发第一条消息时生效";
   return undefined;
 }
 
-/** popover 顶部的生效提示行：running / none 各一行，idle 不显示（立即生效不误导） */
 export function modelPopNote(phase: ConvPhase): string | null {
   if (phase === "running") return "切换在本回合结束后、下个回合生效";
   if (phase === "none") return "会话未启动：选择存下，发第一条消息时生效";
@@ -243,7 +194,6 @@ const CHANNEL_LABELS: Readonly<Record<string, string>> = {
   nvidia: "NVIDIA",
 };
 
-// 与 pipeline/agent/auth.py _format_channel_label 保持同口径（旧 core 无 model_sources 时的前端回退）
 function formatChannelLabel(raw: string): string {
   const trimmed = raw.trim();
   const mapped = CHANNEL_LABELS[trimmed.toLowerCase()];
@@ -286,7 +236,7 @@ export function shortSourceLabel(meta: ModelSourceInfo): string {
   return meta.source_name;
 }
 
-export interface ResolvedModelSource {
+interface ResolvedModelSource {
   id: string;
   label: string;
   shortLabel: string;
@@ -297,7 +247,7 @@ export interface ResolvedModelSource {
   endpoint?: string;
 }
 
-export interface ModelEntryItem {
+interface ModelEntryItem {
   id: string;
   displayModel: string;
   sourceBadge: string;
@@ -306,7 +256,7 @@ export interface ModelEntryItem {
   searchText: string;
 }
 
-export interface ModelSourceGroup {
+interface ModelSourceGroup {
   id: string;
   label: string;
   shortLabel: string;
@@ -474,4 +424,3 @@ export function groupModelsBySource(
   }
   return { allGroups, filteredGroups };
 }
-

@@ -16,12 +16,8 @@ import { Icon } from "./icons";
 import { StateView, StatusDot } from "./ui";
 
 export {
-  CONTEXT_READOUT_TITLE,
-  EFFORT_DEFAULT_LIST,
   EFFORT_DESCRIPTIONS,
   EFFORT_LABELS,
-  EFFORT_ORDER,
-  SessionNotes,
   clientFamilyEfforts,
   effortBarLevel,
   effortText,
@@ -37,15 +33,11 @@ export {
   resolveSupportedEfforts,
   shortSourceLabel,
   sourceKindLabel,
-  type ModelEntryItem,
   type ModelInfo,
   type ModelOpenReq,
-  type ModelSourceGroup,
   type ReadyInfo,
-  type ResolvedModelSource,
 } from "./sessionHeaderLogic";
 import {
-  CONTEXT_READOUT_TITLE,
   EFFORT_DESCRIPTIONS,
   EFFORT_LABELS,
   effortBarLevel,
@@ -62,6 +54,13 @@ import {
   type ModelOpenReq,
   type ReadyInfo,
 } from "./sessionHeaderLogic";
+
+export { SessionNotes } from "./AppChromePanels";
+
+/** D41：读数的悬停说明——精炼 3 句说明口径与压缩手段 */
+const CONTEXT_READOUT_TITLE =
+  "当前上下文占用（含提示词、工具与历史消息），斜杠后为模型标称窗口；服务商未返回 token 数时按正文字数估算（带「约」）。" +
+  "觉得太长可在输入框发 /compact 压缩早期对话，或从左侧点「＋ 新会话」轻装继续（进度都在文件里）。";
 
 export function SessionHeader({
   rpc,

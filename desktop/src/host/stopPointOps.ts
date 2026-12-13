@@ -1,10 +1,6 @@
-// host 服务纯辅助函数、只读树遍历与停机点（Spec 11/12：script/voice/time/cover）操作模块。
+// Spec 11/12 停机点（script / voice / time.read / cover.import）单一职责操作模块。
 // I1：本模块对 data/ 零写入、零 mkdir、零 spawn（所有 core 调用均经注入的 core 回调）。
-import * as fs from "node:fs";
-import { join } from "node:path";
 import type { ConfirmOptions } from "../shared/lifecycle";
-import type { Reach } from "../shared/contracts";
-import { formatRelTime } from "../shared/relTime";
 import {
   IMPORT_COVER_MAX_BYTES,
   SAVE_SCRIPT_MAX_BYTES,
@@ -13,150 +9,35 @@ import {
 import { parseLossless } from "../shared/losslessJson";
 import { parseVoiceInfo } from "../shared/voiceInfo";
 import { reduceHumanTime, type HumanTimeRecord } from "../shared/humanTime";
-import { relPathProblem } from "../shared/mediaUrl";
-import { repoRootProblem } from "../shared/repoRoot";
 import type {
-  ErrCode,
-  FingerJson,
   ImportedCoverJson,
   SavedFingerprintJson,
   ScriptStatJson,
-  ShotsEntry,
   TimeReadJson,
-  TreeEntry,
   VoiceCheckJson,
   VoiceInfoJson,
   VoicePatchJson,
 } from "../shared/protocol";
-import { errnoOf, type FsRead } from "./fsio";
+import type { FsRead } from "./fsio";
 import type { EpisodeEntry } from "./episodes";
 import { REVIEW_RE, type CoreResult, type SpawnTag, type Template, type TemplateArgs, type VoiceReadingArgs } from "./spawner";
-
-export class RpcFail extends Error {
-  constructor(
-    readonly code: ErrCode,
-    message: string,
-    readonly tails: { stdoutTail?: string; stderrTail?: string } = {},
-  ) {
-    super(message);
-  }
-}
-
-export const HIDDEN_TREE = (name: string) => name === ".DS_Store" || name.endsWith(".tmp") || name.endsWith(".lock");
-
-export function defaultPidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return errnoOf(e) === "EPERM"; // 进程存在但无权发信号
-  }
-}
-
-export function validateRepoRoot(repoRoot: string): string | null {
-  return repoRootProblem(repoRoot, {
-    readText: (p) => {
-      try {
-        return fs.readFileSync(p, "utf-8");
-      } catch {
-        return null;
-      }
-    },
-    isExecutable: (p) => {
-      try {
-        fs.accessSync(p, fs.constants.X_OK);
-        return true;
-      } catch {
-        return false;
-      }
-    },
-    exists: (p) => fs.existsSync(p),
-  });
-}
-
-export function fingerOf(fsRead: FsRead, abs: string): FingerJson | null {
-  try {
-    const st = fsRead.statBig(abs);
-    if (!st.isFile()) return null;
-    return { size: Number(st.size), mtimeNs: st.mtimeNs.toString() };
-  } catch {
-    return null;
-  }
-}
-
-/** 镜头画廊（shots 根顶层 *.html；内容仍经 ava-media:// 读）。 */
-export function listShots(fsRead: FsRead, dataRoot: string | null, reach: Reach, reachDetail: string): ShotsEntry[] {
-  if (!dataRoot || reach !== "ok") throw new RpcFail("E_UNREACHABLE", reachDetail);
-  const root = join(dataRoot, "library/shots");
-  let names: string[];
-  try {
-    names = fsRead.readdir(root);
-  } catch {
-    return []; // shots 根尚未建立：没有画廊，不是错误
-  }
-  const out: ShotsEntry[] = [];
-  for (const name of names) {
-    if (!name.endsWith(".html") || name.startsWith(".")) continue;
-    try {
-      const st = fsRead.stat(`${root}/${name}`);
-      if (st.isFile()) out.push({ name, size: st.size, mtimeMs: st.mtimeMs });
-    } catch {
-      /* 悬空链接等：跳过 */
-    }
-  }
-  return out.sort((a, b) => a.name.localeCompare(b.name, "en", { numeric: true }));
-}
-
-/** 产物树列表（只读；符号链接不得越出期目录）。 */
-export function listTree(
-  fsRead: FsRead,
-  reach: Reach,
-  reachDetail: string,
-  dirExists: (p: string) => boolean,
-  refreshEpisodes: () => void,
-  e: EpisodeEntry,
-  relDir: string,
-): TreeEntry[] {
-  if (relDir !== "" && relPathProblem(relDir) !== null) throw new RpcFail("E_BAD_REQUEST", `非法目录 ${relDir}`);
-  if (reach !== "ok") throw new RpcFail("E_UNREACHABLE", reachDetail);
-  const dir = relDir === "" ? e.abs : `${e.abs}/${relDir}`;
-  let names: string[];
-  try {
-    // 期目录内的符号链接目录不许把浏览带出期目录：子目录的实路径必须是期目录实路径的严格后代
-    // （期目录本身可以是软链期目录，对齐 cli.py 的 is_dir()；比较的是两边的 realpath）
-    if (relDir !== "") {
-      const epReal = fsRead.realpath(e.abs);
-      const dirReal = fsRead.realpath(dir);
-      if (!dirReal.startsWith(`${epReal}/`)) throw new RpcFail("E_BAD_REQUEST", `目录经符号链接指向期目录之外：${relDir}`);
-    }
-    names = fsRead.readdir(dir);
-  } catch (err) {
-    if (err instanceof RpcFail) throw err;
-    if (!dirExists(e.abs)) {
-      refreshEpisodes();
-      throw new RpcFail("E_STALE", "期目录已不存在");
-    }
-    throw new RpcFail("E_UNREACHABLE", `目录不可读：${errnoOf(err) ?? String(err)}`);
-  }
-  const out: TreeEntry[] = [];
-  for (const name of names) {
-    if (HIDDEN_TREE(name)) continue;
-    const rel = relDir === "" ? name : `${relDir}/${name}`;
-    try {
-      const st = fsRead.stat(`${dir}/${name}`);
-      out.push({ name, rel, kind: st.isDirectory() ? "dir" : st.isFile() ? "file" : "other", size: st.size, mtimeMs: st.mtimeMs });
-    } catch {
-      out.push({ name, rel, kind: "other", size: 0, mtimeMs: 0 });
-    }
-  }
-  return out.sort((a, b) => (a.kind === "dir") !== (b.kind === "dir") ? (a.kind === "dir" ? -1 : 1) : a.name.localeCompare(b.name, "en", { numeric: true }));
-}
+import { fingerOf, formatBytes, linesOf, RpcFail } from "./hostReadUtils";
 
 export interface StopPointHost {
   readonly fs: FsRead;
   readonly losslessJson: boolean;
   confirm(title: string, detail: string, opts?: ConfirmOptions): Promise<boolean>;
   core<T extends Template>(t: T, args: TemplateArgs[T], tag?: SpawnTag, stdinData?: string | Uint8Array): Promise<CoreResult>;
+}
+
+/** D50-A S6：RPC 参数 → 读音参数（只取声明过的键；core 再校验二选一） */
+export function readingOf(p: Record<string, string | undefined>): VoiceReadingArgs {
+  const a: VoiceReadingArgs = { word: p.word ?? "" };
+  if (p.pinyin !== undefined) a.pinyin = p.pinyin;
+  if (p.homophone !== undefined) a.homophone = p.homophone;
+  if (p.expect !== undefined) a.expect = p.expect;
+  if (p.latin !== undefined) a.latin = p.latin;
+  return a;
 }
 
 /** Spec 11/12 停机点（script / voice / time.read / cover.import）操作集合。 */
@@ -183,7 +64,6 @@ export class StopPointOps {
     if (r.timedOut) throw new RpcFail("E_TIMEOUT", "保存超时，请刷新确认磁盘版本", tails);
     if (r.code !== 0) {
       const msg = r.stderrTail.trim() || `保存失败（core 退出码 ${r.code ?? `信号 ${r.signal}`}）`;
-      // 「磁盘版本已变」是语义上的陈旧（而非引擎故障）：UI 据此转入冲突分支
       throw new RpcFail(msg.includes("磁盘版本已变") ? "E_STALE" : "E_CORE", msg, tails);
     }
     let parsed: unknown;
@@ -241,7 +121,7 @@ export class StopPointOps {
     }
   }
 
-  /** 落盘：stdin 传**原文**（core 重新解析）。跨进程只回读条目 dict，不回传解析结果（Spec 11 §2.3）。 */
+  /** 落盘：stdin 传原文（core 重新解析）。跨进程只回读条目 dict，不回传解析结果（Spec 11 §2.3）。 */
   async voiceAdd(e: EpisodeEntry, text: string): Promise<Record<string, unknown>> {
     if (Buffer.byteLength(text, "utf-8") > VOICE_PARSE_MAX_BYTES) throw new RpcFail("E_BAD_REQUEST", `纠错原文超过 ${formatBytes(VOICE_PARSE_MAX_BYTES)} 上限`);
     const r = await this.host.core("VOICE_ADD", { ep: e.abs }, {}, text);
@@ -271,8 +151,7 @@ export class StopPointOps {
     return null;
   }
 
-  /** done：本地可回滚的增量重配（无超时、app 退出不发信号、进度经 events.jsonl 观测；S8-R16/R17）。
-   *  重配前旧 wav 自动留存 attic 可一键回滚，直接点击执行，不再重复弹确认框。 */
+  /** done：本地可回滚的增量重配（无超时、app 退出不发信号、进度经 events.jsonl 观测；S8-R16/R17）。 */
   async voiceApplyPatch(e: EpisodeEntry): Promise<{ started: boolean }> {
     const r = await this.host.core("RUN_TTS_APPLY_PATCH", { ep: e.abs });
     const tails = { stdoutTail: r.stdoutTail, stderrTail: r.stderrTail };
@@ -334,7 +213,7 @@ export class StopPointOps {
       const raw = JSON.parse(Buffer.from(this.host.fs.readFile(`${e.abs}/human_time.json`)).toString("utf-8")) as unknown;
       if (Array.isArray(raw)) records = raw as HumanTimeRecord[];
     } catch {
-      records = []; // 缺席 / 损坏 / 半写：呈现层事实定为「暂无记录」，不是错误
+      records = [];
     }
     return reduceHumanTime(records);
   }
@@ -356,47 +235,5 @@ export class StopPointOps {
     } catch {
       throw new RpcFail("E_CORE", "core 的 /import-cover 输出不是合法 JSON", tails);
     }
-  }
-}
-
-/** D50-A S6：RPC 参数 → 读音参数（只取声明过的键；core 再校验二选一） */
-export function readingOf(p: Record<string, string | undefined>): VoiceReadingArgs {
-  const a: VoiceReadingArgs = { word: p.word ?? "" };
-  if (p.pinyin !== undefined) a.pinyin = p.pinyin;
-  if (p.homophone !== undefined) a.homophone = p.homophone;
-  if (p.expect !== undefined) a.expect = p.expect;
-  if (p.latin !== undefined) a.latin = p.latin;
-  return a;
-}
-
-export function linesOf(stdout: string, stderr: string): string[] {
-  return `${stdout}\n${stderr}`.split("\n").map((l) => l.trimEnd()).filter((l) => l !== "");
-}
-
-export function formatBytes(n: number): string {
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) {
-    const kb = n / 1024;
-    return `${kb >= 100 || Number.isInteger(kb) ? Math.round(kb) : kb.toFixed(1)} KB`;
-  }
-  const mb = n / (1024 * 1024);
-  return `${mb >= 100 || Number.isInteger(mb) ? Math.round(mb) : mb.toFixed(1)} MB`;
-}
-
-export function relTimeOfIso(iso: string, nowMs: number): string {
-  const ms = Date.parse(iso);
-  return Number.isFinite(ms) ? formatRelTime(ms, nowMs) : iso;
-}
-
-/** 严格规范化 https:// 链接（大小写无关协议、拒控制字符与凭据段），不合式返回 null。 */
-export function normalizeHttpsUrl(rawUrl: string): string | null {
-  const trimmed = rawUrl.trim();
-  if (!trimmed || trimmed.length > 4096 || /[\x00-\x1f\x7f]/.test(trimmed)) return null;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== "https:" || !parsed.hostname || parsed.username || parsed.password) return null;
-    return parsed.toString();
-  } catch {
-    return null;
   }
 }
