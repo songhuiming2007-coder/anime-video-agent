@@ -566,8 +566,8 @@ def test_compact_window_and_frontend_family_heuristics_parity(tmp_path: Path, mo
     assert w_or is not None and w_or.window == 200000
     assert cfg.window_for("unknown/claude-sonnet-4-6") is None
 
-    # 解析 SessionHeader.tsx 存在性与关键家族分支（全对齐走 node 侧与 Python 对比）
-    tsx = (Path(__file__).resolve().parents[1] / "desktop" / "src" / "renderer" / "SessionHeader.tsx").read_text(encoding="utf-8")
+    # 解析 sessionHeaderLogic.tsx（由 SessionHeader.tsx 抽离并再导出）存在性与关键家族分支（全对齐走 node 侧与 Python 对比）
+    tsx = (Path(__file__).resolve().parents[1] / "desktop" / "src" / "renderer" / "sessionHeaderLogic.tsx").read_text(encoding="utf-8")
     assert 'lastIndexOf("/")' in tsx
     assert "claude-opus-4.6" in tsx and "claude-sonnet-4.6" in tsx
     assert model_switch._family_heuristic_efforts("openrouter/anthropic/claude-opus-4.6") == (
