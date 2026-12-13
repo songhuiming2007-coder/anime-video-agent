@@ -7,7 +7,7 @@ import math
 import re
 import sys
 from pathlib import Path
-from .. import ffmpeg_env, paths  # 必须在任何 HF 库之前，把模型缓存钉到 SSD
+from .. import paths  # 必须在任何 HF 库之前，把模型缓存钉到 SSD
 from ..align import compute_script_vo_hash
 from . import settings, audio
 

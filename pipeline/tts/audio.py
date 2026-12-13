@@ -9,9 +9,8 @@ import shutil
 import sys
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass, asdict, replace
 from pathlib import Path
-from .. import ffmpeg_env, paths  # 必须在任何 HF 库之前，把模型缓存钉到 SSD
+from .. import paths  # 必须在任何 HF 库之前，把模型缓存钉到 SSD
 from .. import asr
 from ..align import verify_alignment   # 叶子模块，无环
 from . import settings, qc_readback, backend

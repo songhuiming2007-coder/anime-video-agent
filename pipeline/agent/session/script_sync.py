@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 import copy
-import hashlib
 import json
 from pathlib import Path
-from typing import Any, Callable, Iterator, Literal, Protocol, Sequence
-from pipeline import paths
+from typing import Any
 
 
 def read_review_table(stdout_tail: str, incoming: Path) -> tuple[str, str] | None:

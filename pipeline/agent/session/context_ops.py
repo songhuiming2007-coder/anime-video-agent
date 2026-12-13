@@ -3,11 +3,10 @@
 from __future__ import annotations
 import copy
 import hashlib
-import json
 import secrets
 import time
 from pathlib import Path
-from typing import Any, Callable, Iterator, Literal, Protocol, Sequence
+from typing import Any
 from pipeline.agent import llm as llm_module  # 晚绑定：测试打桩 pipeline.agent.llm.run_tool_loop 要生效
 from . import types, gate, script_sync
 

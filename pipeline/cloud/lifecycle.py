@@ -3,7 +3,7 @@
 from __future__ import annotations
 import argparse
 import base64
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Sequence
 import inspect
 import json
 import os

@@ -6,18 +6,15 @@ import hashlib
 import json
 import re
 from contextlib import contextmanager
-from dataclasses import dataclass, asdict, replace
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
-from .. import ffmpeg_env, paths  # 必须在任何 HF 库之前，把模型缓存钉到 SSD
-from .. import asr
+from .. import paths  # 必须在任何 HF 库之前，把模型缓存钉到 SSD
 from .. import g2p
 from .. import tts_daemon
 from ..script_fields import (
     DEFAULT_TURN_GAP,
     DEFAULT_VOICE,
-    PAUSE_MAX_S,
-    PAUSE_MIN_S,
     find_single_line_fields,
     iter_segment_blocks_with_music_gap,
     merge_voices_dict,

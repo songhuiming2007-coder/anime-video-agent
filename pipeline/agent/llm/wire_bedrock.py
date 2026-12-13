@@ -1,7 +1,6 @@
 """AWS Bedrock Converse 线协议适配与 SigV4 签名。"""
 
 from __future__ import annotations
-import base64
 import configparser
 import datetime
 import hashlib
@@ -12,9 +11,9 @@ import re
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 from . import settings
 
 

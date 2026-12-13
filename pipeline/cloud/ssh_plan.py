@@ -2,16 +2,14 @@
 
 from __future__ import annotations
 import base64
-from collections.abc import Callable, Iterator, Mapping, Sequence
-import hashlib
+from collections.abc import Callable, Sequence
 import json
 import os
 import re
 import shlex
-import sys
 from pathlib import Path
 from typing import Any
-from .. import cloud_colab_boot, cloud_colab_cli, cloud_drive, paths
+from .. import cloud_colab_boot, cloud_colab_cli
 from . import config
 
 

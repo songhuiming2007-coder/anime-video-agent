@@ -1,25 +1,15 @@
 """音节归一化、歌名豁免挖除、拉丁骨架通配符复核、CER 与时长门禁。"""
 
 from __future__ import annotations
-import json
 import re
 import subprocess
 from functools import lru_cache
 from pathlib import Path
 from pypinyin import Style, pinyin
-from .. import ffmpeg_env, paths  # 必须在任何 HF 库之前，把模型缓存钉到 SSD
+from .. import ffmpeg_env  # 必须在任何 HF 库之前，把模型缓存钉到 SSD
 from .. import asr
 from ..script_fields import (
-    DEFAULT_TURN_GAP,
-    DEFAULT_VOICE,
-    PAUSE_MAX_S,
-    PAUSE_MIN_S,
-    find_single_line_fields,
-    iter_segment_blocks_with_music_gap,
-    merge_voices_dict,
-    parse_pause_value,
     parse_positive_cpm,
-    validate_voice_entry,
 )
 from . import settings
 

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 import json
 import re
 from pathlib import Path
-from .. import bgm, ffmpeg_env, paths
+from .. import paths
 from . import probe
 
 

@@ -735,8 +735,8 @@ MUTATIONS: list[dict] = [
      "new": ("            if True:  # MUT-25\n"
              "                continue\n")},
     {"id": "S9-MUT-27", "guard": "session.py 顶层零重依赖", "file": SESSION_RUNTIME,
-     "old": "import copy\nimport hashlib\nimport json\nimport os\nimport secrets\n",
-     "new": "import copy\nimport hashlib\nimport json\nimport os\nimport secrets\nimport numpy  # noqa: F401  MUT-27\n"},
+     "old": "import copy\nimport os\nimport secrets\n",
+     "new": "import copy\nimport os\nimport secrets\nimport numpy  # noqa: F401  MUT-27\n"},
     {"id": "S9-MUT-28", "guard": "终端卡片提示文案与金样本逐字一致", "file": SESSION_TYPES,
      "old": '    "tool_call": "└─ 执行? [y/N]: ",\n',
      "new": '    "tool_call": "└─ 执行吗? [y/N]: ",  # MUT-28\n'},

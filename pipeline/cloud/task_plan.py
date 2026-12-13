@@ -3,7 +3,7 @@
 from __future__ import annotations
 import argparse
 import base64
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 import json
 import os
 import re
@@ -11,7 +11,7 @@ import shlex
 from datetime import datetime
 from pathlib import Path
 from typing import Any
-from .. import cloud_colab_boot, cloud_colab_cli, cloud_drive, paths
+from .. import paths
 from . import config
 
 

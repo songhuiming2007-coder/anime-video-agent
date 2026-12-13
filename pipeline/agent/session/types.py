@@ -6,8 +6,7 @@ import secrets
 import signal
 import threading
 from dataclasses import dataclass
-from typing import Any, Callable, Iterator, Literal, Protocol, Sequence
-from pipeline.agent.llm import Decision, LoopControl
+from typing import Any, Iterator, Literal, Protocol
 
 
 REQUEST_ID_BYTES = 16

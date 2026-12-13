@@ -4,24 +4,13 @@ from __future__ import annotations
 import copy
 import importlib.util
 import inspect
-import io
-import json
 import os
 from pathlib import Path
-from .. import ffmpeg_env, paths  # 必须在任何 HF 库之前，把模型缓存钉到 SSD
+from .. import paths  # 必须在任何 HF 库之前，把模型缓存钉到 SSD
 from .. import asr
 from .. import tts_daemon
 from ..script_fields import (
-    DEFAULT_TURN_GAP,
     DEFAULT_VOICE,
-    PAUSE_MAX_S,
-    PAUSE_MIN_S,
-    find_single_line_fields,
-    iter_segment_blocks_with_music_gap,
-    merge_voices_dict,
-    parse_pause_value,
-    parse_positive_cpm,
-    validate_voice_entry,
 )
 from . import settings
 

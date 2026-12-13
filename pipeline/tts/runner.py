@@ -9,23 +9,14 @@ import json
 import re
 import sys
 import time
-from dataclasses import dataclass, asdict, replace
+from dataclasses import asdict, replace
 from pathlib import Path
-from .. import ffmpeg_env, paths  # 必须在任何 HF 库之前，把模型缓存钉到 SSD
+from .. import paths  # 必须在任何 HF 库之前，把模型缓存钉到 SSD
 from .. import g2p
 from .. import tts_daemon
 from ..align import compute_script_vo_hash
 from ..script_fields import (
-    DEFAULT_TURN_GAP,
-    DEFAULT_VOICE,
-    PAUSE_MAX_S,
-    PAUSE_MIN_S,
-    find_single_line_fields,
-    iter_segment_blocks_with_music_gap,
     merge_voices_dict,
-    parse_pause_value,
-    parse_positive_cpm,
-    validate_voice_entry,
 )
 from . import settings, qc_readback, backend, audio, sharding
 

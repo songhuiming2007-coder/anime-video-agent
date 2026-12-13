@@ -7,10 +7,10 @@ import json
 import math
 import secrets
 import time
-from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass, field, replace
+from collections.abc import Callable, Sequence
+from dataclasses import replace
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 from pipeline.agent import model_switch, vision
 from pipeline.agent.aging import (
     age_current_turn_tool_results,
@@ -22,29 +22,18 @@ from pipeline.agent.aging import (
 )
 from pipeline.agent.compact import (
     CHARS_PER_TOKEN,
-    COMPACT_KEY,
-    FILE_SYNC_KEY,
-    MODEL_HANDOFF_KEY,
-    STATUS_CARD_KEY,
-    CompactConfig,
-    CompactConfigError,
-    WorkingBudget,
     estimate_tokens,
-    load_compact_config,
     message_chars,
     messages_utf8_bytes,
 )
 from pipeline.agent.tools import (
-    LOOKUP_KINDS,
     MAX_BATCH_TOOL_CHARS,
     TOOL_SCHEMAS,
     ToolContext,
     active_script_path,
-    assert_egress_boundary,
     build_tool_schemas,
     execute_tool,
     lookup_kind,
-    scrub_restricted,
     spill_tool_outcome,
 )
 from . import settings, wire_google, transport, loop_types

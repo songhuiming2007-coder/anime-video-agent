@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 import base64
-import http.client
 import json
 import os
 import re
@@ -11,23 +10,13 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, Literal
-from pipeline.agent import model_switch, vision
+from typing import Any
+from pipeline.agent import model_switch
 from pipeline.agent.compact import (
-    CHARS_PER_TOKEN,
-    COMPACT_KEY,
-    FILE_SYNC_KEY,
-    MODEL_HANDOFF_KEY,
-    STATUS_CARD_KEY,
-    CompactConfig,
     CompactConfigError,
-    WorkingBudget,
-    estimate_tokens,
     load_compact_config,
-    message_chars,
-    messages_utf8_bytes,
 )
 from . import settings
 

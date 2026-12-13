@@ -12,7 +12,7 @@ import tempfile
 import threading
 from pathlib import Path
 from .. import bgm, ffmpeg_env, paths
-from ..align import SEG_TOL, has_clips_approved_diff, verify_alignment, verify_script_vo_hash   # 叶子模块，无环；不挂 clips（否则把检索的 ML 栈拖进渲染）
+from ..align import has_clips_approved_diff, verify_alignment, verify_script_vo_hash   # 叶子模块，无环；不挂 clips（否则把检索的 ML 栈拖进渲染）
 from . import probe, video_ops, subtitles, audio
 
 

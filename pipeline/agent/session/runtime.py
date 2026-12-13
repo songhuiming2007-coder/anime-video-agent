@@ -2,29 +2,17 @@
 
 from __future__ import annotations
 import copy
-import hashlib
-import json
 import os
 import secrets
 import time
 from pathlib import Path
-from typing import Any, Callable, Iterator, Literal, Protocol, Sequence
+from typing import Any, Callable
 from pipeline import paths
 from pipeline.agent import llm as llm_module  # 晚绑定：测试打桩 pipeline.agent.llm.run_tool_loop 要生效
 from pipeline.agent.llm import Decision, LoopControl
 from pipeline.agent.session_log import (
     SCHEMA as SCHEMA_NAME,
-    EpisodeLease,
-    SessionLocked,
     SessionLogBroken,
-    list_sessions,
-    last_context_reading,
-    last_model,
-    last_script_sync_meta,
-    load_session,
-    plan_repairs,
-    rebuild_messages,
-    resume_target,
 )
 from . import types, presentation, gate, script_sync, context_ops
 

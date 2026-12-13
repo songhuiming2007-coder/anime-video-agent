@@ -1,11 +1,9 @@
 """Anthropic Messages 线协议请求构造与 SSE 流式组装。"""
 
 from __future__ import annotations
-import base64
 import json
-from collections.abc import Callable, Iterator, Sequence
-from typing import Any, Literal
-from pipeline.agent import model_switch, vision
+from collections.abc import Iterator
+from typing import Any
 from . import settings
 
 

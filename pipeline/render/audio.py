@@ -1,7 +1,7 @@
 """响度测量、BGM 铺轨与闪避、原声/音乐抽轨、多轨混音与音频准备。"""
 
 from __future__ import annotations
-from concurrent.futures import ThreadPoolExecutor, wait as _futures_wait
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import re

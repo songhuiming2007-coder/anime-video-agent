@@ -1,7 +1,7 @@
 """云端协同常量、配置/槽位解析、GPU/磁盘评估与账簿纯函数。"""
 
 from __future__ import annotations
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Mapping
 import hashlib
 import json
 import os
@@ -10,7 +10,7 @@ import sys
 import threading
 from pathlib import Path
 from typing import Any
-from .. import cloud_colab_boot, cloud_colab_cli, cloud_drive, paths
+from .. import cloud_colab_cli, paths
 from ..keys import EP_NUM, SP_NUM
 
 

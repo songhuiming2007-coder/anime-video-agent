@@ -1,7 +1,7 @@
 """编解码器探测、视频滤镜、帧网格拼接、切片与定格画面生成。"""
 
 from __future__ import annotations
-from concurrent.futures import ThreadPoolExecutor, wait as _futures_wait
+from concurrent.futures import ThreadPoolExecutor
 import functools
 import math
 import re
@@ -9,7 +9,7 @@ import subprocess
 import sys
 from pathlib import Path
 from .. import bgm, ffmpeg_env, paths
-from ..align import SEG_TOL, has_clips_approved_diff, verify_alignment, verify_script_vo_hash   # 叶子模块，无环；不挂 clips（否则把检索的 ML 栈拖进渲染）
+from ..align import SEG_TOL   # 叶子模块，无环；不挂 clips（否则把检索的 ML 栈拖进渲染）
 from . import probe
 
 

@@ -3,9 +3,9 @@
 from __future__ import annotations
 import hashlib
 import json
-from collections.abc import Callable, Iterator, Sequence
-from typing import Any, Literal
-from pipeline.agent import model_switch, vision
+from collections.abc import Iterator
+from typing import Any
+from pipeline.agent import model_switch
 from . import settings
 
 

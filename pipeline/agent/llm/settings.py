@@ -1,7 +1,6 @@
 """LLM 配置模型、路由解析、流式回调 ContextVar 与跨协议思考签名隔离。"""
 
 from __future__ import annotations
-import base64
 import contextvars
 import json
 import os
@@ -11,25 +10,17 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 from pipeline import paths
-from pipeline.agent import model_switch, vision
+from pipeline.agent import vision
 from pipeline.agent.compact import (
-    CHARS_PER_TOKEN,
     COMPACT_KEY,
     FILE_SYNC_KEY,
     MODEL_HANDOFF_KEY,
     STATUS_CARD_KEY,
-    CompactConfig,
-    CompactConfigError,
-    WorkingBudget,
-    estimate_tokens,
-    load_compact_config,
-    message_chars,
-    messages_utf8_bytes,
 )
 
 
