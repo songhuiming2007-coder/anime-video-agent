@@ -23,6 +23,7 @@ import importlib
 import json
 import re
 import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
@@ -61,6 +62,51 @@ FORBIDDEN_FRAMEWORKS = frozenset({
 })
 
 SCRIPT_EXTENSIONS = frozenset({".py", ".sh", ".js", ".mjs", ".cjs", ".ts"})
+
+# `pyproject.toml` 包名到 Python 顶层 import 名的显式映射（默认规则为 `-` -> `_`）
+DIST_TO_IMPORT = {
+    "pillow": "PIL",
+    "scikit-learn": "sklearn",
+    "yt-dlp": "yt_dlp",
+    "huggingface-hub": "huggingface_hub",
+    "sentence-transformers": "sentence_transformers",
+}
+
+# `pipeline/` 内允许延迟导入的可选 extra / 云端 GPU 运行时依赖（不进核心 dependencies）
+OPTIONAL_OR_CLOUD_IMPORTS = frozenset({
+    # apple extra
+    "mlx",
+    "mlx_audio",
+    "mlx_whisper",
+    "mlx_lm",
+    # crawl / browser extras
+    "crawl4ai",
+    "camoufox",
+    "playwright",
+    # cloud GPU（tools/colab_worker.py COLAB_CLOUD_PACKAGES）与 sentence-transformers 运行时
+    "torch",
+    "transformers",
+    "qwen_tts",
+    "funasr",
+    "flash_attn",
+})
+
+# `pipeline/ffmpeg_env.py` 保留 `-filter_script:v` 作为 FFmpeg <=7.0 的运行时探测回落常量
+FFMPEG_FLAG_EXEMPT = frozenset({"pipeline/ffmpeg_env.py"})
+
+_DEPRECATED_FFMPEG_FLAG_RE = re.compile(
+    r"(?:^|\s)(-(?:vsync|filter_script(?::\w+)?|filter_complex_script))(?=$|\s)"
+)
+
+DEPRECATED_PIL_RESAMPLE_ATTRS = frozenset({
+    "LANCZOS",
+    "BILINEAR",
+    "BICUBIC",
+    "NEAREST",
+    "BOX",
+    "HAMMING",
+    "ANTIALIAS",
+})
 
 
 # ---------------------------------------------------------------------------
@@ -462,6 +508,7 @@ def test_active_docs_relative_markdown_links_valid() -> None:
         "docs/INDEX.md",
         "docs/WORKFLOW.md",
         "docs/dev/STANDARD.md",
+        "docs/dev/DEPENDENCY-SOP.md",
         "docs/dev/postmortems/workflow-history.md",
         "docs/dev/plans/README.md",
         "docs/dev/issues/README.md",
@@ -500,3 +547,230 @@ def test_active_docs_no_stale_cover_ratio_9_14() -> None:
             if "9:14" in line:
                 hits.append(f"{rel}:{lineno}: {line.strip()}")
     assert not hits, "现行文档残留已废除的 9:14 竖版封面比例（现行为 3:4）：\n" + "\n".join(hits)
+
+
+# ---------------------------------------------------------------------------
+# 6. 依赖向前适配守卫（隐式导入、FFmpeg 9 参数、Pillow 13、跨 extra、Colab 单源、ONNX N4）
+# ---------------------------------------------------------------------------
+
+
+def _declared_core_import_names(pyproject: dict) -> frozenset[str]:
+    names: set[str] = set()
+    for dep in pyproject["project"]["dependencies"]:
+        pkg = re.split(r"[\[\s<>=!~;]", dep, maxsplit=1)[0].lower()
+        names.add(DIST_TO_IMPORT.get(pkg, pkg.replace("-", "_")))
+    return frozenset(names)
+
+
+def find_undeclared_third_party_imports(
+    source: str,
+    rel_path: str,
+    declared: frozenset[str],
+    optional_allowlist: frozenset[str] = OPTIONAL_OR_CLOUD_IMPORTS,
+) -> list[str]:
+    """检查源码中直接导入的第三方包是否已显式声明在 pyproject.toml 或可选白名单中。"""
+    tree = ast.parse(source, filename=rel_path)
+    stdlib = sys.stdlib_module_names
+    local_roots = frozenset({"pipeline", "tools", "__future__"})
+    hits: list[str] = []
+    for node in ast.walk(tree):
+        mods: list[str] = []
+        if isinstance(node, ast.Import):
+            mods = [a.name.split(".")[0] for a in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            mods = [node.module.split(".")[0]]
+        for mod in mods:
+            if mod in stdlib or mod in local_roots or mod in declared or mod in optional_allowlist:
+                continue
+            hits.append(f"{rel_path}:{node.lineno}: 未声明的直接第三方导入 {mod}")
+    return hits
+
+
+def find_deprecated_ffmpeg_flags(source: str, rel_path: str) -> list[str]:
+    """检查非 docstring 字符串字面量中是否硬编码已废弃/FFmpeg 9 移除的 CLI 参数。"""
+    tree = ast.parse(source, filename=rel_path)
+    doc_ids = _docstring_node_ids(tree)
+    hits: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in doc_ids:
+            m = _DEPRECATED_FFMPEG_FLAG_RE.search(node.value)
+            if m:
+                hits.append(f"{rel_path}:{node.lineno}: 禁用已废弃 FFmpeg 参数 {m.group(1)} ({node.value!r})")
+    return hits
+
+
+def find_deprecated_pillow_apis(source: str, rel_path: str) -> list[str]:
+    """检查 Pillow 13 弃用/移除的 API：`Image.LANCZOS` 等顶层重采样常量与 `Image.fromarray(..., mode=...)`。"""
+    tree = ast.parse(source, filename=rel_path)
+    hits: list[str] = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "Image"
+            and node.attr in DEPRECATED_PIL_RESAMPLE_ATTRS
+        ):
+            hits.append(f"{rel_path}:{node.lineno}: 使用了已弃用的 Image.{node.attr}（请改用 Image.Resampling.{node.attr}）")
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "fromarray"
+            and any(kw.arg == "mode" for kw in node.keywords)
+        ):
+            hits.append(f"{rel_path}:{node.lineno}: 使用了 Pillow 13 移除的 Image.fromarray(..., mode=...)")
+    return hits
+
+
+def find_crawl_browser_contract_violations(
+    crawl_specs: list[str],
+    browser_specs: list[str],
+) -> list[str]:
+    """检查 `crawl` 与 `browser` 跨 extra 约束：当 `browser` 锁 `playwright<1.63` 时，`crawl4ai` 须设 `<0.9.6`。"""
+    has_pw_cap = any(re.match(r"^playwright\b", s) and "<1.63" in s for s in browser_specs)
+    if not has_pw_cap:
+        return []
+    hits: list[str] = []
+    for spec in crawl_specs:
+        if re.match(r"^crawl4ai\b", spec) and "<0.9.6" not in spec:
+            hits.append(
+                f"crawl4ai 缺少 <0.9.6 上界（0.9.6 起拉高 playwright>=1.64.1，与 browser 的 playwright<1.63 冲突）: {spec}"
+            )
+    return hits
+
+
+def find_duplicate_colab_install_specs(source: str, rel_path: str) -> list[str]:
+    """检查 Colab 启动入口是否委托单一真源 `ensure_colab_venv` 且不再硬编码第二份装包清单。"""
+    tree = ast.parse(source, filename=rel_path)
+    doc_ids = _docstring_node_ids(tree)
+    hits: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in doc_ids:
+            val = node.value
+            if "qwen-tts" in val or "torch_complex" in val:
+                hits.append(f"{rel_path}:{node.lineno}: 禁止在 colab_worker.py 之外重复硬编码云端装包 {val!r}")
+    if "ensure_colab_venv(" not in source:
+        hits.append(f"{rel_path}: 未委托 tools.colab_worker.ensure_colab_venv(...)")
+    return hits
+
+
+def find_coreml_provider_literals(source: str, rel_path: str) -> list[str]:
+    """检查 N4：非 docstring 字面量不得引入 `CoreMLExecutionProvider`。"""
+    tree = ast.parse(source, filename=rel_path)
+    doc_ids = _docstring_node_ids(tree)
+    hits: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in doc_ids:
+            if "CoreMLExecutionProvider" in node.value:
+                hits.append(f"{rel_path}:{node.lineno}: N4 禁止引入 CoreMLExecutionProvider ({node.value!r})")
+    return hits
+
+
+def test_undeclared_third_party_import_checker_self_test() -> None:
+    declared = frozenset({"numpy", "PIL"})
+    ok = "import json\nimport numpy\nfrom PIL import Image\nimport mlx\nfrom . import paths\n"
+    bad = "import requests\nfrom bs4 import BeautifulSoup\n"
+    assert find_undeclared_third_party_imports(ok, "ok.py", declared) == []
+    assert len(find_undeclared_third_party_imports(bad, "bad.py", declared)) == 2
+
+
+def test_pipeline_direct_third_party_imports_declared_in_pyproject() -> None:
+    """`pipeline/` 直接导入的第三方库必须显式声明在 `pyproject.toml`（或列入明确的可选/云端白名单）。"""
+    pp = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))
+    declared = _declared_core_import_names(pp)
+    violations: list[str] = []
+    for py in sorted((REPO / "pipeline").rglob("*.py")):
+        rel = py.relative_to(REPO).as_posix()
+        violations.extend(find_undeclared_third_party_imports(py.read_text(encoding="utf-8"), rel, declared))
+    assert not violations, "pipeline/ 存在未在 pyproject.toml 显式声明的直接第三方导入：\n" + "\n".join(violations)
+
+
+def test_deprecated_ffmpeg_flags_checker_self_test() -> None:
+    ok = '"""旧参数 -filter_script:v 说明"""\ncmd = ["ffmpeg", "-/filter:v", "a.txt", "-fps_mode", "vfr"]\n'
+    bad = 'a = ["ffmpeg", "-vsync", "0"]\nb = ["ffmpeg", "-filter_script:v", "a.txt"]\nc = "ffmpeg -filter_complex_script x.txt"\n'
+    assert find_deprecated_ffmpeg_flags(ok, "ok.py") == []
+    assert len(find_deprecated_ffmpeg_flags(bad, "bad.py")) == 3
+
+
+def test_no_deprecated_ffmpeg_flags_in_codebase() -> None:
+    """FFmpeg 9 向前兼容守卫：源码不得硬编码 `-vsync` / `-filter_script` / `-filter_complex_script`（除 ffmpeg_env 运行时探测回落外）。"""
+    violations: list[str] = []
+    for base in ("pipeline", "tools", "scripts"):
+        for py in sorted((REPO / base).rglob("*.py")):
+            rel = py.relative_to(REPO).as_posix()
+            if rel in FFMPEG_FLAG_EXEMPT:
+                continue
+            violations.extend(find_deprecated_ffmpeg_flags(py.read_text(encoding="utf-8"), rel))
+    assert not violations, "发现已废弃或 FFmpeg 9 移除的参数：\n" + "\n".join(violations)
+
+
+def test_deprecated_pillow_apis_checker_self_test() -> None:
+    ok = "from PIL import Image\nim.resize((10, 10), Image.Resampling.LANCZOS)\nImage.fromarray(arr)\n"
+    bad = 'im.resize((10, 10), Image.LANCZOS)\nim.resize((10, 10), Image.ANTIALIAS)\nImage.fromarray(arr, mode="RGB")\n'
+    assert find_deprecated_pillow_apis(ok, "ok.py") == []
+    assert len(find_deprecated_pillow_apis(bad, "bad.py")) == 3
+
+
+def test_no_deprecated_pillow_apis_in_codebase() -> None:
+    """Pillow 13 向前兼容守卫：禁止 `Image.LANCZOS` 等顶层重采样别名与 `Image.fromarray(..., mode=...)`。"""
+    violations: list[str] = []
+    for base in ("pipeline", "tools", "scripts"):
+        for py in sorted((REPO / base).rglob("*.py")):
+            rel = py.relative_to(REPO).as_posix()
+            violations.extend(find_deprecated_pillow_apis(py.read_text(encoding="utf-8"), rel))
+    assert not violations, "发现 Pillow 13 弃用/移除的 API：\n" + "\n".join(violations)
+
+
+def test_crawl_browser_contract_checker_self_test() -> None:
+    assert find_crawl_browser_contract_violations(["crawl4ai>=0.9.4,<0.9.6"], ["playwright>=1.62.0,<1.63"]) == []
+    assert len(find_crawl_browser_contract_violations(["crawl4ai>=0.9.4"], ["playwright>=1.62.0,<1.63"])) == 1
+
+
+def test_pyproject_crawl_browser_and_desktop_engines_contract() -> None:
+    """跨 extra 兼容与桌面 Node 下界契约：`crawl4ai<0.9.6` 防冲突，desktop `engines.node` 对齐 Electron 44/Vitest 5。"""
+    pp = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))
+    extras = pp["project"].get("optional-dependencies", {})
+    violations = find_crawl_browser_contract_violations(
+        list(extras.get("crawl", [])),
+        list(extras.get("browser", [])),
+    )
+    assert not violations, "\n".join(violations)
+
+    pkg = json.loads((REPO / "desktop/package.json").read_text(encoding="utf-8"))
+    assert pkg.get("engines", {}).get("node") == ">=22.12.0", f"desktop/package.json engines.node 异常: {pkg.get('engines')}"
+
+
+def test_colab_single_source_checker_self_test() -> None:
+    ok = "colab_worker.ensure_colab_venv(REPO_DIR, VENV_DIR)\n"
+    bad_dup = 'colab_worker.ensure_colab_venv(REPO_DIR, VENV_DIR)\ncmd = ["uv", "pip", "install", "qwen-tts"]\n'
+    bad_missing = "x = 1\n"
+    assert find_duplicate_colab_install_specs(ok, "ok.py") == []
+    assert len(find_duplicate_colab_install_specs(bad_dup, "bad1.py")) == 1
+    assert len(find_duplicate_colab_install_specs(bad_missing, "bad2.py")) == 1
+
+
+def test_colab_install_single_source_enforced() -> None:
+    """Colab 云端装包单一真源守卫：`cloud_colab_cli.py` 与 `ava_colab_bootstrap.ipynb` 须统一委托 `colab_worker.ensure_colab_venv`。"""
+    cli_src = (REPO / "pipeline/cloud_colab_cli.py").read_text(encoding="utf-8")
+    violations = find_duplicate_colab_install_specs(cli_src, "pipeline/cloud_colab_cli.py")
+
+    nb = json.loads((REPO / "tools/ava_colab_bootstrap.ipynb").read_text(encoding="utf-8"))
+    nb_src = "\n".join("".join(c.get("source", [])) for c in nb.get("cells", []) if c.get("cell_type") == "code")
+    violations.extend(find_duplicate_colab_install_specs(nb_src, "tools/ava_colab_bootstrap.ipynb"))
+    assert not violations, "Colab 启动脚本违反单一真源契约：\n" + "\n".join(violations)
+
+
+def test_coreml_provider_checker_self_test() -> None:
+    ok = '"""N4 说明：不用 CoreMLExecutionProvider"""\np = ["CPUExecutionProvider"]\n'
+    bad = 'p = ["CoreMLExecutionProvider", "CPUExecutionProvider"]\n'
+    assert find_coreml_provider_literals(ok, "ok.py") == []
+    assert len(find_coreml_provider_literals(bad, "bad.py")) == 1
+
+
+def test_no_coreml_execution_provider_in_codebase() -> None:
+    """N4 守卫：ONNX 推理固定走 CPUExecutionProvider，源码不得引入 CoreMLExecutionProvider。"""
+    violations: list[str] = []
+    for base in ("pipeline", "tools"):
+        for py in sorted((REPO / base).rglob("*.py")):
+            rel = py.relative_to(REPO).as_posix()
+            violations.extend(find_coreml_provider_literals(py.read_text(encoding="utf-8"), rel))
+    assert not violations, "N4 违例（禁止引入 CoreMLExecutionProvider）：\n" + "\n".join(violations)

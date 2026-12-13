@@ -1,11 +1,13 @@
-# CI 测试：贴合项目实际运行环境（macOS Python 流水线 + 桌面端类型与单测）。
+# CI 测试：贴合项目实际运行环境（macOS Python 流水线 + 高版本 Python 向前兼容 + 桌面端类型/单测/构建）。
 #
 # 覆盖边界：
-#   1. python (macos-latest / py3.12)：全量 pytest 套件（含静态守卫、仓库守卫、文档不变量、
-#      以及需要真实 ffmpeg + libass 与 macOS Vision 的纯函数/微夹具测试）。
+#   1. python (macos-latest / py3.12)：`uv lock --check` + `ffmpeg_env --check` + 全量 pytest 套件
+#      （含静态守卫、仓库守卫、文档不变量、以及需要真实 ffmpeg + libass 与 macOS Vision 的纯函数/微夹具测试）。
 #      不覆盖大模型推理（无本地模型权重/mlx）与真实片源出片。
-#   2. desktop (ubuntu-latest / node 22)：桌面端 TypeScript 类型检查 + Vitest 单测与全部
-#      静态视觉/安全守卫（VS-1~VS-13 / TG-1~TG-17 / TC-13）。
+#   2. dep-compat (ubuntu-latest / py3.14)：支持带上界 Python 3.14 的锁文件解析与纯函数/守卫回归，
+#      提前暴露高版本 Python 的语法、标准库或依赖破坏性变更。
+#   3. desktop (ubuntu-latest / node 22)：桌面端 TypeScript 类型检查 + Vitest 单测（含全部
+#      静态视觉/安全守卫 VS-1~VS-13 / TG-1~TG-17 / TC-13）+ `electron-vite build` 产线构建。
 
 name: tests
 
@@ -56,15 +58,48 @@ jobs:
         with:
           enable-cache: true
 
-      - name: 装依赖
+      - name: 校验锁文件与装依赖
         # 不带 --extra apple：mlx 推理不在 CI 覆盖范围，路由测试使用最小替身壳。
-        run: uv sync --extra dev --python 3.12
+        run: |
+          uv lock --check
+          uv sync --frozen --extra dev --python 3.12
+
+      - name: 校验 ffmpeg 运行时能力契约
+        run: uv run --frozen --extra dev --python 3.12 python -m pipeline.ffmpeg_env --check
 
       - name: 跑测试
-        run: uv run --extra dev --python 3.12 pytest -q
+        run: uv run --frozen --extra dev --python 3.12 pytest -q
+
+  dep-compat:
+    name: ubuntu-latest / py3.14 forward-compat
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 装 uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: true
+
+      - name: 校验锁文件并装 Python 3.14 依赖
+        run: |
+          uv lock --check
+          uv sync --frozen --extra dev --python 3.14
+
+      - name: 跑高版本向前兼容与守卫测试
+        run: >
+          uv run --frozen --extra dev --python 3.14 pytest -q
+          tests/test_static.py
+          tests/test_repo_guards.py
+          tests/test_docs_invariants.py
+          tests/test_colab_worker.py
+          tests/test_cloud_colab_cli.py
+          tests/test_acquire.py
+          tests/test_desktop_core_isolation.py
 
   desktop:
-    name: desktop / typecheck & vitest
+    name: desktop / typecheck, vitest & build
     runs-on: ubuntu-latest
 
     steps:
@@ -76,7 +111,7 @@ jobs:
           enable-cache: true
 
       - name: 装 Python 依赖（供 desktop host 契约测试 spawn .venv/bin/python）
-        run: uv sync --python 3.12
+        run: uv sync --frozen --python 3.12
 
       - name: 装 Node.js
         uses: actions/setup-node@v7
@@ -89,6 +124,6 @@ jobs:
         working-directory: desktop
         run: npm ci
 
-      - name: 类型检查与单测
+      - name: 类型检查、单测与构建
         working-directory: desktop
-        run: npm run typecheck && npm run test
+        run: npm run typecheck && npm run test && npm run build
