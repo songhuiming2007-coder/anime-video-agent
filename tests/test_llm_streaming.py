@@ -274,7 +274,7 @@ def test_真socket_两段数据之间超时可重试(no_egress):
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.handle_error = lambda *args: None
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     cfg = LLMConfig(base_url=f"http://127.0.0.1:{server.server_address[1]}/v1", model="m", api_key="k",
                     request_timeout_s=1)
     try:

@@ -974,14 +974,14 @@ class TestSmartSplice:
         raw_v1 = v1 / ".raw.mp4"
         ffmpeg("-f", "lavfi", "-i", "color=c=0x1030A0:s=640x360:r=24000/1001:d=28.0",
                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:d=28.0",
-               *asm.TRIM_VIDEO_ARGS, "-pix_fmt", "yuv420p", "-color_range", "tv",
+               "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18", "-pix_fmt", "yuv420p", "-color_range", "tv",
                "-c:a", "aac", "-b:a", "192k", "-ac", "1", "-ar", "48000", str(raw_v1))
         ffmpeg("-i", str(raw_v1), "-vf", "crop=640:48:0:0", "-an",
-               *asm.TRIM_VIDEO_ARGS, "-pix_fmt", "yuv420p", "-color_range", "tv",
+               "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18", "-pix_fmt", "yuv420p", "-color_range", "tv",
                "-r", "24000/1001", str(v1 / "_agent" / "hud_clean_top.mp4"))
         ffmpeg("-i", str(raw_v1),
                "-vf", "drawbox=x=0:y=0:w=640:h=24:color=red@1.0:t=fill,drawbox=x=100:y=300:w=440:h=30:color=green@1.0:t=fill",
-               *asm.TRIM_VIDEO_ARGS, "-pix_fmt", "yuv420p", "-color_range", "tv",
+               "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18", "-pix_fmt", "yuv420p", "-color_range", "tv",
                "-r", "24000/1001", "-c:a", "copy", str(v1 / "05-final.mp4"))
         raw_v1.unlink()
         make_cover(v1 / "08-cover.jpg")
@@ -1003,10 +1003,10 @@ class TestSmartSplice:
         )
         ffmpeg("-f", "lavfi", "-i", "color=c=0x1030A0:s=640x360:r=24000/1001:d=26.0",
                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:d=26.0",
-               *asm.TRIM_VIDEO_ARGS, "-g", "24", "-pix_fmt", "yuv420p", "-color_range", "tv",
+               "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18", "-g", "24", "-pix_fmt", "yuv420p", "-color_range", "tv",
                "-c:a", "aac", "-b:a", "192k", "-ac", "1", "-ar", "48000", "-shortest", str(v2 / "05-final.mp4"))
         ffmpeg("-i", str(v2 / "05-final.mp4"), "-vf", "crop=640:48:0:0", "-an",
-               *asm.TRIM_VIDEO_ARGS, "-pix_fmt", "yuv420p", "-color_range", "tv",
+               "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18", "-pix_fmt", "yuv420p", "-color_range", "tv",
                "-r", "24000/1001", str(v2 / "_agent" / "hud_clean_top.mp4"))
         make_cover(v2 / "08-cover.jpg")
 
@@ -1083,7 +1083,7 @@ class TestSmartSplice:
         make_cover(v1 / "08-cover.jpg")
         # 写入旧版 96px（在 640x360 为 32px < 现行 48px）的 hud_clean_top.mp4，应被拦截并打清晰提示
         ffmpeg("-f", "lavfi", "-i", "color=c=#183070:s=640x32:r=24000/1001:d=26.0",
-               "-c:v", "libx264", "-pix_fmt", "yuv420p", "-r", "24000/1001", str(v1 / "_agent" / "hud_clean_top.mp4"))
+               "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-r", "24000/1001", str(v1 / "_agent" / "hud_clean_top.mp4"))
 
         _ensure_test_hud_fonts(root)
 
@@ -1097,7 +1097,7 @@ class TestSmartSplice:
 
         # 替换为正确高度 48px 的 clean_top：保留窗口 [8, 22) 把 0-8s 两章全切空，但音乐浮标仍在 [8, 20) 内 → 照常产出 hud_ass
         ffmpeg("-f", "lavfi", "-i", "color=c=#183070:s=640x48:r=24000/1001:d=26.0",
-               "-c:v", "libx264", "-pix_fmt", "yuv420p", "-r", "24000/1001", str(v1 / "_agent" / "hud_clean_top.mp4"))
+               "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-r", "24000/1001", str(v1 / "_agent" / "hud_clean_top.mp4"))
         reburn = asm._prepare_hud_reburn(part, part.kept, True, work, 1, logs.append, base=base)
         assert reburn is not None
         _, hud_ass, _ = reburn

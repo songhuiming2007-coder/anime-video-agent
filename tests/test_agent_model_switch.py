@@ -869,7 +869,7 @@ def test_probe_models_refreshes_stale_google_models_via_live_sync(
             return None
 
     srv = HTTPServer(("127.0.0.1", 0), _Handler)
-    Thread(target=srv.serve_forever, daemon=True).start()
+    Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     try:
         base_v1beta = f"http://127.0.0.1:{srv.server_address[1]}/v1beta"
         stale_ts = auth_mod._now_ms() - auth_mod.MODELS_SYNC_TTL_MS - 5_000
@@ -941,7 +941,7 @@ def test_list_models_runs_proxy_and_auth_concurrently_and_env_alias_source(
             return None
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _SlowHandler)
-    Thread(target=srv.serve_forever, daemon=True).start()
+    Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     try:
         base = f"http://127.0.0.1:{srv.server_address[1]}"
         orig_google = auth_mod.PROVIDER_MAP["google"]

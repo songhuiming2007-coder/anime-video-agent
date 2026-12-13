@@ -921,9 +921,11 @@ def verify_launched_task_alive(
     log_dir: str,
     remote_root: str,
     *,
-    wait_s: float = config.STARTUP_PROBE_WAIT_S,
+    wait_s: float | None = None,
 ) -> dict[str, Any] | None:
     """`cloud run` / `lib-captions` 拉起 tmux 后的短时存活探针：秒挂立刻返回 FAIL 根因，绝不假报 [OK]。"""
+    if wait_s is None:
+        wait_s = config.STARTUP_PROBE_WAIT_S
     if wait_s > 0:
         time.sleep(wait_s)
     probe_cmd = task_plan.build_remote_task_probe_cmd(session_name, log_dir, remote_root, lines=60)

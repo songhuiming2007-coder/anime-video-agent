@@ -39,7 +39,7 @@ def _make_mock_server(handler_fn):
             return
 
     server = HTTPServer(("127.0.0.1", 0), _Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     return server, f"http://127.0.0.1:{server.server_port}"
 
@@ -2526,7 +2526,7 @@ def test_cr_auth_keychain_fail_closed_cache_and_redirects(tmp_path: Path, monkey
 
     target_srv = HTTPServer(("127.0.0.1", 0), _TargetHandler)
     target_base = f"http://127.0.0.1:{target_srv.server_port}"
-    threading.Thread(target=target_srv.serve_forever, daemon=True).start()
+    threading.Thread(target=target_srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
 
     class _MultiRedirectHandler(BaseHTTPRequestHandler):
         def _send_redir(self) -> None:
@@ -2546,7 +2546,7 @@ def test_cr_auth_keychain_fail_closed_cache_and_redirects(tmp_path: Path, monkey
 
     redir_srv = HTTPServer(("127.0.0.1", 0), _MultiRedirectHandler)
     redir_base = f"http://127.0.0.1:{redir_srv.server_port}"
-    threading.Thread(target=redir_srv.serve_forever, daemon=True).start()
+    threading.Thread(target=redir_srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     try:
         for code in (301, 302, 307, 308):
             # model_switch._fetch_openai_model_entries

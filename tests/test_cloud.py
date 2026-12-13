@@ -2218,7 +2218,8 @@ def test_d130_写标记命令遇到写坏的旧标记_重新起算且不报错(t
         done = _sp.run(["bash", "-c", cloud.hold_write_command(7200, hold_path=str(f))],
                        capture_output=True, text=True, check=False)
         got = cloud.parse_hold(done.stdout)
-        assert done.stderr == "" and got[0] >= now and got[1] - got[2] == 7200, bad
+        # hold_write_command 先取 now 写盘再调一次 date +%s 印出第 3 字段；跨整秒边界时 got[1]-got[2] 可为 7199
+        assert done.stderr == "" and got[0] >= now and got[1] - got[0] == 7200 and 7198 <= got[1] - got[2] <= 7200, bad
 
 
 class TestPushWithAudio:
@@ -2273,6 +2274,7 @@ class TestRunApplyPatchProbe:
 
     def _env(self, monkeypatch, tmp_path, remote_has):
         _no_config(monkeypatch)
+        monkeypatch.setattr(cloud, "STARTUP_PROBE_WAIT_S", 0.0)
         monkeypatch.setattr(cloud, "resolve_episode_rel_path", lambda t: (tmp_path, "data/episodes/x"))
         monkeypatch.setattr(cloud, "remote_code_drift", lambda host, cfg: {"missing": [], "differ": [], "extra": []})
         monkeypatch.setattr(cloud, "get_active_session_file", lambda: tmp_path / "nonexistent.json")

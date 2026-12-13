@@ -186,7 +186,7 @@ class FakeEndpoint:
 
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self._server.server_address[1]}/v1"
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread = threading.Thread(target=self._server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         self._thread.start()
 
     def close(self) -> None:
@@ -264,15 +264,19 @@ class Protocol:
         self._user_sent = 0  # 已发出的 user_message 数：协议里只有它开回合，且每回合恰好一个 turn_finished
         self.stderr_lines: list[str] = []
         self._frames: queue.Queue = queue.Queue()
+        self._stdout_eof = False
         threading.Thread(target=self._pump_stdout, daemon=True).start()
         threading.Thread(target=self._pump_stderr, daemon=True).start()
 
     def _pump_stdout(self) -> None:
         assert self.proc.stdout is not None
-        for line in self.proc.stdout:
-            line = line.strip()
-            if line:
-                self._frames.put(line)
+        try:
+            for line in self.proc.stdout:
+                line = line.strip()
+                if line:
+                    self._frames.put(line)
+        finally:
+            self._frames.put(None)
 
     def _pump_stderr(self) -> None:
         assert self.proc.stderr is not None
@@ -295,7 +299,12 @@ class Protocol:
         self.proc.stdin.flush()
 
     def next_frame(self, timeout: float = 30.0) -> dict:
+        if self._stdout_eof:
+            raise queue.Empty
         raw = self._frames.get(timeout=timeout)
+        if raw is None:
+            self._stdout_eof = True
+            raise queue.Empty
         frame = json.loads(raw)
         self.frames.append(frame)
         return frame

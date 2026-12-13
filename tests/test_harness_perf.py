@@ -72,7 +72,7 @@ def test_keepalive_pool_reuses_single_tcp_connection_and_refuses_redirects() -> 
     llm_mod._LLM_CONN_POOL.close_all()
     srv = _Server(("127.0.0.1", 0), _Handler)
     port = srv.server_address[1]
-    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     t.start()
     try:
         cfg = LLMConfig(base_url=f"http://127.0.0.1:{port}/v1", model="mock", api_key="sk-test")
@@ -125,7 +125,7 @@ def test_keepalive_pool_transparently_retries_stale_socket() -> None:
     llm_mod._LLM_CONN_POOL.close_all()
     srv = _Server(("127.0.0.1", 0), _Handler)
     port = srv.server_address[1]
-    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     t.start()
     try:
         cfg = LLMConfig(base_url=f"http://127.0.0.1:{port}/v1", model="mock", api_key="sk-test")
@@ -666,7 +666,7 @@ def test_keepalive_pool_does_not_retry_timeout_and_preserves_proxy_auth(
     llm_mod._LLM_CONN_POOL.close_all()
     srv = _Server(("127.0.0.1", 0), _Handler)
     port = srv.server_address[1]
-    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     t.start()
     try:
         # 1. 先预热 Keep-Alive 连接到池中，再对同 host:port 发超时请求 -> 服务端只能收到 1 次（不重发）

@@ -638,7 +638,7 @@ def test_tp14b_provider_opener_does_not_follow_redirects(
             pass
 
     server_a = http.server.HTTPServer(("127.0.0.1", 0), _A)
-    threads = [threading.Thread(target=s.serve_forever, daemon=True) for s in (server_a, server_b)]
+    threads = [threading.Thread(target=s.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True) for s in (server_a, server_b)]
     for t in threads:
         t.start()
     try:

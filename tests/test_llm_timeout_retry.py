@@ -334,7 +334,7 @@ def test_real_socket_timeout_is_retried(root, monkeypatch, sleeps) -> None:
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.handle_error = lambda *args: None  # 被挂住的那条连接写回时对端已关，不刷屏
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     cfg = llm_mod.LLMConfig(
         base_url=f"http://127.0.0.1:{server.server_address[1]}/v1", model="m", api_key="k",

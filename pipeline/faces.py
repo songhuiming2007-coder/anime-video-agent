@@ -1033,8 +1033,6 @@ def cluster(anime: str, sample: int = CLUSTER_SAMPLE, seed: int = 0) -> dict:
     每张脸按到各簇代表脸的距离归队。这样做的原因是 O(n²)——
     全季两万张脸的距离矩阵是 1.6G，而采样四千张只要 64M。
     """
-    from sklearn.cluster import OPTICS
-
     # 已贴名的簇表不许静默覆盖（2026-08-16 审计 2-5）：name/named_at 是
     # 全项目唯一需要人类劳动的 Phase 0 资产，自然的「补几集 detect → 重新
     # cluster」流程会把它无声清零。要重建就把旧文件挪开保住贴名、聚完再对
@@ -1066,6 +1064,8 @@ def cluster(anime: str, sample: int = CLUSTER_SAMPLE, seed: int = 0) -> dict:
     allv = np.vstack(allv) if allv else np.zeros((0, backend.dim), dtype=np.float32)
     if len(allv) == 0:
         raise SystemExit(f"FAIL 《{anime}》的人脸数据为空（0 张脸），无法聚类")
+
+    from sklearn.cluster import OPTICS
 
     rng = np.random.default_rng(seed)
     idx = (rng.choice(len(allv), sample, replace=False)
