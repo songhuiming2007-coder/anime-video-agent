@@ -114,11 +114,15 @@ def test_provider_matrix_and_no_pi_dependency() -> None:
     assert required.issubset(set(ids))
     assert auth.PROVIDER_MAP["google-gemini"].id == "google"
     root = Path(__file__).resolve().parent.parent
-    for rel in ("pipeline/agent/auth.py", "pipeline/agent/model_switch.py", "pipeline/agent/llm.py"):
-        text = (root / rel).read_text(encoding="utf-8")
-        assert ".pi/agent" not in text
-        assert "~/.pi" not in text
-        assert "client_version=pi" not in text
+    for rel in ("pipeline/agent/auth.py", "pipeline/agent/model_switch.py", "pipeline/agent/llm"):
+        p = root / rel
+        targets = sorted(p.glob("*.py")) if p.is_dir() else [p]
+        assert targets, f"missing source: {rel}"
+        for sp in targets:
+            text = sp.read_text(encoding="utf-8")
+            assert ".pi/agent" not in text, sp
+            assert "~/.pi" not in text, sp
+            assert "client_version=pi" not in text, sp
 
 
 def test_auth_storage_perms_and_env_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
