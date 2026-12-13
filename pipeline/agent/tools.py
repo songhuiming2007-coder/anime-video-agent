@@ -1700,19 +1700,6 @@ def _project_read_roots(ctx: ToolContext) -> list[Path]:
     return roots
 
 
-def _allowed_read_roots(ctx: ToolContext) -> list[Path]:
-    """默认读域的根（全部 resolve）：企划/卷会话含所属企划及全部兄弟卷 + library；普通期 = 期目录 + library。"""
-    roots: list[Path] = []
-    if ctx.session_kind in ("project", "volume") and ctx.project_dir is not None:
-        roots.extend(_project_read_roots(ctx))
-    elif ctx.episode_dir:
-        roots.append(Path(ctx.episode_dir).resolve())
-    library = (ctx.base / "data" / "library").resolve()
-    if library.exists():
-        roots.append(library)
-    return roots
-
-
 def deny_dir_hit(path: Path) -> str | None:
     """路径是否落在读域硬排除目录里（大小写不敏感），命中返回目录名。
 
@@ -3423,29 +3410,15 @@ def execute_tool(name: str, args: dict[str, Any] | None, ctx: ToolContext) -> di
     return {"ok": True, "result": result}
 
 
-class _TailBuffer:
-    def __init__(self, max_bytes: int = 4096) -> None:
-        self.max_bytes = max_bytes
-        self.chunks: collections.deque[bytes] = collections.deque()
-        self.current_bytes = 0
-        self.total_bytes = 0
+from pipeline.jobs import TailBuffer as _TailBuffer  # noqa: E402
 
-    def append(self, chunk: bytes) -> None:
-        self.total_bytes += len(chunk)
-        if len(chunk) > self.max_bytes * 2:
-            chunk = chunk[-(self.max_bytes * 2):]
-        self.chunks.append(chunk)
-        self.current_bytes += len(chunk)
-        while self.current_bytes > self.max_bytes * 2 and len(self.chunks) > 1:
-            dropped = self.chunks.popleft()
-            self.current_bytes -= len(dropped)
 
-    def get_tail(self) -> tuple[str, bool]:
-        full = b"".join(self.chunks)
-        truncated = self.total_bytes > self.max_bytes
-        if len(full) > self.max_bytes:
-            full = full[-self.max_bytes:]
-        return full.decode("utf-8", errors="replace"), truncated
+def secret_values(root: Path | None = None) -> list[str]:
+    """公开入口：返回已知密钥值列表（转发至 `_secret_values` 保持既有测试注入兼容）。"""
+    return _secret_values(root)
+
+
+keep_history = _keep_history
 
 
 def run_pipeline(

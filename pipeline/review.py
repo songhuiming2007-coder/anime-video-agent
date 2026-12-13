@@ -1399,5 +1399,10 @@ def main() -> int:
     return 0
 
 
+# 跨模块公开契约（供 status.py / recheck.py 复用）
+clean_seg_label = _clean_seg_label
+extract_frames = _frames
+
+
 if __name__ == "__main__":
     raise SystemExit(main())

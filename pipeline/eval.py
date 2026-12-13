@@ -217,7 +217,7 @@ def compute_clip_diff(
 
     # 扫描人工注记（如 _manual_fix）
     notes_exist = any(
-        recheck._annotation_notes(s) for s in (m_segs + a_segs)
+        recheck.annotation_notes(s) for s in (m_segs + a_segs)
     )
 
     if bytes_equal and not notes_exist:

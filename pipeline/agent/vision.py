@@ -183,7 +183,7 @@ def _turn_boundary(messages: list[Any]) -> int:
         if (
             isinstance(m, dict)
             and m.get("role") == "user"
-            and llm._WRAPUP_KEY not in m
+            and llm.WRAPUP_KEY not in m
             and llm.STEER_KEY not in m
             and compact.FILE_SYNC_KEY not in m
             and compact.MODEL_HANDOFF_KEY not in m

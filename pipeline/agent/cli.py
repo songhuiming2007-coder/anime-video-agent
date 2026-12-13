@@ -53,10 +53,10 @@ from pipeline.agent.session_log import (
     EpisodeLease,
     SessionLocked,
     SessionLogBroken,
-    _parse_lines,
     acquire_idea_lease,
     list_sessions,
     move_session_to_trash,
+    parse_lines as _parse_lines,
     purge_trash_file,
     read_log,
     restore_trash_file,
@@ -351,7 +351,7 @@ def _handle_repl_approve(
         # 交互终端下批准 05：若对象仍处于待批准且尚未生成解封物，自动补跑 review --approve（与桌面端一步批准一致）
         if stop == "05" and sys.stdin.isatty():
             obj = approvals.get(target_id, ep_dir)
-            if obj is not None and obj.status == approvals.ApprovalStatus.PENDING and not approvals._gate_valid(ep_dir, "05"):
+            if obj is not None and obj.status == approvals.ApprovalStatus.PENDING and not approvals.gate_valid(ep_dir, "05"):
                 from pipeline import review as review_mod
 
                 try:
@@ -1560,17 +1560,7 @@ def _episode_file(ep_dir: Path | str, name: str, root: Path | None = None) -> Pa
     return target
 
 
-def _pid_alive(pid: int) -> bool:
-    """锁内 pid 是否存活（确定性事实，供面板区分「应用进行中」与「锁残留」）。"""
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except OSError:
-        return True      # 进程在，只是不属于当前用户
-    return True
+_pid_alive = paths.pid_alive
 
 
 def _cmd_save_script(ep_dir: Path | str, expect_size: int, expect_mtime_ns: int,
@@ -1580,7 +1570,7 @@ def _cmd_save_script(ep_dir: Path | str, expect_size: int, expect_mtime_ns: int,
     指纹不符退 1 且**一字不写**：并发编辑没有安全出路，拒存让人看见冲突后自己决定。
     `--expect-size=-1 --expect-mtime-ns=-1` 表示断言文件**不存在**（「从草稿新建」）。
     """
-    from pipeline.agent.tools import SCRIPT_HISTORY_DIR, _keep_history
+    from pipeline.agent.tools import SCRIPT_HISTORY_DIR, keep_history as _keep_history
     from pipeline.jobs import EventType, get_publisher
 
     target = _episode_file(ep_dir, "02-script.md")
@@ -1677,7 +1667,7 @@ def _cmd_seal_script(ep_dir: Path | str) -> int:
         return 1
 
     # D104：封板即过 02.5（status 凭 02-diff.patch 进 03），无论有无草稿，稿里还有待办标记一律拒封
-    from pipeline.approvals import _pending_marks_error
+    from pipeline.approvals import pending_marks_error as _pending_marks_error
 
     marks_err = _pending_marks_error(script.parent, "02.5")
     if marks_err:
@@ -2710,9 +2700,9 @@ def run_memory_command(line: str, ep_dir: Path | None, *, root: Path | None = No
         store = memory.project_store(pdir, root)
         psub = sub[len("--project"):].strip() or "show"
         if psub == "show":
-            memory._cmd_show(root, store)
+            memory.cmd_show(root, store)
         elif psub == "check":
-            memory._cmd_check(root, store)
+            memory.cmd_check(root, store)
         elif psub == "ack":
             run_memory_ack(ep_dir, root=root, store=store)
         else:
@@ -3538,6 +3528,9 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
     return run_repl(ep_dir)
+
+
+candidates_brief = _candidates_brief
 
 
 if __name__ == "__main__":

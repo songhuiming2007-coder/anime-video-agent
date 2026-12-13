@@ -161,7 +161,7 @@ def apply(target: Path, judged: list[dict[str, Any]], now: dt.datetime) -> list[
         if r["verdict"] == "不支持" and e.get("level") in facts.HUMAN_LEVELS:
             e["level"], e["level_by"] = "待核", "review"
             demoted.append(str(e["id"]))
-    facts._save(target, entries)
+    facts.save_facts(target, entries)
     facts.render(target)
     return demoted
 

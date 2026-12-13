@@ -1409,5 +1409,9 @@ def main(argv: list[str] | None = None, *, root: Path | None = None) -> int:
     return 2
 
 
+# 跨模块公开契约（供 cli `/memory --project` 复用）
+cmd_check = _cmd_check
+cmd_show = _cmd_show
+
 if __name__ == "__main__":
     raise SystemExit(main())

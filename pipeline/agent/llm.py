@@ -45,11 +45,11 @@ from typing import Any, Literal
 from pipeline import paths
 from pipeline.agent import model_switch, vision
 from pipeline.agent.aging import (
-    _last_turn_boundary,
     age_current_turn_tool_results,
     age_tool_results,
     age_tool_results_at_indices,
     annotate_assistant_provenance,
+    last_turn_boundary as _last_turn_boundary,
     pinned_budget_chars,
 )
 from pipeline.agent.compact import (
@@ -371,10 +371,10 @@ class LLMConfig:
             return raw
         if self.provider:
             return wire if spec.id == self.provider else raw
-        base_specs = auth._known_providers_for_base_url(self.base_url)
+        base_specs = auth.known_providers_for_base_url(self.base_url)
         if any(sp.id == spec.id for sp in base_specs):
             return wire
-        if spec.api_protocol == self.api_protocol and self.api_protocol in auth._EXCLUSIVE_API_PROTOCOLS:
+        if spec.api_protocol == self.api_protocol and self.api_protocol in auth.EXCLUSIVE_API_PROTOCOLS:
             return wire
         return raw
 
@@ -662,14 +662,14 @@ def load_llm_config(root: Path | None = None) -> LLMConfig | None:
             _warn_models_shadowed(using_local, data, cfg_dir, local_cfg)
             cred_base = str(cred["base_url"])
             cred_protocol = str(cred.get("api_protocol") or "openai-completions")
-            norm_base = auth._norm_base_url(base_url)
-            norm_default = auth._norm_base_url(spec.default_base_url)
-            norm_cred = auth._norm_base_url(cred_base)
-            want_host = auth._norm_host(base_url)
-            spec_hosts = {auth._norm_host(spec.default_base_url), auth._norm_host(cred_base)} - {None}
+            norm_base = auth.norm_base_url(base_url)
+            norm_default = auth.norm_base_url(spec.default_base_url)
+            norm_cred = auth.norm_base_url(cred_base)
+            want_host = auth.norm_host(base_url)
+            spec_hosts = {auth.norm_host(spec.default_base_url), auth.norm_host(cred_base)} - {None}
             spec_urls = {norm_default, norm_cred} - {""}
             foreign_host = bool(want_host and want_host not in spec_hosts)
-            other_provider_url = auth._url_belongs_to_other_provider(norm_base, spec, spec_urls)
+            other_provider_url = auth.url_belongs_to_other_provider(norm_base, spec, spec_urls)
             other_provider_env = bool(raw_env_name and raw_env_name not in spec.env_vars)
             # 非 api_key 凭据（OAuth/ADC/SigV4）或 agent*.json 的 base_url/api_key_env 未登记在该服务商下时，
             # 强制走目标服务商自身端点与协议，绝不向陌生中转或别家服务商泄露凭据
@@ -683,7 +683,7 @@ def load_llm_config(root: Path | None = None) -> LLMConfig | None:
                 eff_base = cred_base
             else:
                 eff_base = base_url
-            norm_eff = auth._norm_base_url(eff_base)
+            norm_eff = auth.norm_base_url(eff_base)
             if force_cred_endpoint:
                 eff_protocol = cred_protocol
             elif raw_protocol:
@@ -3198,15 +3198,15 @@ def resolve_routed_config(
                 return cfg
             cfg_spec = auth.PROVIDER_MAP.get(cfg.provider)
             if cfg_spec is not None and (
-                auth._accepts_slashed_wire_models(cfg_spec) or target in cfg_spec.default_models
+                auth.accepts_slashed_wire_models(cfg_spec) or target in cfg_spec.default_models
             ):
                 return cfg
         else:
-            base_specs = auth._known_providers_for_base_url(cfg.base_url)
+            base_specs = auth.known_providers_for_base_url(cfg.base_url)
             if base_specs:
                 if any(
                     sp.id == spec.id
-                    or auth._accepts_slashed_wire_models(sp)
+                    or auth.accepts_slashed_wire_models(sp)
                     or target in sp.default_models
                     for sp in base_specs
                 ):
@@ -3218,7 +3218,7 @@ def resolve_routed_config(
         if (
             cfg.credential_source == "env"
             and spec.api_protocol == cfg.api_protocol
-            and cfg.api_protocol in auth._EXCLUSIVE_API_PROTOCOLS
+            and cfg.api_protocol in auth.EXCLUSIVE_API_PROTOCOLS
         ):
             return cfg
 
@@ -3797,16 +3797,6 @@ def is_context_overflow_error(exc: BaseException) -> bool:
     if _RATE_LIMIT_RE.search(text):
         return False
     return bool(_CONTEXT_OVERFLOW_RE.search(text))
-
-
-def _known_model_window(cfg: LLMConfig, purpose: str, root: Path | None) -> int | None:
-    """查 `config/agent/compact.json` 里该模型的可靠窗口；未知或配置异常返回 None（不猜窗口）。"""
-    try:
-        table = load_compact_config(root)
-    except CompactConfigError:
-        return None
-    window = table.window_for(cfg.model_for(purpose))
-    return window.reliable if window is not None else None
 
 
 def _working_budget_for_loop(cfg: LLMConfig, purpose: str, root: Path | None) -> tuple[int | None, WorkingBudget]:
@@ -5433,3 +5423,13 @@ def run_tool_loop(
                 err_text = f"工具批执行异常中止（{type(exc).__name__}: {exc}）"
                 _drain_parallel_abort(err_text, err_text)
         return _stop("error", error=f"{type(exc).__name__}: {exc}")
+
+
+# 跨模块公开契约（供 aging / vision / session / probe_google_thoughts 使用）
+WRAPUP_KEY = _WRAPUP_KEY
+wire_messages = _wire_messages
+uses_google_thinking_level = _uses_google_thinking_level
+LAST_USAGE = _LAST_USAGE
+GOOGLE_THOUGHTS_OVERRIDE = _GOOGLE_THOUGHTS_OVERRIDE
+ON_THINKING_DELTA = _ON_THINKING_DELTA
+ON_TEXT_DELTA = _ON_TEXT_DELTA

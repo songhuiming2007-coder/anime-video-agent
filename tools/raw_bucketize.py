@@ -33,7 +33,7 @@ if str(ROOT) not in sys.path:
 from pipeline import paths  # noqa: E402
 from pipeline.acquire import RAW_BUCKETS, validate_bucket  # noqa: E402
 from pipeline.keys import key_sort  # noqa: E402
-from pipeline.shots import _store_source  # noqa: E402
+from pipeline.shots import store_source as _store_source  # noqa: E402
 
 
 @dataclass(frozen=True)

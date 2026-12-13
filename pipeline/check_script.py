@@ -99,17 +99,6 @@ _SEGMENT_BLOCK = SEGMENT_BLOCK_RE
 _REPO_VOICE_EXAMPLE = paths.CONFIG / "voice.example.json"
 
 
-def _voice_cfg_path() -> Path:
-    """优先读本机 `config/voice.json`；fresh clone / CI 未建时回退受控词表模板 `voice.example.json`。"""
-    cfg = paths.CONFIG / "voice.json"
-    if cfg.is_file():
-        return cfg
-    example = paths.CONFIG / "voice.example.json"
-    if example.is_file():
-        return example
-    return cfg
-
-
 def _load_voice_cfg() -> dict:
     """读取 voice 配置（自动合并可选 `voice.cloud.json` 的 `voices`；配置文件损坏显式报错不静默吞错）。"""
     return load_effective_voice_cfg(paths.CONFIG, fallback_example=_REPO_VOICE_EXAMPLE, strict=True)
@@ -462,7 +451,7 @@ def _music_sp_visuals(episode: Path, script: Path, unavailable: list[str]
         if t1 is None:
             try:
                 tracks = tracks or music.load_tracks_multi(episode)
-                t1 = music._track_for(b.title, tracks)["dur"]
+                t1 = music.track_for(b.title, tracks)["dur"]
             except SystemExit as e:
                 unavailable.append(f"{episode.name} {label}：{str(e).removeprefix('FAIL ')}")
                 continue
@@ -1267,7 +1256,7 @@ def _check_soundbites(path: Path, add) -> None:
     if not re.search(r"^##\s*原声段", text, re.M):
         return
     from . import music, subcues
-    from .render import MAX_SLOW, _hhmmss_to_sec, _resolve_tag
+    from .render import MAX_SLOW, hhmmss_to_sec as _hhmmss_to_sec, resolve_tag as _resolve_tag
 
     try:
         sbs = music.parse_script_soundbites(path)
@@ -1381,7 +1370,7 @@ def _check_soundbites(path: Path, add) -> None:
 def _check_avsync_subs(path: Path, add) -> None:
     """D86 + M2「试看字幕」：音画同源音乐段窗口内的原片台词校验（放开有索引或显式开的 SPxx）。"""
     from . import music, subcues
-    from .render import _resolve_tag
+    from .render import resolve_tag as _resolve_tag
 
     rows, bad = [], []
     for b in music.parse_script_music(path):
@@ -1448,7 +1437,7 @@ def _check_music_gaps(path: Path, add) -> None:
         if exact:
             manifest = json.loads(mf.read_text(encoding="utf-8"))
         else:
-            labels = [int(m.group(2)) for m in music._HEAD.finditer(path.read_text(encoding="utf-8"))
+            labels = [int(m.group(2)) for m in music.HEAD.finditer(path.read_text(encoding="utf-8"))
                       if m.group(1) == "段落"]
             manifest = {"segments": [{"index": n, "duration": _STRUCTURAL_SEG_S} for n in labels]}
         plan = music.build_timeline(ep, manifest, music.load_tracks_multi(ep), script=path)
@@ -1708,6 +1697,10 @@ def main() -> int:
     subjective = f"主观项仍需人看：{subjective_hint(genre, mode)}"
     print(f"{failed} 项未过。{subjective}" if failed else f"机检全过。{subjective}")
     return 1 if failed else 0
+
+
+# 跨模块公开契约（供 adversarial.py 复用）
+anchor_items = _anchor_items
 
 
 if __name__ == "__main__":

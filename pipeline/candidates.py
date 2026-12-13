@@ -361,3 +361,7 @@ def propose_candidates(
                 }
             finally:
                 fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+
+
+# 跨模块公开契约（供 acquire.py 使用）
+line_of = _line_of

@@ -40,7 +40,7 @@ from pathlib import Path
 
 from .keys import ep_key, format_key
 from .shots import VFR_TOL, is_vfr_rates
-from .subindex import CJK, INDEX_DIR, build, _clean, has_index, sniff_encoding
+from .subindex import CJK, INDEX_DIR, build, clean_text as _clean, has_index, sniff_encoding
 
 # 字幕轨优先级：简体 > 未标注中文 > 繁体。日文、位图图形字幕、非中文外语轨与"注释/staff"轨永不选中。
 _LANG_ALIASES = {

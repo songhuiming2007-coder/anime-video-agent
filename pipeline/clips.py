@@ -396,7 +396,7 @@ def candidate(score: float, u, sources: dict,
             return None
     if score < floor:                   # 门槛随通道走，画面通道有自己的一条
         return None
-    src = sources_get(sources, u.anime, _shots_mod._key(u.season, u.episode))
+    src = sources_get(sources, u.anime, _shots_mod.episode_key(u.season, u.episode))
     if src is None:                 # 该集没登记（没验过或没下完）——不许用
         return None
     start = max(0.0, u.start - PAD)
@@ -922,7 +922,7 @@ def run(episode: Path, index_dir: Path = INDEX_DIR,
         print("[*] 全部段落都是锚点，不加载字幕索引", file=sys.stderr)
     else:
         if has_line_shots:
-            resolved_model = _subindex_mod._resolve_load_model(animes, None)
+            resolved_model = _subindex_mod.resolve_load_model(animes, None)
             floors = {
                 a: _subindex_mod.no_match_threshold(a, model_name=resolved_model)
                 for a in animes
@@ -1460,6 +1460,14 @@ def main() -> int:
         print(f"WARN 动效候选扫描失败（已跳过）：{exc}", file=sys.stderr)
     print("下一步：人抽检时间码，确认后另存为 04-clips.approved.json")
     return 1 if bad else 0
+
+
+# 跨模块公开契约（供 recheck.py 使用；转发以兼容既有测试 monkeypatch）
+def by_character(*args, **kwargs):
+    return _by_character(*args, **kwargs)
+
+
+ladder = _ladder
 
 
 if __name__ == "__main__":

@@ -55,7 +55,7 @@ def _wrapup_key() -> str:
     """
     from pipeline.agent import llm
 
-    return llm._WRAPUP_KEY
+    return llm.WRAPUP_KEY
 
 
 def _steer_key() -> str:
@@ -131,11 +131,6 @@ def _tool_calls_meta(messages: list[Any]) -> dict[str, tuple[str, dict[str, Any]
                     pass
             meta[call_id] = (str(name), parsed)
     return meta
-
-
-def _tool_names(messages: list[Any]) -> dict[str, str]:
-    """`tool_call_id → 工具名`：兼容既有辅助接口。"""
-    return {cid: name for cid, (name, _args) in _tool_calls_meta(messages).items()}
 
 
 def _is_sliced_read_args(args: dict[str, Any]) -> bool:
@@ -787,3 +782,9 @@ def annotate_assistant_provenance(
         out[idx] = {**msg, "content": updated}
         changed = True
     return out if changed else base
+
+
+# 跨模块公开契约（供 llm / session 使用）
+last_turn_boundary = _last_turn_boundary
+read_artifact_full_path = _read_artifact_full_path
+tool_calls_meta_by_tool_index = _tool_calls_meta_by_tool_index

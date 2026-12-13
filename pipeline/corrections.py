@@ -727,7 +727,7 @@ def plan_apply(episode: Path, segs: list[Any], cfg: dict) -> dict:
                 continue
 
         # 钉种子比对
-        cur_pins = tts._seed_pins(seg, merged_seeds)
+        cur_pins = tts.seed_pins(seg, merged_seeds)
         old_pins = tuple(take.get("seed_pins")) if take.get("seed_pins") is not None else None
         if old_pins != cur_pins:
             redo_set.add(lbl)

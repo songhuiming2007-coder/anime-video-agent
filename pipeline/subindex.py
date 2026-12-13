@@ -873,5 +873,14 @@ def main() -> None:
             )
 
 
+# 跨模块公开契约（供 ingest / timeline / clips 复用；转发以兼容既有测试 monkeypatch）
+clean_text = _clean
+fmt_timestamp = _fmt
+
+
+def resolve_load_model(*args, **kwargs):
+    return _resolve_load_model(*args, **kwargs)
+
+
 if __name__ == "__main__":
     main()

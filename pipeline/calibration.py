@@ -314,7 +314,7 @@ def impact(target: Target, value) -> list[str]:
         stale = []
         for f in sorted(shots.SHOTS_DIR.glob(pattern)) if shots.SHOTS_DIR.is_dir() else ():
             try:
-                det = shots._detector_from_meta(json.loads(f.read_text(encoding="utf-8"))["meta"].get("detector"))
+                det = shots.detector_from_meta(json.loads(f.read_text(encoding="utf-8"))["meta"].get("detector"))
             except (OSError, ValueError, KeyError):
                 continue
             if det != value:

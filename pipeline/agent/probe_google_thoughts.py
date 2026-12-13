@@ -109,10 +109,10 @@ def _call_with_metrics(
             first_text_s = round(time.monotonic() - t0, 2)
         text_chunks.append(s)
 
-    t_usage = llm._LAST_USAGE.set(None)
-    t_inc = llm._GOOGLE_THOUGHTS_OVERRIDE.set(True)
-    t_thk = llm._ON_THINKING_DELTA.set(_on_think)
-    t_txt = llm._ON_TEXT_DELTA.set(_on_text)
+    t_usage = llm.LAST_USAGE.set(None)
+    t_inc = llm.GOOGLE_THOUGHTS_OVERRIDE.set(True)
+    t_thk = llm.ON_THINKING_DELTA.set(_on_think)
+    t_txt = llm.ON_TEXT_DELTA.set(_on_text)
     try:
         msg = llm.chat_complete(
             messages,
@@ -121,12 +121,12 @@ def _call_with_metrics(
             timeout=timeout,
             tool_choice=tool_choice,
         )
-        usage = llm._LAST_USAGE.get() or {}
+        usage = llm.LAST_USAGE.get() or {}
     finally:
-        llm._ON_TEXT_DELTA.reset(t_txt)
-        llm._ON_THINKING_DELTA.reset(t_thk)
-        llm._GOOGLE_THOUGHTS_OVERRIDE.reset(t_inc)
-        llm._LAST_USAGE.reset(t_usage)
+        llm.ON_TEXT_DELTA.reset(t_txt)
+        llm.ON_THINKING_DELTA.reset(t_thk)
+        llm.GOOGLE_THOUGHTS_OVERRIDE.reset(t_inc)
+        llm.LAST_USAGE.reset(t_usage)
 
     metrics = {
         "total_s": round(time.monotonic() - t0, 2),
@@ -175,7 +175,7 @@ def _is_case1_solved(reply: str) -> bool:
 def probe_model(cred: dict[str, Any], model: str, *, timeout: float = 180.0) -> dict[str, Any]:
     out: dict[str, Any] = {
         "model": model,
-        "thinking_mode": "level" if llm._uses_google_thinking_level(model) else "budget",
+        "thinking_mode": "level" if llm.uses_google_thinking_level(model) else "budget",
         "cases": {},
         "passed": False,
     }
@@ -247,7 +247,7 @@ def probe_model(cred: dict[str, Any], model: str, *, timeout: float = 180.0) -> 
             cfg2, convo2, tools=_PROBE_TOOLS, tool_choice="none", timeout=timeout
         )
         call_sigs = sum(1 for c in calls if c.get("thoughtSignature"))
-        needs_sig = llm._uses_google_thinking_level(model)
+        needs_sig = llm.uses_google_thinking_level(model)
         ok2 = bool(
             (msg2b.get("content") or "").strip()
             and len(calls) >= 2

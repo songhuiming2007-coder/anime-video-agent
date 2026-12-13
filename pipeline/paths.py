@@ -225,3 +225,18 @@ def require_data_at(data: Path) -> Path:
 def require_data() -> Path:
     """模块常量 `DATA` 上的 `require_data_at`，行为与输出字节不变。"""
     return require_data_at(DATA)
+
+
+def pid_alive(pid: int) -> bool:
+    """判断本机 POSIX 进程 ID 是否存活（pid <= 0 恒为 False；PermissionError 视为存活）。"""
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+    return True

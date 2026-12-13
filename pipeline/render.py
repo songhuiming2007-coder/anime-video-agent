@@ -3648,5 +3648,27 @@ def main() -> int:
     return 0
 
 
+# 跨模块公开契约（供 assemble / check_script / music_sync 调用；转发以兼容既有测试 monkeypatch）
+def bgm_plan(*args, **kwargs):
+    return _bgm_plan(*args, **kwargs)
+
+
+def probe_source(*args, **kwargs):
+    return _probe_source(*args, **kwargs)
+
+
+def source_record(*args, **kwargs):
+    return _source_record(*args, **kwargs)
+
+
+def videotoolbox_available(*args, **kwargs):
+    return _videotoolbox_available(*args, **kwargs)
+
+
+parse_vt_quality = _parse_vt_quality
+resolve_tag = _resolve_tag
+hhmmss_to_sec = _hhmmss_to_sec
+
+
 if __name__ == "__main__":
     raise SystemExit(main())

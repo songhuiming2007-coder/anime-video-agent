@@ -3794,3 +3794,14 @@ def dispatch_auth_cli(
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 1
     return None
+
+
+# 跨模块公开契约（供 llm / model_switch 路由与标签展示，不再跨模块访问私有符号）
+EXCLUSIVE_API_PROTOCOLS = _EXCLUSIVE_API_PROTOCOLS
+accepts_slashed_wire_models = _accepts_slashed_wire_models
+format_channel_label = _format_channel_label
+known_providers_for_base_url = _known_providers_for_base_url
+norm_base_url = _norm_base_url
+norm_host = _norm_host
+url_belongs_to_other_provider = _url_belongs_to_other_provider
+url_host = _url_host

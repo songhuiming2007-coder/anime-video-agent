@@ -96,8 +96,8 @@ def locate(mv: np.ndarray, song: np.ndarray) -> float:
 
 def load_mv(episode: Path, tag: str) -> tuple[Path, float, float, np.ndarray]:
     from . import render
-    src, rec = render._source_record(episode, tag)
-    length, _, gap = render._probe_source(src)
+    src, rec = render.source_record(episode, tag)
+    length, _, gap = render.probe_source(src)
     if length > MAX_MV_S:
         raise ValueError(f"仅接受不超过 {MAX_MV_S}s 的单曲 MV（当前 {length:.1f}s）")
     return src, length, gap, audio(src, 0, length, render.resolve_audio_stream_spec(rec))

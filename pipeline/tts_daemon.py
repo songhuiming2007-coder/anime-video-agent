@@ -504,16 +504,7 @@ def _atomic_write_private(dest: Path, text: str) -> None:
                 pass
 
 
-def _pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
+_pid_alive = paths.pid_alive
 
 
 def _is_tts_daemon_pid(pid: int) -> bool:

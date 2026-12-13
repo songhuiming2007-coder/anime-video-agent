@@ -471,5 +471,10 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+# 跨模块公开契约（供 subgrep.py 复用）
+find_all_matches = _find_all
+fmt_hms = _mmss
+
+
 if __name__ == "__main__":
     raise SystemExit(main())

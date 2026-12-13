@@ -435,7 +435,7 @@ class Presence:
         `present` 的实现全在这里（`>= threshold`），交集逻辑只留一份，
         两条路不可能再出现不一致。
         """
-        eps = self.by_ep.get(shots._key(season, episode))
+        eps = self.by_ep.get(shots.episode_key(season, episode))
         if not eps:
             return 0.0
         t = self.tag_of(name)
@@ -768,7 +768,7 @@ def key_of(u: "Shot") -> str:
     走 `shots._key` 而不是在这里再写一遍格式——两处各写一份的下场是
     某天其中一处改了（比如 SP 改成三位数），另一处静默按旧格式找文件。
     """
-    return shots._key(u.season, u.episode)
+    return shots.episode_key(u.season, u.episode)
 
 
 def search_scene(query: str, vecs: np.ndarray, units: list[Shot],
@@ -1938,6 +1938,20 @@ def main() -> int:
               f"（S4 不定罪，但计入对账第七条），{cap['pending']} 个没结论。"
               f"重跑 `vindex captions` 即续跑")
     return 1
+
+
+# 跨模块公开契约（供 faces / cover 复用；转发以兼容既有测试 monkeypatch）
+atomic_save = _atomic_save
+atomic_write = _atomic_write
+parse_episode_key = _parse_key
+
+
+def check_meta_shots(*args, **kwargs):
+    return _check_meta_shots(*args, **kwargs)
+
+
+def shots_fingerprint(*args, **kwargs):
+    return _shots_fingerprint(*args, **kwargs)
 
 
 if __name__ == "__main__":

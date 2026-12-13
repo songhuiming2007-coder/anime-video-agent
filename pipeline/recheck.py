@@ -25,7 +25,7 @@ from . import paths
 from . import review
 from . import subindex as _subindex_mod
 from . import vindex
-from .clips import NO_MATCH, _by_character, _ladder, parse_shots
+from .clips import NO_MATCH, by_character as _by_character, ladder as _ladder, parse_shots
 from .ingest import load_sources
 from .keys import ep_key
 from .subindex import INDEX_DIR, load_all
@@ -431,7 +431,7 @@ def probe_episode(ep_dir: Path, index_dir: Path = INDEX_DIR, n: int = 8) -> Path
         for rank, item in enumerate(top, start=1):
             sc, u = item[0], item[1]
             clip = _pseudo_clip(u, sources)
-            frame_paths = review._frames(clip, frames_dir, f"{idx:02d}-{rank}") if clip else []
+            frame_paths = review.extract_frames(clip, frames_dir, f"{idx:02d}-{rank}") if clip else []
             prev_t, next_t = _context(ep_units_index.get((u.season, u.episode), []), u)
             cand_blocks.append(_format_candidate(rank, sc, u, prev_t, next_t, frame_paths, ep_dir))
             cand_rows.append({"rank": rank, "score": round(float(sc), 4),
@@ -643,6 +643,10 @@ def main() -> int:
     metrics = score_episode(a.episode)
     _print_score(metrics)
     return 0
+
+
+# 跨模块公开契约（供 eval.py 复用）
+annotation_notes = _annotation_notes
 
 
 if __name__ == "__main__":

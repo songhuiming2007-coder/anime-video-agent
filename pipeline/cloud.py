@@ -2439,12 +2439,6 @@ def _extract_cloud_flags_from_extra(extra: list[str]) -> tuple[str | None, str |
     return found_provider, found_slot, rest
 
 
-def _extract_provider_from_extra(extra: list[str]) -> tuple[str | None, list[str]]:
-    """兼容旧接口：从 `extra` 剥离 `--provider`。"""
-    found_provider, _, rest = _extract_cloud_flags_from_extra(extra)
-    return found_provider, rest
-
-
 def _extract_slots_from_extra(extra: list[str]) -> tuple[str | None, list[str]]:
     """从 `cloud run` 的 `extra` 中剥离 `--slots`（纯函数），重复指定直接报错而非静默覆盖。"""
     found_slots: str | None = None
@@ -7544,6 +7538,23 @@ def main() -> int:
     if fn:
         return fn(args)
     return 0
+
+
+# 跨模块公开契约（供 session / ingest_patch 调用；转发以兼容既有测试 monkeypatch）
+ParserHelpExit = _ParserHelpExit
+SilentArgumentParser = _SilentArgumentParser
+
+
+def cloud_context(*args: Any, **kwargs: Any):
+    return _cloud_context(*args, **kwargs)
+
+
+def require_drive_root(*args: Any, **kwargs: Any):
+    return _require_drive_root(*args, **kwargs)
+
+
+def ssh_host(*args: Any, **kwargs: Any):
+    return _ssh_host(*args, **kwargs)
 
 
 if __name__ == "__main__":

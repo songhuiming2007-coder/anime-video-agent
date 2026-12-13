@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import atexit
 import codecs
+import collections
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -522,14 +523,39 @@ def cancel_job(
     return job
 
 
+class TailBuffer:
+    """固定字节上限的流式尾部缓冲（供 jobs 实时采集子进程 stdout/stderr 与 bash 复用）。"""
+
+    def __init__(self, max_bytes: int = 4096) -> None:
+        self.max_bytes = max_bytes
+        self.chunks: collections.deque[bytes] = collections.deque()
+        self.current_bytes = 0
+        self.total_bytes = 0
+
+    def append(self, chunk: bytes) -> None:
+        self.total_bytes += len(chunk)
+        if len(chunk) > self.max_bytes * 2:
+            chunk = chunk[-(self.max_bytes * 2):]
+        self.chunks.append(chunk)
+        self.current_bytes += len(chunk)
+        while self.current_bytes > self.max_bytes * 2 and len(self.chunks) > 1:
+            dropped = self.chunks.popleft()
+            self.current_bytes -= len(dropped)
+
+    def get_tail(self) -> tuple[str, bool]:
+        full = b"".join(self.chunks)
+        truncated = self.total_bytes > self.max_bytes
+        if len(full) > self.max_bytes:
+            full = full[-self.max_bytes:]
+        return full.decode("utf-8", errors="replace"), truncated
+
+
 class _LockedTailBuffer:
     """尾部缓冲双端持锁包装（红队三轮 M4）：防止 join(timeout=3.0) 超时窗口内
     get_tail() 迭代 deque 时存活 drain 线程并发 append 抛 RuntimeError。"""
 
     def __init__(self, max_bytes: int = 4096) -> None:
-        from pipeline.agent.tools import _TailBuffer
-
-        self._inner = _TailBuffer(max_bytes)
+        self._inner = TailBuffer(max_bytes)
         self._lock = threading.Lock()
 
     def append(self, chunk: bytes) -> None:
@@ -596,9 +622,9 @@ def _scrub_text(text: str, secrets: list[str]) -> str:
 def _job_secret_values() -> list[str]:
     """作业输出要换掉的密钥值，口径同 tools.scrub_secrets（密钥环境变量 + config/*.local.json）。"""
     try:
-        from pipeline.agent.tools import _secret_values
+        from pipeline.agent.tools import secret_values
 
-        return _secret_values(paths.ROOT)
+        return secret_values(paths.ROOT)
     except Exception:  # noqa: BLE001 —— 取不到密钥清单不阻断作业；tools 层出网前还有一道 scrub_secrets
         return []
 

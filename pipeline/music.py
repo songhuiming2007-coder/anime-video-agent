@@ -939,3 +939,11 @@ def describe_gaps(gaps: list[dict]) -> str:
             return "段落之间"
         return f"段{segs[0]}" if len(segs) == 1 else f"段{segs[0]}–{segs[-1]}"
     return "；".join(f"{span(g['segments'])}（{g['dur']:.1f} s）" for g in gaps)
+
+
+# 跨模块公开契约（供 check_script.py 使用；转发以兼容既有测试 monkeypatch）
+HEAD = _HEAD
+
+
+def track_for(*args, **kwargs):
+    return _track_for(*args, **kwargs)

@@ -538,14 +538,14 @@ def ingest(
             if resolved_provider == "colab-drive":
                 from . import cloud_drive
 
-                ctx = cloud._cloud_context(cli_provider=resolved_provider)
-                drive_root = cloud._require_drive_root(ctx)
+                ctx = cloud.cloud_context(cli_provider=resolved_provider)
+                drive_root = cloud.require_drive_root(ctx)
                 if cloud_drive.active_drive_jobs(drive_root):
                     print("[*] Drive 队列仍有活跃任务正在运行，请稍后重跑本命令。")
                     return 2
             else:
                 host = (
-                    cloud._ssh_host(cfg_local)
+                    cloud.ssh_host(cfg_local)
                     if resolved_provider == "autodl"
                     else cloud.provider_ssh_host(cfg_global, cfg_local, resolved_provider)
                 )

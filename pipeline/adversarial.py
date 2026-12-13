@@ -175,7 +175,7 @@ def gather_evidence(ep: Path, script_name: str) -> Evidence:
         se = SegEvidence(label=s.label, voice=s.text)
         raw = anchors.get(s.label)
         if raw and not raw.startswith("无"):
-            for item in check_script._anchor_items(raw):
+            for item in check_script.anchor_items(raw):
                 m = check_script.ANCHOR_TC.fullmatch(item)
                 if not m or m.group("sp") is not None:
                     continue  # SP 特典没有字幕索引；格式坏的由机检报

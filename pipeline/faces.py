@@ -940,8 +940,8 @@ def build_faces(anime: str, key: str, progress=None) -> int:
 
     vec = np.vstack(feats) if feats else np.zeros((0, backend.dim), dtype=np.float32)
     vindex.VINDEX_DIR.mkdir(parents=True, exist_ok=True)
-    vindex._atomic_save(vindex.VINDEX_DIR / f"{anime}_{key}.faces.npy", vec)
-    vindex._atomic_write(faces_path(anime, key), json.dumps({
+    vindex.atomic_save(vindex.VINDEX_DIR / f"{anime}_{key}.faces.npy", vec)
+    vindex.atomic_write(faces_path(anime, key), json.dumps({
         "meta": {
             "kind": "faces", "producer": backend.name, "anime": anime, "episode": key,
             "detector": backend.detector_id,
@@ -950,7 +950,7 @@ def build_faces(anime: str, key: str, progress=None) -> int:
             "embedder": backend.embedder_id,
             "embedder_revision": backend.embedder_revision(),
             "dim": int(vec.shape[1]) if vec.size else backend.dim,
-            "shots": vindex._shots_fingerprint(d["meta"]),
+            "shots": vindex.shots_fingerprint(d["meta"]),
             "built_at": date.today().isoformat(),
         },
         "faces": recs,
@@ -1002,7 +1002,7 @@ def load_faces(anime: str, key: str, *, expected_revision=_UNSET) -> tuple[list[
         meta, p, backend, cur_rev,
         rebuild_cmd=f"python -m pipeline.faces detect {anime} {key}",
     )
-    vindex._check_meta_shots(meta, p)
+    vindex.check_meta_shots(meta, p)
     v = np.load(p.with_suffix(".npy"))
     if v.shape[0] != len(d["faces"]):
         # 多半是重建时在 .npy 与 .json 两步写之间被打断：两份文件都在、成对判据放行，而下标从这一集起整体错位，检索命中会静默指向别的台词 / 镜头

@@ -921,7 +921,7 @@ def _resolve_cloud_model(ref: str) -> str | Path:
     resolved = asr.cloud_model_dir(repo_rel, ref)
     if Path(resolved).is_dir():
         return resolved
-    if asr._hf_fallback_allowed():
+    if asr.hf_fallback_allowed():
         return repo_rel
     return _resolve_model(ref)
 
@@ -3524,14 +3524,7 @@ def _apply_redo(done: dict[int, Take], segs: list[Segment], spec: list[str],
 SYNTH_LOCK = ".tts.lock"
 
 
-def _pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True              # 进程在、属于别的用户：同样算活着
-    return True
+_pid_alive = paths.pid_alive
 
 
 _SHARD_LOCK_RE = re.compile(r"^\.tts\.shard-([1-9]\d*)-of-([1-9]\d*)\.lock$")
@@ -4000,11 +3993,6 @@ def _probe_wav_duration(path: Path) -> float | None:
             return dur if math.isfinite(dur) and dur > 0 else None
     except (OSError, wave.Error, EOFError):
         return None
-
-
-def _valid_wav_file(path: Path) -> bool:
-    """校验音频文件真实存在、非空且为可读 PCM WAV（不依赖 ffmpeg/ffprobe）。"""
-    return _probe_wav_duration(path) is not None
 
 
 def merge_shards(
@@ -4782,6 +4770,10 @@ def main(argv: list[str] | None = None) -> int:
             apply_patch=a.apply_patch,
             shard=a.shard)
     return 0
+
+
+# 跨模块公开契约（供 corrections.py 复用）
+seed_pins = _seed_pins
 
 
 if __name__ == "__main__":

@@ -336,5 +336,9 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+# 跨模块公开契约（供 fact_review.py 复用）
+save_facts = _save
+
+
 if __name__ == "__main__":
     sys.exit(main())

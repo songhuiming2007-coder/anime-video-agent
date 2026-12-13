@@ -1014,3 +1014,7 @@ def read_log(ep_dir: Path | str) -> bytes:
             return handle.read()
     except OSError:
         return b""
+
+
+# 跨模块公开契约（供 cli / tickets 复用会话日志解析）
+parse_lines = _parse_lines

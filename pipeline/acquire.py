@@ -48,7 +48,6 @@ from .still_geometry import (  # noqa: F401  重新导出：门禁、still_argv 
 )
 from .candidates import (
     TYPES,
-    _line_of,
     candidates_path,
     canonical_media_url,
     first_seen_as,
@@ -57,6 +56,7 @@ from .candidates import (
     ledger_path,
     ledger_save,
     ledger_seen_urls,
+    line_of as _line_of,
     load_candidates,
     slugify,
 )
@@ -1285,13 +1285,6 @@ def _fetch_ready_item(
     if dry_run and planned_any:
         return
     raise SystemExit(f"全部 {len(urls)} 个源都没抓成（最后：{last_err}）；修好或换源后重跑同一条命令即可续传")
-
-
-def _fetch_one(no: int, c: dict, *, dry_run: bool) -> None:
-    """抓一条候选：主源失败按 `also` 顺次换源，台账记实际命中的 URL。失败抛 SystemExit，由 cmd_fetch 收口。"""
-    dest = incoming()
-    item = _prepare_fetch_item(no, c, dest=dest)
-    _fetch_ready_item(item, dest=dest, dry_run=dry_run)
 
 
 def _stream_ready(st: Aria2Stream) -> bool:

@@ -17,7 +17,7 @@ import re
 import sys
 
 from . import paths
-from .notes_review import _find_all, _mmss, norm, subtitle_lines, t2s, tc_seconds
+from .notes_review import find_all_matches as _find_all, fmt_hms as _mmss, norm, subtitle_lines, t2s, tc_seconds
 
 _TC = re.compile(r"^\d{1,2}:\d{2}(:\d{2})?$")
 

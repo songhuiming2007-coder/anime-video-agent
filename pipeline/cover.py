@@ -238,7 +238,7 @@ def _by_character(cands: list[dict], anime: str, name: str) -> list[dict]:
         # 集键语法走 vindex 真源，不许按位切片：对 SP01 切出 "P0" 就是
         # 裸 ValueError（2026-09-16 审计 F3）。SP 特典键的 season 是 None
         # （ADR-0010），在场索引不覆盖特典，按下方「宁可不要也不蒙」跳过。
-        season, episode = vindex._parse_key(key)
+        season, episode = vindex.parse_episode_key(key)
         if season is None:
             continue
         if key not in pres.episodes():

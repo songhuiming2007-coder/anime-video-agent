@@ -394,10 +394,10 @@ def _is_auto_allowable_cloud_run(raw_rest: Sequence[str]) -> bool:
                 return False
     from pipeline import cloud
 
-    parser = cloud.build_parser(parser_cls=cloud._SilentArgumentParser)
+    parser = cloud.build_parser(parser_cls=cloud.SilentArgumentParser)
     try:
         ns = parser.parse_args(tokens)
-    except (ValueError, cloud._ParserHelpExit):
+    except (ValueError, cloud.ParserHelpExit):
         return False
     if ns.cmd != "run":
         return False
@@ -642,10 +642,10 @@ def review_tool_call(
     elif name == "chrome":
         from pipeline.agent.status_card import chrome_danger_tags
         from pipeline.agent.web_chrome import (
-            _url_host,
             coerce_page_id,
             is_owned_page,
             is_sensitive_host,
+            url_host as _url_host,
             known_page_url,
             load_chrome_section,
             page_origin,
@@ -925,9 +925,9 @@ def _scrub_arg_tree(
     if not isinstance(args, dict):
         return {}
     if secret_values is None:
-        from pipeline.agent.tools import _secret_values
+        from pipeline.agent.tools import secret_values as _get_secret_values
 
-        secrets = _secret_values(root)
+        secrets = _get_secret_values(root)
     else:
         secrets = secret_values
     out = _sanitize_arg_value(args, root=root, secrets=secrets, str_cap=None, list_cap=None, max_depth=8)
@@ -954,9 +954,9 @@ def tool_args_view(
     if not isinstance(args, dict) or not args:
         return None
     if secret_values is None:
-        from pipeline.agent.tools import _secret_values
+        from pipeline.agent.tools import secret_values as _get_secret_values
 
-        secrets = _secret_values(root)
+        secrets = _get_secret_values(root)
     else:
         secrets = secret_values
     for str_cap, list_cap, max_depth in (
@@ -1039,9 +1039,9 @@ def tool_summary(
     所有分支先对入参字符串脱敏再截断，杜绝密钥横跨截断边界时前缀明文泄漏。
     """
     if secret_values is None:
-        from pipeline.agent.tools import _secret_values
+        from pipeline.agent.tools import secret_values as _get_secret_values
 
-        secrets = _secret_values(root)
+        secrets = _get_secret_values(root)
     else:
         secrets = secret_values
     if secrets and isinstance(args, dict):
@@ -1428,9 +1428,9 @@ def tool_result_preview(
     if not isinstance(parsed, dict):
         return None, None
     if secret_values is None:
-        from pipeline.agent.tools import _secret_values
+        from pipeline.agent.tools import secret_values as _get_secret_values
 
-        secrets = _secret_values(root)
+        secrets = _get_secret_values(root)
     else:
         secrets = secret_values
     if secrets:
@@ -1731,7 +1731,7 @@ def _target_of(memory_plan: Any, argv: list[str] | None, args: dict[str, Any]) -
         return str(memory_plan.summary)
     if argv:
         return " ".join(argv)
-    from pipeline.agent.cli import _candidates_brief
+    from pipeline.agent.cli import candidates_brief as _candidates_brief
 
     return str(
         args.get("filename", "")
@@ -1770,9 +1770,9 @@ def _tool_request(
     if loop_label:
         stop_label = loop_label if stop_label is None else f"{stop_label}；{loop_label}"
 
-    from pipeline.agent.tools import _secret_values
+    from pipeline.agent.tools import secret_values as _get_secret_values
 
-    secrets = _secret_values(root)
+    secrets = _get_secret_values(root)
     card_args = (
         _scrub_obj_strings(args, root, secrets)
         if secrets and isinstance(args, dict) and name not in ("write_episode_file", "write_note")
@@ -1834,14 +1834,6 @@ def _tool_request(
             else None
         ),
     )
-
-
-def _jsonable(value: Any) -> Any:
-    try:
-        json.dumps(value, ensure_ascii=False)
-        return value
-    except (TypeError, ValueError):
-        return str(value)
 
 
 class SessionHost:
@@ -2713,13 +2705,13 @@ class AgentSession:
         """检查消息序列中是否仍留存对 `target_str` 的成功全量 `read_artifact` 读本。"""
         from pipeline.agent import aging
 
-        meta_by_idx = aging._tool_calls_meta_by_tool_index(messages)
+        meta_by_idx = aging.tool_calls_meta_by_tool_index(messages)
         for i in range(len(messages) - 1, -1, -1):
             msg = messages[i]
             if not (isinstance(msg, dict) and msg.get("role") == "tool" and isinstance(msg.get("content"), str)):
                 continue
             tool_name, call_args = meta_by_idx.get(i, ("", {}))
-            if tool_name == "read_artifact" and aging._read_artifact_full_path(msg["content"], call_args) == target_str:
+            if tool_name == "read_artifact" and aging.read_artifact_full_path(msg["content"], call_args) == target_str:
                 return True
         return False
 
@@ -3137,7 +3129,7 @@ class AgentSession:
             # 摘要不用查：它是输出侧脱敏后的文本。查在调摘要器之前，省一次注定白费的长调用
             from pipeline.agent.tools import assert_egress_boundary
 
-            kept_wire = llm_module._wire_messages([messages[0], *([card] if card else []), *tail], purpose)
+            kept_wire = llm_module.wire_messages([messages[0], *([card] if card else []), *tail], purpose)
             try:
                 assert_egress_boundary(cfg.endpoint, {"messages": kept_wire}, trusted_texts=self._egress_trusted)
             except PermissionError as exc:
@@ -3539,9 +3531,9 @@ class AgentSession:
         index = int(payload.get("index", 0))
         is_start = payload.get("phase") == "start"
         if self._turn_secrets is None:
-            from pipeline.agent.tools import _secret_values
+            from pipeline.agent.tools import secret_values as _get_secret_values
 
-            self._turn_secrets = _secret_values(self._root or self.host.root)
+            self._turn_secrets = _get_secret_values(self._root or self.host.root)
         secrets = self._turn_secrets
         if is_start:
             args_dict = payload.get("args") if isinstance(payload.get("args"), dict) else {}
@@ -3997,7 +3989,7 @@ def _replay_script_sync_messages(
     }
     name_to_path = {fn: p for p, fn in script_targets.items()}
 
-    meta_by_idx = aging._tool_calls_meta_by_tool_index(messages)
+    meta_by_idx = aging.tool_calls_meta_by_tool_index(messages)
     state: dict[str, Any] | None = copy.deepcopy(initial_state) if isinstance(initial_state, dict) else None
 
     for i, msg in enumerate(messages):
@@ -4013,7 +4005,7 @@ def _replay_script_sync_messages(
             continue
         tool_name, call_args = meta_by_idx.get(i, ("", {}))
         if tool_name == "read_artifact":
-            res_path = aging._read_artifact_full_path(msg["content"], call_args)
+            res_path = aging.read_artifact_full_path(msg["content"], call_args)
             if res_path not in script_targets:
                 continue
             try:
@@ -4281,3 +4273,9 @@ def prepare_resume(host: "SessionHost", sid: str) -> dict[str, Any]:
     }
     host.resume_state = state
     return state
+
+
+# 跨模块公开契约（供 protocol.py 等使用）
+clean_text = _clean
+scrub_raw = _scrub_raw
+scrub_str = _scrub_str

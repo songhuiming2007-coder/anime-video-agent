@@ -428,3 +428,7 @@ def transcribe_audio(path: Path, backend: str | None = None) -> tuple[str, str]:
 
     primary, _ = pick_backends()
     return BACKENDS[primary](path), primary
+
+
+# 跨模块公开契约（供 tts.py 复用）
+hf_fallback_allowed = _hf_fallback_allowed

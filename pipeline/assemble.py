@@ -635,7 +635,7 @@ def _part_video_enc_args(
     if mode == "libx264":
         return sw_args
 
-    vt_ok = render._videotoolbox_available() if vt_available is None else bool(vt_available)
+    vt_ok = render.videotoolbox_available() if vt_available is None else bool(vt_available)
     if mode == "videotoolbox" and not vt_ok:
         raise AssembleError(
             1,
@@ -646,7 +646,7 @@ def _part_video_enc_args(
     if vt_ok and vt_pl is not None:
         raw_vt_q = vt_quality if vt_quality is not None else paths.conf("video.vt_quality", render.VT_QUALITY)
         try:
-            vt_q = render._parse_vt_quality(raw_vt_q)
+            vt_q = render.parse_vt_quality(raw_vt_q)
         except SystemExit as exc:
             raise AssembleError(2, str(exc)) from None
         return ["-c:v", "h264_videotoolbox", "-q:v", vt_q, *vt_pl, "-spatial_aq", "1"]
@@ -1156,7 +1156,7 @@ def _resolve_member_hud_full(member: Path):
         mplan = music.build_timeline(member, manifest, {"tracks": {}})
         seg_span = {s["index"]: (s["start"], s["start"] + s["dur"]) for s in mplan["segments"]}
         vol_total = float(mplan["total_duration"])
-        bplan = render._bgm_plan(
+        bplan = render.bgm_plan(
             member, vol_total, [float(s["start"]) for s in mplan["segments"]],
         )
     else:
@@ -1169,7 +1169,7 @@ def _resolve_member_hud_full(member: Path):
             seg_span[s["index"]] = (t_acc, t_acc + dur)
             t_acc += dur
         vol_total = t_acc
-        bplan = render._bgm_plan(member, vol_total, starts)
+        bplan = render.bgm_plan(member, vol_total, starts)
     resolved = (
         chapters.resolve_chapters(member, chap_spec, seg_span, mplan, vol_total, check_widths=False)
         if chap_spec is not None else None

@@ -1258,11 +1258,11 @@ def _send_history(
             # 延迟 import：协议进程 fd 隔离（main ②）必须先于任何 pipeline.* import，
             # 本函数是模块级的，拿不到 main() 里的局部 import（N48 实测 NameError）
             from pipeline.agent.session import (
-                _clean,
-                _scrub_raw,
-                _scrub_str,
+                clean_text as _clean,
                 is_duplicate_tool_result,
                 is_human_rejected_tool_result,
+                scrub_raw as _scrub_raw,
+                scrub_str as _scrub_str,
                 tool_args_view,
                 tool_flags,
                 tool_result_preview,
@@ -1271,9 +1271,9 @@ def _send_history(
             )
 
             if cached_secrets is None:
-                from pipeline.agent.tools import _secret_values
+                from pipeline.agent.tools import secret_values as _get_secret_values
 
-                cached_secrets = _secret_values(root)
+                cached_secrets = _get_secret_values(root)
             ok, text = tool_flags(message.get("content"))
             frame["ok"] = ok
             frame["text"] = "" if ok else (_scrub_raw(text, root, cached_secrets) if text else "")

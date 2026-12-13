@@ -2548,3 +2548,7 @@ def chrome_action(
         "text": clean,
         "truncated": truncated,
     }
+
+
+# 跨模块公开契约（供 session.py Chrome 域名审查使用）
+url_host = _url_host

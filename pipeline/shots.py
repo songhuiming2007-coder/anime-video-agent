@@ -1968,5 +1968,11 @@ def main() -> int:
     return 0
 
 
+# 跨模块公开契约（供 calibration / clips / vindex / tools.raw_bucketize 复用）
+detector_from_meta = _detector_from_meta
+episode_key = _key
+store_source = _store_source
+
+
 if __name__ == "__main__":
     raise SystemExit(main())

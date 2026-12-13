@@ -190,7 +190,7 @@ def _proxy_source_meta(
     """为来自默认配置 / 本机代理 `/models` 的模型构造可读来源元信息。"""
     from pipeline.agent import auth
 
-    host = auth._url_host(base_url)
+    host = auth.url_host(base_url)
     is_local_proxy = bool(
         host
         and (
@@ -203,7 +203,7 @@ def _proxy_source_meta(
     display_model = model_id
     if "/" in model_id:
         prefix, rest = model_id.split("/", 1)
-        channel = auth._format_channel_label(prefix)
+        channel = auth.format_channel_label(prefix)
         source_id = f"default:{prefix.strip().lower()}"
         source_name = f"{channel} ({base_label})"
         if rest:
@@ -211,7 +211,7 @@ def _proxy_source_meta(
     elif owned_by and owned_by.strip().lower() not in _GENERIC_OWNED_BY and (
         is_local_proxy or owned_by.strip().lower() != "openai"
     ):
-        channel = auth._format_channel_label(owned_by)
+        channel = auth.format_channel_label(owned_by)
         source_id = f"default:{owned_by.strip().lower()}"
         source_name = f"{channel} ({base_label})"
     else:

@@ -1324,3 +1324,8 @@ def get(approval_id: str, ep_dir: Path | str) -> Approval | None:
             if item.approval_id == approval_id:
                 return item
         return None
+
+
+# 跨模块公开契约（供 agent/cli.py 使用）
+gate_valid = _gate_valid
+pending_marks_error = _pending_marks_error
