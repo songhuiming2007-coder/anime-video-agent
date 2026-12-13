@@ -60,8 +60,9 @@ COLAB_CLOUD_PACKAGES: tuple[str, ...] = (
 
 COLAB_VENV_MANIFEST_NAME = ".ava_venv_manifest.json"
 COLAB_SMOKE_CODE = (
-    "import torch, qwen_tts, transformers; "
+    "import importlib.util, torch, qwen_tts, transformers, sentence_transformers, huggingface_hub, pipeline; "
     "from funasr import AutoModel; "
+    "assert (importlib.util.find_spec('flash_attn') is None) or bool(__import__('flash_attn')); "
     "print('[OK] VENV CUDA:', torch.cuda.is_available(), "
     "torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU')"
 )
@@ -110,10 +111,12 @@ def build_venv_manifest(
     host_torch: str,
     host_cuda: str,
     packages: Sequence[str] = COLAB_CLOUD_PACKAGES,
+    probe_ok: bool = True,
 ) -> dict[str, Any]:
     """构造落盘于 `<venv>/.ava_venv_manifest.json` 的缓存自描述清单（纯函数）。"""
     return {
         "schema": 1,
+        "probe_ok": bool(probe_ok),
         "py": str(py_tag),
         "host_torch": str(host_torch),
         "host_cuda": str(host_cuda),
@@ -126,6 +129,8 @@ def build_venv_manifest(
 
 def validate_venv_manifest(venv_dir: Path, expected: dict[str, Any]) -> tuple[bool, str]:
     """校验已存在或刚恢复的 Colab venv 清单是否匹配当前装包契约与宿主 ABI（纯函数）。"""
+    if expected.get("probe_ok") is False:
+        return False, "宿主 ABI 探测失败，无法验证缓存兼容性（拒绝用空 ABI 假装匹配）"
     manifest_path = venv_dir / COLAB_VENV_MANIFEST_NAME
     if not manifest_path.is_file():
         return False, "缺少 .ava_venv_manifest.json（旧版缓存，需按当前装包契约重建）"
@@ -135,6 +140,8 @@ def validate_venv_manifest(venv_dir: Path, expected: dict[str, Any]) -> tuple[bo
         return False, f"venv 清单损坏: {exc}"
     if not isinstance(actual, dict):
         return False, "venv 清单格式非法"
+    if actual.get("probe_ok") is False:
+        return False, "venv 清单由探测失败的宿主生成，禁止复用"
     if actual.get("spec_hash") != expected.get("spec_hash"):
         diffs: list[str] = []
         for field in ("py", "host_torch", "host_cuda"):
@@ -160,9 +167,20 @@ def probe_host_runtime_abi(
     python_exe: str | Path | None = None,
     *,
     runner: Callable[..., Any] = subprocess.run,
-) -> dict[str, str]:
-    """探测 Colab 宿主 Python 版本与预装 PyTorch/CUDA ABI（用于 `--system-site-packages` 缓存失效判定）。"""
+    timeout_s: float = 60.0,
+) -> dict[str, Any]:
+    """探测 Colab 宿主 Python 版本与预装 PyTorch/CUDA ABI（用于 `--system-site-packages` 缓存失效判定）。
+
+    区分「正常探测无 torch」（`probe_ok=True`）与「探测超时/执行失败」（`probe_ok=False`）：
+    探测失败时显式打印告警且不冒用当前进程版本，下游严禁凭空 ABI 判定缓存等价或回写覆盖健康 Drive 缓存。
+    """
     exe = str(python_exe or sys.executable)
+    same_py = python_exe is None
+    if not same_py:
+        try:
+            same_py = Path(exe).resolve() == Path(sys.executable).resolve()
+        except OSError:
+            same_py = exe == sys.executable
     code = (
         "import json, sys\n"
         "tv, cv = '', ''\n"
@@ -170,15 +188,17 @@ def probe_host_runtime_abi(
         "    import torch\n"
         "    tv = str(getattr(torch, '__version__', '') or '')\n"
         "    cv = str(getattr(getattr(torch, 'version', None), 'cuda', '') or '')\n"
-        "except Exception:\n"
+        "except ModuleNotFoundError:\n"
         "    pass\n"
         "print(json.dumps({'py': f'py{sys.version_info.major}{sys.version_info.minor}', "
         "'host_torch': tv, 'host_cuda': cv}))\n"
     )
-    fallback = {
-        "py": f"py{sys.version_info.major}{sys.version_info.minor}",
+    fallback: dict[str, Any] = {
+        "py": f"py{sys.version_info.major}{sys.version_info.minor}" if same_py else "",
         "host_torch": "",
         "host_cuda": "",
+        "probe_ok": False,
+        "probe_error": "",
     }
     try:
         res = runner(
@@ -187,21 +207,30 @@ def probe_host_runtime_abi(
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=20,
+            timeout=timeout_s,
             check=False,
         )
         if res.returncode != 0 or not (res.stdout or "").strip():
+            err_msg = (res.stderr or "").strip()[:160] or f"returncode={res.returncode}"
+            fallback["probe_error"] = err_msg
+            print(f"[!] 探测宿主 Python/PyTorch/CUDA ABI 失败（{exe}: {err_msg}）", flush=True)
             return fallback
         data = json.loads(res.stdout.strip().splitlines()[-1])
-        if isinstance(data, dict):
+        if isinstance(data, dict) and data.get("py"):
             return {
-                "py": str(data.get("py") or fallback["py"]),
+                "py": str(data.get("py") or ""),
                 "host_torch": str(data.get("host_torch") or ""),
                 "host_cuda": str(data.get("host_cuda") or ""),
+                "probe_ok": True,
+                "probe_error": "",
             }
-    except Exception:
-        pass
-    return fallback
+        fallback["probe_error"] = "返回 JSON 缺少 py 字段"
+        print(f"[!] 探测宿主 Python/PyTorch/CUDA ABI 返回异常 JSON（{exe}）", flush=True)
+        return fallback
+    except Exception as exc:
+        fallback["probe_error"] = str(exc)
+        print(f"[!] 探测宿主 Python/PyTorch/CUDA ABI 异常（{exe}: {exc}）", flush=True)
+        return fallback
 
 
 def trigger_colab_unassign() -> bool:
@@ -309,10 +338,11 @@ def restore_colab_venv_cache(
     tar_path: Path,
     content_root: Path = Path("/content"),
     *,
+    venv_name: str = "venv",
     wait_sync_s: float = 10.0,
     poll_s: float = 1.0,
 ) -> bool:
-    """只读一次 FUSE 拷贝至本地暂存包再校验并原子恢复到 `<content_root>/venv`，不留半截目录。"""
+    """只读一次 FUSE 拷贝至本地暂存包再校验并原子恢复到 `<content_root>/<venv_name>`，不留半截目录。"""
     if not tar_path.is_file():
         print("[!] Drive venv 缓存不存在，改走本地构建", flush=True)
         return False
@@ -341,7 +371,7 @@ def restore_colab_venv_cache(
     local_tar = content_root / f".ava_venv_restore_{os.getpid()}.tar.gz"
     local_meta = Path(f"{local_tar}.sha256")
     stage_dir = content_root / f".venv_restore_{os.getpid()}"
-    target_venv = content_root / "venv"
+    target_venv = content_root / venv_name
     try:
         shutil.copyfile(tar_path, local_tar)
         if meta_text is not None:
@@ -360,7 +390,12 @@ def restore_colab_venv_cache(
             text=True,
             check=False,
         )
-        staged_venv = stage_dir / "venv"
+        staged_venv = stage_dir / venv_name
+        if not (staged_venv / "bin" / "python").exists() and venv_name != "venv":
+            # 兼容历史固定打包为顶层 `venv/` 的缓存归档
+            fallback_staged = stage_dir / "venv"
+            if (fallback_staged / "bin" / "python").exists():
+                staged_venv = fallback_staged
         if res.returncode != 0 or not (staged_venv / "bin" / "python").exists():
             print(f"[!] 解压 Drive venv 缓存失败，改走本地构建: {(res.stderr or '').strip()[:160]}", flush=True)
             return False
@@ -477,12 +512,78 @@ def find_matching_flash_attn_wheel(
     return matches[0][1]
 
 
+def _flash_attn_install_argv(
+    venv_python: Path,
+    wheel_url: str,
+    *,
+    which: Callable[[str], str | None] | None = None,
+) -> list[str]:
+    """构建安装预编译 `flash-attn` wheel 的命令：优先 `uv pip`，无 `uv` 时回落 `venv_python -m pip`。"""
+    _which = shutil.which if which is None else which
+    if _which("uv"):
+        return [
+            "uv",
+            "pip",
+            "install",
+            "--python",
+            str(venv_python),
+            "--only-binary",
+            ":all:",
+            "--no-deps",
+            wheel_url,
+        ]
+    return [
+        str(venv_python),
+        "-m",
+        "pip",
+        "install",
+        "--only-binary",
+        ":all:",
+        "--no-deps",
+        wheel_url,
+    ]
+
+
+def _flash_attn_uninstall_argv(
+    venv_python: Path,
+    *,
+    which: Callable[[str], str | None] | None = None,
+) -> list[str]:
+    """构建卸载 `flash-attn` 的命令：优先 `uv pip`，无 `uv` 时回落 `venv_python -m pip`。"""
+    _which = shutil.which if which is None else which
+    if _which("uv"):
+        return ["uv", "pip", "uninstall", "--python", str(venv_python), "flash-attn"]
+    return [str(venv_python), "-m", "pip", "uninstall", "-y", "flash-attn"]
+
+
+def _uninstall_flash_attn(venv_python: Path) -> tuple[bool, str]:
+    """安全卸载 `flash-attn`，绝不抛未捕获 OSError/FileNotFoundError，失败返回原因供上层显式暴露。"""
+    cmd = _flash_attn_uninstall_argv(venv_python)
+    try:
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            check=False,
+        )
+        if res.returncode == 0:
+            return True, ""
+        detail = (res.stderr or res.stdout or "").strip()[:160] or f"returncode={res.returncode}"
+        return False, detail
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, str(exc)
+
+
 def ensure_colab_flash_attn(venv_python: Path, *, timeout_s: float = 8.0) -> tuple[bool, bool]:
     """探测并维护 `venv` 中的预编译 `flash-attn`，返回 `(usable, venv_mutated)`。
 
     - 若已可正常导入，直接返回 `(True, False)`；
-    - 若检测到损坏或 ABI 失配残留（`find_spec` 存在但 `import flash_attn` 失败），先执行
-      `uv pip uninstall` 清理，避免污染同环境中依赖 `is_flash_attn_2_available()` 的推理链路；
+    - 若检测到损坏或 ABI 失配残留（`find_spec` 存在但 `import flash_attn` 失败），先卸载清理
+      （优先 `uv pip`，无 `uv` 时自动回落 `venv_python -m pip`），避免污染依赖
+      `is_flash_attn_2_available()` 的推理链路；
     - 仅在 `SM >= 8` 且 GitHub Release 存在精确匹配的预编译 wheel 时秒装（绝不源码编译）。
     """
     probe_code = (
@@ -511,6 +612,8 @@ def ensure_colab_flash_attn(venv_python: Path, *, timeout_s: float = 8.0) -> tup
             [str(venv_python), "-c", probe_code],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=30,
             check=False,
         )
@@ -526,19 +629,16 @@ def ensure_colab_flash_attn(venv_python: Path, *, timeout_s: float = 8.0) -> tup
 
     mutated = False
     if bool(info.get("spec_exists", False)):
-        try:
-            uninst = subprocess.run(
-                ["uv", "pip", "uninstall", "--python", str(venv_python), "flash-attn"],
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
+        ok_uninst, uninst_err = _uninstall_flash_attn(venv_python)
+        if ok_uninst:
+            mutated = True
+            print("[!] 检测到损坏或 ABI 失配的 flash-attn 残留，已从 venv 卸载清理", flush=True)
+        else:
+            print(
+                f"[!] 检测到损坏或 ABI 失配的 flash-attn 残留，但卸载失败（{uninst_err}）；"
+                "后续烟测将拦截损坏环境并触发干净重建",
+                flush=True,
             )
-            if uninst.returncode == 0:
-                mutated = True
-                print("[!] 检测到损坏或 ABI 失配的 flash-attn 残留，已从 venv 卸载清理", flush=True)
-        except Exception:
-            pass
 
     cuda_ver = str(info.get("cuda") or "").strip()
     sm_major = int(info.get("sm_major") or 0)
@@ -580,9 +680,11 @@ def ensure_colab_flash_attn(venv_python: Path, *, timeout_s: float = 8.0) -> tup
     print(f"[*] 尝试秒装预编译 flash-attn wheel: {wheel_url}", flush=True)
     try:
         inst = subprocess.run(
-            ["uv", "pip", "install", "--python", str(venv_python), "--only-binary", ":all:", "--no-deps", wheel_url],
+            _flash_attn_install_argv(venv_python, wheel_url),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=90,
             check=False,
         )
@@ -593,30 +695,28 @@ def ensure_colab_flash_attn(venv_python: Path, *, timeout_s: float = 8.0) -> tup
             [str(venv_python), "-c", "import flash_attn"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=30,
             check=False,
         )
         if verify.returncode != 0:
-            subprocess.run(
-                ["uv", "pip", "uninstall", "--python", str(venv_python), "flash-attn"],
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
-            )
-            print("[*] flash-attn 导入校验未通过，已卸载并改用 PyTorch SDPA", flush=True)
+            ok_rb, rb_err = _uninstall_flash_attn(venv_python)
+            if ok_rb:
+                print("[*] flash-attn 导入校验未通过，已卸载并改用 PyTorch SDPA", flush=True)
+            else:
+                print(
+                    f"[!] flash-attn 导入校验未通过且回滚卸载失败（{rb_err}）；"
+                    "后续烟测将触发干净重建",
+                    flush=True,
+                )
             return False, mutated
         print("[OK] 已安装预编译 flash-attn wheel", flush=True)
         return True, True
     except Exception as exc:
-        subprocess.run(
-            ["uv", "pip", "uninstall", "--python", str(venv_python), "flash-attn"],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-        print(f"[*] 安装 flash-attn wheel 异常（{exc}），已跳过并改用 PyTorch SDPA", flush=True)
+        ok_rb, rb_err = _uninstall_flash_attn(venv_python)
+        rb_note = "已回滚卸载" if ok_rb else f"回滚卸载未成功（{rb_err}）"
+        print(f"[*] 安装 flash-attn wheel 异常（{exc}），{rb_note}并改用 PyTorch SDPA", flush=True)
         return False, mutated
 
 
@@ -635,6 +735,7 @@ def ensure_colab_venv(
     host_python: str | Path | None = None,
     packages: Sequence[str] = COLAB_CLOUD_PACKAGES,
     runner: Callable[..., Any] = subprocess.run,
+    scratch_dir: Path = Path("/tmp"),
 ) -> Path:
     """幂等恢复或构建 Colab `/content/venv`（SSH 自举与 Bootstrap Notebook 的唯一执行入口）。
 
@@ -643,15 +744,17 @@ def ensure_colab_venv(
     2. 若本机已有 `venv` 且清单匹配 + 烟测通过，直接复用（同步清理/对齐 flash-attn）；
     3. 否则若 Drive 缓存存在且非 `force_reinstall`，原子恢复并校验清单 + 烟测，失配则诚实重建；
     4. 重建时通过 `uv venv --system-site-packages` + `build_colab_pip_install_argv` 安装单一真源依赖，
-       写入清单、尝试秒装匹配预编译 `flash-attn`、过烟测后再原子回写 Drive 缓存。
+       尝试秒装匹配预编译 `flash-attn`、过烟测后再落盘清单并原子回写 Drive 缓存（探测失败时禁止覆盖 Drive 缓存）。
     """
     host_py = str(host_python or sys.executable)
     abi = probe_host_runtime_abi(host_py, runner=runner)
+    abi_ok = bool(abi.get("probe_ok"))
     expected = build_venv_manifest(
-        py_tag=abi["py"],
-        host_torch=abi["host_torch"],
-        host_cuda=abi["host_cuda"],
+        py_tag=str(abi.get("py") or ""),
+        host_torch=str(abi.get("host_torch") or ""),
+        host_cuda=str(abi.get("host_cuda") or ""),
         packages=packages,
+        probe_ok=abi_ok,
     )
     venv_py = venv_dir / "bin" / "python"
 
@@ -659,11 +762,19 @@ def ensure_colab_venv(
         res = runner([str(venv_py), "-c", COLAB_SMOKE_CODE], check=False)
         return res.returncode == 0
 
-    drive_mounted = bool(use_drive_cache and drive_cache_dir is not None and drive_cache_dir.parent.is_dir())
+    drive_mounted = bool(
+        use_drive_cache
+        and drive_cache_dir is not None
+        and drive_cache_dir.parent.is_dir()
+        and bool(abi.get("py"))
+    )
     venv_tar: Path | None = None
     if drive_mounted and drive_cache_dir is not None:
         drive_cache_dir.mkdir(parents=True, exist_ok=True)
         venv_tar = drive_cache_dir / f"ava_venv_{abi['py']}.tar.gz"
+    can_publish_drive = bool(drive_mounted and venv_tar is not None and abi_ok)
+    if drive_mounted and not abi_ok:
+        print("[!] 宿主 ABI 探测失败，本次禁用 Drive 缓存覆盖回写以防污染健康缓存", flush=True)
 
     if force_reinstall and venv_dir.exists():
         shutil.rmtree(venv_dir, ignore_errors=True)
@@ -674,8 +785,8 @@ def ensure_colab_venv(
         if ok_mf:
             _, mutated = ensure_colab_flash_attn(venv_py)
             if _run_smoke():
-                if mutated and drive_mounted and venv_tar is not None:
-                    publish_colab_venv_cache(venv_dir, venv_tar, force=True)
+                if mutated and can_publish_drive and venv_tar is not None:
+                    publish_colab_venv_cache(venv_dir, venv_tar, scratch_dir=scratch_dir, force=True)
                 return venv_py
             print("[!] 现有 venv 烟测未通过，清理并重建环境...", flush=True)
         else:
@@ -683,16 +794,16 @@ def ensure_colab_venv(
         shutil.rmtree(venv_dir, ignore_errors=True)
         force_pub = True
 
-    if drive_mounted and venv_tar is not None and venv_tar.is_file() and not force_reinstall:
+    if can_publish_drive and venv_tar is not None and venv_tar.is_file() and not force_reinstall:
         print(f"[*] 从 Drive 缓存校验并恢复 venv: {venv_tar}", flush=True)
-        if restore_colab_venv_cache(venv_tar, venv_dir.parent):
+        if restore_colab_venv_cache(venv_tar, venv_dir.parent, venv_name=venv_dir.name):
             ok_mf, reason_mf = validate_venv_manifest(venv_dir, expected)
             if ok_mf:
                 _, mutated = ensure_colab_flash_attn(venv_py)
                 if _run_smoke():
                     if mutated:
                         print(f"[*] 缓存 venv 已更新 flash-attn 状态，原子刷新 Drive 缓存: {venv_tar}", flush=True)
-                        publish_colab_venv_cache(venv_dir, venv_tar, force=True)
+                        publish_colab_venv_cache(venv_dir, venv_tar, scratch_dir=scratch_dir, force=True)
                     return venv_py
                 print("[!] 恢复后的 venv 烟测未通过，清理并重建环境...", flush=True)
             else:
@@ -711,13 +822,14 @@ def ensure_colab_venv(
         shutil.rmtree(venv_dir, ignore_errors=True)
     runner(["uv", "venv", "--system-site-packages", "--python", host_py, str(venv_dir)], check=True)
     runner(build_colab_pip_install_argv(venv_py, repo_dir, packages=packages), check=True)
-    write_venv_manifest(venv_dir, expected)
     try_install_flash_attn_wheel(venv_py)
     if not _run_smoke():
+        shutil.rmtree(venv_dir, ignore_errors=True)
         raise SystemExit(f"FAIL {venv_dir} 构建后烟测失败")
-    if drive_mounted and venv_tar is not None:
+    write_venv_manifest(venv_dir, expected)
+    if can_publish_drive and venv_tar is not None:
         print(f"[*] 备份 venv 到 Drive 缓存以便下次秒开: {venv_tar}", flush=True)
-        publish_colab_venv_cache(venv_dir, venv_tar, force=force_pub)
+        publish_colab_venv_cache(venv_dir, venv_tar, scratch_dir=scratch_dir, force=force_pub)
     return venv_py
 
 

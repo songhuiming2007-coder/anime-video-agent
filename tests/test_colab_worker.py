@@ -361,6 +361,8 @@ def test_colab_cloud_packages_与_venv_manifest指纹契约(tmp_path: Path):
     assert any(p.startswith("transformers") and "<5" in p for p in pkgs)
     assert any(p.startswith("sentence-transformers") and "<6" in p for p in pkgs)
     assert not any(p == "torch" or p.startswith("torch==") or p.startswith("torch>") for p in pkgs)
+    for mod in ("sentence_transformers", "huggingface_hub", "pipeline", "flash_attn"):
+        assert mod in colab_worker.COLAB_SMOKE_CODE
 
     argv = colab_worker.build_colab_pip_install_argv(Path("/content/venv/bin/python"), Path("/content/repo"))
     assert argv[:7] == ["uv", "pip", "install", "--python", "/content/venv/bin/python", "-e", "/content/repo"]
@@ -387,12 +389,23 @@ def test_colab_cloud_packages_与_venv_manifest指纹契约(tmp_path: Path):
     assert ok_drift is False and "host_torch" in reason_drift
 
 
+def _read_manifest_in_tar(tar_path: Path, venv_name: str = "venv") -> dict:
+    import tarfile
+
+    with tarfile.open(tar_path, "r:gz") as tf:
+        member = tf.extractfile(f"{venv_name}/{colab_worker.COLAB_VENV_MANIFEST_NAME}")
+        assert member is not None, f"归档中缺少 {venv_name}/{colab_worker.COLAB_VENV_MANIFEST_NAME}"
+        return json.loads(member.read().decode("utf-8"))
+
+
 def test_ensure_colab_venv_缓存命中与宿主ABI漂移自动重建(tmp_path: Path, monkeypatch):
+    import shutil
     import subprocess
 
     repo_dir = tmp_path / "repo"
     repo_dir.mkdir()
     venv_dir = tmp_path / "venv"
+    scratch = tmp_path / "scratch"
     cmds: list[list[str]] = []
     abi_state = {"py": "py312", "host_torch": "2.8.0+cu128", "host_cuda": "12.8"}
 
@@ -412,7 +425,9 @@ def test_ensure_colab_venv_缓存命中与宿主ABI漂移自动重建(tmp_path: 
     monkeypatch.setattr(colab_worker, "try_install_flash_attn_wheel", lambda *_a, **_kw: False)
 
     # 1. 首次冷构建：执行 uv venv --system-site-packages + uv pip install，落盘 manifest
-    out_py = colab_worker.ensure_colab_venv(repo_dir, venv_dir, use_drive_cache=False, runner=_fake_runner)
+    out_py = colab_worker.ensure_colab_venv(
+        repo_dir, venv_dir, use_drive_cache=False, runner=_fake_runner, scratch_dir=scratch
+    )
     assert out_py == venv_dir / "bin" / "python"
     assert any(c[:3] == ["uv", "venv", "--system-site-packages"] for c in cmds)
     assert any(c[:3] == ["uv", "pip", "install"] for c in cmds)
@@ -420,31 +435,334 @@ def test_ensure_colab_venv_缓存命中与宿主ABI漂移自动重建(tmp_path: 
 
     # 2. 同 ABI 二次进入：命中已有 venv，零重装
     cmds.clear()
-    colab_worker.ensure_colab_venv(repo_dir, venv_dir, use_drive_cache=False, runner=_fake_runner)
+    colab_worker.ensure_colab_venv(
+        repo_dir, venv_dir, use_drive_cache=False, runner=_fake_runner, scratch_dir=scratch
+    )
     assert not any(c[:2] == ["uv", "venv"] or c[:3] == ["uv", "pip", "install"] for c in cmds)
 
     # 3. Colab 宿主升级 PyTorch ABI → 识别指纹失配，自动清理并重建
     abi_state["host_torch"] = "2.9.0+cu128"
     cmds.clear()
-    colab_worker.ensure_colab_venv(repo_dir, venv_dir, use_drive_cache=False, runner=_fake_runner)
+    colab_worker.ensure_colab_venv(
+        repo_dir, venv_dir, use_drive_cache=False, runner=_fake_runner, scratch_dir=scratch
+    )
     assert any(c[:3] == ["uv", "venv", "--system-site-packages"] for c in cmds)
     assert any(c[:3] == ["uv", "pip", "install"] for c in cmds)
 
-    # 4. Drive 缓存存在但宿主 CUDA 升级 → 恢复后识别旧清单失配，重建并刷新缓存
+    # 4. Drive 缓存存在但宿主 CUDA 升级 → 恢复后识别旧清单失配，重建并真正刷新 Drive 归档内容
     drive_cache = tmp_path / "drive_cache"
     drive_cache.mkdir()
     tar_path = drive_cache / "ava_venv_py312.tar.gz"
-    assert colab_worker.publish_colab_venv_cache(venv_dir, tar_path, scratch_dir=tmp_path / "scratch", force=True)
-    import shutil
+    assert colab_worker.publish_colab_venv_cache(venv_dir, tar_path, scratch_dir=scratch, force=True)
+    assert _read_manifest_in_tar(tar_path)["host_cuda"] == "12.8"
     shutil.rmtree(venv_dir)
     abi_state["host_cuda"] = "12.9"
     cmds.clear()
     colab_worker.ensure_colab_venv(
-        repo_dir, venv_dir, drive_cache_dir=drive_cache, use_drive_cache=True, runner=_fake_runner
+        repo_dir,
+        venv_dir,
+        drive_cache_dir=drive_cache,
+        use_drive_cache=True,
+        runner=_fake_runner,
+        scratch_dir=scratch,
     )
     assert any(c[:3] == ["uv", "pip", "install"] for c in cmds)
     new_mf = json.loads((venv_dir / colab_worker.COLAB_VENV_MANIFEST_NAME).read_text(encoding="utf-8"))
     assert new_mf["host_cuda"] == "12.9"
+    # 必须校验 Drive tar 归档本身也被刷新，而非仅本地 venv_dir 更新
+    assert _read_manifest_in_tar(tar_path)["host_cuda"] == "12.9"
+
+
+def test_ensure_colab_venv_无uv冷恢复Drive缓存与flash_attn不崩溃(tmp_path: Path, monkeypatch, capsys):
+    """P0-1 回归：全新 Colab VM 无 uv 且命中 Drive 缓存时，ensure_colab_flash_attn 不得抛 FileNotFoundError。"""
+    import io
+    import shutil
+    import subprocess
+    import urllib.request
+
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    venv_dir = tmp_path / "venv"
+    drive_cache = tmp_path / "drive_cache"
+    drive_cache.mkdir()
+    scratch = tmp_path / "scratch"
+    tar_path = drive_cache / "ava_venv_py312.tar.gz"
+
+    # 构造一份与宿主 ABI 匹配的 Drive 缓存（模拟 T4 打包，无 flash-attn）
+    py_bin = venv_dir / "bin" / "python"
+    py_bin.parent.mkdir(parents=True)
+    py_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    abi_state = {"py": "py312", "host_torch": "2.8.0+cu128", "host_cuda": "12.8"}
+    mf = colab_worker.build_venv_manifest(
+        py_tag="py312", host_torch="2.8.0+cu128", host_cuda="12.8"
+    )
+    colab_worker.write_venv_manifest(venv_dir, mf)
+    assert colab_worker.publish_colab_venv_cache(venv_dir, tar_path, scratch_dir=scratch, force=True)
+    shutil.rmtree(venv_dir)
+
+    release_payload = json.dumps([
+        {
+            "draft": False,
+            "prerelease": False,
+            "assets": [
+                {
+                    "name": "flash_attn-2.8.3+cu12torch2.8cxx11abiFALSE-cp312-cp312-linux_x86_64.whl",
+                    "browser_download_url": "https://example.com/fa-2.8.3.whl",
+                }
+            ],
+        }
+    ]).encode("utf-8")
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            self.close()
+
+    monkeypatch.setattr(colab_worker.shutil, "which", lambda _n: None)
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=8.0: _FakeResp(release_payload))
+
+    # 场景 A：无 uv 冷恢复 Drive 缓存到 L4（sm_major=8），flash-attn 回落 venv_py -m pip 安装
+    real_run = subprocess.run
+    seen_cmds: list[list[str]] = []
+
+    def _run_l4(cmd, **kw):
+        seen_cmds.append(list(cmd))
+        if cmd[0] == "tar":
+            return real_run(cmd, **kw)
+        if cmd[0] == "uv":
+            raise FileNotFoundError("uv")
+        if len(cmd) >= 3 and cmd[1] == "-c" and "host_torch" in cmd[2]:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(abi_state) + "\n", "")
+        if len(cmd) >= 3 and cmd[1] == "-c" and "spec_exists" in cmd[2]:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                json.dumps({
+                    "spec_exists": False, "has_flash": False, "cuda": "12.8",
+                    "torch": "2.8.0+cu128", "abi": "FALSE", "py": "cp312",
+                    "plat": "linux_x86_64", "sm_major": 8,
+                }) + "\n",
+                "",
+            )
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", _run_l4)
+    out_py = colab_worker.ensure_colab_venv(
+        repo_dir,
+        venv_dir,
+        drive_cache_dir=drive_cache,
+        use_drive_cache=True,
+        runner=_run_l4,
+        scratch_dir=scratch,
+    )
+    assert out_py == venv_dir / "bin" / "python"
+    assert any(c[:4] == [str(out_py), "-m", "pip", "install"] for c in seen_cmds)
+    assert not any(c[0] == "uv" for c in seen_cmds)
+
+    # 场景 B：安装与回滚清理均抛出 FileNotFoundError 时仍优雅降级，不未捕获崩溃
+    seen_cmds.clear()
+
+    def _run_install_and_rollback_boom(cmd, **_kw):
+        seen_cmds.append(list(cmd))
+        if len(cmd) >= 3 and cmd[1] == "-c" and "spec_exists" in cmd[2]:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                json.dumps({
+                    "spec_exists": False, "has_flash": False, "cuda": "12.8",
+                    "torch": "2.8.0+cu128", "abi": "FALSE", "py": "cp312",
+                    "plat": "linux_x86_64", "sm_major": 8,
+                }) + "\n",
+                "",
+            )
+        if "-m" in cmd and "pip" in cmd:
+            raise FileNotFoundError("pip missing")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", _run_install_and_rollback_boom)
+    assert colab_worker.ensure_colab_flash_attn(out_py) == (False, False)
+    assert "回滚卸载未成功" in capsys.readouterr().out
+
+    # 场景 C：残留损坏 flash-attn 且无 uv → 回落 venv_py -m pip uninstall -y，失败时显式告警
+    seen_cmds.clear()
+
+    def _run_broken_cleanup_fail(cmd, **_kw):
+        seen_cmds.append(list(cmd))
+        if len(cmd) >= 3 and cmd[1] == "-c" and "spec_exists" in cmd[2]:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                json.dumps({
+                    "spec_exists": True, "has_flash": False, "cuda": "12.4",
+                    "torch": "2.6.0+cu124", "abi": "FALSE", "py": "cp312",
+                    "plat": "linux_x86_64", "sm_major": 7,
+                }) + "\n",
+                "",
+            )
+        if cmd[:5] == [str(out_py), "-m", "pip", "uninstall", "-y"]:
+            return subprocess.CompletedProcess(cmd, 1, "", "No module named pip")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", _run_broken_cleanup_fail)
+    assert colab_worker.ensure_colab_flash_attn(out_py) == (False, False)
+    assert any(c[:5] == [str(out_py), "-m", "pip", "uninstall", "-y"] for c in seen_cmds)
+    assert "卸载失败" in capsys.readouterr().out
+
+
+def test_probe_host_runtime_abi_失败不静默且禁覆盖Drive缓存(tmp_path: Path, monkeypatch, capsys):
+    """P1-3 回归：ABI 探测超时/失败不得冒用当前进程版本、不得凭空 ABI 判等价、不得覆盖健康 Drive 缓存。"""
+    import shutil
+    import subprocess
+
+    def _timeout_runner(cmd, **_kw):
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=60)
+
+    # 异版本 python_exe 超时：probe_ok=False、py=""（不冒用当前进程版本）且打印告警
+    res = colab_worker.probe_host_runtime_abi("/opt/other/python3.11", runner=_timeout_runner)
+    assert res["probe_ok"] is False
+    assert res["py"] == ""
+    assert res["host_torch"] == ""
+    assert "探测宿主 Python/PyTorch/CUDA ABI 异常" in capsys.readouterr().out
+
+    # 即使两端都是空串，probe_ok=False 的清单绝不允许判定为匹配
+    venv_dir = tmp_path / "venv"
+    venv_dir.mkdir()
+    bad_mf = colab_worker.build_venv_manifest(py_tag="py312", host_torch="", host_cuda="", probe_ok=False)
+    colab_worker.write_venv_manifest(venv_dir, bad_mf)
+    ok_v, reason_v = colab_worker.validate_venv_manifest(venv_dir, bad_mf)
+    assert ok_v is False and "探测失败" in reason_v
+
+    # 准备一份健康的 Drive 缓存，模拟同解释器 ABI 探测失败时 ensure_colab_venv 禁止回写覆盖健康缓存
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    drive_cache = tmp_path / "drive_cache"
+    drive_cache.mkdir()
+    scratch = tmp_path / "scratch"
+    py_tag = f"py{sys.version_info.major}{sys.version_info.minor}"
+    tar_path = drive_cache / f"ava_venv_{py_tag}.tar.gz"
+    (venv_dir / "bin").mkdir(parents=True, exist_ok=True)
+    (venv_dir / "bin" / "python").write_text("#!/bin/sh\n", encoding="utf-8")
+    good_mf = colab_worker.build_venv_manifest(py_tag=py_tag, host_torch="2.8.0+cu128", host_cuda="12.8")
+    colab_worker.write_venv_manifest(venv_dir, good_mf)
+    assert colab_worker.publish_colab_venv_cache(venv_dir, tar_path, scratch_dir=scratch, force=True)
+    orig_sha, _ = colab_worker.compute_file_sha256(tar_path)
+    shutil.rmtree(venv_dir)
+
+    monkeypatch.setattr(colab_worker.shutil, "which", lambda n: "/usr/bin/uv" if n == "uv" else None)
+    monkeypatch.setattr(colab_worker, "try_install_flash_attn_wheel", lambda *_a, **_kw: False)
+
+    def _fail_abi_runner(cmd, **_kw):
+        if len(cmd) >= 3 and cmd[1] == "-c" and "host_torch" in cmd[2]:
+            return subprocess.CompletedProcess(cmd, 1, "", "CUDA init hung")
+        if cmd[:3] == ["uv", "venv", "--system-site-packages"]:
+            py = Path(cmd[-1]) / "bin" / "python"
+            py.parent.mkdir(parents=True, exist_ok=True)
+            py.write_text("#!/bin/sh\n", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    colab_worker.ensure_colab_venv(
+        repo_dir,
+        venv_dir,
+        drive_cache_dir=drive_cache,
+        use_drive_cache=True,
+        runner=_fail_abi_runner,
+        scratch_dir=scratch,
+    )
+    after_sha, _ = colab_worker.compute_file_sha256(tar_path)
+    assert after_sha == orig_sha
+    assert _read_manifest_in_tar(tar_path)["host_cuda"] == "12.8"
+
+
+def test_restore_colab_venv_cache_自定义目录名与ensure_colab_venv热命中_烟测失败_强制重装(
+    tmp_path: Path, monkeypatch
+):
+    """P1-4 & P1-5 回归：自定义 venv_dir.name 缓存恢复、Drive 热命中零重建、烟测失败不留 manifest、force_reinstall。"""
+    import shutil
+    import subprocess
+
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    custom_venv = tmp_path / "custom_venv"
+    drive_cache = tmp_path / "drive_cache"
+    drive_cache.mkdir()
+    scratch = tmp_path / "scratch"
+    tar_path = drive_cache / "ava_venv_py312.tar.gz"
+    abi_state = {"py": "py312", "host_torch": "2.8.0+cu128", "host_cuda": "12.8"}
+
+    cmds: list[list[str]] = []
+    smoke_rc = {"code": 0}
+
+    def _runner(cmd, **_kw):
+        cmds.append(list(cmd))
+        if len(cmd) >= 3 and cmd[1] == "-c" and "host_torch" in cmd[2]:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(abi_state) + "\n", "")
+        if len(cmd) >= 3 and cmd[1] == "-c" and "sentence_transformers" in cmd[2]:
+            return subprocess.CompletedProcess(cmd, smoke_rc["code"], "", "")
+        if cmd[:3] == ["uv", "venv", "--system-site-packages"]:
+            py = Path(cmd[-1]) / "bin" / "python"
+            py.parent.mkdir(parents=True, exist_ok=True)
+            py.write_text("#!/bin/sh\n", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(colab_worker.shutil, "which", lambda n: "/usr/bin/uv" if n == "uv" else None)
+    monkeypatch.setattr(colab_worker, "ensure_colab_flash_attn", lambda *_a, **_kw: (False, False))
+    monkeypatch.setattr(colab_worker, "try_install_flash_attn_wheel", lambda *_a, **_kw: False)
+
+    # 1. 构建自定义目录名 venv 并发布到 Drive 缓存
+    colab_worker.ensure_colab_venv(
+        repo_dir,
+        custom_venv,
+        drive_cache_dir=drive_cache,
+        use_drive_cache=True,
+        runner=_runner,
+        scratch_dir=scratch,
+    )
+    assert _read_manifest_in_tar(tar_path, venv_name="custom_venv")["host_cuda"] == "12.8"
+
+    # 2. 删除本地 custom_venv，验证 Drive 缓存热命中（自定义目录名恢复成功，零 uv venv/install）
+    shutil.rmtree(custom_venv)
+    cmds.clear()
+    out_py = colab_worker.ensure_colab_venv(
+        repo_dir,
+        custom_venv,
+        drive_cache_dir=drive_cache,
+        use_drive_cache=True,
+        runner=_runner,
+        scratch_dir=scratch,
+    )
+    assert out_py == custom_venv / "bin" / "python"
+    assert not any(c[:2] == ["uv", "venv"] or c[:3] == ["uv", "pip", "install"] for c in cmds)
+
+    # 3. force_reinstall=True 强制重建即使本地与缓存均匹配
+    cmds.clear()
+    colab_worker.ensure_colab_venv(
+        repo_dir,
+        custom_venv,
+        drive_cache_dir=drive_cache,
+        use_drive_cache=True,
+        force_reinstall=True,
+        runner=_runner,
+        scratch_dir=scratch,
+    )
+    assert any(c[:3] == ["uv", "venv", "--system-site-packages"] for c in cmds)
+    assert any(c[:3] == ["uv", "pip", "install"] for c in cmds)
+
+    # 4. 烟测失败：抛 SystemExit，且不残留带 .ava_venv_manifest.json 的坏目录
+    shutil.rmtree(custom_venv)
+    smoke_rc["code"] = 1
+    with pytest.raises(SystemExit, match="烟测失败"):
+        colab_worker.ensure_colab_venv(
+            repo_dir,
+            custom_venv,
+            use_drive_cache=False,
+            runner=_runner,
+            scratch_dir=scratch,
+        )
+    assert not (custom_venv / colab_worker.COLAB_VENV_MANIFEST_NAME).exists()
 
 
 def test_colab_bootstrap_notebook_语法合法且委托单一真源():
