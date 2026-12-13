@@ -117,3 +117,17 @@ def test_build_owner_map_skips_imported_modules_and_respects_exclude(monkeypatch
     install_facade(pkg.__name__, owners)
     assert not hasattr(pkg, "json")
     assert pkg.LOCAL_PATH == _Path("/tmp/demo")
+
+
+def test_facade_alias_tuple_penetrates_to_public_attr(monkeypatch: pytest.MonkeyPatch) -> None:
+    pkg, sub_a, sub_b = _make_fake_pkg(monkeypatch, "_test_facade_pkg_4")
+    owners = build_owner_map((sub_a, sub_b), extra={"public_helper": (sub_a, "_helper")})
+    install_facade(pkg.__name__, owners)
+
+    assert pkg.public_helper() == 20
+    with monkeypatch.context() as mp:
+        mp.setattr(pkg, "public_helper", lambda: 777)
+        assert sub_a._helper() == 777
+        assert pkg.call_via_a() == 777
+    assert sub_a._helper() == 20
+    assert pkg.public_helper() == 20
