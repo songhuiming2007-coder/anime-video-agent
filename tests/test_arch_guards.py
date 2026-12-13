@@ -1,12 +1,14 @@
-"""架构可维护性与防反弹机械守卫（棘轮 + 零私有耦合 + 零循环 + 文档/协议一致性）。
+"""架构可维护性与防反弹机械守卫（棘轮 + 零私有耦合 + 零循环 + 子包零死导入 + 文档/协议一致性）。
 
-每项守卫检查器均配备合成正反例自测，防止空跑或假绿。
+每项守卫检查器均配备合成正反例自测（含首轮红队检出的全部 10 类绕过反例），防止空跑或假绿。
 """
 
 from __future__ import annotations
 
 import ast
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -16,37 +18,37 @@ ROOT = Path(__file__).resolve().parent.parent
 # ---------------------------------------------------------------------------
 
 # 新建源码文件硬上限（pipeline/ 与 tools/）。
-# 依据：五处核心上帝文件拆包后，绝大部分深模块子文件落在 200–1,110 行；
+# 依据：五大核心上帝文件拆包并拆解巨型函数后，全部新建深模块子文件落在 200–1,160 行（零入存量棘轮）；
 # 1,200 行足够承载完整深模块且远低于上帝文件劣化拐点。
 PYTHON_NEW_FILE_MAX_LINES = 1200
 
-# 存量超限文件基线表（只降不升）：
+# 存量超限文件基线表（只降不升，不含任何本轮新建子包文件）：
 # - 若某文件增长超过基线 → 立即报错拦截；
 # - 若某文件降到 <= 1,200 行或被删除 → 报错催促移出基线表，防止死条目占位。
 PYTHON_LINE_RATCHET: dict[str, int] = {
-    "pipeline/agent/auth.py": 3807,
-    "pipeline/agent/cli.py": 3537,
-    "pipeline/agent/tools.py": 3510,
-    "pipeline/agent/web_chrome.py": 2554,
+    "pipeline/agent/auth.py": 3796,
+    "pipeline/agent/cli.py": 3536,
+    "pipeline/agent/tools.py": 3506,
+    "pipeline/agent/web_chrome.py": 2550,
     "pipeline/agent/protocol.py": 2261,
-    "pipeline/shots.py": 1978,
-    "pipeline/vindex.py": 1949,
+    "pipeline/shots.py": 1974,
+    "pipeline/vindex.py": 1943,
     "pipeline/chapters.py": 1900,
     "pipeline/acquire.py": 1827,
     "tools/motion_render.py": 1811,
     "pipeline/assemble.py": 1712,
-    "pipeline/check_script.py": 1707,
+    "pipeline/check_script.py": 1705,
     "pipeline/tts_daemon.py": 1690,
-    "pipeline/clips.py": 1474,
+    "pipeline/clips.py": 1471,
     "pipeline/agent/status_card.py": 1444,
-    "pipeline/agent/memory.py": 1417,
+    "pipeline/agent/memory.py": 1414,
     "pipeline/corrections.py": 1410,
     "pipeline/tickets.py": 1409,
-    "pipeline/review.py": 1408,
+    "pipeline/review.py": 1405,
     "pipeline/faces.py": 1368,
     "pipeline/ingest.py": 1334,
     "tools/colab_worker.py": 1333,
-    "pipeline/approvals.py": 1331,
+    "pipeline/approvals.py": 1326,
 }
 
 
@@ -89,7 +91,10 @@ def test_line_ratchet_self_test() -> None:
     """正反例自测：合法/超限新文件/膨胀存量/过期死条目。"""
     sample_ratchet = {"pipeline/big.py": 1500}
     assert check_python_line_ratchet({"pipeline/small.py": 400, "pipeline/big.py": 1480}, ratchet=sample_ratchet) == []
-    assert any("超过硬上限" in e for e in check_python_line_ratchet({"pipeline/new.py": 1201, "pipeline/big.py": 1500}, ratchet=sample_ratchet))
+    assert any(
+        "超过硬上限" in e
+        for e in check_python_line_ratchet({"pipeline/new.py": 1201, "pipeline/big.py": 1500}, ratchet=sample_ratchet)
+    )
     assert any("继续膨胀" in e for e in check_python_line_ratchet({"pipeline/big.py": 1501}, ratchet=sample_ratchet))
     assert any("死条目" in e for e in check_python_line_ratchet({"pipeline/small.py": 100}, ratchet=sample_ratchet))
     assert any("基线过期" in e for e in check_python_line_ratchet({"pipeline/big.py": 1100}, ratchet=sample_ratchet))
@@ -103,8 +108,9 @@ def test_python_line_ratchet_real_repo() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 2. 零生产跨模块私有符号耦合（from x import _foo 与 mod._foo）
+# 2. 零生产跨模块私有符号耦合（完整词法作用域 AST 扫描）
 # ---------------------------------------------------------------------------
+
 
 def _is_private_symbol(name: str) -> bool:
     return name.startswith("_") and not (name.startswith("__") and name.endswith("__"))
@@ -115,8 +121,7 @@ def _is_internal_module(mod: str | None, level: int) -> bool:
         return True
     if not mod:
         return False
-    top = mod.split(".")[0]
-    return top in ("pipeline", "tools")
+    return mod.split(".")[0] in ("pipeline", "tools")
 
 
 def _module_name_set(files: dict[str, str]) -> set[str]:
@@ -132,11 +137,7 @@ def _module_name_set(files: dict[str, str]) -> set[str]:
 def _resolve_import_from_target(cur_rel: str, module: str | None, level: int) -> str:
     if level == 0:
         return module or ""
-    parts = cur_rel[:-3].split("/")
-    if parts[-1] == "__init__":
-        pkg_parts = parts[:-1]
-    else:
-        pkg_parts = parts[:-1]
+    pkg_parts = cur_rel[:-3].split("/")[:-1]
     up = level - 1
     if up > len(pkg_parts):
         return ""
@@ -146,102 +147,304 @@ def _resolve_import_from_target(cur_rel: str, module: str | None, level: int) ->
     return ".".join(base)
 
 
+def _record_target_names(target: ast.AST, out: set[str]) -> None:
+    if isinstance(target, ast.Name):
+        out.add(target.id)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            _record_target_names(elt, out)
+    elif isinstance(target, ast.Starred):
+        _record_target_names(target.value, out)
+
+
+def _collect_direct_scope_bindings(stmts: list[ast.stmt]) -> set[str]:
+    """仅收集当前词法作用域直接绑定的变量名，绝不穿透内嵌函数/类/Lambda/推导式。"""
+    bound: set[str] = set()
+
+    def _walk_expr(expr: ast.AST) -> None:
+        if isinstance(expr, (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            return
+        if isinstance(expr, ast.NamedExpr):
+            bound.add(expr.target.id)
+        for child in ast.iter_child_nodes(expr):
+            _walk_expr(child)
+
+    def _walk_stmts(body: list[ast.stmt]) -> None:
+        for st in body:
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                bound.add(st.name)
+                continue
+            if isinstance(st, ast.Assign):
+                for t in st.targets:
+                    _record_target_names(t, bound)
+                _walk_expr(st.value)
+            elif isinstance(st, ast.AnnAssign):
+                _record_target_names(st.target, bound)
+                if st.value is not None:
+                    _walk_expr(st.value)
+            elif isinstance(st, ast.AugAssign):
+                _record_target_names(st.target, bound)
+                _walk_expr(st.value)
+            elif isinstance(st, (ast.For, ast.AsyncFor)):
+                _record_target_names(st.target, bound)
+                _walk_expr(st.iter)
+                _walk_stmts(st.body)
+                _walk_stmts(st.orelse)
+            elif isinstance(st, (ast.With, ast.AsyncWith)):
+                for item in st.items:
+                    _walk_expr(item.context_expr)
+                    if item.optional_vars is not None:
+                        _record_target_names(item.optional_vars, bound)
+                _walk_stmts(st.body)
+            elif isinstance(st, (ast.Try, getattr(ast, "TryStar", ast.Try))):
+                _walk_stmts(st.body)
+                for h in st.handlers:
+                    if h.name:
+                        bound.add(h.name)
+                    _walk_stmts(h.body)
+                _walk_stmts(st.orelse)
+                _walk_stmts(st.finalbody)
+            elif isinstance(st, (ast.If, ast.While)):
+                _walk_expr(st.test)
+                _walk_stmts(st.body)
+                _walk_stmts(st.orelse)
+            elif isinstance(st, ast.Delete):
+                for t in st.targets:
+                    _record_target_names(t, bound)
+            elif hasattr(ast, "Match") and isinstance(st, ast.Match):
+                _walk_expr(st.subject)
+                for case in st.cases:
+                    if case.guard is not None:
+                        _walk_expr(case.guard)
+                    _walk_stmts(case.body)
+            elif not isinstance(st, (ast.Import, ast.ImportFrom)):
+                for child in ast.iter_child_nodes(st):
+                    if isinstance(child, ast.expr):
+                        _walk_expr(child)
+
+    _walk_stmts(stmts)
+    return bound
+
+
+def _resolve_mod_expr(expr: ast.expr, aliases: dict[str, str], known_mods: set[str]) -> str | None:
+    """解析 `a` 或链式 `pipeline.a` / `pipeline.a.b` 是否指向已导入的内部模块。"""
+    parts: list[str] = []
+    cur: ast.AST = expr
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if not isinstance(cur, ast.Name):
+        return None
+    base = aliases.get(cur.id)
+    if base is None:
+        return None
+    if not parts:
+        return base if (base in known_mods or base in ("pipeline", "tools")) else None
+    parts.reverse()
+    full = ".".join([base, *parts])
+    return full if full in known_mods else None
+
+
 def find_private_cross_module_couplings(files: dict[str, str]) -> list[str]:
-    """纯函数：扫描跨模块私有符号导入与 `mod._sym` 属性访问。"""
+    """纯函数：以完整词法作用域 AST Visitor 扫描跨模块私有导入、链式属性与 getattr/setattr/hasattr/delattr。"""
     known_mods = _module_name_set(files)
     hits: list[str] = []
 
     for rel, text in sorted(files.items()):
         tree = ast.parse(text, filename=rel)
 
-        def scan_block(stmts: list[ast.stmt], mod_aliases: dict[str, str]) -> None:
-            local_aliases = dict(mod_aliases)
-            for node in stmts:
-                if isinstance(node, ast.Import):
+        class _Visitor(ast.NodeVisitor):
+            def __init__(self) -> None:
+                self.scopes: list[dict[str, str]] = [{}]
+
+            def cur(self) -> dict[str, str]:
+                return self.scopes[-1]
+
+            def visit_Import(self, node: ast.Import) -> None:
+                for alias in node.names:
+                    if _is_internal_module(alias.name, 0):
+                        if alias.asname:
+                            self.cur()[alias.asname] = alias.name
+                        else:
+                            top = alias.name.split(".")[0]
+                            self.cur()[top] = top
+
+            def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+                if _is_internal_module(node.module, node.level):
+                    base = _resolve_import_from_target(rel, node.module, node.level)
                     for alias in node.names:
-                        if _is_internal_module(alias.name, 0):
-                            bind = alias.asname or alias.name.split(".")[0]
-                            local_aliases[bind] = alias.name
-                elif isinstance(node, ast.ImportFrom):
-                    if _is_internal_module(node.module, node.level):
-                        base = _resolve_import_from_target(rel, node.module, node.level)
-                        for alias in node.names:
-                            if _is_private_symbol(alias.name):
-                                hits.append(f"{rel}:{node.lineno}: 跨模块私有导入 {base or node.module}.{alias.name}")
-                            else:
-                                cand = f"{base}.{alias.name}" if base else alias.name
-                                if cand in known_mods:
-                                    local_aliases[alias.asname or alias.name] = cand
-                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    # 参数名屏蔽外层同名的模块别名（如 def f(host): host._x）
-                    fn_aliases = dict(local_aliases)
-                    for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
-                        fn_aliases.pop(arg.arg, None)
-                    if node.args.vararg:
-                        fn_aliases.pop(node.args.vararg.arg, None)
-                    if node.args.kwarg:
-                        fn_aliases.pop(node.args.kwarg.arg, None)
-                    # 函数体先扫局部遮蔽再扫属性访问
-                    for sub in ast.walk(node):
-                        if isinstance(sub, (ast.Assign, ast.AnnAssign)):
-                            targets = sub.targets if isinstance(sub, ast.Assign) else [sub.target]
-                            for tg in targets:
-                                if isinstance(tg, ast.Name):
-                                    fn_aliases.pop(tg.id, None)
-                    scan_block(node.body, fn_aliases)
-                    continue
-                elif isinstance(node, ast.ClassDef):
-                    scan_block(node.body, dict(local_aliases))
-                    continue
+                        if _is_private_symbol(alias.name):
+                            hits.append(f"{rel}:{node.lineno}: 跨模块私有导入 {base or node.module}.{alias.name}")
+                        else:
+                            cand = f"{base}.{alias.name}" if base else alias.name
+                            if cand in known_mods:
+                                self.cur()[alias.asname or alias.name] = cand
 
-                # 扫描当前语句内部的 Attribute 访问及复合语句子块
-                if isinstance(node, (ast.If, ast.For, ast.AsyncFor, ast.While)):
-                    scan_block(node.body, local_aliases)
-                    scan_block(node.orelse, local_aliases)
-                elif isinstance(node, (ast.With, ast.AsyncWith)):
-                    scan_block(node.body, local_aliases)
-                elif isinstance(node, ast.Try):
-                    scan_block(node.body, local_aliases)
-                    for h in node.handlers:
-                        scan_block(h.body, local_aliases)
-                    scan_block(node.orelse, local_aliases)
-                    scan_block(node.finalbody, local_aliases)
-                else:
-                    for sub in ast.walk(node):
-                        if (
-                            isinstance(sub, ast.Attribute)
-                            and isinstance(sub.value, ast.Name)
-                            and sub.value.id in local_aliases
-                            and _is_private_symbol(sub.attr)
-                        ):
-                            hits.append(
-                                f"{rel}:{sub.lineno}: 跨模块私有属性访问 {local_aliases[sub.value.id]}.{sub.attr}"
-                            )
+            def _visit_func(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+                # 装饰器、默认参数值、注解均在外层作用域求值
+                for dec in node.decorator_list:
+                    self.visit(dec)
+                for default in node.args.defaults:
+                    self.visit(default)
+                for kw_def in node.args.kw_defaults:
+                    if kw_def is not None:
+                        self.visit(kw_def)
+                for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
+                    if arg.annotation is not None:
+                        self.visit(arg.annotation)
+                if node.args.vararg and node.args.vararg.annotation is not None:
+                    self.visit(node.args.vararg.annotation)
+                if node.args.kwarg and node.args.kwarg.annotation is not None:
+                    self.visit(node.args.kwarg.annotation)
+                if node.returns is not None:
+                    self.visit(node.returns)
 
-        scan_block(tree.body, {})
+                inner = dict(self.cur())
+                for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
+                    inner.pop(arg.arg, None)
+                if node.args.vararg:
+                    inner.pop(node.args.vararg.arg, None)
+                if node.args.kwarg:
+                    inner.pop(node.args.kwarg.arg, None)
+                for local_name in _collect_direct_scope_bindings(node.body):
+                    inner.pop(local_name, None)
+
+                self.scopes.append(inner)
+                for st in node.body:
+                    self.visit(st)
+                self.scopes.pop()
+
+            visit_FunctionDef = _visit_func
+            visit_AsyncFunctionDef = _visit_func
+
+            def visit_Lambda(self, node: ast.Lambda) -> None:
+                for default in node.args.defaults:
+                    self.visit(default)
+                for kw_def in node.args.kw_defaults:
+                    if kw_def is not None:
+                        self.visit(kw_def)
+                inner = dict(self.cur())
+                for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
+                    inner.pop(arg.arg, None)
+                if node.args.vararg:
+                    inner.pop(node.args.vararg.arg, None)
+                if node.args.kwarg:
+                    inner.pop(node.args.kwarg.arg, None)
+                self.scopes.append(inner)
+                self.visit(node.body)
+                self.scopes.pop()
+
+            def visit_ClassDef(self, node: ast.ClassDef) -> None:
+                for dec in node.decorator_list:
+                    self.visit(dec)
+                for base in node.bases:
+                    self.visit(base)
+                for kw in node.keywords:
+                    self.visit(kw.value)
+                inner = dict(self.cur())
+                for local_name in _collect_direct_scope_bindings(node.body):
+                    inner.pop(local_name, None)
+                self.scopes.append(inner)
+                for st in node.body:
+                    self.visit(st)
+                self.scopes.pop()
+
+            def _visit_comp(self, generators: list[ast.comprehension], body_exprs: list[ast.expr]) -> None:
+                # 首个 generator 的 iter 在外层作用域求值
+                if generators:
+                    self.visit(generators[0].iter)
+                inner = dict(self.cur())
+                self.scopes.append(inner)
+                for idx, gen in enumerate(generators):
+                    if idx > 0:
+                        self.visit(gen.iter)
+                    bound: set[str] = set()
+                    _record_target_names(gen.target, bound)
+                    for name in bound:
+                        inner.pop(name, None)
+                    for cond in gen.ifs:
+                        self.visit(cond)
+                for expr in body_exprs:
+                    self.visit(expr)
+                self.scopes.pop()
+
+            def visit_ListComp(self, node: ast.ListComp) -> None:
+                self._visit_comp(node.generators, [node.elt])
+
+            def visit_SetComp(self, node: ast.SetComp) -> None:
+                self._visit_comp(node.generators, [node.elt])
+
+            def visit_GeneratorExp(self, node: ast.GeneratorExp) -> None:
+                self._visit_comp(node.generators, [node.elt])
+
+            def visit_DictComp(self, node: ast.DictComp) -> None:
+                self._visit_comp(node.generators, [node.key, node.value])
+
+            def visit_Attribute(self, node: ast.Attribute) -> None:
+                if _is_private_symbol(node.attr):
+                    mod = _resolve_mod_expr(node.value, self.cur(), known_mods)
+                    if mod is not None:
+                        hits.append(f"{rel}:{node.lineno}: 跨模块私有属性访问 {mod}.{node.attr}")
+                self.generic_visit(node)
+
+            def visit_Call(self, node: ast.Call) -> None:
+                if (
+                    isinstance(node.func, ast.Name)
+                    and node.func.id in ("getattr", "setattr", "hasattr", "delattr")
+                    and len(node.args) >= 2
+                    and isinstance(node.args[1], ast.Constant)
+                    and isinstance(node.args[1].value, str)
+                    and _is_private_symbol(node.args[1].value)
+                ):
+                    mod = _resolve_mod_expr(node.args[0], self.cur(), known_mods)
+                    if mod is not None:
+                        hits.append(
+                            f"{rel}:{node.lineno}: 跨模块反射访问 {node.func.id}({mod}, {node.args[1].value!r})"
+                        )
+                self.generic_visit(node)
+
+        _Visitor().visit(tree)
 
     return sorted(set(hits))
 
 
 def test_private_coupling_guard_self_test() -> None:
-    """正反例自测：公开导入与同类遮蔽参数放行，跨模块私有导入与 mod._x 拦截。"""
+    """正反例自测：合法遮蔽放行，并覆盖 8 类曾经绕过的私有耦合反例。"""
     clean = {
         "pipeline/a.py": "def pub(): return 1\n",
-        "pipeline/b.py": "from pipeline import a\nfrom pipeline.a import pub\ndef f(a):\n    return a._inst_field\ndef g():\n    return a.pub() + pub()\n",
+        "pipeline/b.py": (
+            "from pipeline import a\n"
+            "from pipeline.a import pub\n"
+            "def f(a):\n"
+            "    return a._inst_field\n"
+            "def h(items):\n"
+            "    return [a._inst for a in items]\n"
+            "def g():\n"
+            "    return a.pub() + pub()\n"
+        ),
     }
     assert find_private_cross_module_couplings(clean) == []
 
-    bad_import = {
-        "pipeline/a.py": "def _secret(): return 1\n",
-        "pipeline/b.py": "from pipeline.a import _secret\n",
-    }
-    assert len(find_private_cross_module_couplings(bad_import)) == 1
-
-    bad_attr = {
-        "pipeline/a.py": "def _secret(): return 1\n",
-        "pipeline/b.py": "from pipeline import a\ndef run():\n    return a._secret()\n",
-    }
-    assert len(find_private_cross_module_couplings(bad_attr)) == 1
+    # 8 类绕过反例 + 基础导入/属性反例，每类均须精确命中
+    bypass_cases = [
+        ("from_import", "from pipeline.a import _s\n"),
+        ("basic_attr", "from pipeline import a\ndef run():\n    return a._s()\n"),
+        ("if_header", "from pipeline import a\nif a._s():\n    pass\n"),
+        ("for_header", "from pipeline import a\nfor x in a._s():\n    pass\n"),
+        ("while_header", "from pipeline import a\nwhile a._s():\n    break\n"),
+        ("with_header", "from pipeline import a\nwith a._s():\n    pass\n"),
+        ("chained_import", "import pipeline.a\npipeline.a._s()\n"),
+        ("default_arg", "from pipeline import a\ndef f(x=a._X):\n    return x\n"),
+        ("decorator", "from pipeline import a\n@a._dec\ndef f():\n    return 1\n"),
+        ("nested_fn_shadow", "from pipeline import a\ndef f():\n    def inner():\n        a = 1\n        return a\n    return a._s()\n"),
+        ("getattr_call", "from pipeline import a\ndef f():\n    return getattr(a, '_s')()\n"),
+        ("setattr_call", "from pipeline import a\ndef f():\n    setattr(a, '_s', 1)\n"),
+        ("comp_iter", "from pipeline import a\ndef f():\n    return [x for x in a._s()]\n"),
+    ]
+    for label, src in bypass_cases:
+        sample = {"pipeline/a.py": "_X = 1\ndef _s(): return []\n", "pipeline/b.py": src}
+        got = find_private_cross_module_couplings(sample)
+        assert len(got) >= 1, f"私有耦合守卫漏报反例 [{label}]: {src!r}"
 
 
 def test_zero_production_private_cross_module_coupling() -> None:
@@ -251,7 +454,7 @@ def test_zero_production_private_cross_module_coupling() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 3. 零运行时循环依赖（全仓顶层 + 五大深模块子包内部含懒导入）
+# 3. 零运行时循环依赖（全仓顶层 + 五大深模块子包内部含门面反导与跨外部桥接环）
 # ---------------------------------------------------------------------------
 
 STRICT_DAG_PACKAGES = (
@@ -330,12 +533,15 @@ def _extract_imports_from_stmts(
                 walk_stmts(node.orelse)
             elif isinstance(node, (ast.With, ast.AsyncWith)):
                 walk_stmts(node.body)
-            elif isinstance(node, ast.Try):
+            elif isinstance(node, (ast.Try, getattr(ast, "TryStar", ast.Try))):
                 walk_stmts(node.body)
                 for h in node.handlers:
                     walk_stmts(h.body)
                 walk_stmts(node.orelse)
                 walk_stmts(node.finalbody)
+            elif hasattr(ast, "Match") and isinstance(node, ast.Match):
+                for case in node.cases:
+                    walk_stmts(case.body)
             elif include_lazy and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 walk_stmts(node.body)
 
@@ -343,8 +549,12 @@ def _extract_imports_from_stmts(
     return out
 
 
-def find_runtime_import_cycles(files: dict[str, str], *, include_lazy: bool = False) -> list[list[str]]:
-    """纯函数：扫描内部模块导入图中的环（自动忽略 `if TYPE_CHECKING:`）。"""
+def _build_import_graph(
+    files: dict[str, str],
+    *,
+    include_lazy: bool = False,
+    skip_outgoing_for: set[str] | None = None,
+) -> dict[str, set[str]]:
     rel_to_mod: dict[str, str] = {}
     for rel in files:
         if rel.endswith("/__init__.py"):
@@ -353,9 +563,12 @@ def find_runtime_import_cycles(files: dict[str, str], *, include_lazy: bool = Fa
             rel_to_mod[rel] = rel[:-3].replace("/", ".")
     known = set(rel_to_mod.values())
     graph: dict[str, set[str]] = {m: set() for m in known}
+    skip_out = skip_outgoing_for or set()
 
     for rel, text in files.items():
         mod = rel_to_mod[rel]
+        if mod in skip_out:
+            continue
         tree = ast.parse(text, filename=rel)
         for imp in _extract_imports_from_stmts(tree.body, include_lazy=include_lazy):
             targets: list[str] = []
@@ -376,22 +589,47 @@ def find_runtime_import_cycles(files: dict[str, str], *, include_lazy: bool = Fa
             for tgt in targets:
                 if tgt in known and tgt != mod:
                     graph[mod].add(tgt)
-    return _tarjan_cycles(graph)
+    return graph
+
+
+def find_runtime_import_cycles(files: dict[str, str], *, include_lazy: bool = False) -> list[list[str]]:
+    """纯函数：扫描内部模块导入图中的环（自动忽略 `if TYPE_CHECKING:`）。"""
+    return _tarjan_cycles(_build_import_graph(files, include_lazy=include_lazy))
 
 
 def find_package_internal_cycles(pkg_mod: str, files: dict[str, str]) -> list[list[str]]:
-    """纯函数：校验指定深模块子包内部（含函数内延迟导入）严格无环。"""
+    """纯函数：校验指定深模块子包内部（含门面反导与经外部桥接模块回指子包）严格无环。
+
+    分两层检查：
+    1. 子包图（含 `pkg_mod/__init__.py`、不含 `__main__.py`，含函数内延迟导入）：
+       拦截子模块间直接/延迟互导，以及任意子模块静态或延迟反导所属顶层包门面 `pkg_mod`。
+    2. 全仓跨桥图（含延迟导入，剔除 `pkg_mod.__init__` 自身的扇出边以避免外部合法调门面造成假并环）：
+       拦截 `pkg.a -> bridge -> pkg.b -> pkg.a` 等经包外模块绕回同包子模块的隐蔽环。
+    """
     prefix = pkg_mod.replace(".", "/") + "/"
-    sub_files = {
+    pkg_with_init = {
         rel: text
         for rel, text in files.items()
+        if rel.startswith(prefix) and not rel.endswith("/__main__.py")
+    }
+    cycles = find_runtime_import_cycles(pkg_with_init, include_lazy=True)
+
+    # 2. 跨外部桥接环检测
+    sub_mods = {
+        rel[:-3].replace("/", ".")
+        for rel in files
         if rel.startswith(prefix) and not rel.endswith(("/__init__.py", "/__main__.py"))
     }
-    return find_runtime_import_cycles(sub_files, include_lazy=True)
+    bridge_graph = _build_import_graph(files, include_lazy=True, skip_outgoing_for={pkg_mod})
+    for scc in _tarjan_cycles(bridge_graph):
+        if any(m in sub_mods for m in scc) and scc not in cycles:
+            cycles.append(scc)
+
+    return sorted(cycles)
 
 
 def test_cycle_guard_self_test() -> None:
-    """正反例自测：无环与 TYPE_CHECKING 放行，真循环（含子包内懒循环）拦截。"""
+    """正反例自测：放行无环/TYPE_CHECKING，拦截顶层环、子包内懒循环、子模块延迟反导门面与跨外部桥接环。"""
     acyclic = {
         "pipeline/a.py": "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from pipeline import b\n",
         "pipeline/b.py": "from pipeline import a\n",
@@ -410,6 +648,7 @@ def test_cycle_guard_self_test() -> None:
         "pipeline/p/b.py": "from . import a\nY = a.X\n",
     }
     assert find_runtime_import_cycles(acyclic_pkg) == []
+    assert find_package_internal_cycles("pipeline.p", acyclic_pkg) == []
 
     cyclic_pkg_init = {
         "pipeline/p/__init__.py": "CONST = 1\nfrom . import a\n",
@@ -418,10 +657,32 @@ def test_cycle_guard_self_test() -> None:
     assert find_runtime_import_cycles(cyclic_pkg_init) == [["pipeline.p", "pipeline.p.a"]]
 
     lazy_pkg_cycle = {
+        "pipeline/foo/__init__.py": "from . import x, y\n",
         "pipeline/foo/x.py": "def f():\n    from . import y\n",
         "pipeline/foo/y.py": "from . import x\n",
     }
     assert find_package_internal_cycles("pipeline.foo", lazy_pkg_cycle) == [["pipeline.foo.x", "pipeline.foo.y"]]
+
+    # 反例 9：子模块函数内延迟反导所属顶层包门面 `from pipeline import foo`
+    lazy_facade_backedge = {
+        "pipeline/foo/__init__.py": "from . import a, b\n",
+        "pipeline/foo/a.py": "def f():\n    from pipeline import foo\n    return foo.b.g()\n",
+        "pipeline/foo/b.py": "from . import a\ndef g():\n    return 1\n",
+    }
+    assert find_package_internal_cycles("pipeline.foo", lazy_facade_backedge) == [
+        ["pipeline.foo", "pipeline.foo.a", "pipeline.foo.b"]
+    ]
+
+    # 反例 10：经包外桥接模块 `bridge.py` 绕回同包另一子模块成环
+    external_bridge_cycle = {
+        "pipeline/foo/__init__.py": "from . import a, b\n",
+        "pipeline/foo/a.py": "def f():\n    from pipeline import bridge\n    return bridge.call()\n",
+        "pipeline/foo/b.py": "from . import a\ndef g():\n    return 1\n",
+        "pipeline/bridge.py": "from pipeline.foo import b\ndef call():\n    return b.g()\n",
+    }
+    assert find_package_internal_cycles("pipeline.foo", external_bridge_cycle) == [
+        ["pipeline.bridge", "pipeline.foo.a", "pipeline.foo.b"]
+    ]
 
 
 def test_zero_top_level_runtime_cycles_and_strict_subpackage_dags() -> None:
@@ -431,18 +692,66 @@ def test_zero_top_level_runtime_cycles_and_strict_subpackage_dags() -> None:
 
     for pkg in STRICT_DAG_PACKAGES:
         pkg_cycles = find_package_internal_cycles(pkg, files)
-        assert pkg_cycles == [], f"深模块子包 {pkg} 内部存在循环依赖（含延迟导入）：{pkg_cycles}"
+        assert pkg_cycles == [], f"深模块子包 {pkg} 内部/跨桥存在循环依赖（含延迟导入）：{pkg_cycles}"
 
 
 # ---------------------------------------------------------------------------
-# 4. 架构导航文档（docs/dev/ARCHITECTURE.md）与真实代码库一致性
+# 4. 五大深模块子包零未用死 import（F401 门禁）
+# ---------------------------------------------------------------------------
+
+
+def check_unused_imports_f401(targets: list[Path], *, cwd: Path = ROOT) -> list[str]:
+    """纯函数包装：通过 ruff F401 检查目标文件/目录中的未用 import。"""
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "ruff",
+            "check",
+            "--select",
+            "F401",
+            "--output-format",
+            "concise",
+            "--no-cache",
+            *[str(t) for t in targets],
+        ],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode == 0:
+        return []
+    lines = [ln for ln in proc.stdout.splitlines() if ln.strip() and not ln.startswith("Found ")]
+    return lines or [proc.stderr.strip() or f"ruff F401 exited {proc.returncode}"]
+
+
+def test_subpackage_f401_guard_self_test(tmp_path: Path) -> None:
+    """正反例自测：干净模块放行，未用 import 必拦。"""
+    ok_file = tmp_path / "clean.py"
+    ok_file.write_text("import os\nX = os.name\n", encoding="utf-8")
+    assert check_unused_imports_f401([ok_file], cwd=tmp_path) == []
+
+    bad_file = tmp_path / "dirty.py"
+    bad_file.write_text("import json\nX = 1\n", encoding="utf-8")
+    hits = check_unused_imports_f401([bad_file], cwd=tmp_path)
+    assert any("F401" in h and "json" in h for h in hits), hits
+
+
+def test_strict_subpackages_zero_unused_imports() -> None:
+    targets = [ROOT / pkg.replace(".", "/") for pkg in STRICT_DAG_PACKAGES]
+    hits = check_unused_imports_f401(targets)
+    assert hits == [], "五大深模块子包存在未用死 import（F401）：\n" + "\n".join(hits)
+
+
+# ---------------------------------------------------------------------------
+# 5. 架构导航文档（docs/dev/ARCHITECTURE.md）与真实代码库一致性
 # ---------------------------------------------------------------------------
 
 _DOC_PATH_RE = re.compile(r"`((?:pipeline|tools|desktop/src|tests|docs)/[^`\s]+)`")
 
 
 def check_architecture_doc(doc_text: str, repo_root: Path) -> list[str]:
-    """纯函数：校验架构文档中引用的仓内路径全部真实存在，且覆盖全部顶层 pipeline/ 模块与子包。"""
+    """纯函数：校验架构文档引用路径全部存在，且覆盖 `pipeline/`、`pipeline/agent/` 与 `tools/` 全量现役模块。"""
     errors: list[str] = []
     for raw in sorted(set(_DOC_PATH_RE.findall(doc_text))):
         if any(ch in raw for ch in ("*", "<", ">", "{", "}", "…")):
@@ -451,29 +760,43 @@ def check_architecture_doc(doc_text: str, repo_root: Path) -> list[str]:
         if not (repo_root / clean).exists():
             errors.append(f"架构文档引用了不存在的路径: `{raw}`")
 
-    pipeline_dir = repo_root / "pipeline"
-    if pipeline_dir.is_dir():
-        for p in sorted(pipeline_dir.iterdir()):
+    scan_dirs: tuple[tuple[str, bool], ...] = (
+        ("pipeline", True),
+        ("pipeline/agent", True),
+        ("tools", False),
+    )
+    for rel_dir, include_subpkgs in scan_dirs:
+        base_dir = repo_root / rel_dir
+        if not base_dir.is_dir():
+            continue
+        for p in sorted(base_dir.iterdir()):
             if p.name.startswith("_") or p.name == "__pycache__":
                 continue
             if p.is_file() and p.suffix == ".py":
-                token = f"pipeline/{p.name}"
-            elif p.is_dir() and (p / "__init__.py").is_file():
-                token = f"pipeline/{p.name}/"
+                token = f"{rel_dir}/{p.name}"
+            elif include_subpkgs and p.is_dir() and (p / "__init__.py").is_file():
+                token = f"{rel_dir}/{p.name}/"
             else:
                 continue
             if f"`{token}`" not in doc_text:
-                errors.append(f"顶层模块未在 docs/dev/ARCHITECTURE.md 登记: `{token}`")
+                errors.append(f"现役模块未在 docs/dev/ARCHITECTURE.md 登记: `{token}`")
     return errors
 
 
 def test_architecture_doc_guard_self_test(tmp_path: Path) -> None:
-    """正反例自测：文档路径存在性与顶层模块覆盖校验。"""
-    (tmp_path / "pipeline").mkdir()
+    """正反例自测：文档路径存在性及 pipeline/、pipeline/agent/、tools/ 全量覆盖校验。"""
+    (tmp_path / "pipeline" / "agent").mkdir(parents=True)
+    (tmp_path / "tools").mkdir()
     (tmp_path / "pipeline" / "alpha.py").write_text("", encoding="utf-8")
-    assert check_architecture_doc("使用 `pipeline/alpha.py`。", tmp_path) == []
-    assert any("不存在的路径" in e for e in check_architecture_doc("使用 `pipeline/alpha.py` 与 `pipeline/ghost.py`。", tmp_path))
-    assert any("未在 docs/dev/ARCHITECTURE.md 登记" in e for e in check_architecture_doc("空白文档", tmp_path))
+    (tmp_path / "pipeline" / "agent" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "pipeline" / "agent" / "beta.py").write_text("", encoding="utf-8")
+    (tmp_path / "tools" / "gamma.py").write_text("", encoding="utf-8")
+
+    ok_doc = "`pipeline/alpha.py` `pipeline/agent/` `pipeline/agent/beta.py` `tools/gamma.py`"
+    assert check_architecture_doc(ok_doc, tmp_path) == []
+    assert any("不存在的路径" in e for e in check_architecture_doc(ok_doc + " `pipeline/ghost.py`", tmp_path))
+    assert any("pipeline/agent/beta.py" in e for e in check_architecture_doc("`pipeline/alpha.py` `pipeline/agent/` `tools/gamma.py`", tmp_path))
+    assert any("tools/gamma.py" in e for e in check_architecture_doc("`pipeline/alpha.py` `pipeline/agent/` `pipeline/agent/beta.py`", tmp_path))
 
 
 def test_architecture_doc_matches_real_repo() -> None:
@@ -484,7 +807,7 @@ def test_architecture_doc_matches_real_repo() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 5. Python ↔ Desktop 出站帧协议类型一致性
+# 6. Python ↔ Desktop 出站帧协议类型一致性
 # ---------------------------------------------------------------------------
 
 _INBOUND_FRAME_TYPES = frozenset({"user_message", "answer", "interrupt", "command", "shutdown"})

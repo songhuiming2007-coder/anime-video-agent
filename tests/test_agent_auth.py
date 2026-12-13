@@ -116,7 +116,7 @@ def test_provider_matrix_and_no_pi_dependency() -> None:
     root = Path(__file__).resolve().parent.parent
     for rel in ("pipeline/agent/auth.py", "pipeline/agent/model_switch.py", "pipeline/agent/llm"):
         p = root / rel
-        targets = sorted(p.glob("*.py")) if p.is_dir() else [p]
+        targets = sorted(p.rglob("*.py")) if p.is_dir() else [p]
         assert targets, f"missing source: {rel}"
         for sp in targets:
             text = sp.read_text(encoding="utf-8")

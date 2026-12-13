@@ -81,7 +81,7 @@ def test_tg2_no_server_primitives_in_new_modules() -> None:
     for name in NEW_FILES:
         path = PIPELINE / "agent" / name
         assert path.exists(), f"missing expected agent module/package: {path}"
-        files = sorted(path.glob("*.py")) if path.is_dir() else [path]
+        files = sorted(path.rglob("*.py")) if path.is_dir() else [path]
         for f in files:
             text = f.read_text(encoding="utf-8")
             for needle in FORBIDDEN_SOURCES:
@@ -155,7 +155,7 @@ def test_tg6_every_run_tool_loop_call_passes_control() -> None:
 def test_tg7_llm_does_not_import_session_or_protocol() -> None:
     """TG-7：`llm` 包/模块不 import `session` / `protocol`（import 方向固定 session → llm）。"""
     llm_pkg = PIPELINE / "agent" / "llm"
-    targets = sorted(llm_pkg.glob("*.py")) if llm_pkg.is_dir() else [PIPELINE / "agent" / "llm.py"]
+    targets = sorted(llm_pkg.rglob("*.py")) if llm_pkg.is_dir() else [PIPELINE / "agent" / "llm.py"]
     assert targets, "缺少 pipeline/agent/llm 源码"
     for p in targets:
         text = p.read_text(encoding="utf-8")

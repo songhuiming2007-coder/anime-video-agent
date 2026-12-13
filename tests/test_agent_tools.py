@@ -281,7 +281,7 @@ def test_d53_valued_flags_registry_covers_autofill_modules():
     root_pipeline = Path(__file__).resolve().parent.parent / "pipeline"
     for module in ("tts", "clips", "review", "render", "qc", "cover", "status", "check_script", "corrections"):
         pkg_dir = root_pipeline / module
-        files = sorted(pkg_dir.glob("*.py")) if pkg_dir.is_dir() else [root_pipeline / f"{module}.py"]
+        files = sorted(pkg_dir.rglob("*.py")) if pkg_dir.is_dir() else [root_pipeline / f"{module}.py"]
         for src in files:
             tree = ast.parse(src.read_text("utf-8"))
             for node in ast.walk(tree):

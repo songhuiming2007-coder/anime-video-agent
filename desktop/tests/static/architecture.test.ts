@@ -4,17 +4,17 @@ import { describe, expect, it } from "vitest";
 import { SRC, moduleSpecifiers, sourceFiles, type SourceFile } from "./scan";
 
 // 新建 desktop/src/**/*.{ts,tsx} 文件硬上限。
-// 依据：本轮抽离的新组件与服务子模块全部 <= 801 行，900 行兼顾深模块完整度与低认知负荷。
+// 依据：本轮抽离的新组件与服务子模块全部 <= 800 行，900 行兼顾深模块完整度与低认知负荷。
 export const DESKTOP_NEW_FILE_MAX_LINES = 900;
 
 // 存量超限文件基线表（只降不升）：
 // - 若文件增长超过基线 → 失败；
 // - 若文件降至 <= 900 行或被删除 → 失败（催促移出基线表，防死条目占位）。
 export const DESKTOP_LINE_RATCHET: Readonly<Record<string, number>> = {
-  "host/service.ts": 1872,
+  "host/service.ts": 1871,
   "host/sessions.ts": 1703,
   "renderer/ConversationPane.tsx": 1563,
-  "renderer/SessionHeader.tsx": 1375,
+  "renderer/SessionHeader.tsx": 1374,
   "renderer/App.tsx": 1258,
   "host/spawner.ts": 1218,
   "renderer/LoginModal.tsx": 1181,
