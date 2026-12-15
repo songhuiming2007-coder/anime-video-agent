@@ -151,6 +151,12 @@ class TestStyleFilter:
         assert subindex.non_dialogue_re().match("NOTE")
         assert subindex.non_dialogue_re().match("note")
 
+    def test_Designer样式被滤掉(self):
+        # 2026-12-15 花束般的恋爱（猪猪字幕组）：片头制作人员表（海报/翻译/校对/时间，5 层 \clip 叠字）
+        # 标在 Designer 样式下，必须滤除以免在原声段 SRC 字幕中竖排刷屏。
+        assert subindex.non_dialogue_re().match("Designer")
+        assert subindex.non_dialogue_re().match("designer-staff")
+
     def test_次回预告独立样式前缀与后缀全部滤掉_且不误伤N25对白轨(self):
         # D7：独立预告 style（前缀 Yokoku/Preview/预告/予告，或后缀 -Yokoku/_preview/-预告）
         # 一律滤除；原本 Title-Yokoku 只靠 ^title 命中，Sub-Yokoku / Yokoku-CN 会漏网。

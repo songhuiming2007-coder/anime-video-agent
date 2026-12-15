@@ -135,8 +135,8 @@ _DEFAULT_NON_DIALOGUE_STYLES = {
     # 有界前缀：后随分隔符/语言码/数字/结尾才滤（`op`/`ed`/`in` 单独成词或带后缀，
     # 但绝不碰 `Inner` 这类内心独白样式）
     "prefix_bounded": ["op", "ed", "in"],
-    # 裸前缀：title/staff/bgm/… 开头即滤（`Title-Yokoku` 靠 title 命中）
-    "prefix": ["title", "staff", "bgm", "gamen", "logo", "sign", "song",
+    # 裸前缀：title/staff/designer/bgm/… 开头即滤（`Title-Yokoku` 靠 title 命中；猪猪字幕组片头制作人员表用 `Designer`）
+    "prefix": ["title", "staff", "designer", "bgm", "gamen", "logo", "sign", "song",
                "lyric", "kara", "yokoku", "preview", "次回予告", "下集预告", "予告", "预告"],
     # 精确匹配：裸 `JP`（纯汉字日文人名零假名会漏过 KANA 兜底）、`NOTE`（译注混标）
     "exact": ["jp", "note"],
