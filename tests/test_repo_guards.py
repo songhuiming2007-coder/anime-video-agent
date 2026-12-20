@@ -1472,3 +1472,89 @@ def test_qc_skipped_checks_use_skip_factory() -> None:
     rel = "pipeline/qc.py"
     errs = find_direct_skipped_check_calls((REPO / rel).read_text(encoding="utf-8"), rel)
     assert not errs, "\n".join(errs)
+
+
+_FORBIDDEN_MOCK_TARGETS = frozenset({
+    "ffmpeg",
+    "ffprobe",
+    "ffmpeg_env",
+    "mlx",
+    "mlx_audio",
+    "mlx_whisper",
+    "mlx_lm",
+    "onnxruntime",
+    "sentence_transformers",
+    "transformers",
+    "torch",
+    "insightface",
+    "transnetv2_pytorch",
+})
+
+
+def find_forbidden_media_or_ml_mocks(source: str, rel_path: str) -> list[str]:
+    """纯函数（E7 机械守卫）：禁止在 `tests/` 中使用 `unittest.mock.patch` 模拟 ffmpeg/ffprobe 或 ML 模型库。"""
+    tree = ast.parse(source, filename=rel_path)
+    hits: list[str] = []
+
+    def _matches_forbidden(target_text: str) -> str | None:
+        tokens = re.split(r"[^A-Za-z0-9_]+", target_text)
+        for tok in tokens:
+            if tok in _FORBIDDEN_MOCK_TARGETS:
+                return tok
+        return None
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = node.func
+        is_patch = (
+            (isinstance(fn, ast.Name) and fn.id == "patch")
+            or (isinstance(fn, ast.Attribute) and fn.attr in ("patch", "object") and (
+                (isinstance(fn.value, ast.Name) and fn.value.id in ("mock", "patch"))
+                or (isinstance(fn.value, ast.Attribute) and fn.value.attr in ("mock", "patch"))
+            ))
+        )
+        if not is_patch or not node.args:
+            continue
+        # patch("pipeline.ffmpeg_env.resolve_ffmpeg") 或 patch.object(ffmpeg_env, "resolve_ffmpeg")
+        arg0 = node.args[0]
+        if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
+            hit = _matches_forbidden(arg0.value)
+            if hit:
+                hits.append(f"{rel_path}:{node.lineno}: 禁止 unittest.mock 模拟媒体/ML 目标 {hit!r} ({arg0.value!r})")
+        else:
+            rendered = ast.unparse(arg0)
+            hit = _matches_forbidden(rendered)
+            if hit:
+                hits.append(f"{rel_path}:{node.lineno}: 禁止 unittest.mock.patch.object 模拟媒体/ML 对象 {hit!r} ({rendered})")
+    return hits
+
+
+def test_forbidden_media_or_ml_mocks_self_test() -> None:
+    """正反例自测：合法 CLI/HTTP/input patch 放行；mock ffmpeg/ffprobe/ffmpeg_env/ML 模型库必拦。"""
+    ok = (
+        "from unittest.mock import patch\n"
+        "with patch('builtins.input', return_value=''): pass\n"
+        "with patch.object(urllib.request, 'urlopen', return_value=resp): pass\n"
+        "with patch('pipeline.agent.tools.validate_pipeline_command', return_value=(True, 'ok', [])): pass\n"
+    )
+    bad = (
+        "from unittest.mock import patch\n"
+        "with patch('pipeline.ffmpeg_env.resolve_ffmpeg', return_value='ffmpeg'): pass\n"
+        "with patch('onnxruntime.InferenceSession'): pass\n"
+        "with patch.object(mlx_whisper, 'transcribe'): pass\n"
+        "with patch('pipeline.qc.ffprobe'): pass\n"
+    )
+    assert find_forbidden_media_or_ml_mocks(ok, "tests/test_ok.py") == []
+    assert len(find_forbidden_media_or_ml_mocks(bad, "tests/test_bad.py")) == 4
+
+
+def test_no_mocking_ffmpeg_or_ml_models_in_tests() -> None:
+    """E7 守卫：`tests/` 禁止用 `unittest.mock.patch` 模拟 ffmpeg/ffprobe 或 ML 模型库。"""
+    violations: list[str] = []
+    for py in sorted((REPO / "tests").glob("test_*.py")):
+        rel = py.relative_to(REPO).as_posix()
+        if rel == "tests/test_repo_guards.py":
+            continue
+        violations.extend(find_forbidden_media_or_ml_mocks(py.read_text(encoding="utf-8"), rel))
+    assert not violations, "检测到禁止的媒体/ML unittest.mock.patch：\n" + "\n".join(violations)

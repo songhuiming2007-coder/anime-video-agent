@@ -64,7 +64,7 @@ def check_python_line_ratchet(
         cap = ratchet.get(rel, new_max)
         if count > cap:
             kind = "存量超限文件继续膨胀" if rel in ratchet else "新建/达标文件超过硬上限"
-            errors.append(f"{rel}: {count} 行 > 上限 {cap} 行（{kind}）")
+            errors.append(f"{rel}: {count} 行 > 上限 {cap} 行（{kind}；请将新增高内聚逻辑拆为独立子模块后再由入口复用）")
     for rel, cap in sorted(ratchet.items()):
         if rel not in line_counts:
             errors.append(f"棘轮基线死条目（文件已不存在，请移出 PYTHON_LINE_RATCHET）: {rel}")

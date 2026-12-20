@@ -97,3 +97,13 @@ def test_pipeline_argparse_help_no_unescaped_percent():
         rel = py.relative_to(ROOT).as_posix()
         violations.extend(find_unescaped_argparse_percent(py.read_text(encoding="utf-8"), rel))
     assert not violations, "发现未转义 `%` 的 argparse 帮助串（一跑 --help 就崩）：\n" + "\n".join(violations)
+
+
+def test_python_file_line_ratchet_fast():
+    """迭代快检同步执行文件行数棘轮（纯内存 <50ms），避免迭代期跑 `test_static.py` 漏掉 1200 行膨胀。"""
+    from tests.test_arch_guards import _collect_prod_python_files, check_python_line_ratchet
+
+    files = _collect_prod_python_files()
+    counts = {rel: len(text.splitlines()) for rel, text in files.items()}
+    errors = check_python_line_ratchet(counts)
+    assert errors == [], "Python 文件行数棘轮触发：\n" + "\n".join(errors)

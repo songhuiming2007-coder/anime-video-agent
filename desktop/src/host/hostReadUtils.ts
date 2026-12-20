@@ -61,16 +61,21 @@ export function fingerOf(fsRead: FsRead, abs: string): FingerJson | null {
   }
 }
 
+/** 目录不存在（ENOENT）返回空数组；权限/I/O/非目录等真实错误按 E_UNREACHABLE 诚实抛出，绝不静默吞错。 */
+export function readDirIfPresent(fsRead: FsRead, dir: string): string[] {
+  try {
+    return fsRead.readdir(dir);
+  } catch (err) {
+    if (errnoOf(err) === "ENOENT") return [];
+    throw new RpcFail("E_UNREACHABLE", `目录不可读：${errnoOf(err) ?? String(err)}`);
+  }
+}
+
 /** 镜头画廊（shots 根顶层 *.html；内容仍经 ava-media:// 读）。 */
 export function listShots(fsRead: FsRead, dataRoot: string | null, reach: Reach, reachDetail: string): ShotsEntry[] {
-  if (!dataRoot || reach !== "ok") throw new RpcFail("E_UNREACHABLE", reachDetail);
+  if (!dataRoot || reach !== "ok") throw new RpcFail("E_UNREACHABLE", reachDetail || "数据目录不可达");
   const root = join(dataRoot, "library/shots");
-  let names: string[];
-  try {
-    names = fsRead.readdir(root);
-  } catch {
-    return [];
-  }
+  const names = readDirIfPresent(fsRead, root);
   const out: ShotsEntry[] = [];
   for (const name of names) {
     if (!name.endsWith(".html") || name.startsWith(".")) continue;
@@ -95,7 +100,7 @@ export function listTree(
   relDir: string,
 ): TreeEntry[] {
   if (relDir !== "" && relPathProblem(relDir) !== null) throw new RpcFail("E_BAD_REQUEST", `非法目录 ${relDir}`);
-  if (reach !== "ok") throw new RpcFail("E_UNREACHABLE", reachDetail);
+  if (reach !== "ok") throw new RpcFail("E_UNREACHABLE", reachDetail || "数据目录不可达");
   const dir = relDir === "" ? e.abs : `${e.abs}/${relDir}`;
   let names: string[];
   try {
