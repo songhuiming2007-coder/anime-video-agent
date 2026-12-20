@@ -362,13 +362,16 @@ def review_tool_call(
         tags = bash_danger_tags(str(args.get("command", "")), episode_dir=ep_dir)
         if not tags:
             return types.ToolVerdict("allow", echo=presentation.echo_line(name, args))
-        # 访问敏感凭据、网络外传/下载、移动/重命名期目录、建期命令行、读取引擎源码、停机点解封与禁用 --force 固定逐条审批，绝不开放「本会话都批准」
+        # 访问敏感凭据、网络外传/下载、移动/重命名期目录、Code Freeze 写源码/配置、建期命令行、读取引擎源码、停机点解封与禁用 --force 固定逐条审批，绝不开放「本会话都批准」
         if (
             "[访问敏感凭据]" not in tags
             and "[网络外传/下载]" not in tags
             and "[移动/重命名期目录]" not in tags
             and not any(t in NO_SESSION_ALLOW_BASH_TAGS for t in tags)
-            and not any(t.startswith("[停机点解封物]") or t.startswith("[禁用 --force]") for t in tags)
+            and not any(
+                t.startswith(("[停机点解封物]", "[禁用 --force]", "[写源码/配置]"))
+                for t in tags
+            )
         ):
             allow_key = "bash:" + "".join(sorted(set(tags)))
     elif name == "chrome":

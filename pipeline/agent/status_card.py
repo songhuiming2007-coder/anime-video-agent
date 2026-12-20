@@ -333,7 +333,7 @@ _SECRET_ACCESS_PAT = re.compile(
     r"|\b(?:pipeline\.agent\.auth|collect_stored_secret_values|_load_master_key)\b"
 )
 _SECRET_ACCESS_TAG = "[访问敏感凭据]"
-# Code Freeze 只认「写入」：读 pipeline/ config/（cat、grep、ls）不拦。写法 = 重定向、tee、原地编辑、
+# Code Freeze 写守卫（读 pipeline/ 源码另由 bash_guards.SOURCE_READ_TAG 拦截；只读非敏感 config/ 不拦）。写法 = 重定向、tee、原地编辑、
 # 拷贝 / 移动 / 链接 / 新建；先剥掉 `2>&1`、`>/dev/null` 这类不写文件的重定向
 _FREEZE_PATH = re.compile(r"(^|[\s'\"/=])(pipeline|config)/")
 _HARMLESS_REDIRECT = re.compile(r"\d?>&\d|&?\d?>{1,2}\s*/dev/null")
