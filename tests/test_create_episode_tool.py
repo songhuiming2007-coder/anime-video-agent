@@ -282,6 +282,9 @@ class TestInPlaceGraduation:
 
             try:
                 read_until(lambda f: f["t"] == "stop_points")
+                # P1-2：先在 idea 期间人为设一个 scope_override=asset，验证转正后 slots["scope_override"] 被彻底清除
+                send({"t": "command", "name": "scope", "arg": "asset", "rid": "sc1"})
+                read_until(lambda f: f["t"] == "command_result" and f.get("name") == "scope")
                 send({"t": "user_message", "text": "直接建期", "rid": "r1"})
                 frames1 = read_until(lambda f: f["t"] == "request")
                 req = frames1[-1]
@@ -300,7 +303,7 @@ class TestInPlaceGraduation:
                 assert bound[0]["migrated"] is True
                 assert bound[0]["scope"] == "creative"
 
-                # 第二回合：不再受限于 idea，read_status 直接作用在新期
+                # 第二回合：不再受限于 idea，也不被旧 scope_override=asset 污染，read_status 直接作用在新期
                 send({"t": "user_message", "text": "查一下状态", "rid": "r2"})
                 frames3 = read_until(lambda f: f["t"] == "turn_finished")
                 assert frames3[-1]["stopped"] == "done"
@@ -315,6 +318,11 @@ class TestInPlaceGraduation:
                     proc.kill()
                     proc.wait(timeout=5)
 
+            # 验证第二回合（index 2）发往模型的 system prompt 是 creative（而非残留的 asset）
+            turn2_sys = str(_state["requests"][2]["body"]["messages"][0]["content"])
+            assert "Creative" in turn2_sys or "creative" in turn2_sys
+            assert "Asset" not in turn2_sys and "asset scope" not in turn2_sys
+
             ep_dir = root / "data" / "episodes" / final_name
             assert (ep_dir / "01-topic.md").is_file()
             assert (ep_dir / session_log.LOG_NAME).is_file()
@@ -324,6 +332,185 @@ class TestInPlaceGraduation:
             assert warn is None and ov.reasoning_effort == "high"
             # 退出后两处均无残留活锁
             assert idea_ops_live_empty(idea_dir) and idea_ops_live_empty(ep_dir)
+
+    def test_并发他锁致迁入失败时中止原地转正不写无头日志(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from pipeline.agent import idea_ops
+
+        root = _repo(tmp_path, monkeypatch)
+        idea_dir = root / "data" / session_log.IDEA_DIR
+        ep_dir = root / "data" / "episodes" / "2026-12-20-demo"
+        idea_dir.mkdir(parents=True, exist_ok=True)
+        ep_dir.mkdir(parents=True, exist_ok=True)
+
+        lease = session_log.EpisodeLease.acquire(idea_dir)
+        sid, other_sid = "1111111111111111", "2222222222222222"
+        session_log.claim_sid(idea_dir, sid)
+        lease.begin(sid, resumed_from_seq=0)
+        lease.append({"k": "session_start", "schema": 1, "episode": "", "scope_mode": "idea", "pid": 1})
+        lease.append({"k": "turn_start", "turn_id": "t1", "scope": "idea"})
+        lease.append({"k": "msg", "origin": "user", "turn_id": "t1", "message": {"role": "user", "content": "hi"}})
+        session_log.claim_sid(idea_dir, other_sid)
+        host = SessionHost(None, root=root, channel=_RecordingChannel(), log_dir=idea_dir)
+        host.lease, host.sid, host.session_kind = lease, sid, "idea"
+        try:
+            res = idea_ops.graduate_host_to_episode(host, ep_dir, root=root)
+            assert res["graduated"] is False and res["migrated"] is False
+            # 宿主保持在 _idea，绝不在目标期写出无头 session.jsonl
+            assert host.ep_dir is None
+            assert host.log_dir == idea_dir
+            assert host.session_kind == "idea"
+            assert not (ep_dir / session_log.LOG_NAME).exists()
+            host.lease.append({"k": "msg", "origin": "tool", "turn_id": "t1", "message": {"role": "tool", "tool_call_id": "c1", "content": "ok"}})
+            recs = [json.loads(line) for line in (idea_dir / session_log.LOG_NAME).read_text(encoding="utf-8").splitlines() if line.strip()]
+            assert recs and recs[0].get("k") == "session_start"
+        finally:
+            session_log.release_sid(idea_dir, other_sid)
+            session_log.release_sid(idea_dir, sid)
+            lease.close()
+
+    def test_空白feedback拒批_单次审批记账含耗时_不跨转正回滚与更新出网可信集(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from pipeline.agent.assembly import assemble_resident_prompt, trusted_texts_of_resident
+
+        # 1) 纯空白 feedback 必须拒绝，不静默回落模型建议名
+        with mock_llm_server([
+            tool_call("create_episode", {"name": "2026-12-20-模型原名"}),
+            {"role": "assistant", "content": "已取消建期。"},
+        ]) as (url, _state):
+            root = _repo(tmp_path / "w1", monkeypatch, url + "/v1")
+            channel = _RecordingChannel(decision="approve", feedback="   ")
+            idea_lease = session_log.acquire_idea_lease(root)
+            host = SessionHost(None, root=root, channel=channel, log_dir=idea_lease.ep_dir)
+            host.lease = idea_lease
+            tracker = SessionContextTracker()
+            tracker.resident_prompt = assemble_resident_prompt("idea", root=root).content
+            tracker.active_scope = "idea"
+            messages: list[dict[str, Any]] = []
+            host.bind_main(messages)
+            try:
+                outcome = host.dispatch("建期", messages, None, "idea", None, root=root, tracker=tracker)
+            finally:
+                if host.sid and host.log_dir is not None:
+                    session_log.release_sid(host.log_dir, host.sid)
+                if host.lease is not None:
+                    host.lease.close()
+            assert outcome["stopped"] == "done"
+            assert host.ep_dir is None
+            assert not (root / "data" / "episodes" / "2026-12-20-模型原名").exists()
+
+        # 2) 转正后 approvals.jsonl 单条记账带真实 latency_s、tracker 信任 creative 常驻层、且 _rollback 不跨转正回滚
+        with mock_llm_server([
+            tool_call("create_episode", {"name": "2026-12-20-单记账期"}),
+            {"role": "assistant", "content": "建期完成。"},
+        ]) as (url, _state):
+            root = _repo(tmp_path / "w2", monkeypatch, url + "/v1")
+            channel = _RecordingChannel(decision="approve", feedback="2026-12-20-单记账期")
+            idea_lease = session_log.acquire_idea_lease(root)
+            host = SessionHost(None, root=root, channel=channel, log_dir=idea_lease.ep_dir)
+            host.lease = idea_lease
+            tracker = SessionContextTracker()
+            tracker.resident_prompt = assemble_resident_prompt("idea", root=root).content
+            tracker.active_scope = "idea"
+            messages2: list[dict[str, Any]] = []
+            host.bind_main(messages2)
+            try:
+                session = host.session(persist=True, scope_mode="idea")
+                outcome2 = session.run_turn("建期", messages=messages2, scope="idea", status=None, tracker=tracker, root=root)
+                ep_dir = (root / "data" / "episodes" / "2026-12-20-单记账期").resolve()
+                assert outcome2["stopped"] == "done"
+                # approvals.jsonl 恰好一条且透传 latency_s=0.1
+                lines = [
+                    json.loads(line)
+                    for line in (ep_dir / "_agent" / "approvals.jsonl").read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+                assert len(lines) == 1 and lines[0]["tool"] == "create_episode" and lines[0]["decision_latency_s"] == pytest.approx(0.1)
+                # tracker.trusted_doc_texts 已含 creative 常驻层正文
+                creative_res = assemble_resident_prompt("creative", root=root)
+                for txt in trusted_texts_of_resident(creative_res, root):
+                    assert txt in tracker.trusted_doc_texts
+                # 对已转正回合调用 _rollback 不得把 tracker 退回 idea 或写入 turn_rollback
+                before_len = len(messages2)
+                session._rollback(messages2, (0, SessionContextTracker()), tracker)
+                assert len(messages2) == before_len and tracker.active_scope == "creative"
+                raw_log = (ep_dir / session_log.LOG_NAME).read_text(encoding="utf-8")
+                assert '"turn_rollback"' not in raw_log
+            finally:
+                if host.sid and host.log_dir is not None:
+                    session_log.release_sid(host.log_dir, host.sid)
+                if host.lease is not None:
+                    host.lease.close()
+
+    def test_协议转正清scope_override且标题线程写新期目录(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import threading
+        from pipeline.agent import protocol
+
+        root = _repo(tmp_path, monkeypatch)
+        idea_dir = root / "data" / session_log.IDEA_DIR
+        ep_dir = root / "data" / "episodes" / "2026-12-20-标题落新期"
+        idea_dir.mkdir(parents=True, exist_ok=True)
+        ep_dir.mkdir(parents=True, exist_ok=True)
+
+        gate_evt = threading.Event()
+        entered_evt = threading.Event()
+
+        def slow_gen(*_a, **_kw) -> str:
+            entered_evt.set()
+            gate_evt.wait(timeout=5)
+            return "转正后的真实标题"
+
+        monkeypatch.setattr(session_titles, "generate", slow_gen)
+        host = SessionHost(None, root=root, channel=_RecordingChannel(), log_dir=idea_dir)
+        host.sid = "1234567890abcdef"
+        sent: list[dict[str, Any]] = []
+
+        class _Writer:
+            def send(self, f: dict[str, Any]) -> None:
+                sent.append(f)
+
+        slots: dict[str, Any] = {}
+        protocol._maybe_title(host, _Writer(), slots, "聊聊猫", "好的", "done", "idea")  # type: ignore[arg-type]
+        assert entered_evt.wait(timeout=3)
+        # 在标题线程生成期间宿主原地转正到新期
+        host.log_dir = ep_dir
+        host.ep_dir = ep_dir
+        gate_evt.set()
+        slots["title_thread"].join(timeout=5)
+        assert session_titles.load(ep_dir)["1234567890abcdef"]["title"] == "转正后的真实标题"
+        assert "1234567890abcdef" not in session_titles.load(idea_dir)
+        assert any(f.get("t") == "session_title" and f.get("title") == "转正后的真实标题" for f in sent)
+
+    def test_终端转正后允许compact且activate_host退出释放presence(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from pipeline.agent import cli
+
+        root = _repo(tmp_path, monkeypatch)
+        ep_dir = root / "data" / "episodes" / "2026-12-20-终端收口"
+        ep_dir.mkdir(parents=True, exist_ok=True)
+        compacted: list[str] = []
+        monkeypatch.setattr(cli, "run_compact_command", lambda m, t, e, s, root=None: compacted.append(s))
+
+        with cli.activate_host(None, root=root, channel=_RecordingChannel()) as host:
+            main_msgs: list[dict[str, Any]] = []
+            host.bind_main(main_msgs)
+            host.ep_dir = ep_dir
+            host.log_dir = ep_dir
+            host.sid = "fedcba9876543210"
+            session_log.claim_sid(ep_dir, host.sid)
+            assert session_log.sid_alive(ep_dir, host.sid)
+            # 转正后的主会话允许 /compact，独立子消息仍禁止
+            assert cli._handle_submode_slash("/compact", main_msgs, SessionContextTracker(), ep_dir, "creative", root=root)
+            assert compacted == ["creative"]
+            assert cli._handle_submode_slash("/compact", [], SessionContextTracker(), ep_dir, "creative", root=root)
+            assert compacted == ["creative"]
+        # 退出 activate_host 后 presence 已释放
+        assert not session_log.sid_alive(ep_dir, "fedcba9876543210")
 
 
 def idea_ops_live_empty(d: Path) -> bool:

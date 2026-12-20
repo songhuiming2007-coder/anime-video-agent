@@ -1,16 +1,21 @@
-// ADR-0033：create_episode 批准改名放行与 episode_bound 活会话原地重键单测。
+// ADR-0033：create_episode 批准改名放行、episode_bound 活会话原地重键、HostService 兜底与卡面校验单测。
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { OutFrame } from "../../src/shared/convFrames";
-import type { Envelope } from "../../src/shared/protocol";
+import type { Envelope, SnapshotStatus } from "../../src/shared/protocol";
 import type { SessionProc } from "../../src/host/spawner";
 import { isFeedbackAllowedForDecision, type EpisodeBoundEvent } from "../../src/host/episodeBind";
+import { HostService } from "../../src/host/service";
 import { SessionManager } from "../../src/host/sessions";
+import { createEpisodeNameProblem } from "../../src/renderer/HumanCards";
+import { cleanup, makeFixtureRepo, mkEpisode } from "../helpers";
 
 class FakeProc implements SessionProc {
   pid = 5151;
   writes: string[] = [];
   private out: ((b: Buffer) => void)[] = [];
   private exitFns: ((c: number | null, s: string | null) => void)[] = [];
+  private nextSeq = 1;
   write(line: string): void {
     this.writes.push(line);
   }
@@ -23,7 +28,8 @@ class FakeProc implements SessionProc {
   }
   signal(): void {}
   feed(frame: Record<string, unknown>, sid: string | null = "aaaabbbbccccdddd"): void {
-    for (const fn of this.out) fn(Buffer.from(`${JSON.stringify({ v: 1, sid, seq: 1, ...frame })}\n`));
+    const seq = this.nextSeq++;
+    for (const fn of this.out) fn(Buffer.from(`${JSON.stringify({ v: 1, sid, seq, ...frame })}\n`));
   }
   exit(code: number | null): void {
     for (const fn of this.exitFns) fn(code, null);
@@ -203,5 +209,167 @@ describe("ADR-0033 episodeBind", () => {
     expect(epDeltas.map((d) => d.kind === "push" ? d.seq : -1)).toEqual(epDeltas.map((_, i) => i + 1));
 
     proc.exit(0);
+  });
+
+  it("重键后（生产 coalesceMs=50）立刻新开 idea 会话，旧进程退出绝不误伤新 idea 槽位", async () => {
+    const pushes: Envelope[] = [];
+    const procs: FakeProc[] = [];
+    let changedCalls = 0;
+    const mgr = new SessionManager({
+      spawnSession: () => {
+        const p = new FakeProc();
+        const sid = procs.length === 0 ? "1111111111111111" : "2222222222222222";
+        procs.push(p);
+        queueMicrotask(() =>
+          p.feed(
+            {
+              t: "ready",
+              episode: null,
+              scope: "idea",
+              continue_status: "new",
+              llm: "ok",
+              degrade_reason: null,
+              code_freeze_ok: true,
+              history_count: 0,
+              session_bytes: 0,
+              other_sessions: [],
+              resume_prompt_tokens: null,
+              resume_prompt_chars: null,
+              context_window: null,
+              session_kind: "idea",
+              project: null,
+              model: "fake",
+              reasoning_effort: null,
+              model_source: "default",
+              effort_source: "default",
+            },
+            sid,
+          ),
+        );
+        return p;
+      },
+      resolveKey: async () => ({ name: "K", value: "V" }),
+      resolveWebKeys: async () => ({}),
+      now: () => 100,
+      bootId: "boot2",
+      push: (e) => pushes.push(e),
+      diag: () => undefined,
+      blocked: () => false,
+      repoRoot: () => "/repo",
+      isActive: () => false,
+      canReadApprovals: () => false,
+      listProxyModels: async () => ({ ok: false, text: "no" }),
+      killGroup: () => undefined,
+      groupAlive: () => false,
+      changed: () => { changedCalls += 1; },
+      onEpisodeBound: (evt) => `/repo/data/episodes/${evt.epKey}`,
+      timing: { readyMs: 2000, coalesceMs: 50, settleMs: 60_000, sendAckMs: 1000, answerAckMs: 1000, endWaitMs: 50, killGraceMs: 50 },
+    });
+
+    const p1Send = mgr.send("idea", { key: "idea", epKey: null, abs: null, mode: "idea" }, "第一段");
+    await new Promise((r) => setTimeout(r, 15));
+    const proc1 = procs[0];
+    const req1 = JSON.parse(proc1.writes[0]);
+    proc1.feed({ t: "turn_started", turn_id: "t1", rid: req1.rid }, "1111111111111111");
+    await p1Send;
+
+    const changedBefore = changedCalls;
+    proc1.feed(
+      { t: "episode_bound", episode: "2026-12-20-重键隔离", session_kind: "episode", scope: "creative", migrated: true, messages: 2 },
+      "1111111111111111",
+    );
+    // 有 onEpisodeBound 时不再重复触发 changed()
+    expect(changedCalls).toBe(changedBefore);
+
+    // 紧接着新开一段 idea 会话
+    const p2Send = mgr.send("idea", { key: "idea", epKey: null, abs: null, mode: "idea", fresh: true }, "第二段");
+    await new Promise((r) => setTimeout(r, 15));
+    const proc2 = procs[1];
+    const req2 = JSON.parse(proc2.writes[0]);
+    proc2.feed({ t: "turn_started", turn_id: "t2", rid: req2.rid }, "2222222222222222");
+    await p2Send;
+    proc2.feed(
+      {
+        t: "turn_finished", turn_id: "t2", stopped: "done",
+        llm_calls: 1, tool_calls: 0, tool_executions: 0, duplicates_rejected: 0, checkpoints: 0,
+        wrapup: "none", duration_s: 0.1, prompt_chars: 10, prompt_tokens: null, lookups: null,
+        compacted: false, tokens_before: null, tokens_after: null, context_window: null,
+      },
+      "2222222222222222",
+    );
+
+    // 旧进程退出只影响已重键的 ep 槽位，绝不影响新开的 idea 槽位
+    proc1.exit(0);
+    await new Promise((r) => setTimeout(r, 70));
+    expect(mgr.snapshot("ep:2026-12-20-重键隔离").phase).toBe("exited");
+    expect(mgr.snapshot("idea").phase).toBe("idle");
+    expect(mgr.snapshot("idea").sid).toBe("2222222222222222");
+    proc2.exit(0);
+  });
+
+  it("createEpisodeNameProblem 拦截非法期名并放行合法期名", () => {
+    expect(createEpisodeNameProblem("2026-12-20-尼古喵喵-作死合集")).toBeNull();
+    expect(createEpisodeNameProblem("")).not.toBeNull();
+    expect(createEpisodeNameProblem("   ")).not.toBeNull();
+    expect(createEpisodeNameProblem(".")).not.toBeNull();
+    expect(createEpisodeNameProblem("..")).not.toBeNull();
+    expect(createEpisodeNameProblem(".hidden")).not.toBeNull();
+    expect(createEpisodeNameProblem("_idea")).not.toBeNull();
+    expect(createEpisodeNameProblem("-flag")).not.toBeNull();
+    expect(createEpisodeNameProblem("2026-12-20-a/b")).not.toBeNull();
+    expect(createEpisodeNameProblem("2026-12-20-a\\b")).not.toBeNull();
+    expect(createEpisodeNameProblem("2026-12-20-句尾。")).not.toBeNull();
+    expect(createEpisodeNameProblem("2026-12-20-dot.")).not.toBeNull();
+    expect(createEpisodeNameProblem("a".repeat(256))).not.toBeNull();
+  });
+
+  it("HostService.handleEpisodeBound：单发 summary + 推 episode.bound + 刷新进度 + refreshEpisodes 落空时回算 abs", async () => {
+    const repo = makeFixtureRepo();
+    try {
+      const statusCalls: string[] = [];
+      const pushes: Envelope[] = [];
+      const svc = new HostService(
+        { userData: join(repo, "ud"), isPackaged: false, appPath: join(repo, "desktop"), devRepoRoot: repo },
+        {
+          timers: false,
+          fetchStatus: async (_repo, ep): Promise<SnapshotStatus> => {
+            statusCalls.push(ep);
+            return {
+              ok: true,
+              value: {
+                episode_dir: ep, episode_name: ep.split("/").pop()!, current_step: "01 选题",
+                is_blocked: false, block_reason: null, completed_steps: [], next_action: "",
+                next_command: null, docs_ref: "", advisories: [],
+              },
+            };
+          },
+        },
+      );
+      svc.attach((e) => pushes.push(e));
+      await svc.start();
+
+      // 场景 1：磁盘已建好新期 → 刷列表、推单次 episodes.summary + episode.bound、并异步触发 refreshEpisodeStatuses
+      const epAbs = mkEpisode(repo, "2026-12-20-bound-ok");
+      pushes.length = 0;
+      statusCalls.length = 0;
+      const gotAbs = (svc as unknown as { handleEpisodeBound(e: EpisodeBoundEvent): string | null }).handleEpisodeBound({
+        epKey: "2026-12-20-bound-ok", migrated: true, sid: "1111222233334444", messages: 3,
+      });
+      expect(gotAbs).toBe(epAbs);
+      // 同步阶段恰好推一次 episodes.summary 与一次 episode.bound（不重复双发）
+      expect(pushes.filter((p) => p.kind === "push" && p.topic === "episodes.summary").length).toBe(1);
+      expect(pushes.filter((p) => p.kind === "push" && p.topic === "episode.bound").length).toBe(1);
+      await new Promise((r) => setTimeout(r, 30));
+      // 异步进度刷新完成后拉到真实工序，侧栏不再停留在 "…"
+      expect(statusCalls.some((p) => p.endsWith("2026-12-20-bound-ok"))).toBe(true);
+
+      // 场景 2：refreshEpisodes 未扫到（例如瞬间断连 / 目录尚未可见）→ 绝不返回 null，必须回算 dataRoot/episodes/<epKey>
+      const fallbackAbs = (svc as unknown as { handleEpisodeBound(e: EpisodeBoundEvent): string | null }).handleEpisodeBound({
+        epKey: "2026-12-20-transient-miss", migrated: true, sid: "1111222233334444", messages: 1,
+      });
+      expect(fallbackAbs).toBe(join(repo, "data", "episodes", "2026-12-20-transient-miss"));
+    } finally {
+      cleanup(repo);
+    }
   });
 });

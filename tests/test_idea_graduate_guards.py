@@ -33,12 +33,21 @@ class TestBashGuards:
     @pytest.mark.parametrize("cmd", [
         'ava new "2026-12-20-尼古喵喵-作死合集"',
         "ava new 2026-12-20-test --from-idea",
+        'ava "new" 2026-12-20-x',
+        '"ava" new 2026-12-20-x',
+        ".venv/bin/ava new 2026-12-20-x",
+        "$AVA_ROOT/.venv/bin/ava new 2026-12-20-x",
         "/Users/x/.venv/bin/ava new 2026-12-20-test",
         "uv run ava new 2026-12-20-test",
+        "uv run --frozen ava new 2026-12-20-x",
+        "uv run --no-sync ava new 2026-12-20-x",
         "ava new-project 测试企划",
         "ava attach-idea 2026-12-20-test",
         "python3 -m pipeline.agent.cli new 2026-12-20-test",
         "uv run python -m pipeline.agent.cli attach-idea 2026-12-20-test",
+        'sh -c "ava new 2026-12-20-x"',
+        'eval "ava attach-idea 2026-12-20-x"',
+        "python3 -c \"from pipeline.agent import cli; cli.create_new_episode('2026-12-20-x')\"",
         "echo hi && ava new 2026-12-20-test",
     ])
     def test_建期命令行一律命中且不开放本会话自动放行(self, cmd: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -52,9 +61,18 @@ class TestBashGuards:
 
     @pytest.mark.parametrize("cmd", [
         'grep -n -C 15 "from-idea" "$AVA_ROOT/pipeline/agent/cli.py"',
+        "grep -rn from-idea pipeline",
         "cat pipeline/agent/session_log.py",
+        "cat pipeline/agent/cli.py > /tmp/leak.txt",
+        "echo x > /tmp/a && cat pipeline/agent/cli.py",
+        "cat < pipeline/agent/cli.py",
+        'cat "$AVA_ROOT/pipeline"/agent/cli.py',
+        'cd "$AVA_ROOT/pipeline" && cat agent/cli.py',
         "head -n 50 pipeline/status.py",
+        'find pipeline -name "*.py"',
+        'find . -maxdepth 3 -name "*.py"',
         'find "$AVA_ROOT" -maxdepth 3 -name "*.py" -exec grep -l "from-idea" {} +',
+        'python3 -c "import inspect, pipeline.agent.cli as c; print(inspect.getsource(c))"',
     ])
     def test_读取引擎源码命中且不开放本会话自动放行(self, cmd: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         root = make_agent_root(tmp_path / "repo", "http://127.0.0.1:9/v1")
@@ -68,6 +86,11 @@ class TestBashGuards:
     @pytest.mark.parametrize("cmd", [
         "ava --help",
         'echo "ava new 只是示例文案"',
+        'echo "https://example.com/pipeline/foo"',
+        "ls data/episodes/ep/pipeline/",
+        'grep "pipeline" 01-topic.md',
+        'git commit -m "fix pipeline bug"',
+        'find data/episodes/ep -name "*.py"',
         "uv run python -m pipeline.status data/episodes/ep",
         "cat config/voice.json",
         "ls -la data/library/notes/",
@@ -166,3 +189,96 @@ class TestTopicTemplateAndAttachIdea:
         assert (ep_dir / session_log.LOG_NAME).is_file()
         assert (idea_dir / session_log.LOG_NAME).read_bytes() == b""
         session_log.release_sid(idea_dir, sid_self)
+
+    def test_attach_idea_指定不存在sid诚实失败非零退出(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        root = tmp_path / "repo"
+        (root / "data" / "library").mkdir(parents=True)
+        (root / "data" / "episodes" / "2026-12-20-empty").mkdir(parents=True)
+        # 1) _idea 日志不存在时
+        rc1 = idea_ops.attach_idea_cli(["2026-12-20-empty", "--sid=deadbeef00000000"], root=root)
+        assert rc1 == 1
+        assert "找不到可迁入的选题会话 deadbeef00000000" in capsys.readouterr().err
+
+        # 2) _idea 存在其他段但目标 sid 不存在时
+        _seed_idea_session(root, "1111111111111111", text="其他段")
+        rc2 = idea_ops.attach_idea_cli(["2026-12-20-empty", "--sid=deadbeef00000000"], root=root)
+        assert rc2 == 1
+        assert "找不到可迁入的选题会话 deadbeef00000000" in capsys.readouterr().err
+
+    def test_外部删除换inode后活租约追写与转正不丢消息且双重close幂等(self, tmp_path: Path) -> None:
+        import subprocess
+        import sys
+
+        root = tmp_path / "repo"
+        idea_dir = root / "data" / session_log.IDEA_DIR
+        ep_dir = root / "data" / "episodes" / "2026-12-20-stale"
+        (root / "data" / "library").mkdir(parents=True)
+        idea_dir.mkdir(parents=True)
+        ep_dir.mkdir(parents=True)
+
+        lease = session_log.EpisodeLease.acquire(idea_dir)
+        s_old, s1 = "aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb"
+        try:
+            lease.begin(s_old, resumed_from_seq=0)
+            lease.append({"k": "session_start", "schema": 1, "episode": "", "scope_mode": "idea", "pid": 1})
+            lease.append({"k": "msg", "origin": "user", "message": {"role": "user", "content": "old"}})
+            lease.append({"k": "msg", "origin": "assistant", "message": {"role": "assistant", "content": "old-reply"}})
+            session_log.claim_sid(idea_dir, s1)
+            lease.begin(s1, resumed_from_seq=0)
+            lease.append({"k": "session_start", "schema": 1, "episode": "", "scope_mode": "idea", "pid": 1})
+            lease.append({"k": "msg", "origin": "user", "message": {"role": "user", "content": "before-delete"}})
+
+            # 外部子进程删除旧会话（atomic_write 替换 session.jsonl inode）
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    f"from pathlib import Path; from pipeline.agent import session_log; "
+                    f"l=session_log.EpisodeLease.acquire(Path({str(idea_dir)!r})); "
+                    f"session_log.move_session_to_trash(l, {s_old!r})",
+                ],
+                check=True,
+            )
+            lease.append({"k": "msg", "origin": "assistant", "message": {"role": "assistant", "content": "POST_DELETE_MARKER"}})
+            res = idea_ops.migrate_idea_to_episode(ep_dir, sid=s1, root=root, self_sid=s1, require_resumable=False)
+            assert res["ok"] is True and res["migrated"] is True
+            # 借用进程单例租约，迁移过程不得提前关闭宿主租约
+            assert lease._fd >= 0
+            assert "POST_DELETE_MARKER" in (ep_dir / session_log.LOG_NAME).read_text(encoding="utf-8")
+            assert (idea_dir / session_log.LOG_NAME).stat().st_size == 0
+        finally:
+            session_log.release_sid(idea_dir, s1)
+            lease.close()
+            # 幂等双重 close 不得抛错
+            lease.close()
+            assert lease._fd == -1
+
+    def test_目标期有活会话或管理锁被占时拒迁且写模板失败不留空目录(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        root = tmp_path / "repo"
+        (root / "data" / "library").mkdir(parents=True)
+        (root / "data" / "episodes").mkdir(parents=True)
+        _seed_idea_session(root, "1111111111111111", text="选题")
+        ep_dir, err = idea_ops.create_episode_dir_only("2026-12-20-locked-target", root=root)
+        assert err is None and ep_dir is not None
+
+        # 目标期有活会话 → RC_IDEA_BUSY
+        session_log.claim_sid(ep_dir, "cccccccccccccccc")
+        try:
+            r_busy = idea_ops.migrate_idea_to_episode(ep_dir, root=root)
+            assert r_busy["ok"] is False and r_busy["rc"] == idea_ops.RC_IDEA_BUSY
+            assert not (ep_dir / session_log.LOG_NAME).exists()
+        finally:
+            session_log.release_sid(ep_dir, "cccccccccccccccc")
+
+        # 写 01-topic.md 抛 OSError 时自动清理空目录
+        def boom(*_a, **_kw) -> None:
+            raise OSError("disk full")
+
+        monkeypatch.setattr(paths, "atomic_write", boom)
+        d, create_err = idea_ops.create_episode_dir_only("2026-12-20-broken-write", root=root)
+        assert d is None and create_err is not None
+        assert not (root / "data" / "episodes" / "2026-12-20-broken-write").exists()
