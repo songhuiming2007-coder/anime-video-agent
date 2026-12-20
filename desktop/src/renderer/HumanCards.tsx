@@ -581,6 +581,23 @@ function scriptTargetOf(args: Record<string, unknown>): ScriptTargetName | null 
   return null;
 }
 
+const EP_NAME_TRAILING_PUNCT = new Set(["。", ".", "，", ",", "！", "!", "？", "?", "；", ";", "：", ":", "、"]);
+
+/** `create_episode` 卡面即时前置校验（对齐 core `project.episode_name_problem`，减少非法输入多跑一轮模型往返）。 */
+export function createEpisodeNameProblem(raw: string): string | null {
+  const name = raw.trim();
+  if (!name) return "期名不能为空";
+  if (name === "." || name === "..") return `不许是 ${name}`;
+  if (name.startsWith(".") || name.startsWith("_")) return `不许以 '${name[0]}' 开头（期列表会隐藏）`;
+  if (name.startsWith("-")) return "不许以 '-' 开头（会与命令行开关混淆）";
+  const tail = name[name.length - 1];
+  if (EP_NAME_TRAILING_PUNCT.has(tail)) return `不许以 '${tail}' 结尾`;
+  if (name.includes("/") || name.includes("\\") || name.includes("\0")) return "不许含 '/'、'\\' 或 NUL";
+  if (/[\x00-\x1f\x7f-\x9f]/.test(name)) return "不许含控制字符";
+  if (new TextEncoder().encode(name).length > 255) return "期名过长（超过 255 字节）";
+  return null;
+}
+
 export function RequestCard({ convKey, req, rpc, disabled, focusApprove = false, onEditScript }: { convKey: ConvKey; req: OutFrame; rpc: RpcClient; disabled: boolean; focusApprove?: boolean; onEditScript?: () => void }) {
   const requestId = String(req.request_id);
   const kind = String(req.kind);
@@ -671,12 +688,20 @@ export function RequestCard({ convKey, req, rpc, disabled, focusApprove = false,
               data-testid="create-episode-name"
               disabled={off}
               value={epName}
-              onChange={(e) => setEpName(e.target.value)}
+              onChange={(e) => {
+                setEpName(e.target.value);
+                if (error !== null) setError(null);
+              }}
             />
           </label>
           <div className="muted">
             目标目录：<code>data/episodes/{epName.trim() || "…"}/</code>（批准后将当前选题对话原地迁入该期）
           </div>
+          {createEpisodeNameProblem(epName) && (
+            <div className="decision-err" data-testid="create-episode-name-error">
+              期名不合规：{createEpisodeNameProblem(epName)}
+            </div>
+          )}
         </div>
       ) : structuredBash ? (
         <div data-testid="request-card-face">
@@ -763,7 +788,7 @@ export function RequestCard({ convKey, req, rpc, disabled, focusApprove = false,
             data-request-option="1"
             data-testid={`request-answer-${decision}`}
             title={DECISION_TITLE[decision] ?? (idx === 0 ? "焦点在此按钮时按回车即可确认" : undefined)}
-            disabled={off || (isCreateEpisode && decision === "approve" && epName.trim() === "")}
+            disabled={off || (isCreateEpisode && decision === "approve" && createEpisodeNameProblem(epName) !== null)}
             onClick={(e) => {
               if (!e.nativeEvent.isTrusted) return;
               const fb =
@@ -832,7 +857,9 @@ export function RequestCard({ convKey, req, rpc, disabled, focusApprove = false,
         )}
         {focusedDecision !== null && options.includes(focusedDecision) && !busy && (
           // 提示放在按钮外，仅当按钮真正聚焦时显示，按钮文字只取 options 的标签（H-4）
-          <span key={focusedDecision} className="muted request-enter-hint ui-fade-swap" data-testid="request-enter-hint">⏎ {DECISION_LABEL[focusedDecision] ?? focusedDecision}</span>
+          <span key={focusedDecision} className="muted request-enter-hint ui-fade-swap" data-testid="request-enter-hint">
+            ⏎ {isCreateEpisode && focusedDecision === "approve" ? "批准建期" : (DECISION_LABEL[focusedDecision] ?? focusedDecision)}
+          </span>
         )}
         {busy && (
           <span className="notice">

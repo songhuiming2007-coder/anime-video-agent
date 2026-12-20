@@ -83,6 +83,7 @@ function Main() {
   const [convs, dispatchConv] = useReducer(convReducer, emptyConvStore);
   const convsRef = useRef(convs);
   convsRef.current = convs;
+  const syncConv = useCallback((a: ConvAction) => { convsRef.current = reduceConvs(convsRef.current, a).store; dispatchConv(a); }, []);
   /** 左栏「选题」入口：未选期时中栏即为 idea 视图；不结束任何会话（后台期照常跑） */
   const [showIdea, setShowIdea] = useState(true);
   /** 刚建好的期：对话区首行本地提示（不是消息，H-8） */
@@ -100,6 +101,8 @@ function Main() {
   const [ideaCarriedTo, setIdeaCarriedTo] = useState<string | null>(null);
   const [ideaSavedCount, setIdeaSavedCount] = useState(0);
   const [ideaFreshFlag, setIdeaFreshFlag] = useState(false);
+  const ideaFreshRef = useRef(ideaFreshFlag);
+  ideaFreshRef.current = ideaFreshFlag;
   const ideaReqGenRef = useRef(0);
   const refreshIdeaSaved = useCallback(() => {
     const gen = (ideaReqGenRef.current += 1);
@@ -327,19 +330,15 @@ function Main() {
       rpc.on("episode.snapshot", (p) => dispatch({ type: "snapshot", snap: p.data as EpisodeSnapshot })),
       rpc.on("conv.snapshot", (p) => {
         const snap = p.data as ConvSnapshot;
-        dispatchConv({ type: "snapshot", snap });
+        syncConv({ type: "snapshot", snap });
         if (snap.convKey === convKeyRef.current) applyAuto(step(autoRef.current, { kind: "reset", phase: phaseForAuto(snap.phase), turnId: snap.turnId, settlePending: snap.settlePending }, { mediaPlaying: false }));
       }),
       rpc.on("conv.delta", (p) => {
         const d = p.data as ConvDelta;
         const r = reduceConvs(convsRef.current, { type: "delta", delta: d });
         if (r.resnapshot) {
-          void rpc.call<ConvSnapshot>("conv.snapshot", { convKey: r.resnapshot }).then(
-            (snap) => dispatchConv({ type: "snapshot", snap }),
-            () => undefined,
-          );
+          void rpc.call<ConvSnapshot>("conv.snapshot", { convKey: r.resnapshot }).then((snap) => syncConv({ type: "snapshot", snap }), () => undefined);
         } else {
-          // 同步更新 ref，避免同一帧内连续 delta 命中旧 seq 误判跳号
           convsRef.current = r.store;
           dispatchConv({ type: "delta", delta: d });
         }
@@ -359,7 +358,7 @@ function Main() {
         }
       }),
       rpc.on("episodes.summary", (p) => setList(p.data as EpisodesList)),
-      rpc.on("episode.bound", (p) => onCreatedEpRef.current(p.data as CreatedEpisode)),
+      rpc.on("episode.bound", (p) => onBoundEpRef.current(p.data as CreatedEpisode)),
       rpc.on("reach", () => {
         void loadHealth();
         void rpc.call<EpisodesList>("episodes.list").then(setList, () => undefined);
@@ -371,7 +370,7 @@ function Main() {
       setIdeaFreshFlag(false);
       void rpc.call("app.setThemeSource", { theme: readTheme() }).catch(() => undefined);
       // 🟡-9：host 重连（或 renderer 重载）后清空全部会话桶——新 host 的 generation 带新 bootId
-      dispatchConv({ type: "reset-convs" });
+      syncConv({ type: "reset-convs" });
       autoRef.current = step(autoRef.current, { kind: "reset", phase: "none", turnId: null, settlePending: null }, { mediaPlaying: false }).state;
       setStrip(null);
       void loadHealth().then(() => undefined);
@@ -447,8 +446,15 @@ function Main() {
       void openDirect(created.epKey);
     });
   }, [guardDirty, openDirect, refreshIdeaSaved]);
-  const onCreatedEpRef = useRef(onCreatedEp);
-  onCreatedEpRef.current = onCreatedEp;
+  /** ADR-0033 原地转正通知：仅当用户仍停留在原选题视图（未切去他期、未点新会话）时无缝切入新期，绝不抢焦点 */
+  const onBoundEp = useCallback((created: CreatedEpisode) => {
+    if (created.migrated) { setIdeaSavedCount((n) => Math.max(0, n - 1)); setIdeaFreshFlag(false); refreshIdeaSaved(); }
+    if (convKeyRef.current !== "idea" || ideaFreshRef.current) return;
+    setJustCreated(created.migrated ? created : null);
+    setIdeaCarriedTo(created.migrated ? created.epKey : null);
+    void openDirect(created.epKey);
+  }, [openDirect, refreshIdeaSaved]);
+  const onBoundEpRef = useRef(onBoundEp); onBoundEpRef.current = onBoundEp;
 
   const refresh = useCallback(async () => {
     if (!active && !activeProject) return;
@@ -484,7 +490,7 @@ function Main() {
       setQuotesByConv({});
       setRegionCommentsByConv({});
       dispatch({ type: "reset" });
-      dispatchConv({ type: "reset-convs" });
+      syncConv({ type: "reset-convs" });
       autoRef.current = initialAutoOpen;
       setStrip(null);
       void loadHealth();
@@ -613,7 +619,7 @@ function Main() {
     (key: ConvKey, resetAuto = false) => {
       void rpc.call<ConvSnapshot>("conv.snapshot", { convKey: key }).then(
         (snap) => {
-          dispatchConv({ type: "snapshot", snap });
+          syncConv({ type: "snapshot", snap });
           if (resetAuto && snap.convKey === convKeyRef.current) applyAuto(step(autoRef.current, { kind: "reset", phase: phaseForAuto(snap.phase), turnId: snap.turnId, settlePending: snap.settlePending }, { mediaPlaying: false }));
         },
         () => undefined,

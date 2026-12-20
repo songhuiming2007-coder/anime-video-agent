@@ -275,7 +275,8 @@ export class HostService {
     this.refreshEpisodes();
     this.push({ v: 1, kind: "push", topic: "episodes.summary", data: this.episodesList() });
     this.push({ v: 1, kind: "push", topic: "episode.bound", epKey: evt.epKey, convKey: `ep:${evt.epKey}`, data: evt });
-    return this.episodes.get(evt.epKey)?.abs ?? null;
+    void this.refreshEpisodeStatuses();
+    return this.episodes.get(evt.epKey)?.abs ?? (this.dataRoot ? join(this.dataRoot, "episodes", evt.epKey) : null);
   }
 
   /** 默认 HEAL executor：spawn `ava <期> /approvals`（§3.4），退出码必须 0，输出丢弃。 */

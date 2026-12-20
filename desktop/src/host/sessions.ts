@@ -1680,7 +1680,7 @@ export class SessionManager {
     this.pushSnapshot(newKey);
     const abs = this.deps.onEpisodeBound?.({ epKey: info.epKey, migrated: info.migrated, sid: s.sid, messages: info.messages });
     if (typeof abs === "string" && abs.length > 0) s.abs = abs;
-    this.deps.changed();
+    if (!this.deps.onEpisodeBound) this.deps.changed();
   }
 
   private checkFeedback(req: OutFrame, decision: string, feedback: string | null): string | null {
