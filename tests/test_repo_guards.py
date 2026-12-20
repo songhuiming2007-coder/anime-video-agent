@@ -398,19 +398,8 @@ def test_no_stray_scripts_in_repo_root() -> None:
 
 
 def test_no_local_secret_or_data_files_tracked_in_git() -> None:
-    """AGENTS §五「存储分离 / 凭据隔离」：git 绝不追踪本地配置、密钥、data/ 或 .DS_Store。"""
-    tracked = _git_ls_files()
-    bad: list[str] = []
-    for f in tracked:
-        name = Path(f).name
-        if ".local." in name and not name.endswith(".example"):
-            bad.append(f"本地私有文件: {f}")
-        if name == ".env" or (name.startswith(".env.") and not name.endswith(".example")):
-            bad.append(f"环境变量凭据: {f}")
-        if f.startswith("data/"):
-            bad.append(f"大件数据目录: {f}")
-        if name == ".DS_Store":
-            bad.append(f"系统垃圾文件: {f}")
+    """AGENTS §五 / STANDARD §七 & C5：git 绝不追踪本地配置、逐番配置、密钥、媒体/字幕二进制、data/ 或 .DS_Store。"""
+    bad = find_forbidden_tracked_files(_git_ls_files())
     assert not bad, "发现不应进入 git 的文件：\n" + "\n".join(bad)
 
 
@@ -1035,3 +1024,451 @@ def test_no_coreml_execution_provider_in_codebase() -> None:
             rel = py.relative_to(REPO).as_posix()
             violations.extend(find_coreml_provider_literals(py.read_text(encoding="utf-8"), rel))
     assert not violations, "N4 违例（禁止引入 CoreMLExecutionProvider 或省略 providers=）：\n" + "\n".join(violations)
+
+
+# ---------------------------------------------------------------------------
+# 7. 文档机械化补充守卫：敏感/媒体追踪、/Users/ 隐私、FFmpeg 单源、Cloud UTF-8、
+#    chrome-devtools-mcp 精确 SemVer、qc.Check.skip 工厂统一
+# ---------------------------------------------------------------------------
+
+PER_ANIME_LOCAL_CONFIGS = frozenset({
+    "config/project.json",
+    "config/voice.json",
+    "config/bgm.json",
+    "config/characters.json",
+    "config/scenes.json",
+})
+
+FORBIDDEN_MEDIA_SUFFIXES = frozenset({
+    ".mp4", ".mkv", ".mov", ".avi", ".webm",
+    ".wav", ".mp3", ".flac", ".m4a", ".aac", ".ogg",
+    ".ass", ".srt", ".vtt",
+})
+
+_SUBPROCESS_CALL_NAMES = frozenset({"run", "Popen", "check_output", "check_call", "call"})
+_USER_HOME_PATH_RE = re.compile(r"/Users/[A-Za-z0-9._-]+/")
+_ADHOC_BLACKDETECT_RE = re.compile(r"\b(?:black_start|black_end|black_duration)\b")
+_EXACT_CHROME_MCP_PIN_RE = re.compile(r"^chrome-devtools-mcp@\d+\.\d+\.\d+$")
+
+
+def find_forbidden_tracked_files(tracked_files: list[str]) -> list[str]:
+    """纯函数：拦截不应入库的本地私有文件、逐番配置、密钥、大件媒体/字幕二进制、data/ 与 .DS_Store。"""
+    bad: list[str] = []
+    for f in tracked_files:
+        norm = f.replace("\\", "/")
+        name = Path(norm).name
+        suffix = Path(norm).suffix.lower()
+        if ".local." in name and not name.endswith(".example"):
+            bad.append(f"本地私有文件: {norm}")
+        if name == ".env" or (name.startswith(".env.") and not name.endswith(".example")):
+            bad.append(f"环境变量凭据: {norm}")
+        if norm in PER_ANIME_LOCAL_CONFIGS:
+            bad.append(f"逐番本地配置（模板须用 *.example.json）: {norm}")
+        if norm.startswith("data/"):
+            bad.append(f"大件数据目录: {norm}")
+        if name == ".DS_Store":
+            bad.append(f"系统垃圾文件: {norm}")
+        if suffix in FORBIDDEN_MEDIA_SUFFIXES:
+            bad.append(f"媒体/字幕二进制文件: {norm}")
+    return bad
+
+
+def test_forbidden_tracked_files_self_test() -> None:
+    """正反例自测：合法模板/文档/特殊文件名放行；逐番配置、媒体/字幕、本地私有与特殊路径全拦。"""
+    ok = [
+        "config/project.example.json",
+        "config/voice.example.json",
+        "config/agent.json",
+        ".env.example",
+        "config/agent.local.json.example",
+        "skills/write-script/genres/拉片视听.md",
+        "docs/notes.mp4.md",
+        "tests/golden/G1.stdout.txt",
+    ]
+    assert find_forbidden_tracked_files(ok) == []
+
+    bad = [
+        "config/project.json",
+        "config/voice.json",
+        "config/agent.local.json",
+        ".env.production",
+        "data/episodes/ep01/05-final.mp4",
+        "sub/.DS_Store",
+        "assets/测试 片段 (1).mkv",
+        "subs/S01E01.ass",
+        "audio/ref.wav",
+    ]
+    hits = find_forbidden_tracked_files(bad)
+    # data/episodes/ep01/05-final.mp4 同时命中 data/ 与 .mp4，共 >= len(bad) 条
+    assert len(hits) >= len(bad)
+    assert any("逐番本地配置" in h and "config/project.json" in h for h in hits)
+    assert any("媒体/字幕二进制" in h and "测试 片段 (1).mkv" in h for h in hits)
+    assert any("媒体/字幕二进制" in h and "S01E01.ass" in h for h in hits)
+
+
+def find_hardcoded_user_home_literals(source: str, rel_path: str) -> list[str]:
+    """纯函数：扫描 Python 非 docstring 字面量/f-string 中硬编码的 `/Users/<name>/` 本机路径。"""
+    tree = ast.parse(source, filename=rel_path)
+    doc_ids = _docstring_node_ids(tree)
+    joined_const_ids: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.JoinedStr):
+            for part in node.values:
+                if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                    joined_const_ids.add(id(part))
+
+    hits: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.JoinedStr) and id(node) not in doc_ids:
+            rendered = "".join(
+                p.value if isinstance(p, ast.Constant) and isinstance(p.value, str) else "{expr}"
+                for p in node.values
+            )
+            if _USER_HOME_PATH_RE.search(rendered) and not any(ph in rendered for ph in ("...", "…", "<")):
+                hits.append(f"{rel_path}:{node.lineno}: 硬编码本机 /Users/ 路径 (f-string {rendered!r})")
+        elif (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and id(node) not in doc_ids
+            and id(node) not in joined_const_ids
+        ):
+            val = node.value
+            if _USER_HOME_PATH_RE.search(val) and not any(ph in val for ph in ("...", "…", "<")):
+                hits.append(f"{rel_path}:{node.lineno}: 硬编码本机 /Users/ 路径 ({val!r})")
+    return hits
+
+
+def find_hardcoded_user_home_in_ts(source: str, rel_path: str) -> list[str]:
+    """纯函数：扫描 TypeScript/TSX 非注释代码中的 `/Users/<name>/` 字面量。"""
+    hits: list[str] = []
+    in_block = False
+    for lineno, line in enumerate(source.splitlines(), 1):
+        s = line.strip()
+        if in_block:
+            if "*/" in s:
+                in_block = False
+            continue
+        if s.startswith("/*"):
+            if "*/" not in s:
+                in_block = True
+            continue
+        code = s.split("//", 1)[0]
+        if _USER_HOME_PATH_RE.search(code) and not any(ph in code for ph in ("...", "…", "<")):
+            hits.append(f"{rel_path}:{lineno}: 硬编码本机 /Users/ 路径 ({code!r})")
+    return hits
+
+
+def test_hardcoded_user_home_checker_self_test() -> None:
+    ok_py = '"""说明：/Users/alice/x"""\nHINT = "/Users/<user>/repo"\nHINT2 = "/Users/.../demo"\n'
+    bad_py = 'P = "/Users/alice/code/repo"\nQ = f"/Users/bob/{sub}"\n'
+    assert find_hardcoded_user_home_literals(ok_py, "ok.py") == []
+    assert len(find_hardcoded_user_home_literals(bad_py, "bad.py")) == 2
+
+    ok_ts = '// 示例 /Users/alice/x\nconst h = "/Users/<you>/repo";\n'
+    bad_ts = 'const p = "/Users/alice/project/file.ts";\n'
+    assert find_hardcoded_user_home_in_ts(ok_ts, "ok.ts") == []
+    assert len(find_hardcoded_user_home_in_ts(bad_ts, "bad.ts")) == 1
+
+
+def test_no_hardcoded_user_home_paths_in_production_code() -> None:
+    """STANDARD E4 / C5 隐私守卫：生产源码不得硬编码本机 `/Users/<name>/` 路径。"""
+    violations: list[str] = []
+    for base in ("pipeline", "tools", "scripts"):
+        for py in sorted((REPO / base).rglob("*.py")):
+            rel = py.relative_to(REPO).as_posix()
+            violations.extend(find_hardcoded_user_home_literals(py.read_text(encoding="utf-8"), rel))
+    for ts in sorted((REPO / "desktop" / "src").rglob("*")):
+        if ts.is_file() and ts.suffix in (".ts", ".tsx"):
+            rel = ts.relative_to(REPO).as_posix()
+            violations.extend(find_hardcoded_user_home_in_ts(ts.read_text(encoding="utf-8"), rel))
+    assert not violations, "禁止在生产源码中硬编码 `/Users/` 本机路径：\n" + "\n".join(violations)
+
+
+def find_direct_ffmpeg_invocations(source: str, rel_path: str) -> list[str]:
+    """纯函数：禁止在 `pipeline/ffmpeg_env.py` 之外直接用字面量 `"ffmpeg"` / `"ffprobe"` 组装命令或调 `shutil.which`。"""
+    if rel_path == "pipeline/ffmpeg_env.py":
+        return []
+    tree = ast.parse(source, filename=rel_path)
+    hits: list[str] = []
+    for node in ast.walk(tree):
+        # 1. 列表/元组命令首元素为字面量 "ffmpeg" 或 "ffprobe"（如 ["ffmpeg", "-i", ...]）
+        if isinstance(node, (ast.List, ast.Tuple)) and len(node.elts) >= 2:
+            first = node.elts[0]
+            if isinstance(first, ast.Constant) and first.value in ("ffmpeg", "ffprobe"):
+                # 排除纯命令名枚举表（如 ("ffmpeg", "ffprobe") 等全裸短单词清单）
+                second = node.elts[1]
+                is_flag_or_non_const = (
+                    not isinstance(second, ast.Constant)
+                    or (isinstance(second.value, str) and (second.value.startswith("-") or "/" in second.value))
+                )
+                if is_flag_or_non_const:
+                    hits.append(
+                        f"{rel_path}:{node.lineno}: 禁止硬编码裸 {first.value!r} 命令，请经 pipeline.ffmpeg_env 解析"
+                    )
+        # 2. shutil.which("ffmpeg" | "ffprobe")
+        elif isinstance(node, ast.Call):
+            fn = node.func
+            fn_name = fn.attr if isinstance(fn, ast.Attribute) else getattr(fn, "id", "")
+            if (
+                fn_name == "which"
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and node.args[0].value in ("ffmpeg", "ffprobe")
+            ):
+                hits.append(
+                    f"{rel_path}:{node.lineno}: 禁止直接 which({node.args[0].value!r})，请经 pipeline.ffmpeg_env.resolve_* 解析"
+                )
+            elif (
+                fn_name in _SUBPROCESS_CALL_NAMES
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+                and re.match(r"^\s*(?:ffmpeg|ffprobe)(?:\s|$)", node.args[0].value)
+            ):
+                hits.append(
+                    f"{rel_path}:{node.lineno}: 禁止 shell 字符串直接调用裸 ffmpeg/ffprobe ({node.args[0].value!r})"
+                )
+    return hits
+
+
+def find_adhoc_ffmpeg_stderr_parsers(source: str, rel_path: str) -> list[str]:
+    """纯函数：禁止在 `pipeline/ffmpeg_env.py` 之外手写 `blackdetect` / `loudnorm` stderr 正则解析。"""
+    if rel_path == "pipeline/ffmpeg_env.py":
+        return []
+    tree = ast.parse(source, filename=rel_path)
+    doc_ids = _docstring_node_ids(tree)
+    hits: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in doc_ids:
+            if _ADHOC_BLACKDETECT_RE.search(node.value):
+                hits.append(
+                    f"{rel_path}:{node.lineno}: 禁止手写 blackdetect 解析字面量 ({node.value!r})，请用 ffmpeg_env.parse_blackdetect"
+                )
+        elif isinstance(node, ast.Call):
+            fn = node.func
+            is_re_call = (
+                isinstance(fn, ast.Attribute)
+                and isinstance(fn.value, ast.Name)
+                and fn.value.id == "re"
+                and fn.attr in ("compile", "search", "match", "findall", "finditer")
+            )
+            if (
+                is_re_call
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+                and "input_i" in node.args[0].value
+            ):
+                hits.append(
+                    f"{rel_path}:{node.lineno}: 禁止手写 loudnorm JSON 正则，请用 ffmpeg_env.extract_loudnorm_json"
+                )
+    return hits
+
+
+def test_ffmpeg_single_source_checkers_self_test() -> None:
+    """正反例自测：ffmpeg_env 委托与安全白名单放行；裸命令、shutil.which 与手写 stderr 解析必拦。"""
+    ok = (
+        '"""示例 black_duration 与 ffmpeg"""\n'
+        'READONLY = frozenset({"ls", "ffprobe"})\n'
+        'ff = ffmpeg_env.ffmpeg_cmd_name()\n'
+        'flag = ffmpeg_env.filter_script_flag(None if ff == "ffmpeg" else ff)\n'
+        'cmd = [ff, "-i", "a.mp4"]\n'
+        'blacks = ffmpeg_env.parse_blackdetect(err)\n'
+        'loud = ffmpeg_env.extract_loudnorm_json(err)\n'
+        'filt = f":measured_I={loud[\'input_i\']}"\n'
+    )
+    assert find_direct_ffmpeg_invocations(ok, "pipeline/x.py") == []
+    assert find_adhoc_ffmpeg_stderr_parsers(ok, "pipeline/x.py") == []
+    # ffmpeg_env.py 自身豁免
+    env_src = 'cmd = ["ffmpeg", "-version"]\nPAT = re.compile(r"black_duration:(\\S+)")\n'
+    assert find_direct_ffmpeg_invocations(env_src, "pipeline/ffmpeg_env.py") == []
+    assert find_adhoc_ffmpeg_stderr_parsers(env_src, "pipeline/ffmpeg_env.py") == []
+
+    bad_inv = (
+        'subprocess.run(["ffmpeg", "-i", p])\n'
+        'cmd = ("ffprobe", "-v", "error", p)\n'
+        'shutil.which("ffmpeg")\n'
+        'subprocess.run("ffprobe -version", shell=True)\n'
+    )
+    assert len(find_direct_ffmpeg_invocations(bad_inv, "pipeline/x.py")) == 4
+
+    bad_parse = (
+        're.finditer(r"black_start:(\\S+)\\s+black_end:(\\S+)", err)\n'
+        're.search(r\'"input_i"\\s*:\\s*"([^"]+)"\', err)\n'
+    )
+    assert len(find_adhoc_ffmpeg_stderr_parsers(bad_parse, "pipeline/x.py")) == 2
+
+
+def test_ffmpeg_single_source_resolution_and_parsing_in_codebase() -> None:
+    """DEPENDENCY-SOP §三机械守卫：全仓 `pipeline/` 与 `tools/` 统一经 `ffmpeg_env` 解析二进制与 loudnorm/blackdetect。"""
+    violations: list[str] = []
+    for base in ("pipeline", "tools"):
+        for py in sorted((REPO / base).rglob("*.py")):
+            rel = py.relative_to(REPO).as_posix()
+            text = py.read_text(encoding="utf-8")
+            violations.extend(find_direct_ffmpeg_invocations(text, rel))
+            violations.extend(find_adhoc_ffmpeg_stderr_parsers(text, rel))
+    assert not violations, "违反 ffmpeg_env 单一解析/解析器契约：\n" + "\n".join(violations)
+
+
+def find_cloud_subprocess_missing_utf8(source: str, rel_path: str) -> list[str]:
+    """纯函数（D184 防回归）：文本模式 subprocess 调用必须显式声明 `encoding="utf-8", errors="replace"`。"""
+    tree = ast.parse(source, filename=rel_path)
+    hits: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = node.func
+        is_subproc = (
+            isinstance(fn, ast.Attribute)
+            and isinstance(fn.value, ast.Name)
+            and fn.value.id == "subprocess"
+            and fn.attr in _SUBPROCESS_CALL_NAMES
+        )
+        if not is_subproc:
+            continue
+        kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+        is_text = any(
+            isinstance(kw_map.get(k), ast.Constant) and kw_map[k].value is True
+            for k in ("text", "universal_newlines")
+        )
+        if not is_text:
+            continue
+        enc_ok = (
+            isinstance(kw_map.get("encoding"), ast.Constant)
+            and isinstance(kw_map["encoding"].value, str)
+            and kw_map["encoding"].value.lower() in ("utf-8", "utf8")
+        )
+        err_ok = (
+            isinstance(kw_map.get("errors"), ast.Constant)
+            and kw_map["errors"].value == "replace"
+        )
+        if not (enc_ok and err_ok):
+            hits.append(
+                f"{rel_path}:{node.lineno}: subprocess.{fn.attr}(text=True) 缺少显式 encoding='utf-8', errors='replace'"
+            )
+    return hits
+
+
+def test_cloud_subprocess_utf8_checker_self_test() -> None:
+    ok = (
+        'subprocess.run(cmd, text=True, encoding="utf-8", errors="replace")\n'
+        'subprocess.run(cmd, timeout=60)\n'
+        'subprocess.call(cmd)\n'
+    )
+    bad = (
+        'subprocess.run(cmd, text=True)\n'
+        'subprocess.run(cmd, text=True, encoding="utf-8")\n'
+        'subprocess.Popen(cmd, universal_newlines=True, encoding="utf-8", errors="strict")\n'
+    )
+    assert find_cloud_subprocess_missing_utf8(ok, "ok.py") == []
+    assert len(find_cloud_subprocess_missing_utf8(bad, "bad.py")) == 3
+
+
+def test_cloud_transport_and_colab_cli_subprocess_utf8_enforced() -> None:
+    """D184 机械守卫：云端传输与 Colab CLI 全部文本子进程显式声明 UTF-8 + errors='replace'。"""
+    violations: list[str] = []
+    for rel in ("pipeline/cloud/transport.py", "pipeline/cloud_colab_cli.py"):
+        text = (REPO / rel).read_text(encoding="utf-8")
+        violations.extend(find_cloud_subprocess_missing_utf8(text, rel))
+    assert not violations, "云端文本子进程缺少 UTF-8 安全解码声明：\n" + "\n".join(violations)
+
+
+def find_unpinned_chrome_mcp_specs(source: str, rel_path: str) -> list[str]:
+    """纯函数：校验 `web_chrome.py` 的 `_PINNED_MCP_PACKAGE` 精确钉死为 `chrome-devtools-mcp@X.Y.Z`（禁预发布/范围/latest）。"""
+    tree = ast.parse(source, filename=rel_path)
+    found: list[tuple[int, object]] = []
+    for stmt in tree.body:
+        target_name: str | None = None
+        value: ast.AST | None = None
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+            target_name, value = stmt.targets[0].id, stmt.value
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            target_name, value = stmt.target.id, stmt.value
+        if target_name == "_PINNED_MCP_PACKAGE":
+            val = value.value if isinstance(value, ast.Constant) else None
+            found.append((stmt.lineno, val))
+    if not found:
+        return [f"{rel_path}: 缺少顶层常量 _PINNED_MCP_PACKAGE"]
+    hits: list[str] = []
+    for lineno, val in found:
+        if not isinstance(val, str) or not _EXACT_CHROME_MCP_PIN_RE.match(val):
+            hits.append(
+                f"{rel_path}:{lineno}: _PINNED_MCP_PACKAGE 必须精确钉死为 chrome-devtools-mcp@X.Y.Z，实得 {val!r}"
+            )
+    return hits
+
+
+def test_chrome_mcp_pin_checker_self_test() -> None:
+    """正反例自测：精确 SemVer 放行；预发布版、build 元数据、范围符、@latest 与裸包名均拦截。"""
+    assert find_unpinned_chrome_mcp_specs('_PINNED_MCP_PACKAGE = "chrome-devtools-mcp@1.13.0"\n', "ok.py") == []
+    assert find_unpinned_chrome_mcp_specs('_PINNED_MCP_PACKAGE: str = "chrome-devtools-mcp@0.20.5"\n', "ok2.py") == []
+
+    for bad_spec in (
+        "chrome-devtools-mcp@1.13.0-rc.1",
+        "chrome-devtools-mcp@1.13.0-beta.2",
+        "chrome-devtools-mcp@1.13.0+build.1",
+        "chrome-devtools-mcp@latest",
+        "chrome-devtools-mcp@^1.13.0",
+        "chrome-devtools-mcp@~1.13.0",
+        "chrome-devtools-mcp",
+    ):
+        errs = find_unpinned_chrome_mcp_specs(f'_PINNED_MCP_PACKAGE = "{bad_spec}"\n', "bad.py")
+        assert len(errs) == 1, f"未拦截非法钉死值: {bad_spec}"
+    assert len(find_unpinned_chrome_mcp_specs("X = 1\n", "missing.py")) == 1
+
+
+def test_web_chrome_mcp_exact_semver_pinned() -> None:
+    rel = "pipeline/agent/web_chrome.py"
+    errs = find_unpinned_chrome_mcp_specs((REPO / rel).read_text(encoding="utf-8"), rel)
+    assert not errs, "\n".join(errs)
+
+
+def find_direct_skipped_check_calls(source: str, rel_path: str) -> list[str]:
+    """纯函数（S4/S9）：`pipeline/qc.py` 内除 `Check.skip` 工厂自身外，禁止直接传 `skipped=True` 构造 `Check`。"""
+    tree = ast.parse(source, filename=rel_path)
+    hits: list[str] = []
+
+    def _walk(node: ast.AST, *, in_skip_factory: bool) -> None:
+        if isinstance(node, ast.FunctionDef) and node.name == "skip":
+            for child in ast.iter_child_nodes(node):
+                _walk(child, in_skip_factory=True)
+            return
+        if isinstance(node, ast.Call) and not in_skip_factory:
+            fn = node.func
+            is_check = (isinstance(fn, ast.Name) and fn.id == "Check") or (
+                isinstance(fn, ast.Attribute) and fn.attr == "Check"
+            )
+            if is_check and any(
+                kw.arg == "skipped" and isinstance(kw.value, ast.Constant) and kw.value.value is True
+                for kw in node.keywords
+            ):
+                hits.append(f"{rel_path}:{node.lineno}: 跳过门禁必须经 Check.skip(...) 工厂构造（S4/S9）")
+        for child in ast.iter_child_nodes(node):
+            _walk(child, in_skip_factory=in_skip_factory)
+
+    _walk(tree, in_skip_factory=False)
+    return hits
+
+
+def test_qc_check_skip_factory_self_test() -> None:
+    ok = (
+        "class Check:\n"
+        "    @classmethod\n"
+        "    def skip(cls, n, d):\n"
+        "        return cls(n, False, d, skipped=True)\n"
+        "def run():\n"
+        "    return [Check.skip('a', 'why'), Check('b', True, 'ok')]\n"
+    )
+    bad = (
+        "def run():\n"
+        "    return [Check('a', False, 'why', skipped=True), Check('b', True, 'bad', skipped=True)]\n"
+    )
+    assert find_direct_skipped_check_calls(ok, "pipeline/qc.py") == []
+    assert len(find_direct_skipped_check_calls(bad, "pipeline/qc.py")) == 2
+
+
+def test_qc_skipped_checks_use_skip_factory() -> None:
+    rel = "pipeline/qc.py"
+    errs = find_direct_skipped_check_calls((REPO / rel).read_text(encoding="utf-8"), rel)
+    assert not errs, "\n".join(errs)

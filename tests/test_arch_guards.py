@@ -696,6 +696,129 @@ def test_zero_top_level_runtime_cycles_and_strict_subpackage_dags() -> None:
 
 
 # ---------------------------------------------------------------------------
+# 3b. 五大深模块子包严格自底向上分层 DAG 守卫
+# ---------------------------------------------------------------------------
+
+# 每层为同级模块元组，索引越小层级越低；上层模块只能导入严格更低层（rank[dst] < rank[src]）。
+# 仅统计运行时导入（含函数内延迟导入，自动忽略 `if TYPE_CHECKING:` 静态类型注解）。
+STRICT_DAG_LAYERS: dict[str, tuple[tuple[str, ...], ...]] = {
+    "pipeline.cloud": (
+        ("config",),
+        ("ssh_plan", "task_plan"),
+        ("transport",),
+        ("setup_ops", "lifecycle", "status_ops", "ops"),
+        ("cli",),
+    ),
+    "pipeline.agent.llm": (
+        ("settings",),
+        ("wire_openai", "wire_anthropic", "wire_google", "wire_bedrock"),
+        ("transport",),
+        ("loop_types",),
+        ("loop_state",),
+        ("loop_chat", "loop_parallel"),
+        ("loop",),
+    ),
+    "pipeline.tts": (
+        ("settings",),
+        ("qc_readback", "backend"),
+        ("audio",),
+        ("sharding",),
+        ("runner",),
+    ),
+    "pipeline.agent.session": (
+        ("types", "presentation", "script_sync"),
+        ("gate",),
+        ("context_ops",),
+        ("runtime",),
+        ("host",),
+    ),
+    "pipeline.render": (
+        ("probe",),
+        ("video_ops", "subtitles", "audio"),
+        ("orchestrator",),
+    ),
+}
+
+
+def find_subpackage_layer_violations(
+    pkg_mod: str,
+    layers: tuple[tuple[str, ...], ...],
+    files: dict[str, str],
+) -> list[str]:
+    """纯函数：校验深模块子包所有模块均已归层且所有运行时导入严格指向更低层。"""
+    prefix = pkg_mod.replace(".", "/") + "/"
+    pkg_files = {
+        rel: text
+        for rel, text in files.items()
+        if rel.startswith(prefix) and not rel.endswith(("/__init__.py", "/__main__.py"))
+    }
+    rank: dict[str, int] = {}
+    for tier_idx, tier in enumerate(layers):
+        for name in tier:
+            rank[name] = tier_idx
+
+    actual_mods = {rel[len(prefix) : -3] for rel in pkg_files}
+    errors: list[str] = []
+    for mod in sorted(actual_mods - set(rank)):
+        errors.append(f"{pkg_mod}.{mod}: 未在 STRICT_DAG_LAYERS 中登记所属层级")
+    for mod in sorted(set(rank) - actual_mods):
+        errors.append(f"{pkg_mod}.{mod}: STRICT_DAG_LAYERS 存在已删除死条目")
+
+    graph = _build_import_graph(pkg_files, include_lazy=True)
+    mod_prefix = pkg_mod + "."
+    for full_src, targets in sorted(graph.items()):
+        if not full_src.startswith(mod_prefix):
+            continue
+        src = full_src[len(mod_prefix) :]
+        if src not in rank:
+            continue
+        for full_dst in sorted(targets):
+            if not full_dst.startswith(mod_prefix):
+                continue
+            dst = full_dst[len(mod_prefix) :]
+            if dst not in rank:
+                continue
+            if rank[dst] >= rank[src]:
+                kind = "同层横向依赖" if rank[dst] == rank[src] else "逆向上层依赖"
+                errors.append(
+                    f"{pkg_mod}.{src}(L{rank[src]}) -> {pkg_mod}.{dst}(L{rank[dst]}): 违反严格分层 DAG（{kind}）"
+                )
+    return errors
+
+
+def test_subpackage_layer_guard_self_test() -> None:
+    """正反例自测：严格下层导入与 TYPE_CHECKING 放行；同层、逆向、延迟逆向与未登记模块均拦截。"""
+    layers = (("base",), ("mid_a", "mid_b"), ("top",))
+    ok_files = {
+        "pipeline/p/base.py": "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from .top import Top\nX = 1\n",
+        "pipeline/p/mid_a.py": "from . import base\nA = base.X\n",
+        "pipeline/p/mid_b.py": "from . import base\nB = base.X\n",
+        "pipeline/p/top.py": "from . import mid_a, mid_b\nclass Top: pass\n",
+    }
+    assert find_subpackage_layer_violations("pipeline.p", layers, ok_files) == []
+
+    peer_files = {**ok_files, "pipeline/p/mid_a.py": "from . import base, mid_b\n"}
+    assert any("同层横向依赖" in e for e in find_subpackage_layer_violations("pipeline.p", layers, peer_files))
+
+    upward_lazy = {**ok_files, "pipeline/p/base.py": "def f():\n    from . import mid_a\n    return mid_a\n"}
+    assert any("逆向上层依赖" in e for e in find_subpackage_layer_violations("pipeline.p", layers, upward_lazy))
+
+    unregistered = {**ok_files, "pipeline/p/rogue.py": "X = 1\n"}
+    assert any("未在 STRICT_DAG_LAYERS 中登记" in e for e in find_subpackage_layer_violations("pipeline.p", layers, unregistered))
+
+    dead_entry = {k: v for k, v in ok_files.items() if k != "pipeline/p/mid_b.py"}
+    assert any("已删除死条目" in e for e in find_subpackage_layer_violations("pipeline.p", layers, dead_entry))
+
+
+def test_strict_subpackage_layer_hierarchy_real_repo() -> None:
+    files = _collect_prod_python_files()
+    assert tuple(STRICT_DAG_LAYERS) == STRICT_DAG_PACKAGES
+    for pkg, layers in STRICT_DAG_LAYERS.items():
+        errs = find_subpackage_layer_violations(pkg, layers, files)
+        assert errs == [], f"深模块子包 {pkg} 违反严格自底向上分层 DAG：\n" + "\n".join(errs)
+
+
+# ---------------------------------------------------------------------------
 # 4. 五大深模块子包零未用死 import（F401 门禁）
 # ---------------------------------------------------------------------------
 
@@ -807,14 +930,211 @@ def test_architecture_doc_matches_real_repo() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 6. Python ↔ Desktop 出站帧协议类型一致性
+# 5b. 全量活动工程文档仓内路径有效性 + plans/ 命名与索引对齐守卫
 # ---------------------------------------------------------------------------
 
-_INBOUND_FRAME_TYPES = frozenset({"user_message", "answer", "interrupt", "command", "shutdown"})
+_ENG_DOC_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_./-])"
+    r"((?:pipeline|tools|scripts|desktop/src|desktop/tests|tests|docs|config|skills)/"
+    r"[A-Za-z0-9_./-]+(?:\.(?:tsx|mjs|cjs|ipynb|json|yml|ts|py|js|sh|md)|/))"
+)
+
+# 合法本机私有/逐番配置路径（gitignored，干净 clone 下本就不应存在）
+_GITIGNORED_LOCAL_DOC_PATHS = frozenset({
+    "config/project.json",
+    "config/voice.json",
+    "config/bgm.json",
+    "config/characters.json",
+    "config/scenes.json",
+    "config/agent.local.json",
+    "config/auth.local.json",
+    "config/cloud.local.json",
+    "config/web.local.json",
+    "skills/write-script/SKILL.local.md",
+    "skills/write-script/VOICE.local.md",
+})
+
+ENGINEERING_DOCS_FOR_PATH_CHECK = (
+    "AGENTS.md",
+    "docs/INDEX.md",
+    "docs/dev/ARCHITECTURE.md",
+    "docs/dev/DEPENDENCY-SOP.md",
+    "docs/dev/STANDARD.md",
+    "docs/dev/plans/README.md",
+)
 
 
-def extract_python_outbound_frames(src: str) -> set[str]:
+def check_engineering_doc_repo_paths(doc_text: str, rel_doc: str, repo_root: Path) -> list[str]:
+    """纯函数：校验工程文档行内代码与命令行代码块中引用的仓内路径全部存在。"""
+    errors: list[str] = []
+    in_fence = False
+    for lineno, line in enumerate(doc_text.splitlines(), 1):
+        stripped = line.lstrip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            in_fence = not in_fence
+            continue
+        # 行内代码段或围栏代码块内容均提取校验（保留命令行如 `uv run pytest -q tests/test_x.py`）
+        segments = [line] if in_fence else re.findall(r"`([^`]+)`", line)
+        for seg in segments:
+            for m in _ENG_DOC_PATH_RE.finditer(seg):
+                raw = m.group(1)
+                clean = raw.rstrip("/")
+                if any(ch in raw for ch in ("*", "<", ">", "{", "}", "…")):
+                    continue
+                if clean in _GITIGNORED_LOCAL_DOC_PATHS or ".local." in clean:
+                    continue
+                if not (repo_root / clean).exists():
+                    errors.append(f"{rel_doc}:{lineno}: 引用了不存在的仓内路径 `{raw}`")
+    return errors
+
+
+def test_engineering_doc_repo_paths_self_test(tmp_path: Path) -> None:
+    """正反例自测：合法路径、命令串、.tsx、特殊文件名与 gitignored 本地配置放行；断链与错误测试路径必拦。"""
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "desktop/src/renderer").mkdir(parents=True)
+    (tmp_path / "docs/runbook").mkdir(parents=True)
+    (tmp_path / "tests/test_agent_chrome.py").write_text("", encoding="utf-8")
+    (tmp_path / "desktop/src/renderer/PreviewPane.tsx").write_text("", encoding="utf-8")
+    (tmp_path / "docs/runbook/02.5-human-review.md").write_text("", encoding="utf-8")
+
+    ok = (
+        "运行 `uv run pytest -q tests/test_agent_chrome.py` 与 `desktop/src/renderer/PreviewPane.tsx`。\n"
+        "特殊名 `docs/runbook/02.5-human-review.md`、占位 `tests/test_<模块>.py` 与本地 `config/project.json`、`config/foo.local.json` 放行。\n"
+        "```bash\n"
+        "uv run pytest -q tests/test_agent_chrome.py\n"
+        "```\n"
+    )
+    assert check_engineering_doc_repo_paths(ok, "docs/dev/SOP.md", tmp_path) == []
+
+    bad = (
+        "命令 `uv run pytest -q tests/test_web_chrome.py`\n"
+        "渲染 `desktop/src/renderer/Ghost.tsx`\n"
+        "```bash\n"
+        "uv run pytest -q tests/test_missing.py\n"
+        "```\n"
+    )
+    errs = check_engineering_doc_repo_paths(bad, "docs/dev/SOP.md", tmp_path)
+    assert len(errs) == 3
+    assert any("tests/test_web_chrome.py" in e for e in errs)
+    assert any("desktop/src/renderer/Ghost.tsx" in e for e in errs)
+    assert any("tests/test_missing.py" in e for e in errs)
+
+
+def test_engineering_docs_repo_paths_exist() -> None:
+    all_errors: list[str] = []
+    for rel in ENGINEERING_DOCS_FOR_PATH_CHECK:
+        p = ROOT / rel
+        if not p.is_file():
+            continue
+        all_errors.extend(check_engineering_doc_repo_paths(p.read_text(encoding="utf-8"), rel, ROOT))
+    assert all_errors == [], "活动工程文档存在失效的仓内路径引用：\n" + "\n".join(all_errors)
+
+
+_PLAN_FILENAME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}-[a-z0-9]+(?:-[a-z0-9]+)*\.md$")
+LEGACY_PLAN_NAME_EXEMPT = frozenset({"2026-08-21-检索降级红旗.md"})
+
+
+def check_plans_naming_and_registry(
+    plan_filenames: list[str],
+    readme_text: str,
+    *,
+    legacy_exempt: frozenset[str] = LEGACY_PLAN_NAME_EXEMPT,
+) -> list[str]:
+    """纯函数：校验 `docs/dev/plans/*.md` 命名规范（有界历史豁免）及与 `README.md` 索引表双向一致。"""
+    errors: list[str] = []
+    actual = sorted(f for f in plan_filenames if f != "README.md")
+    actual_set = set(actual)
+
+    for stale in sorted(legacy_exempt - actual_set):
+        errors.append(f"plans 命名豁免存在已删除死条目（请移出 LEGACY_PLAN_NAME_EXEMPT）: {stale}")
+
+    for name in actual:
+        if name in legacy_exempt:
+            continue
+        if not _PLAN_FILENAME_RE.match(name):
+            errors.append(f"方案文件名不符合 YYYY-MM-DD-<ascii-kebab>.md 规范: {name}")
+
+    linked = set(re.findall(r"\]\(([^)#/]+\.md)\)", readme_text))
+    for missing_in_readme in sorted(actual_set - linked):
+        errors.append(f"方案文件未在 docs/dev/plans/README.md 登记: {missing_in_readme}")
+    for ghost_in_readme in sorted(linked - actual_set):
+        errors.append(f"docs/dev/plans/README.md 登记了不存在的方案文件: {ghost_in_readme}")
+    return errors
+
+
+def test_plans_naming_and_registry_self_test() -> None:
+    """正反例自测：合法命名与历史豁免放行；新增中文/大写/无日期/漏登记/死豁免全拦。"""
+    readme = (
+        "| [A](2026-12-13-dep-forward-compat.md) |\n"
+        "| [B](2026-08-21-检索降级红旗.md) |\n"
+    )
+    assert check_plans_naming_and_registry(
+        ["README.md", "2026-12-13-dep-forward-compat.md", "2026-08-21-检索降级红旗.md"],
+        readme,
+    ) == []
+
+    errs_bad_name = check_plans_naming_and_registry(
+        ["README.md", "2026-12-13-dep-forward-compat.md", "2026-08-21-检索降级红旗.md", "2026-12-20-Bad_Name.md", "2026-12-20-中文新方案.md"],
+        readme + "| [C](2026-12-20-Bad_Name.md) |\n| [D](2026-12-20-中文新方案.md) |\n",
+    )
+    assert len(errs_bad_name) == 2
+
+    errs_unlisted = check_plans_naming_and_registry(
+        ["README.md", "2026-12-13-dep-forward-compat.md", "2026-08-21-检索降级红旗.md", "2026-12-20-unlisted.md"],
+        readme,
+    )
+    assert any("未在 docs/dev/plans/README.md 登记" in e for e in errs_unlisted)
+
+    errs_stale_exempt = check_plans_naming_and_registry(
+        ["README.md", "2026-12-13-dep-forward-compat.md"],
+        "| [A](2026-12-13-dep-forward-compat.md) |\n",
+    )
+    assert any("已删除死条目" in e for e in errs_stale_exempt)
+
+
+def test_plans_naming_and_readme_registry_parity() -> None:
+    plans_dir = ROOT / "docs" / "dev" / "plans"
+    files = sorted(p.name for p in plans_dir.glob("*.md"))
+    readme_text = (plans_dir / "README.md").read_text(encoding="utf-8")
+    errors = check_plans_naming_and_registry(files, readme_text)
+    assert errors == [], "docs/dev/plans/ 命名或索引登记不一致：\n" + "\n".join(errors)
+
+
+# ---------------------------------------------------------------------------
+# 6. Python ↔ Desktop 出站/入站帧协议双向一致性
+# ---------------------------------------------------------------------------
+
+
+def extract_python_inbound_frames(src: str) -> set[str]:
+    """从 protocol.py AST 中提取 `_INBOUND_KEYS` 闭集键名。"""
+    tree = ast.parse(src)
+    for stmt in tree.body:
+        target_name: str | None = None
+        value: ast.AST | None = None
+        if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            target_name, value = stmt.target.id, stmt.value
+        elif isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+            target_name, value = stmt.targets[0].id, stmt.value
+        if target_name == "_INBOUND_KEYS" and isinstance(value, ast.Dict):
+            keys: set[str] = set()
+            for k in value.keys:
+                if isinstance(k, ast.Constant) and isinstance(k.value, str):
+                    keys.add(k.value)
+            return keys
+    raise AssertionError("未在 protocol.py 中找到 _INBOUND_KEYS 字典声明")
+
+
+def extract_desktop_inbound_frames(scan_ts_src: str) -> set[str]:
+    """从 desktop/tests/static/scan.ts 中提取 `INBOUND_TYPES = new Set([...])` 闭集。"""
+    m = re.search(r"const\s+INBOUND_TYPES\s*=\s*new\s+Set\(\[(.*?)\]\)", scan_ts_src, re.DOTALL)
+    assert m is not None, "未在 desktop/tests/static/scan.ts 中找到 INBOUND_TYPES 声明"
+    return set(re.findall(r'"([a-z_]+)"', m.group(1)))
+
+
+def extract_python_outbound_frames(src: str, inbound_types: set[str] | None = None) -> set[str]:
     """从 protocol.py AST 中提取全部出站帧 `{"t": "<kind>"}` 字面量集合。"""
+    if inbound_types is None:
+        inbound_types = extract_python_inbound_frames(src) if "_INBOUND_KEYS" in src else set()
     tree = ast.parse(src)
     found: set[str] = set()
     for node in ast.walk(tree):
@@ -826,7 +1146,7 @@ def extract_python_outbound_frames(src: str) -> set[str]:
                 and k.value == "t"
                 and isinstance(v, ast.Constant)
                 and isinstance(v.value, str)
-                and v.value not in _INBOUND_FRAME_TYPES
+                and v.value not in inbound_types
             ):
                 found.add(v.value)
     return found
@@ -840,11 +1160,19 @@ def extract_ts_outbound_frames(src: str) -> set[str]:
 
 
 def test_protocol_frame_parity_self_test() -> None:
-    py_ok = 'def emit(): return {"t": "ready"}, {"t": "bye"}, {"t": "shutdown"}\n'
-    ts_ok = 'export const OUT_TYPES = ["ready", "bye"] as const;\n'
-    assert extract_python_outbound_frames(py_ok) == extract_ts_outbound_frames(ts_ok)
-    ts_drift = 'export const OUT_TYPES = ["ready"] as const;\n'
-    assert extract_python_outbound_frames(py_ok) != extract_ts_outbound_frames(ts_drift)
+    py_ok = (
+        '_INBOUND_KEYS: dict[str, frozenset[str]] = {"user_message": frozenset({"text"}), "shutdown": frozenset()}\n'
+        'def emit(): return {"t": "ready"}, {"t": "bye"}, {"t": "shutdown"}\n'
+    )
+    ts_out_ok = 'export const OUT_TYPES = ["ready", "bye"] as const;\n'
+    ts_in_ok = 'const INBOUND_TYPES = new Set(["user_message", "shutdown"]);\n'
+    assert extract_python_outbound_frames(py_ok) == extract_ts_outbound_frames(ts_out_ok)
+    assert extract_python_inbound_frames(py_ok) == extract_desktop_inbound_frames(ts_in_ok)
+
+    ts_out_drift = 'export const OUT_TYPES = ["ready"] as const;\n'
+    ts_in_drift = 'const INBOUND_TYPES = new Set(["user_message", "shutdown", "extra"]);\n'
+    assert extract_python_outbound_frames(py_ok) != extract_ts_outbound_frames(ts_out_drift)
+    assert extract_python_inbound_frames(py_ok) != extract_desktop_inbound_frames(ts_in_drift)
 
 
 def test_python_desktop_outbound_frame_parity() -> None:
@@ -856,4 +1184,16 @@ def test_python_desktop_outbound_frame_parity() -> None:
         f"Python protocol.py 与 Desktop convFrames.ts 出站帧集合漂移：\n"
         f"  仅 Python 有: {sorted(py_frames - ts_frames)}\n"
         f"  仅 Desktop 有: {sorted(ts_frames - py_frames)}"
+    )
+
+
+def test_python_desktop_inbound_frame_parity() -> None:
+    py_src = (ROOT / "pipeline" / "agent" / "protocol.py").read_text(encoding="utf-8")
+    scan_src = (ROOT / "desktop" / "tests" / "static" / "scan.ts").read_text(encoding="utf-8")
+    py_in = extract_python_inbound_frames(py_src)
+    ts_in = extract_desktop_inbound_frames(scan_src)
+    assert py_in == ts_in, (
+        f"Python protocol.py::_INBOUND_KEYS 与 Desktop scan.ts::INBOUND_TYPES 入站帧集合漂移：\n"
+        f"  仅 Python 有: {sorted(py_in - ts_in)}\n"
+        f"  仅 Desktop 有: {sorted(ts_in - py_in)}"
     )

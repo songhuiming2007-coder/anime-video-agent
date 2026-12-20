@@ -221,6 +221,14 @@ class TestStyleFilter:
         for s in self.DROP:
             assert subindex.build_non_dialogue_re(cfg_table).match(s), s
 
+    def test_project_example_模板与代码默认非对白表严格一致(self):
+        # 防本机 gitignored config/project.json 掩盖 project.example.json 漂移（无本地配置时 paths.conf 回退读模板）
+        import json
+        from pipeline import paths as _paths
+
+        example = json.loads((_paths.CONFIG / "project.example.json").read_text(encoding="utf-8"))
+        assert example["subtitle"]["non_dialogue_styles"] == subindex._DEFAULT_NON_DIALOGUE_STYLES
+
     def test_次回预告台词不进索引_而主对白轨与N25不受误伤(self, tmp_path):
         f = ass(tmp_path,
                 line(1, 4, "青春是谎言 亦是罪恶", style="Sub-CN"),

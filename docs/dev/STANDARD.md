@@ -443,8 +443,8 @@ presence 布尔过滤硬性剔除（漏检误杀，ADR-0004 背景）。
 不放松整段阈值（ADR-0006）。
 
 **多音字与 CJK 音读泄漏治理（v2，已上线）**：核心机制是 `pipeline/g2p.py`
-局部拼音直注——pypinyin 扫多音字，命中历史泄漏音素集（`_risky_on_yomi`，
-由 readings 表存量条目转录）即在合成侧注入拼音，物理阻断日语音读借调
+局部拼音直注——pypinyin 扫多音字，命中历史泄漏音素集（`ADR0006_LEAK_CASES` 与
+`derive_injections_from_readings` 由 readings 表存量条目转录）即在合成侧注入拼音，物理阻断日语音读借调
 （根因定性见 ADR-0006 补记：CJK 同形字共享 Token ID）。手工 `readings`
 错别字表降级为极端个例 override——自动注音仍念错的词才进表，每条带注入日期
 与失败样本（`readings_provenance`）。当前维持 `g2p` 与 `readings` 共存。

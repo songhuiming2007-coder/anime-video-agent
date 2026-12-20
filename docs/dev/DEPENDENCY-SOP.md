@@ -26,7 +26,7 @@
 | `crawl4ai` / `playwright` / `camoufox` | `crawl4ai>=0.9.4,<0.9.6`、`playwright>=1.62.0,<1.63`、`camoufox==0.5.6` | `crawl4ai 0.9.6` 将依赖拉高至 `playwright>=1.64.1`，与 `camoufox 0.5.6–0.5.9` 的 `playwright<1.63` 直接互斥；`camoufox 0.5.6` 绑定本机缓存浏览器本体 | `camoufox` 发布支持 `playwright>=1.64` 的版本且本机重新拉取浏览器本体 | `uv pip compile` 同解 `--extra crawl --extra browser`、`uv run camoufox fetch`、`web_crawl` 与 `web_browser` 登录态烟测 + 同步 `test_repo_guards.py` |
 | `apple` extra (`mlx*`) | `mlx>=0.32`、`mlx-audio>=0.4.6`、`mlx-whisper>=0.4.3`、`mlx-lm>=0.31` | Apple Silicon 专用；`mlx-audio` 历史上存在 ADR-0002 解码绕行（现默认 Qwen3-TTS，见 ADR-0006），高版本可能连带提升 `transformers` | 需升级本地 MLX 推理栈时在 Apple Silicon 真机验证 | `uv sync --extra apple --extra dev` + 真实 TTS/ASR 片段合成与回读验证 |
 | `onnxruntime` | `>=1.28.0`（固定 `CPUExecutionProvider`） | `N4`：CoreML 分区实测输出偏差（CCIP 最大逐元素差 `1.12`）且部分图运行时报错 | 切 provider 前按新 provider 重标全部 `ccip_same/margin` | `uv run pytest -q tests/test_repo_guards.py`（`test_no_coreml_execution_provider_in_codebase`） |
-| `chrome-devtools-mcp` | `1.13.0`（`pipeline/agent/web_chrome.py` 钉死） | `npx` 供应链安全钉死，防远端静默拉取未审代码 | 人工审阅上游 release 变更并更新常量 | `uv run pytest -q tests/test_web_chrome.py` + 本机后台 Chrome 联调 |
+| `chrome-devtools-mcp` | `1.13.0`（`pipeline/agent/web_chrome.py` 钉死） | `npx` 供应链安全钉死，防远端静默拉取未审代码 | 人工审阅上游 release 变更并更新常量 | `uv run pytest -q tests/test_agent_chrome.py` + 本机后台 Chrome 联调 |
 
 ### Python 常规更新步骤
 

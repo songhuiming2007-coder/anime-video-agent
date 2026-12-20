@@ -727,8 +727,7 @@ def check(video: Path, plan: dict | None = None,
                          abs(vdur - want) < AV_DRIFT_MAX,
                          f"{basis} {want:.3f}s 成片 {vdur:.3f}s 差 {abs(vdur - want) * 1000:.0f}ms"))
     else:
-        out.append(Check("与排片一致", False,
-                         "跳过：没有 04-clips.approved.json", skipped=True))
+        out.append(Check.skip("与排片一致", "跳过：没有 04-clips.approved.json"))
 
     # 音视频两路并行扫描（2026-11-27 实证优化）：
     # 1. 音频侧必须加 `-vn`（此前漏传导致 loudnorm 与 silencedetect 各自全片软解 1080p 视频）；
@@ -888,7 +887,7 @@ def check(video: Path, plan: dict | None = None,
                                    load_subtitle_map(ep)))]
         if missing:
             for n in ("字幕无空段", "字幕不超宽", "字幕每卡一行", "字幕不超高"):
-                out.append(Check(n, False, "跳过：缺 " + "、".join(missing), skipped=True))
+                out.append(Check.skip(n, "跳过：缺 " + "、".join(missing)))
         else:
             out.extend(_subtitle_checks(items))
     else:
@@ -900,7 +899,7 @@ def check(video: Path, plan: dict | None = None,
             x for x, ok in (("04-clips.approved.json", plan),
                             ("03-audio/manifest.json", audio)) if not ok)
         for n in ("字幕无空段", "字幕不超宽", "字幕每卡一行", "字幕不超高"):
-            out.append(Check(n, False, why, skipped=True))
+            out.append(Check.skip(n, why))
     return out
 
 

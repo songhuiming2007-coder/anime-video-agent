@@ -239,3 +239,25 @@ class TestPersonalConfigsGitIsolation:
             capture_output=True, text=True, check=True,
         )
         assert ls_ex.stdout.strip() == rel_example, f"模板 {rel_example} 必须被 git 追踪"
+
+
+class TestZeroLocalConfigAndExampleCleanliness:
+    """AGENTS.md §一契约：无本地配置时默认路径可正常运行，且 `config/*.example.json` 零本机路径泄露。"""
+
+    def test_example_json_无本机路径泄露(self):
+        examples = sorted((paths.ROOT / "config").glob("*.example.json"))
+        assert examples, "缺少 config/*.example.json 模板"
+        for ex in examples:
+            raw = ex.read_text(encoding="utf-8")
+            assert isinstance(json.loads(raw), dict), f"{ex.name} 不是合法 JSON 对象"
+            assert "/Users/" not in raw, f"{ex.name} 泄露了 /Users/ 本机路径"
+            assert "/Volumes/" not in raw, f"{ex.name} 泄露了 /Volumes/ 外置盘路径"
+
+    def test_空配置目录下核心默认值读取不崩溃(self, conf_dir):
+        from pipeline import qc, shots, vindex
+
+        assert shots.shot_detector("AnyAnime") == "scdet"
+        assert vindex.presence_producer("AnyAnime") == "ccip"
+        assert qc.black_max_for_pool("AnyAnime") == qc.BLACK_MAX
+        assert paths.conf("video.crf", "18") == "18"
+        assert paths.conf("audio.lufs", -16.0) == -16.0

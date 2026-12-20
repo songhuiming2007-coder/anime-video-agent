@@ -385,3 +385,24 @@ def test_stop_not_found_and_proxy_guard_stale_zero_assignments_clean_store(tmp_p
         cli.interactive_cli_login(sessions_file=sf, cli_cmd=["/usr/bin/colab"])
     with pytest.raises(RuntimeError, match="非交互终端"):
         cli.interactive_drive_mount("ava-default", sessions_file=sf, cli_cmd=["/usr/bin/colab"])
+
+
+def test_colab_cli_subprocess_handles_non_utf8_bytes_without_crash(tmp_path: Path):
+    """D184 防回归：远端/CLI 输出含非法 UTF-8 字节流时，真实子进程必须安全解码而不抛 UnicodeDecodeError。"""
+    import sys
+
+    sf = tmp_path / "sessions.json"
+    fake_cli = tmp_path / "fake_colab.py"
+    fake_cli.write_text(
+        "import sys\n"
+        "sys.stdout.buffer.write(b'Signed in as: dev@example.com \\xff\\xfe\\n')\n"
+        "sys.stdout.buffer.flush()\n",
+        encoding="utf-8",
+    )
+    ok, label, info = cli.check_auth_status(
+        sessions_file=sf,
+        cli_cmd=[sys.executable, str(fake_cli)],
+    )
+    assert ok is True
+    assert label == "dev@example.com"
+    assert info is not None and info.get("email") == "dev@example.com"

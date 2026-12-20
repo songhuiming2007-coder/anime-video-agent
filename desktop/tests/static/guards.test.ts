@@ -18,6 +18,7 @@ import {
   newEpisodeFormViolations,
   rpcCallViolations,
   sessionLogViolations,
+  settingsWriteScopeViolations,
   inboundFrameOwners,
   keychainTemplateViolations,
   moduleSpecifiers,
@@ -86,6 +87,19 @@ describe("TG-2 fs 写类 API 只在 host/settings.ts", () => {
   it("真实源码", () => {
     const hits = files.filter((f) => f.rel !== "host/settings.ts").flatMap(fsWriteCalls);
     expect(hits).toEqual([]);
+  });
+  it("TG-2b host/settings.ts 自身写面受限于单次原子写 settings.json（正反例 + 真实源码）", () => {
+    const ok = `import * as fs from "node:fs"; export function save(p: string) { fs.writeFileSync(p + ".tmp", "{}", "utf-8"); fs.renameSync(p + ".tmp", p); }`;
+    expect(settingsWriteScopeViolations(src("host/settings.ts", ok))).toEqual([]);
+    const badExtraApi = `import * as fs from "node:fs"; fs.mkdirSync("/tmp/x");`;
+    expect(settingsWriteScopeViolations(src("host/settings.ts", badExtraApi))).toHaveLength(1);
+    const badDataPath = `import * as fs from "node:fs"; const p = "data/episodes/ep01"; fs.writeFileSync(p, "");`;
+    expect(settingsWriteScopeViolations(src("host/settings.ts", badDataPath))).toHaveLength(1);
+    const badDoubleWrite = `import * as fs from "node:fs"; fs.writeFileSync("a", ""); fs.writeFileSync("b", "");`;
+    expect(settingsWriteScopeViolations(src("host/settings.ts", badDoubleWrite))).toHaveLength(1);
+
+    const realSettings = files.find((f) => f.rel === "host/settings.ts")!;
+    expect(settingsWriteScopeViolations(realSettings)).toEqual([]);
   });
 });
 

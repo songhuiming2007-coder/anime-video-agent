@@ -495,3 +495,39 @@ export function keychainTemplateViolations(files: readonly SourceFile[]): string
   }
   return bad;
 }
+
+// ---------------- TG-2b：host/settings.ts 写面仅限原子写 settings.json（不碰 data/config） ----------------
+
+const SETTINGS_ALLOWED_WRITES = new Set(["writeFileSync", "renameSync"]);
+const SETTINGS_FORBIDDEN_PATH_TOKENS = /(?:^|\/)(?:data|episodes|config)(?:\/|$)/i;
+
+export function settingsWriteScopeViolations(f: SourceFile): string[] {
+  const bad: string[] = [];
+  const sf = parse(f);
+  let writeCount = 0;
+  let renameCount = 0;
+  visit(sf, (n) => {
+    if (ts.isCallExpression(n)) {
+      const callee = n.expression;
+      const name = ts.isPropertyAccessExpression(callee)
+        ? callee.name.text
+        : ts.isIdentifier(callee)
+          ? callee.text
+          : null;
+      if (name && FS_WRITE.has(name)) {
+        if (!SETTINGS_ALLOWED_WRITES.has(name)) {
+          bad.push(`${f.rel}: settings.ts 禁止额外写 API ${name}`);
+        } else if (name === "writeFileSync") {
+          writeCount += 1;
+        } else if (name === "renameSync") {
+          renameCount += 1;
+        }
+      }
+    } else if (ts.isStringLiteralLike(n) && SETTINGS_FORBIDDEN_PATH_TOKENS.test(n.text)) {
+      bad.push(`${f.rel}: settings.ts 禁止引用仓库数据/配置路径字面量 ${JSON.stringify(n.text)}`);
+    }
+  });
+  if (writeCount > 1) bad.push(`${f.rel}: settings.ts 仅允许 1 处 writeFileSync（实得 ${writeCount}）`);
+  if (renameCount > 1) bad.push(`${f.rel}: settings.ts 仅允许 1 处 renameSync（实得 ${renameCount}）`);
+  return bad;
+}
