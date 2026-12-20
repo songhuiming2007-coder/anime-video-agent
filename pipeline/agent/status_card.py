@@ -231,7 +231,7 @@ def build_idea_card() -> str:
         "[状态卡]\n"
         "模式: 选题会话（无期） | scope: idea | 期目录: 无（写期文件前须先建期）\n"
         "读域: data/library/ 与跨期 read_status\n"
-        "产出落盘: 定稿后在桌面端点「＋ 新建一期」或终端运行 ava new <期名> --from-idea，可将选题讨论带入新期"
+        "产出落盘: 定稿后调用 create_episode 弹人审卡建期并原地转正（禁经 bash 跑 ava new）；也可在桌面端点「＋ 新建一期」"
     )
 
 

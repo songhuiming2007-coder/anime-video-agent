@@ -294,26 +294,26 @@ MUTATIONS: list[dict] = [
              '            return 0\n'
              '        return run_agent_loop(None, scope_mode="idea")')},
     {"id": "M26", "guard": "idea 回合 ep_dir=None 绝不传入真实期目录", "file": CLI,
-     "old": ('            outcome = _dispatch_agent_turn(\n'
-             '                line,\n'
-             '                sub_messages,\n'
-             '                None,\n'
-             '                "idea",\n'
-             '                None,\n'
-             '                extra_prompt=extra_prompt,\n'
-             '                root=root,\n'
-             '                tracker=tracker,\n'
-             '            )'),
-     "new": ('            outcome = _dispatch_agent_turn(\n'
-             '                line,\n'
-             '                sub_messages,\n'
-             '                paths.ROOT / "data" / "episodes" / "01-smoke",\n'
-             '                "idea",\n'
-             '                None,\n'
-             '                extra_prompt=extra_prompt,\n'
-             '                root=root,\n'
-             '                tracker=tracker,\n'
-             '            )')},
+     "old": ('                outcome = _dispatch_agent_turn(\n'
+             '                    line,\n'
+             '                    sub_messages,\n'
+             '                    None,\n'
+             '                    "idea",\n'
+             '                    None,\n'
+             '                    extra_prompt=extra_prompt,\n'
+             '                    root=root,\n'
+             '                    tracker=tracker,\n'
+             '                )'),
+     "new": ('                outcome = _dispatch_agent_turn(\n'
+             '                    line,\n'
+             '                    sub_messages,\n'
+             '                    paths.ROOT / "data" / "episodes" / "01-smoke",\n'
+             '                    "idea",\n'
+             '                    None,\n'
+             '                    extra_prompt=extra_prompt,\n'
+             '                    root=root,\n'
+             '                    tracker=tracker,\n'
+             '                )')},
     {"id": "M27a1", "guard": "select prompt 文案引用 IDEA_KEYWORD（防词表漂移）", "file": CLI,
      "old": '        prompt = f"请选择期目录 [回车默认选 1: {first_label}, {IDEA_KEYWORD}=选题会话]（q 退出）: "',
      "new": '        prompt = f"请选择期目录 [回车默认选 1: {first_label}, idea_drift=选题会话]（q 退出）: "'},
@@ -351,7 +351,7 @@ MUTATIONS: list[dict] = [
     {"id": "M28", "guard": "config/agent/scopes/idea.md 保留期名由人拍板条款", "file": IDEA_DOC,
      "old": '**期名由人拍板，模型只出候选**',
      "new": '模型代为敲定期名'},
-    # M29 于 D42（Spec 18 §3.5）随「产出落盘」行文案改锚，守护语义不变
+    # M29 于 ADR-0033（2026-12-20）随「产出落盘」行改锚（引导 create_episode 弹卡原地转正），守护语义不变
     {"id": "M29", "guard": "build_idea_card 纯静态卡（不注入期名或外来状态卡）", "file": CARD,
      "old": ('def build_idea_card() -> str:\n'
              '    """构建无期选题会话（idea scope）的静态状态卡（纯函数，目标 ≤ 400 字符）。"""\n'
@@ -359,7 +359,7 @@ MUTATIONS: list[dict] = [
              '        "[状态卡]\\n"\n'
              '        "模式: 选题会话（无期） | scope: idea | 期目录: 无（写期文件前须先建期）\\n"\n'
              '        "读域: data/library/ 与跨期 read_status\\n"\n'
-             '        "产出落盘: 定稿后在桌面端点「＋ 新建一期」或终端运行 ava new <期名> --from-idea，可将选题讨论带入新期"\n'
+             '        "产出落盘: 定稿后调用 create_episode 弹人审卡建期并原地转正（禁经 bash 跑 ava new）；也可在桌面端点「＋ 新建一期」"\n'
              '    )'),
      "new": ('def build_idea_card() -> str:\n'
              '    """构建无期选题会话（idea scope）的静态状态卡（纯函数，目标 ≤ 400 字符）。"""\n'
@@ -1068,12 +1068,12 @@ MUTATIONS: list[dict] = [
      "new": '        if "v" in frame and (frame.get("v") != PROTOCOL_VERSION or isinstance(frame.get("v"), bool)):  # MUT-61\n'},
     {"id": "S9-MUT-62", "guard": "idea 会话照常开回合（不回 E_NO_EPISODE）", "file": PROTO,
      "old": ('            if kind == "user_message":\n'
-             '                # idea 会话（--idea）照样开回合'),
+             '                exit_code = _run_turn(host, writer, slots, messages, tracker, ep_dir, frame, rid)'),
      "new": ('            if kind == "user_message":\n'
              '                if ep_dir is None:  # MUT-62\n'
              '                    writer.send({"t": "error", "code": "E_NO_EPISODE", "message": "本会话没有期目录，不能开对话轮", "rid": rid})\n'
              '                    continue\n'
-             '                # idea 会话（--idea）照样开回合')},
+             '                exit_code = _run_turn(host, writer, slots, messages, tracker, ep_dir, frame, rid)')},
 
     # ---- MUT-A1～A11：D43 / Spec 17（所有模式开放全部工具，2026-10-08 施工登记）----
     # 指定杀手均指 tests/test_d43_all_scopes.py 及改写后的既有用例；逐条复跑见 Spec 17 §11 回填表。

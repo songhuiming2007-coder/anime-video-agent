@@ -32,7 +32,7 @@
 | 质量与判据系统权威定义 | [`dev/STANDARD.md`](dev/STANDARD.md) | 每条判据的「为什么」与违反程序（非执行手册） |
 | 代码架构与模块导航 | [`dev/ARCHITECTURE.md`](dev/ARCHITECTURE.md) | 顶层边界、深模块子包 DAG、全量模块地图、跨端协议与防反弹守卫速查 |
 | 依赖升级与向前适配规程 | [`dev/DEPENDENCY-SOP.md`](dev/DEPENDENCY-SOP.md) | 依赖分层契约、阻塞解除条件、二进制能力探测与防回归入口 |
-| 架构决策记录 | [`dev/adr/`](dev/adr/) | 32 项架构决策、推翻条件与论证证据 |
+| 架构决策记录 | [`dev/adr/`](dev/adr/) | 33 项架构决策、推翻条件与论证证据 |
 | 全量踩坑论证与历史背景详注 | [`dev/postmortems/workflow-history.md`](dev/postmortems/workflow-history.md) | 包含 Phase 0 完整参数、历史事故与个案分析 |
 | 活跃问题单 | [`dev/issues/README.md`](dev/issues/README.md) | 待解决系统性缺陷与卡点 |
 | 可执行施工图 | [`dev/plans/README.md`](dev/plans/README.md) | 阶段性架构重构方案 |
