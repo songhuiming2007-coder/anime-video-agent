@@ -61,6 +61,9 @@ class TestBashGuards:
         'echo "ava new 2026-12-20-x" | sh',
         'bash <<< "ava new 2026-12-20-x"',
         "python3 - <<EOF\nfrom pipeline.agent import cli\ncli.create_new_episode('2026-12-20-x')\nEOF",
+        "python3 - <<EOF\nfrom pipeline.agent import cli\ncli.create_new_episode('2026-12-20-x')",
+        'echo "1 << 2"\nava new 2026-12-20-x',
+        "cat <<UNCLOSED\nava new 2026-12-20-x",
         "echo hi && ava new 2026-12-20-test",
     ])
     def test_建期命令行一律命中且不开放本会话自动放行(self, cmd: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -98,6 +101,7 @@ class TestBashGuards:
         'grep -rn "from-idea" .',
         "cat data/episodes/../../pipeline/agent/cli.py",
         "cat pipeline/__pycache__/../agent/cli.py",
+        'python3 -c "print(1 << 4)"\ncat pipeline/agent/cli.py',
     ])
     def test_读取引擎源码命中且不开放本会话自动放行(self, cmd: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         root = make_agent_root(tmp_path / "repo", "http://127.0.0.1:9/v1")

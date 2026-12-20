@@ -41,7 +41,6 @@ _REDIR_OP_ONLY = re.compile(r"^(?:\d*>>?|\d*<|&>>?)$")
 _REDIR_WITH_TARGET = re.compile(r"^(?:\d*>>?|\d*<|&>>?)\S+")
 _CMD_SUBST_BACKTICK = re.compile(r"`([^`\n]+)`")
 _CMD_SUBST_DOLLAR = re.compile(r"\$\(([^()]+)\)")
-_HEREDOC_OP_RE = re.compile(r"(?<!<)<<(?!<)(-?)\s*(?:(['\"])([^\s'\"]+)\2|([^\s'\"<>;&|()]+))")
 
 _PY_CREATE_CALL_RE = re.compile(
     r"\b(?:create_new_episode|create_episode_dir_only|create_new_project|"
@@ -90,8 +89,93 @@ _GIT_SOURCE_READ_SUBCMDS = frozenset({
 })
 
 
+def _unquoted_heredoc_ops(line: str) -> list[tuple[bool, str]]:
+    """提取行内不在单/双引号中的 `<<` / `<<-` heredoc 操作符及去引号定界符（忽略 `<<<` 与引号字面量）。"""
+    ops: list[tuple[bool, str]] = []
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            i += 1
+            continue
+        if ch == "#" and (i == 0 or line[i - 1] in " \t;&|("):
+            break
+        if ch == "<" and i + 1 < n and line[i + 1] == "<":
+            if i + 2 < n and line[i + 2] == "<":
+                i += 3  # herestring `<<<`
+                continue
+            j = i + 2
+            strip_tabs = j < n and line[j] == "-"
+            if strip_tabs:
+                j += 1
+            while j < n and line[j] in " \t":
+                j += 1
+            delim_chars: list[str] = []
+            q: str | None = None
+            while j < n:
+                c = line[j]
+                if q is not None:
+                    if c == "\\" and q == '"' and j + 1 < n:
+                        delim_chars.append(line[j + 1])
+                        j += 2
+                        continue
+                    if c == q:
+                        q = None
+                        j += 1
+                        continue
+                    delim_chars.append(c)
+                    j += 1
+                    continue
+                if c in " \t;&|()<>":
+                    break
+                if c in ("'", '"'):
+                    q = c
+                    j += 1
+                    continue
+                if c == "\\" and j + 1 < n:
+                    delim_chars.append(line[j + 1])
+                    j += 2
+                    continue
+                delim_chars.append(c)
+                j += 1
+            delim = "".join(delim_chars)
+            if delim:
+                ops.append((strip_tabs, delim))
+            i = j
+            continue
+        i += 1
+    return ops
+
+
 def _extract_heredocs(command: str) -> tuple[str, list[tuple[str, str]]]:
-    """剥离 heredoc 正文（防引号干扰 shlex），并返回 `(header_line, body)` 供解释器检测。"""
+    """剥离已闭合 heredoc 正文（防引号干扰 shlex），并返回 `(header_line, body)` 供解释器检测。
+
+    若未找到闭合定界符行，绝不吞掉后续命令行（保留在 `out_lines` 继续扫描），同时仍向解释器检查器提供正文副本。
+    """
     lines = command.splitlines()
     out_lines: list[str] = []
     heredocs: list[tuple[str, str]] = []
@@ -99,22 +183,23 @@ def _extract_heredocs(command: str) -> tuple[str, list[tuple[str, str]]]:
     while i < len(lines):
         line = lines[i]
         out_lines.append(line)
-        matches = list(_HEREDOC_OP_RE.finditer(line))
+        ops = _unquoted_heredoc_ops(line)
         i += 1
-        for m in matches:
-            strip_tabs = m.group(1) == "-"
-            delim = m.group(3) or m.group(4) or ""
-            if not delim:
-                continue
+        for strip_tabs, delim in ops:
             body_lines: list[str] = []
-            while i < len(lines):
-                cand = lines[i].lstrip("\t") if strip_tabs else lines[i]
+            j = i
+            closed = False
+            while j < len(lines):
+                cand = lines[j].lstrip("\t") if strip_tabs else lines[j]
                 if cand == delim:
-                    i += 1
+                    j += 1
+                    closed = True
                     break
-                body_lines.append(lines[i])
-                i += 1
+                body_lines.append(lines[j])
+                j += 1
             heredocs.append((line, "\n".join(body_lines)))
+            if closed:
+                i = j
     return "\n".join(out_lines), heredocs
 
 
