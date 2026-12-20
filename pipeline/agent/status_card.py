@@ -943,6 +943,9 @@ def render_approval_card(
     args = dict(args or {})
     argv_list = list(argv) if argv is not None else []
 
+    if name == "create_episode":
+        from pipeline.agent.idea_ops import render_create_episode_card
+        return render_create_episode_card(args)
     if name == "write_memory":
         lines = [
             "┌─ 记忆写入审批 ──────────────────────────────────",
@@ -950,8 +953,7 @@ def render_approval_card(
             "│ 危险标记: [跨期记忆] 批准后写入跨期记忆，影响后续会话——请确认下方全文",
         ]
         for raw in memory_preview or []:
-            for piece in str(raw).split("\n"):
-                lines.append(f"│ {piece}")
+            lines.extend(f"│ {piece}" for piece in str(raw).split("\n"))
         lines.append("└─ 执行? [y/N]: ")
         return "\n".join(lines)
 

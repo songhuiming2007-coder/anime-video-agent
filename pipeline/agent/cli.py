@@ -2405,13 +2405,9 @@ def _run_agent_loop_body(
         host.lease = lease
         host.log_dir = lease.ep_dir
 
-        print("\n" + "=" * 68)
-        print("  ava 选题会话（idea scope · 无期目录）")
-        print("  - 无期目录：写期文件前请先运行 'ava new <期名>' 建期")
-        print("  - 可通过 read_status 查看既有期状态，或通过 search_notes 查阅番剧笔记")
-        print("  - 会话记录保存在库级（data/_idea/），退出后再进可继续")
-        print("  - 讨论定稿后退出本会话，运行 'ava new <期名> --from-idea' 建期并带入本次讨论")
-        print("=" * 68)
+        from pipeline.agent.idea_ops import idea_repl_banner
+
+        print(idea_repl_banner())
 
         from pipeline.agent.assembly import SessionContextTracker, assemble_resident_prompt
 
@@ -2422,39 +2418,44 @@ def _run_agent_loop_body(
         host.bind_main(sub_messages)
         state = resume_idea(host)
         if state is not None and state["status"] == "resumed":
-            sub_messages.append({
-                "role": "system",
-                "content": tracker.get_initial_system_prompt(),
-            })
+            sub_messages.append({"role": "system", "content": tracker.get_initial_system_prompt()})
             sub_messages.extend(state.get("messages") or [])
-            print(f"[会话] 已恢复选题会话 {str(state.get('sid', ''))[:8]}，"
-                  f"重放 {len(state.get('messages') or [])} 条消息。")
+            print(f"[会话] 已恢复选题会话 {str(state.get('sid', ''))[:8]}，重放 {len(state.get('messages') or [])} 条消息。")
         elif state is not None:
             print(f"[会话] 选题会话记录无法恢复（{state['status']}），本次开新会话。")
         while True:
+            cur_ep = host.ep_dir
+            cur_scope = "creative" if cur_ep is not None else "idea"
+            prompt_str = f"\nava [{cur_ep.name}] ({cur_scope}) > " if cur_ep is not None else "\nava [选题] (idea) > "
             try:
-                line = input("\nava [选题] (idea) > ").strip()
+                line = input(prompt_str).strip()
             except (EOFError, KeyboardInterrupt):
-                print("\n[退出 idea 模式]")
+                print(f"\n[退出 {cur_scope} 模式]")
                 return 0
             if not line:
                 continue
             if line in ("/quit", "/exit", "quit", "exit", "/done"):
-                print("[退出 idea 模式]")
+                print(f"[退出 {cur_scope} 模式]")
                 return 0
-            if line.startswith("/") and _handle_submode_slash(line, sub_messages, tracker, None, "idea", root=root):
+            if line.startswith("/") and _handle_submode_slash(line, sub_messages, tracker, cur_ep, cur_scope, root=root):
                 continue
 
-            outcome = _dispatch_agent_turn(
-                line,
-                sub_messages,
-                None,
-                "idea",
-                None,
-                extra_prompt=extra_prompt,
-                root=root,
-                tracker=tracker,
-            )
+            if cur_ep is None:
+                outcome = _dispatch_agent_turn(
+                    line,
+                    sub_messages,
+                    None,
+                    "idea",
+                    None,
+                    extra_prompt=extra_prompt,
+                    root=root,
+                    tracker=tracker,
+                )
+            else:
+                outcome = _dispatch_agent_turn(
+                    line, sub_messages, cur_ep, cur_scope, inspect_episode(cur_ep),
+                    extra_prompt=extra_prompt, root=root, tracker=tracker,
+                )
             if outcome.get("stopped") == "degraded":
                 return 0
 

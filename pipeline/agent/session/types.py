@@ -14,7 +14,17 @@ REQUEST_ID_BYTES = 16
 # 临界区工具（§2.2 第 3 条）：显式字面量，TG-5 比对它与「side_effect 为真的工具 − run_pipeline」。
 # Spec 12：cover_edit 不标 side_effect（fail-closed 弹卡）→ 必须同步进临界区。ADR-0028：write_note 同理。
 CRITICAL_TOOLS = frozenset(
-    {"write_episode_file", "acquire_propose", "write_memory", "browser", "chrome", "cover_edit", "write_note", "fact_add"}
+    {
+        "write_episode_file",
+        "acquire_propose",
+        "write_memory",
+        "browser",
+        "chrome",
+        "cover_edit",
+        "write_note",
+        "fact_add",
+        "create_episode",
+    }
 )
 
 # ADR-0030 决策 5：卡片答复「本会话都批准」——批准本次，并让本会话进程内同类（同 allow_key）此后免卡

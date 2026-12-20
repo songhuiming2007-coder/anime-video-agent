@@ -31,6 +31,8 @@ export const OUT_TYPES = [
   "model_config",
   // 重构：单一权威运行态事件流（瞬态槽位，不进 entries[] 历史缓冲）
   "activity",
+  // ADR-0033：选题会话经 create_episode 审批卡原地建期并转正，通知宿主重键会话、刷新侧栏并切期
+  "episode_bound",
 ] as const;
 
 export type OutType = (typeof OUT_TYPES)[number];
@@ -191,6 +193,13 @@ export const REQUIRED: Record<OutType, Record<string, readonly Kind[]>> = {
     phase: ["string"],
     step: ["number"],
     since_ms: ["number"],
+  },
+  episode_bound: {
+    episode: ["string"],
+    session_kind: ["string"],
+    scope: ["string"],
+    migrated: ["boolean"],
+    messages: ["number"],
   },
 };
 

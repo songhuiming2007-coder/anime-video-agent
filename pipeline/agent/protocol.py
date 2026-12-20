@@ -1,20 +1,8 @@
 """stdio 会话协议适配器（Spec 9 §2.1、§3、§4.4）。
 
-host spawn 一个长驻子进程，一进程一期，**不开端口**：入站一行一个 JSON（`\n` 结尾），
-出站同样。终端接 `input()`，这里接 `FrameReader`；人的答复只从这两条线进来（§2.4.2）。
-
-## 四条纪律
-
-1. **fd 隔离先于 import `pipeline.*`**（§2.1，🔵-11）：`proto_out = dup(1)`、
-   `os.dup2(2, 1)`（C 层写 fd 1 与继承 fd 1 的子进程全进 stderr）、`os.dup2(/dev/null, 0)`
-   （`input()` 与继承 stdin 的子进程读到 EOF）。TTY 检查必须在 dup2 之前做，否则永远为假。
-2. **出站走独立写线程**（🟡-2）：所有帧（含 `log`）进无界队列，写线程对 `proto_out`
-   循环 `os.write` 直到整帧写完；主线程只入队，不会把帧写一半就被中断撕裂（MUT-38）。
-   EPIPE/EBADF → 标记 host 已断，此后静默丢弃出站帧，不抛给主线程。
-3. **答复只从 `_deliver_answer` 进来**（全仓唯一投递点，TK-6 AST 断言）：
-   请求号 `secrets.token_hex(16)`，只在出站帧与会话记录里出现，从不进 `messages`。
-4. **EOF / `shutdown` / SIGTERM 一律不当作批准**：EOF 与 shutdown 中断当前回合后退出 0；
-   SIGTERM 中断 + 跳过收尾（§2.2 第 5 条）。
+host spawn 长驻子进程（一进程一期、不开端口）：入站/出站每行一个 JSON。
+纪律：1) fd 隔离先于 import `pipeline.*`；2) 出站走独立写线程（MUT-38）；
+3) 答复只经 `_deliver_answer`（TK-6）；4) EOF/`shutdown`/SIGTERM 一律不当作批准。
 """
 
 from __future__ import annotations
@@ -509,43 +497,37 @@ class ProtocolChannel:
                 **({"step": int(step)} if isinstance(step, int) and not isinstance(step, bool) else {}),
             })
         elif kind == "thinking_delta":
-            # D173：流式思考增量帧，模型思考期间实时推上屏
             text = str(payload.get("text", ""))
             if text:
                 step = payload.get("step")
-                self.writer.send({
-                    "t": "thinking_delta",
-                    "turn_id": str(payload.get("turn_id") or self.slots.get("turn_id") or ""),
-                    "text": text,
-                    **({"step": int(step)} if isinstance(step, int) and not isinstance(step, bool) else {}),
-                })
+                extra = {"step": int(step)} if isinstance(step, int) and not isinstance(step, bool) else {}
+                self.writer.send({"t": "thinking_delta", "turn_id": str(payload.get("turn_id") or self.slots.get("turn_id") or ""), "text": text, **extra})
         elif kind == "thinking":
-            # D173：定型思考帧，取代同步骤的 thinking_delta，与历史回放 role="thinking" 同构
             text = str(payload.get("text", ""))
             if text:
                 step = payload.get("step")
-                self.writer.send({
-                    "t": "thinking",
-                    "turn_id": str(payload.get("turn_id") or self.slots.get("turn_id") or ""),
-                    "text": text,
-                    **({"step": int(step)} if isinstance(step, int) and not isinstance(step, bool) else {}),
-                })
+                extra = {"step": int(step)} if isinstance(step, int) and not isinstance(step, bool) else {}
+                self.writer.send({"t": "thinking", "turn_id": str(payload.get("turn_id") or self.slots.get("turn_id") or ""), "text": text, **extra})
         elif kind == "assistant_delta":
-            # 流式正文增量帧：模型生成期间实时推上屏，消除长回复全量阻塞黑屏
             text = str(payload.get("text", ""))
             if text:
                 step = payload.get("step")
-                self.writer.send({
-                    "t": "assistant_delta",
-                    "turn_id": str(payload.get("turn_id") or self.slots.get("turn_id") or ""),
-                    "text": text,
-                    **({"step": int(step)} if isinstance(step, int) and not isinstance(step, bool) else {}),
-                })
+                extra = {"step": int(step)} if isinstance(step, int) and not isinstance(step, bool) else {}
+                self.writer.send({"t": "assistant_delta", "turn_id": str(payload.get("turn_id") or self.slots.get("turn_id") or ""), "text": text, **extra})
         elif kind == "activity":
             act = _build_activity_frame(payload, str(self.slots.get("turn_id") or ""))
             if act is not None:
                 self.slots["current_step"] = act["step"]
                 self.writer.send(act)
+        elif kind == "episode_bound":
+            self.writer.send({
+                "t": "episode_bound",
+                "episode": str(payload.get("episode") or ""),
+                "session_kind": str(payload.get("session_kind") or "episode"),
+                "scope": str(payload.get("scope") or "creative"),
+                "migrated": bool(payload.get("migrated")),
+                "messages": int(payload.get("messages") or 0),
+            })
         # "echo" / "card"：终端专用，协议下由 tool 帧的 summary 与 request 帧承担
 
     # ---- 人审 ----
@@ -1042,9 +1024,9 @@ def main(argv: list[str] | None = None) -> int:
                 exit_code = _run_compact_turn(host, writer, slots, messages, tracker, ep_dir, rid)
                 continue
             if kind == "user_message":
-                # idea 会话（--idea）照样开回合：scope 固定 idea、无期目录（写期文件前须先建期）、落库级 data/_idea（Spec 18 §3.1）。
-                # M9 真实联调前这里回 E_NO_EPISODE——§3.1 的 user_message 错误表里没有它，桌面端「选题」对话因此开不了回合。
                 exit_code = _run_turn(host, writer, slots, messages, tracker, ep_dir, frame, rid)
+                if host.ep_dir is not None and ep_dir != host.ep_dir:
+                    ep_dir, lease = host.ep_dir, host.lease
                 if slots["eof"]:
                     writer.send({"t": "bye", "reason": "eof"})
                     break
@@ -1737,7 +1719,7 @@ def _run_turn(host, writer, slots, messages, tracker, ep_dir, frame, rid) -> int
     session = host.session(persist=True, scope_mode=scope)
     # D79：本回合的排队消息出口（工具循环在工具批之后取）与送达通知
     host.steer_source = lambda: _resolve_steer_items(
-        _take_steer(slots), repo_root=host.root, ep_dir=ep_dir, writer=writer,
+        _take_steer(slots), repo_root=host.root, ep_dir=host.ep_dir, writer=writer,
     )
     host.on_steer_delivered = lambda ids: writer.send(
         {"t": "steer_delivered", "turn_id": turn_id, "ids": list(ids)}
@@ -1768,6 +1750,11 @@ def _run_turn(host, writer, slots, messages, tracker, ep_dir, frame, rid) -> int
             # 中断 / 出错 / 检查点停：没送出去的消息退回输入框（Pi：abort 把排队还给编辑器）
             writer.send({"t": "steer_returned", "items": leftovers})
 
+    if ep_dir is None and host.ep_dir is not None:
+        ep_dir = host.ep_dir
+        idea = False
+        status = inspect_episode(ep_dir)
+        scope = "creative"
     final = outcome.get("final") or {}
     text = str(final.get("content") or "")
     final_step = int(outcome.get("final_step") or outcome.get("llm_calls") or 1)

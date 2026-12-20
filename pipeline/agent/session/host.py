@@ -175,6 +175,12 @@ class SessionHost:
         if self._main is not None:
             self._main.set_scope_override(value)
 
+    def graduate_to_episode(self, ep_dir: Path | str, *, root: Path | None = None) -> dict[str, Any]:
+        """ADR-0033：选题会话建期后原地将宿主绑定、租约与 presence 切入新期。"""
+        from pipeline.agent.idea_ops import graduate_host_to_episode
+
+        return graduate_host_to_episode(self, Path(ep_dir), root=root)
+
     # ---- 分派 ----
 
     def dispatch(

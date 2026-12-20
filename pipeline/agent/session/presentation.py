@@ -290,6 +290,7 @@ def tool_summary(
         "read_status": "episode",
         "web_search": "query",
         "web_fetch": "url",
+        "create_episode": "name",
         "list_episodes": None,
     }
     if name == "read_artifact":
@@ -803,6 +804,11 @@ def tool_result_preview(
         card = str(res.get("card") or "")
         if card.strip():
             preview = _clip_preview(card, keep="start")
+    elif name == "create_episode":
+        ep = str(res.get("episode") or "").strip()
+        if ep:
+            meta = f"{ep} · 已迁入对话" if res.get("migrated") else ep
+        preview = _clip_preview(str(res.get("topic_path") or ""), keep="start") or None
     elif name == "list_episodes":
         eps = res.get("episodes") if isinstance(res.get("episodes"), list) else []
         projs = res.get("projects") if isinstance(res.get("projects"), list) else []

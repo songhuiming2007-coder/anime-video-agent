@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Sequence
 
 from pipeline import align, paths
+from pipeline.agent.idea_ops import CREATE_EPISODE_SCHEMA, tool_create_episode
 
 # 期文件写入白名单（§2.4）。D43 / Spec 17（ADR-0027）：所有模式开放全部工具，
 # 白名单不再按 scope 收窄——任何模式可写这三份。审卡：01-topic.md、07-titles.md 每次弹卡；
@@ -303,9 +304,7 @@ def _strip_cloud_flags_all(
         norm_kind = "provider" if kind in ("provider", "provider_abbr") else "slot"
         if norm_kind == "provider":
             if strict and val not in VALID_CLOUD_PROVIDERS:
-                raise ValueError(
-                    f"--provider 值非法: {val!r}（可选: {', '.join(VALID_CLOUD_PROVIDERS)}）"
-                )
+                raise ValueError(f"--provider 值非法: {val!r}（可选: {', '.join(VALID_CLOUD_PROVIDERS)}）")
             provider = val
         else:
             if strict:
@@ -1625,6 +1624,7 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
             "additionalProperties": False,
         },
     },
+    "create_episode": CREATE_EPISODE_SCHEMA,
 }
 
 
@@ -3370,6 +3370,7 @@ _TOOL_IMPLS: dict[str, Callable[[dict[str, Any], ToolContext], Any]] = {
     "bash": _tool_bash,
     "view_image": _tool_view_image,
     "fact_add": _tool_fact_add,
+    "create_episode": tool_create_episode,
 }
 
 
@@ -3413,8 +3414,6 @@ def execute_tool(name: str, args: dict[str, Any] | None, ctx: ToolContext) -> di
 def secret_values(root: Path | None = None) -> list[str]:
     """公开入口：返回已知密钥值列表（转发至 `_secret_values` 保持既有测试注入兼容）。"""
     return _secret_values(root)
-
-
 
 
 def run_pipeline(

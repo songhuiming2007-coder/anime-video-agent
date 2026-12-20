@@ -941,6 +941,7 @@ class AgentSession:
             status=status, root=root, origin="model", turn_id=turn_id,
             draft_writes_this_turn=self._draft_writes,
             session_kind=self.host.session_kind, project_dir=self.host.project_dir,
+            session_id=self.host.sid,
         )
         is_draft_write = (
             name == "write_episode_file" and str(args.get("filename", "")) == DRAFT_FILENAME
@@ -1014,8 +1015,11 @@ class AgentSession:
         if approved:
             if is_draft_write:
                 self._draft_writes = 0  # 人看过超限卡并放行：再给一个免卡额度
-            # D81 §4.4：卡上绑定只走人在卡上批准的这一支（session_allow / card_free / approve_cb 一律不带）
-            return Decision(ok=True, provenance="human", bind=verdict.bind)
+            # D81 §4.4 / ADR-0033：卡上绑定只走人在卡上批准的这一支；create_episode 允许人在卡上改期名
+            bind = verdict.bind
+            if name == "create_episode" and answer.feedback and answer.feedback.strip():
+                bind = {**(verdict.bind or {}), "episode_name": answer.feedback.strip()}
+            return Decision(ok=True, provenance="human", bind=bind)
         self.channel.show("stdout", {"text": "[CANCEL] 已取消执行"})
         return Decision(
             ok=False, provenance="human",
@@ -1036,6 +1040,8 @@ class AgentSession:
     # ---- 提议后核对钩子（S6-R1 / §2.4.4；D100 起核对、不下载） ----
 
     def _post_execute(self, name: str, args: dict[str, Any], outcome: dict[str, Any]) -> dict[str, Any]:
+        if name == "create_episode" and outcome.get("ok"):
+            return self._graduate_after_create_episode(outcome)
         if name != "acquire_propose" or not outcome.get("ok"):
             return outcome
         try:
@@ -1052,6 +1058,27 @@ class AgentSession:
         if review:
             outcome = {**outcome, "result": {**(outcome.get("result") or {}), "review": review}}
         return outcome
+
+    def _graduate_after_create_episode(self, outcome: dict[str, Any]) -> dict[str, Any]:
+        """ADR-0033：建期成功后在延迟区内原地转正宿主与会话上下文，并通知通道切期。"""
+        from pipeline.agent.idea_ops import graduate_session_after_create
+
+        with self.interrupt.defer():
+            merged, ep_dir = graduate_session_after_create(
+                host=self.host,
+                tracker=self._tracker,
+                messages=self.messages,
+                channel=self.channel,
+                root=self._root,
+                extra_prompt=self.extra_prompt,
+                outcome=outcome,
+            )
+            if ep_dir is not None:
+                self._ep_dir = ep_dir
+                self._scope = "creative"
+                self._scope_override = None
+                self.scope_mode = "creative"
+        return merged
 
     def _check_batch(self, urls: list[str]) -> dict[str, Any] | None:
         """D100：对**本次输入**里、在清单中且不在台账的候选跑一次 `acquire check`，把机器表挂进工具结果。

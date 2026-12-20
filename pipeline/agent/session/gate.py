@@ -127,6 +127,7 @@ def review_tool_call(
     draft_writes_this_turn: int = 0,
     session_kind: str = "episode",
     project_dir: Path | None = None,
+    session_id: str | None = None,
 ) -> types.ToolVerdict:
     """工具审查（原 `cli._default_approve` 的确定性部分，Spec 9 §2.4.2/§2.6）。
 
@@ -170,6 +171,25 @@ def review_tool_call(
     # D81 §4.2（红队 R-3）：企划会话的期目录绑定是企划目录，卷级操作不落到默认分支（封面 / 抓取提案不写进母目录）
     if session_kind == "project" and name in PROJECT_VOLUME_ONLY_TOOLS:
         return types.ToolVerdict("reject", reason=PROJECT_VOLUME_ONLY_MESSAGE.format(tool=name))
+
+    if name == "create_episode":
+        from pipeline.agent.idea_ops import precheck_create_episode
+
+        proposed = str(args.get("name") or "").strip()
+        err = precheck_create_episode(
+            proposed, ep_dir=ep_dir, session_kind=session_kind, root=root, self_sid=session_id
+        )
+        if err is not None:
+            return types.ToolVerdict("reject", reason=err)
+        return types.ToolVerdict(
+            "ask",
+            request=_tool_request(
+                name, args, None, ep_dir, status, None, turn_id,
+                session_allow=False, root=root,
+            ),
+            allow_key=None,
+            bind={"episode_name": proposed},
+        )
 
     argv: list[str] | None = None
     if name == "run_pipeline":
@@ -537,6 +557,7 @@ def _target_of(memory_plan: Any, argv: list[str] | None, args: dict[str, Any]) -
 
     return str(
         args.get("filename", "")
+        or args.get("name", "")
         or args.get("command", "")
         or args.get("url", "")
         or candidates_brief(args.get("candidates"))

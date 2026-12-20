@@ -341,3 +341,240 @@ def attach_idea_cli(args: list[str], *, root: Path | None = None) -> int:
     if not migrated:
         print("[INFO] 没有可迁入的选题会话记录。")
     return 0
+
+
+# ---------------------------------------------------------------------------
+# create_episode 一等工具（ADR-0033）与会话原地转正
+# ---------------------------------------------------------------------------
+
+CREATE_EPISODE_SCHEMA: dict[str, Any] = {
+    "name": "create_episode",
+    "side_effect": True,
+    "adr": "ADR-0033",
+    "description": (
+        "仅在无期选题会话（idea）定稿后使用：发起人审卡建新普通期，批准后创建期目录与初始 01-topic.md，"
+        "并将当前选题对话原地转正迁入新期（随后可在同回合直接 write_episode_file 落 01-topic.md）。"
+        "严禁改用 bash 跑 ava new；期名由人在卡上确认或微调。"
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "name": {
+                "type": "string",
+                "description": "建议的普通期目录全名（格式 YYYY-MM-DD-<番>-<标题>，不含路径分隔符）",
+            },
+        },
+        "required": ["name"],
+        "additionalProperties": False,
+    },
+}
+
+
+def render_create_episode_card(args: dict[str, Any]) -> str:
+    """渲染 `create_episode` 人审卡全文（供 `status_card.render_approval_card` 复用）。"""
+    raw_name = str(args.get("name") or "").strip()
+    safe_name = re.sub(r"[\x00-\x1f\x7f-\x9f]", "", raw_name.splitlines()[0] if raw_name else "").strip()
+    lines = [
+        "┌─ 建期审批 ──────────────────────────────────────────",
+        "│ 工具: create_episode",
+        "│ 危险标记: [立项建期] 批准后创建新期目录并将当前选题对话迁入该期",
+        f"│ 建议期名: {safe_name or '(空)'}",
+        f"│ 目标目录: data/episodes/{safe_name}/" if safe_name else "│ 目标目录: (未指定)",
+        "└─ 批准建期? [y/N]: ",
+    ]
+    return "\n".join(lines)
+
+
+def precheck_create_episode(
+    name: str,
+    *,
+    ep_dir: Path | None,
+    session_kind: str,
+    root: Path | None = None,
+    self_sid: str | None = None,
+) -> str | None:
+    """`create_episode` 弹卡前 / 执行前共用预检。通过返回 None，不通过返回明确中文拒因。"""
+    if session_kind != "idea" or ep_dir is not None:
+        return "当前不在选题会话内，不可原地转正建期；新建普通期请回「选题」会话或点侧栏「＋ 新建一期」"
+    cleaned = str(name or "").strip()
+    if not cleaned:
+        return "期名不能为空"
+    _, err = validate_new_episode_target(cleaned, root=root)
+    if err is not None:
+        return err
+    base = Path(root) if root is not None else paths.ROOT
+    idea_dir = base / "data" / IDEA_DIR
+    other_busy = live_idea_sids(idea_dir, exclude_sid=self_sid)
+    if other_busy:
+        return (
+            f"另有其他选题会话进行中（会话号 {other_busy[0][:8]}…），"
+            "当前无法原地迁出 _idea 记录；请先关闭其他选题会话后再建期"
+        )
+    return None
+
+
+def tool_create_episode(args: dict[str, Any], ctx: Any) -> dict[str, Any]:
+    """`create_episode` 执行层：只认卡面绑定的人确认期名，校验通过后创建目录与初始模板。"""
+    bound = ctx.bound if isinstance(ctx.bound, dict) else None
+    if not ctx.human_approved or not bound or not str(bound.get("episode_name") or "").strip():
+        raise PermissionError("需人类在审批卡上确认期名后方可建期")
+    final_name = str(bound["episode_name"]).strip()
+    err = precheck_create_episode(
+        final_name,
+        ep_dir=ctx.episode_dir,
+        session_kind=ctx.session_kind,
+        root=ctx.root,
+        self_sid=ctx.session_id,
+    )
+    if err is not None:
+        raise ValueError(err)
+    target_dir, create_err = create_episode_dir_only(final_name, root=ctx.root)
+    if create_err is not None or target_dir is None:
+        raise OSError(create_err or "创建期目录失败")
+    return {
+        "episode": target_dir.name,
+        "episode_dir": str(target_dir.resolve()),
+        "topic_path": str((target_dir / project_mod.TOPIC_FILE).resolve()),
+    }
+
+
+def graduate_host_to_episode(host: Any, ep_dir: Path, *, root: Path | None = None) -> dict[str, Any]:
+    """在 `create_episode` 建目录成功后，将活 `SessionHost` 原地从 `_idea` 切换绑定到新期。
+
+    步骤：
+    1. 若有 `sid` 且非临时会话，把当前 `sid` 从 `data/_idea/session.jsonl` 原子迁入新期（豁免自锁）；
+    2. 释放 `_idea` 侧 presence 与旧 lease；
+    3. 获取新期 `EpisodeLease`、认领新期 presence 并从迁入末 seq 延续编号；
+    4. 原地更新 `host.ep_dir` / `host.log_dir` / `host.lease` / `host.session_kind` / `host.project_dir`。
+    """
+    from pipeline.agent.session_log import EpisodeLease, claim_sid, release_sid
+
+    eff_root = Path(root) if root is not None else (Path(host.root) if host.root is not None else paths.ROOT)
+    target = Path(ep_dir).resolve()
+    old_lease = host.lease
+    old_log_dir = host.log_dir
+    old_sid = host.sid
+
+    migrated = False
+    messages = 0
+    last_seq = 0
+    warnings: list[str] = []
+
+    if not host.ephemeral and old_sid is not None and old_log_dir is not None:
+        mig = migrate_idea_to_episode(
+            target,
+            old_sid,
+            root=eff_root,
+            self_sid=old_sid,
+            require_resumable=False,
+        )
+        warnings.extend(mig.get("warnings") or ())
+        if not mig.get("ok"):
+            warnings.append(f"选题记录迁入未完全成功（{mig.get('error')}），已直接切入新期")
+        migrated = bool(mig.get("migrated"))
+        messages = int(mig.get("messages") or 0)
+        last_seq = int(mig.get("last_seq") or 0)
+
+    if old_sid is not None and old_log_dir is not None:
+        release_sid(old_log_dir, old_sid)
+    if old_lease is not None:
+        old_lease.close()
+
+    new_lease: EpisodeLease | None = None
+    if not host.ephemeral:
+        try:
+            new_lease = EpisodeLease.acquire(target)
+            if old_sid is not None:
+                claim_sid(target, old_sid)
+                new_lease.begin(old_sid, resumed_from_seq=last_seq if migrated else 0)
+        except Exception as exc:
+            host.lease_error = str(exc)
+            warnings.append(f"新期会话日志接管失败：{exc}")
+            if new_lease is not None:
+                new_lease.close()
+                new_lease = None
+
+    host.ep_dir = target
+    host.log_dir = target
+    host.lease = new_lease
+    if new_lease is not None:
+        host.lease_error = None
+    host.session_kind = "episode"
+    host.project_dir = None
+    host.resume_state = None
+    host.set_scope_override(None)
+    return {
+        "episode": target.name,
+        "migrated": migrated,
+        "sid": old_sid,
+        "messages": messages,
+        "warnings": warnings,
+    }
+
+
+def graduate_session_after_create(
+    *,
+    host: Any,
+    tracker: Any,
+    messages: list[dict[str, Any]],
+    channel: Any,
+    root: Path | None,
+    extra_prompt: str,
+    outcome: dict[str, Any],
+) -> tuple[dict[str, Any], Path | None]:
+    """供 `AgentSession._post_execute` 调用：完成宿主转正、刷新常驻提示、写审批审计并通知通道。"""
+    res = dict(outcome.get("result") or {})
+    raw_dir = res.get("episode_dir")
+    if not raw_dir:
+        return outcome, None
+    ep_dir = Path(str(raw_dir)).resolve()
+    grad = host.graduate_to_episode(ep_dir, root=root)
+    if tracker is not None:
+        from pipeline.agent.assembly import assemble_resident_prompt
+
+        tracker.resident_prompt = assemble_resident_prompt(
+            "creative", root=root, extra_prompt=extra_prompt
+        ).content
+        tracker.active_scope = "creative"
+        if messages and messages[0].get("role") == "system":
+            messages[0]["content"] = tracker.get_initial_system_prompt()
+    from pipeline.agent.status_card import log_approval_decision
+
+    log_approval_decision(
+        ep_dir, "create_episode", ep_dir.name, "y",
+        channel=getattr(channel, "name", None),
+    )
+    if channel is not None:
+        channel.show("episode_bound", {
+            "episode": ep_dir.name,
+            "session_kind": "episode",
+            "scope": "creative",
+            "migrated": bool(grad.get("migrated")),
+            "messages": int(grad.get("messages") or 0),
+        })
+    merged = {
+        **res,
+        "migrated": bool(grad.get("migrated")),
+        "sid": grad.get("sid"),
+        "messages": int(grad.get("messages") or 0),
+        "scope": "creative",
+    }
+    if grad.get("warnings"):
+        merged["warnings"] = list(grad["warnings"])
+    return {**outcome, "result": merged}, ep_dir
+
+
+def idea_repl_banner() -> str:
+    """终端 `ava idea` 启动横幅文本。"""
+    bar = "=" * 68
+    return (
+        f"\n{bar}\n"
+        "  ava 选题会话（idea scope · 无期目录）\n"
+        "  - 讨论定稿后可直接让模型经 create_episode 弹卡建期并原地切入新期\n"
+        "  - 可通过 read_status 查看既有期状态，或通过 search_notes 查阅番剧笔记\n"
+        "  - 会话记录保存在库级（data/_idea/），退出后再进可继续\n"
+        "  - 也可退出后手动执行 'ava new <期名> --from-idea' 或 'ava attach-idea <期名>'\n"
+        f"{bar}"
+    )
+
+

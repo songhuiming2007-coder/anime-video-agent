@@ -17,6 +17,7 @@
     "write_note",
     "bash",
     "view_image",
-    "fact_add"
+    "fact_add",
+    "create_episode"
   ]
 }
