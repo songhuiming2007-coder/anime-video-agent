@@ -779,7 +779,7 @@ class EpisodeLease:
         key = str(resolved)
         with _LEASES_LOCK:
             existing = _LEASES.get(key)
-            if existing is not None:
+            if existing is not None and existing._fd >= 0:
                 return existing
             if not resolved.is_dir():
                 raise SessionLogBroken(f"期目录不存在，拒绝建目录与写会话记录: {resolved}")
@@ -789,14 +789,43 @@ class EpisodeLease:
             return lease
 
     @classmethod
+    def is_cached(cls, ep_dir: Path | str) -> bool:
+        """当前进程是否已持有该目录的活单例句柄（用于借用方避免误关宿主租约）。"""
+        key = str(Path(ep_dir).resolve())
+        with _LEASES_LOCK:
+            existing = _LEASES.get(key)
+            return existing is not None and existing._fd >= 0
+
+    @classmethod
     def _reset_for_testing(cls) -> None:
         with _LEASES_LOCK:
-            for lease in _LEASES.values():
-                try:
-                    os.close(lease._fd)
-                except OSError:
-                    pass
+            leases = list(_LEASES.values())
             _LEASES.clear()
+        for lease in leases:
+            lease.close()
+
+    def _same_inode_unlocked(self) -> bool:
+        if self._fd < 0:
+            return False
+        try:
+            fd_st = os.fstat(self._fd)
+            path_st = os.stat(self.path)
+            return fd_st.st_dev == path_st.st_dev and fd_st.st_ino == path_st.st_ino
+        except OSError:
+            return False
+
+    def _refresh_fd_unlocked(self) -> None:
+        """若 fd 已关闭或磁盘文件已换 inode（如外部 atomic_write 删会话），重开至最新文件。"""
+        if self._same_inode_unlocked():
+            return
+        new_fd = os.open(str(self.path), os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o644)
+        old_fd = self._fd
+        self._fd = new_fd
+        if old_fd >= 0:
+            try:
+                os.close(old_fd)
+            except OSError:
+                pass
 
     def begin(self, sid: str, *, resumed_from_seq: int = 0) -> None:
         """登记本进程当前会话的 sid；`seq` 跨段连续（恢复时从上一段的末号续）。"""
@@ -822,11 +851,25 @@ class EpisodeLease:
         payload.setdefault("ts", _now_iso())
         line = dumps(payload)
         with self._lock:
-            # D157：多进程并发 append——写期间对日志 fd 持短排他锁；O_APPEND + 单行写循环不撕裂。
-            try:
-                fcntl.flock(self._fd, fcntl.LOCK_EX)
-            except OSError as exc:
-                raise SessionLogBroken(f"会话记录取写锁失败: {exc}") from None
+            # D157：多进程并发 append——写前校验 inode 防止写进外部 atomic_write 替换后的孤立 fd
+            for _ in range(3):
+                try:
+                    self._refresh_fd_unlocked()
+                    fcntl.flock(self._fd, fcntl.LOCK_EX)
+                except OSError as exc:
+                    raise SessionLogBroken(f"会话记录取写锁失败: {exc}") from None
+                if self._same_inode_unlocked():
+                    break
+                try:
+                    fcntl.flock(self._fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            else:
+                try:
+                    self._refresh_fd_unlocked()
+                    fcntl.flock(self._fd, fcntl.LOCK_EX)
+                except OSError as exc:
+                    raise SessionLogBroken(f"会话记录取写锁失败: {exc}") from None
             try:
                 written = 0
                 while written < len(line):
@@ -845,13 +888,17 @@ class EpisodeLease:
                     pass
 
     def close(self) -> None:
-        """注销并释放（§2.6：登记的生命期就是上下文管理器的范围）。"""
+        """注销并释放（§2.6：登记的生命期就是上下文管理器的范围）；幂等，杜绝双重 os.close。"""
         with _LEASES_LOCK:
             if _LEASES.get(str(self.ep_dir)) is self:
                 _LEASES.pop(str(self.ep_dir), None)
         with self._lock:
+            fd = self._fd
+            if fd < 0:
+                return
+            self._fd = -1
             try:
-                os.close(self._fd)
+                os.close(fd)
             except OSError:
                 pass
 
@@ -859,12 +906,14 @@ class EpisodeLease:
         """把整个日志截为空文件（第二个截断点，Spec 18 §3.2 d）：只用于 `_idea`，且只在
         整段复制进新期**成功之后**、持租约时调用。失败照抛 `OSError`，由调用方如实报错。"""
         with self._lock:
+            self._refresh_fd_unlocked()
             os.ftruncate(self._fd, 0)
             os.fsync(self._fd)
 
     def truncate_torn_tail(self) -> int:
         """截断末尾残行（只在持锁后调用；另一处截断见 `clear`）。返回被丢弃的字节数。"""
         with self._lock:
+            self._refresh_fd_unlocked()
             raw = self.read()
             if not raw or raw.endswith(b"\n"):
                 return 0

@@ -779,7 +779,7 @@ MUTATIONS: list[dict] = [
     # 落在登记表上：绕过它、每次新开 fd 去 flock，同进程第二次就撞 Errno 35（R3 实测）。
     {"id": "S9-MUT-39", "guard": "同进程主/子会话共用一个租约（acquire 进程级登记，不自我锁死）", "file": SESSION_LOG,
      "old": ("            existing = _LEASES.get(key)\n"
-             "            if existing is not None:\n"
+             "            if existing is not None and existing._fd >= 0:\n"
              "                return existing\n"),
      "new": ("            existing = _LEASES.get(key)\n"
              "            if False:  # MUT-39\n"
@@ -906,15 +906,21 @@ MUTATIONS: list[dict] = [
     {"id": "D57-MUT-1", "guard": "ava idea /list-sessions 列出选题会话", "file": "pipeline/agent/cli.py",
      "old": '    if args == [IDEA_KEYWORD, "/list-sessions"]:\n',
      "new": '    if False:\n'},
-    {"id": "D58-MUT-1", "guard": "建期只带当前这段（迁移按 sid 过滤）", "file": "pipeline/agent/cli.py",
-     "old": "            _write_new_log(target_dir / LOG_NAME, b\"\".join(moved))\n",
-     "new": "            _write_new_log(target_dir / LOG_NAME, raw)\n"},
+    {"id": "D58-MUT-1", "guard": "建期只带当前这段（迁移按 sid 过滤）", "file": "pipeline/agent/idea_ops.py",
+     "old": "                        write_new_log_atomic(dest_log, moved_bytes)\n",
+     "new": "                        write_new_log_atomic(dest_log, raw)\n"},
     {"id": "D58-MUT-2", "guard": "--idea --fresh 开新段（不恢复最近段）", "file": "pipeline/agent/protocol.py",
      "old": "    elif not fresh:\n",
      "new": "    else:\n"},
-    {"id": "D58-MUT-3", "guard": "指定段不可恢复时不退回带最近段", "file": "pipeline/agent/cli.py",
-     "old": "            target = next((s for s in summaries if s.sid == sid and s.resumable), None)\n",
-     "new": "            target = next((s for s in summaries if s.sid == sid and s.resumable), None) or resume_target(summaries)[0]\n"},
+    {"id": "D58-MUT-3", "guard": "指定段不可恢复时不退回带最近段", "file": "pipeline/agent/idea_ops.py",
+     "old": ("                    picked = next(\n"
+             "                        (s for s in summaries if s.sid == sid and (s.resumable or not require_resumable)),\n"
+             "                        None,\n"
+             "                    )\n"),
+     "new": ("                    picked = next(\n"
+             "                        (s for s in summaries if s.sid == sid and (s.resumable or not require_resumable)),\n"
+             "                        None,\n"
+             "                    ) or resume_target(summaries)[0]\n")},
     {"id": "AO-MUT-1", "guard": "acquire gate 只读免卡（D59）", "file": "pipeline/agent/tools.py",
      "old": '    "acquire": frozenset({"gate"}),\n',
      "new": '    "acquire": frozenset(),\n'},
@@ -1156,19 +1162,15 @@ MUTATIONS: list[dict] = [
 
     # ---- MUT-D42-a～h：D42 / Spec 18（选题会话落盘与建期迁移，2026-10-08 施工登记）----
     # 指定杀手均在 tests/test_d42_idea_migration.py；逐条复跑见 Spec 18 §9 回填表。
-    {"id": "MUT-D42-a", "guard": "迁移把选中的那段选题记录复制进新期（T-D42-2；D58 起只带一段）", "file": CLI,
-     "old": '            _write_new_log(target_dir / LOG_NAME, b"".join(moved))\n',
-     "new": '            pass  # MUT-D42-a：只建期不复制\n'},
-    {"id": "MUT-D42-b", "guard": "复制成功后清空 _idea（T-D42-2）", "file": CLI,
-     "old": '            lease.clear()\n',
-     "new": '            pass  # MUT-D42-b：复制后不清空\n'},
-    {"id": "MUT-D42-c", "guard": "复制失败不回滚建期（T-D42-3）", "file": CLI,
-     "old": ('        except OSError as exc:\n'
-             '            print(f"[ERROR] 建期成功、迁移失败：写入新期会话记录出错：{exc}"\n'),
-     "new": ('        except OSError as exc:\n'
-             '            shutil.rmtree(target_dir, ignore_errors=True)  # MUT-D42-c：回滚建期\n'
-             '            print(f"[ERROR] 建期成功、迁移失败：写入新期会话记录出错：{exc}"\n'),
-     "also": [{"file": CLI, "old": "import shlex\n", "new": "import shlex\nimport shutil\n"}]},
+    {"id": "MUT-D42-a", "guard": "迁移把选中的那段选题记录复制进新期（T-D42-2；D58 起只带一段）", "file": "pipeline/agent/idea_ops.py",
+     "old": '                        write_new_log_atomic(dest_log, moved_bytes)\n',
+     "new": '                        pass  # MUT-D42-a：只建期不复制\n'},
+    {"id": "MUT-D42-b", "guard": "复制成功后清空 _idea（T-D42-2）", "file": "pipeline/agent/idea_ops.py",
+     "old": '                        active_lease.clear()\n',
+     "new": '                        pass  # MUT-D42-b：复制后不清空\n'},
+    {"id": "MUT-D42-c", "guard": "复制失败不回滚建期（T-D42-3）", "file": "pipeline/agent/idea_ops.py",
+     "old": '                except (SessionLogBroken, OSError) as exc:\n                    return {"ok": False, "rc": RC_MIGRATE_FAILED, "migrated": False, "error": f"写入目标期会话失败：{exc}"}\n',
+     "new": '                except (SessionLogBroken, OSError) as exc:\n                    import shutil; shutil.rmtree(target, ignore_errors=True)  # MUT-D42-c：回滚建期\n                    return {"ok": False, "rc": RC_MIGRATE_FAILED, "migrated": False, "error": f"写入目标期会话失败：{exc}"}\n'},
     {"id": "MUT-D42-d", "guard": "data/_idea 不进期列表（T-D42-5）", "file": CLI,
      "old": ('    visible.sort(key=lambda p: p.stat().st_mtime, reverse=True)\n'
              '    return visible, tree.hidden_underscore\n'),
@@ -1197,8 +1199,8 @@ MUTATIONS: list[dict] = [
              '                satisfied[str(item.get("tool_call_id"))] = True\n'),
      "new": '    pass  # MUT-D42-g：退回 HEAD 既有缺陷\n'},
     {"id": "MUT-D42-h", "guard": "清空失败诚实报错非零（T-D42-3b）", "file": CLI,
-     "old": '            return RC_CLEAR_FAILED, False\n',
-     "new": '            return 0, True  # MUT-D42-h：清空失败静默成功\n'},
+     "old": '        return rc, False\n',
+     "new": '        return (0, True) if rc == RC_CLEAR_FAILED else (rc, False)  # MUT-D42-h：清空失败静默成功\n'},
     {"id": "MUT-CL1", "guard": "cloud 多槽位防误覆盖护栏生效", "file": CLOUD_SSH_PLAN,
      "old": ('    if not tasks_list and not hold_active and not (action == "connect" and online):\n'
              '        return None\n'),

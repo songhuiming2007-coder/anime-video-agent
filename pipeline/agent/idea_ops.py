@@ -5,13 +5,16 @@
 2. `migrate_idea_to_episode`：原子迁移 `_idea` 指定会话段到尚无 `session.jsonl` 的合法期目录，
    同时支持外部补迁（`self_sid=None`）与活会话原地转正（`self_sid=<当前 sid>` 豁免自锁）；
 3. `attach_idea_cli`：`ava attach-idea <期名> [--sid=<16位会话号>]` 命令行入口；
-4. `create_episode_for_tool`：供 `create_episode` 一等工具调用，创建普通期并原地返回建期结果。
+4. `tool_create_episode`：供 `create_episode` 一等工具调用，创建普通期并原地返回建期结果。
 """
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import os
 import re
+import secrets
 import sys
 from pathlib import Path
 from typing import Any
@@ -20,6 +23,7 @@ from pipeline import paths
 from pipeline import project as project_mod
 from pipeline.agent.session_log import (
     DataUnreachable,
+    EpisodeLease,
     IDEA_DIR,
     LOG_NAME,
     SessionLocked,
@@ -64,10 +68,10 @@ def render_initial_topic_template(ep_name: str) -> str:
 
 
 def write_new_log_atomic(dest: Path, raw: bytes) -> None:
-    """整段落盘到目标期的 `session.jsonl`：O_EXCL 临时文件 + fsync + os.replace，拒绝覆盖既有日志。"""
+    """整段落盘到目标期的 `session.jsonl`：随机唯一临时文件 + fsync + `os.link` 原子新建，绝不覆盖既有日志。"""
     if dest.exists() or dest.is_symlink():
         raise FileExistsError(f"{dest} 已存在，拒绝覆盖")
-    tmp = dest.with_name(f".{dest.name}.from-idea.tmp")
+    tmp = dest.with_name(f".{dest.name}.from-idea.{os.getpid()}.{secrets.token_hex(6)}.tmp")
     fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
     try:
         try:
@@ -78,7 +82,16 @@ def write_new_log_atomic(dest: Path, raw: bytes) -> None:
             os.fsync(fd)
         finally:
             os.close(fd)
-        os.replace(tmp, dest)
+        try:
+            os.link(tmp, dest)
+        except OSError as exc:
+            if exc.errno in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV):
+                if dest.exists() or dest.is_symlink():
+                    raise FileExistsError(f"{dest} 已存在，拒绝覆盖") from None
+                os.replace(tmp, dest)
+                return
+            raise
+        tmp.unlink(missing_ok=True)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
@@ -123,19 +136,25 @@ def validate_new_episode_target(ep_name: str, *, root: Path | None = None) -> tu
 
 
 def create_episode_dir_only(ep_name: str, *, root: Path | None = None) -> tuple[Path | None, str | None]:
-    """创建普通期目录与初始 `01-topic.md` 模板（原子写入，供工具层与 CLI 复用）。"""
+    """创建普通期目录与初始 `01-topic.md` 模板（原子写入，写模板失败回滚空目录）。"""
     target_dir, err = validate_new_episode_target(ep_name, root=root)
     if err is not None or target_dir is None:
         return None, err
     parent = target_dir.parent
+    created = False
+    topic_file = target_dir / project_mod.TOPIC_FILE
     try:
         target_dir.mkdir(parents=False, exist_ok=False)
+        created = True
         if target_dir.resolve().parent != parent.resolve():
             target_dir.rmdir()
             return None, f"期目录会落在 {parent} 之外，已删除：{target_dir}"
-        topic_file = target_dir / project_mod.TOPIC_FILE
         paths.atomic_write(topic_file, render_initial_topic_template(ep_name))
     except OSError as exc:
+        if created:
+            with contextlib.suppress(OSError):
+                topic_file.unlink(missing_ok=True)
+                target_dir.rmdir()
         return None, f"创建期目录失败：{exc}"
     return target_dir, None
 
@@ -147,13 +166,17 @@ def migrate_idea_to_episode(
     root: Path | None = None,
     self_sid: str | None = None,
     require_resumable: bool = True,
+    strict_sid: bool = False,
+    conflict_rc: int = 2,
+    lease: EpisodeLease | None = None,
 ) -> dict[str, Any]:
     """把 `_idea` 的一段选题会话原子迁入尚无 `session.jsonl` 的合法期目录。
 
     - 外部补迁（`self_sid=None`）：任一 `_idea` 活会话存在都拒迁（`rc=3`），默认只迁可恢复段。
     - 原地转正（`self_sid=<当前会话号>`）：豁免自身活锁，仅在存在**其他** `_idea` 活会话时拒迁；
       `require_resumable=False` 允许首回合即转正（当前回合已落盘但尚未完成首轮 `turn_end`）。
-    - 全程持 `session_admin_lock(idea_dir)` 保护「读 → 写新期 → 原子写回 `_idea`」临界区。
+    - 固定锁序：`session_admin_lock(idea_dir)` → `session_admin_lock(target)`，杜绝 TOCTOU 覆盖活期日志。
+    - 仅关闭本调用自建的 `EpisodeLease`，绝不关闭宿主借出的进程单例句柄。
     """
     base = Path(root) if root is not None else paths.ROOT
     target = Path(target_dir)
@@ -161,19 +184,33 @@ def migrate_idea_to_episode(
         return {"ok": False, "rc": 2, "migrated": False, "error": f"目标期目录不存在：{target}"}
     dest_log = target / LOG_NAME
     if dest_log.exists() or dest_log.is_symlink():
-        return {"ok": False, "rc": 2, "migrated": False, "error": f"目标期已有会话记录（{LOG_NAME}），拒绝覆盖"}
+        return {"ok": False, "rc": conflict_rc, "migrated": False, "error": f"目标期已有会话记录（{LOG_NAME}），拒绝覆盖"}
+    target_busy = live_idea_sids(target)
+    if target_busy:
+        return {
+            "ok": False,
+            "rc": RC_IDEA_BUSY,
+            "migrated": False,
+            "error": f"目标期有活会话进行中（会话号 {target_busy[0][:8]}…），拒绝迁入",
+        }
 
-    source = base / "data" / IDEA_DIR / LOG_NAME
+    idea_dir = base / "data" / IDEA_DIR
+    source = idea_dir / LOG_NAME
     if not source.is_file():
+        if strict_sid and sid is not None:
+            return {"ok": False, "rc": 1, "migrated": False, "error": f"找不到可迁入的选题会话 {sid}"}
         return {"ok": True, "rc": 0, "migrated": False, "sid": None, "messages": 0, "last_seq": 0, "warnings": []}
 
-    try:
-        lease = acquire_idea_lease(base)
-    except (DataUnreachable, SessionLogBroken) as exc:
-        return {"ok": False, "rc": RC_MIGRATE_FAILED, "migrated": False, "error": f"选题日志不可用：{exc}"}
+    owns_lease = lease is None and not EpisodeLease.is_cached(idea_dir)
+    active_lease = lease
+    if active_lease is None:
+        try:
+            active_lease = acquire_idea_lease(base)
+        except (DataUnreachable, SessionLogBroken) as exc:
+            return {"ok": False, "rc": RC_MIGRATE_FAILED, "migrated": False, "error": f"选题日志不可用：{exc}"}
 
     try:
-        busy = live_idea_sids(lease.ep_dir, exclude_sid=self_sid)
+        busy = live_idea_sids(active_lease.ep_dir, exclude_sid=self_sid)
         if busy:
             return {
                 "ok": False,
@@ -182,9 +219,8 @@ def migrate_idea_to_episode(
                 "error": f"其他选题会话进行中（会话号 {busy[0][:8]}…），请先退出它再迁移",
             }
         try:
-            with session_admin_lock(lease.ep_dir):
-                # 进锁后二次核查，消除锁前竞态窗口
-                busy_again = live_idea_sids(lease.ep_dir, exclude_sid=self_sid)
+            with session_admin_lock(active_lease.ep_dir):
+                busy_again = live_idea_sids(active_lease.ep_dir, exclude_sid=self_sid)
                 if busy_again:
                     return {
                         "ok": False,
@@ -193,8 +229,8 @@ def migrate_idea_to_episode(
                         "error": f"其他选题会话进行中（会话号 {busy_again[0][:8]}…），请先退出它再迁移",
                     }
                 try:
-                    lease.truncate_torn_tail()
-                    with open(lease.path, "rb") as handle:
+                    active_lease.truncate_torn_tail()
+                    with open(active_lease.path, "rb") as handle:
                         raw = handle.read()
                 except OSError as exc:
                     return {"ok": False, "rc": RC_MIGRATE_FAILED, "migrated": False, "error": f"读取选题记录失败：{exc}"}
@@ -215,44 +251,62 @@ def migrate_idea_to_episode(
                         chosen_sid, chosen_messages = picked.sid, picked.messages
 
                 if chosen_sid is None:
+                    if strict_sid and sid is not None:
+                        return {"ok": False, "rc": 1, "migrated": False, "error": f"找不到可迁入的选题会话 {sid}"}
                     return {
-                        "ok": True,
-                        "rc": 0,
-                        "migrated": False,
-                        "sid": None,
-                        "messages": 0,
-                        "last_seq": 0,
-                        "warnings": [],
+                        "ok": True, "rc": 0, "migrated": False,
+                        "sid": None, "messages": 0, "last_seq": 0, "warnings": [],
                     }
 
                 moved, kept = split_by_sid(raw, chosen_sid)
                 if not moved:
+                    if strict_sid and sid is not None:
+                        return {"ok": False, "rc": 1, "migrated": False, "error": f"找不到可迁入的选题会话 {sid}"}
                     return {
-                        "ok": True,
-                        "rc": 0,
-                        "migrated": False,
-                        "sid": None,
-                        "messages": 0,
-                        "last_seq": 0,
-                        "warnings": [],
+                        "ok": True, "rc": 0, "migrated": False,
+                        "sid": None, "messages": 0, "last_seq": 0, "warnings": [],
                     }
                 moved_bytes = b"".join(moved)
                 loaded = load_session(moved_bytes, chosen_sid)
                 try:
-                    write_new_log_atomic(dest_log, moved_bytes)
-                except OSError as exc:
+                    with session_admin_lock(target):
+                        target_busy_again = live_idea_sids(target)
+                        if target_busy_again:
+                            return {
+                                "ok": False,
+                                "rc": RC_IDEA_BUSY,
+                                "migrated": False,
+                                "error": f"目标期有活会话进行中（会话号 {target_busy_again[0][:8]}…），拒绝迁入",
+                            }
+                        if dest_log.exists() or dest_log.is_symlink():
+                            return {
+                                "ok": False,
+                                "rc": conflict_rc,
+                                "migrated": False,
+                                "error": f"目标期已有会话记录（{LOG_NAME}），拒绝覆盖",
+                            }
+                        write_new_log_atomic(dest_log, moved_bytes)
+                except SessionLocked:
+                    return {
+                        "ok": False,
+                        "rc": RC_IDEA_BUSY,
+                        "migrated": False,
+                        "error": "目标期会话管理操作进行中，请稍后再试",
+                    }
+                except (SessionLogBroken, OSError) as exc:
                     return {"ok": False, "rc": RC_MIGRATE_FAILED, "migrated": False, "error": f"写入目标期会话失败：{exc}"}
 
                 try:
                     if kept:
-                        paths.atomic_write(lease.path, b"".join(kept))
+                        paths.atomic_write(active_lease.path, b"".join(kept))
                     else:
-                        lease.clear()
+                        active_lease.clear()
                 except OSError as exc:
                     return {
                         "ok": False,
                         "rc": RC_CLEAR_FAILED,
                         "migrated": True,
+                        "has_kept": bool(kept),
                         "sid": chosen_sid,
                         "messages": chosen_messages,
                         "last_seq": loaded.last_seq,
@@ -265,9 +319,15 @@ def migrate_idea_to_episode(
                 "migrated": False,
                 "error": "选题会话管理操作进行中，请稍后再试",
             }
+        except SessionLogBroken as exc:
+            return {
+                "ok": False,
+                "rc": RC_MIGRATE_FAILED,
+                "migrated": False,
+                "error": f"选题管理锁不可用：{exc}",
+            }
 
         warnings: list[str] = []
-        idea_dir = base / "data" / IDEA_DIR
         try:
             from pipeline.agent import session_titles
 
@@ -287,13 +347,15 @@ def migrate_idea_to_episode(
             "ok": True,
             "rc": 0,
             "migrated": True,
+            "has_kept": bool(kept),
             "sid": chosen_sid,
             "messages": chosen_messages,
             "last_seq": loaded.last_seq,
             "warnings": warnings,
         }
     finally:
-        lease.close()
+        if owns_lease:
+            active_lease.close()
 
 
 def attach_idea_cli(args: list[str], *, root: Path | None = None) -> int:
@@ -328,7 +390,9 @@ def attach_idea_cli(args: list[str], *, root: Path | None = None) -> int:
         print(f"[ERROR] 不是已存在的期目录或卷目录：{ep_arg}", file=sys.stderr)
         return 2
 
-    res = migrate_idea_to_episode(literal, sid, root=base, self_sid=None, require_resumable=True)
+    res = migrate_idea_to_episode(
+        literal, sid, root=base, self_sid=None, require_resumable=True, strict_sid=(sid is not None)
+    )
     for w in res.get("warnings") or ():
         print(f"[WARN] {w}", file=sys.stderr)
     if not res["ok"]:
@@ -414,21 +478,34 @@ def precheck_create_episode(
 
 
 def tool_create_episode(args: dict[str, Any], ctx: Any) -> dict[str, Any]:
-    """`create_episode` 执行层：只认卡面绑定的人确认期名，校验通过后创建目录与初始模板。"""
+    """`create_episode` 执行层：只认卡面绑定的人确认期名，持 `_idea` 管理锁二次核查后创建目录与初始模板。"""
     bound = ctx.bound if isinstance(ctx.bound, dict) else None
     if not ctx.human_approved or not bound or not str(bound.get("episode_name") or "").strip():
         raise PermissionError("需人类在审批卡上确认期名后方可建期")
     final_name = str(bound["episode_name"]).strip()
-    err = precheck_create_episode(
-        final_name,
-        ep_dir=ctx.episode_dir,
-        session_kind=ctx.session_kind,
-        root=ctx.root,
-        self_sid=ctx.session_id,
-    )
-    if err is not None:
-        raise ValueError(err)
-    target_dir, create_err = create_episode_dir_only(final_name, root=ctx.root)
+    base = Path(ctx.root) if ctx.root is not None else paths.ROOT
+    idea_dir = base / "data" / IDEA_DIR
+
+    def _run() -> tuple[Path | None, str | None]:
+        err = precheck_create_episode(
+            final_name,
+            ep_dir=ctx.episode_dir,
+            session_kind=ctx.session_kind,
+            root=ctx.root,
+            self_sid=ctx.session_id,
+        )
+        if err is not None:
+            raise ValueError(err)
+        return create_episode_dir_only(final_name, root=ctx.root)
+
+    if idea_dir.is_dir():
+        try:
+            with session_admin_lock(idea_dir):
+                target_dir, create_err = _run()
+        except SessionLocked as exc:
+            raise ValueError(f"选题会话管理操作进行中，请稍后再试：{exc}") from None
+    else:
+        target_dir, create_err = _run()
     if create_err is not None or target_dir is None:
         raise OSError(create_err or "创建期目录失败")
     return {
@@ -441,13 +518,14 @@ def tool_create_episode(args: dict[str, Any], ctx: Any) -> dict[str, Any]:
 def graduate_host_to_episode(host: Any, ep_dir: Path, *, root: Path | None = None) -> dict[str, Any]:
     """在 `create_episode` 建目录成功后，将活 `SessionHost` 原地从 `_idea` 切换绑定到新期。
 
-    步骤：
-    1. 若有 `sid` 且非临时会话，把当前 `sid` 从 `data/_idea/session.jsonl` 原子迁入新期（豁免自锁）；
-    2. 释放 `_idea` 侧 presence 与旧 lease；
-    3. 获取新期 `EpisodeLease`、认领新期 presence 并从迁入末 seq 延续编号；
-    4. 原地更新 `host.ep_dir` / `host.log_dir` / `host.lease` / `host.session_kind` / `host.project_dir`。
+    安全不变量：
+    - 非临时且已有 `sid` 的会话，必须先成功把完整会话段（含 `session_start` 与当前回合）迁入新期；
+      若迁入未成功（如 `RC_IDEA_BUSY` / 写目标失败 / 找不到段），**绝不**在新期无头复用 `old_sid`，
+      而是中止原地转正、保持 `host` 原样留在 `_idea` 并提示改用 `ava attach-idea`，让当前回合在
+      `_idea` 内完整收口、目标期保持干净空期。
+    - 先成功拿妥新期 `EpisodeLease` 与 presence，再释放 `_idea` 侧 presence 并关闭旧 lease，杜绝半残态。
     """
-    from pipeline.agent.session_log import EpisodeLease, claim_sid, release_sid
+    from pipeline.agent.session_log import claim_sid, release_sid
 
     eff_root = Path(root) if root is not None else (Path(host.root) if host.root is not None else paths.ROOT)
     target = Path(ep_dir).resolve()
@@ -467,18 +545,29 @@ def graduate_host_to_episode(host: Any, ep_dir: Path, *, root: Path | None = Non
             root=eff_root,
             self_sid=old_sid,
             require_resumable=False,
+            lease=old_lease,
         )
         warnings.extend(mig.get("warnings") or ())
-        if not mig.get("ok"):
-            warnings.append(f"选题记录迁入未完全成功（{mig.get('error')}），已直接切入新期")
         migrated = bool(mig.get("migrated"))
         messages = int(mig.get("messages") or 0)
         last_seq = int(mig.get("last_seq") or 0)
-
-    if old_sid is not None and old_log_dir is not None:
-        release_sid(old_log_dir, old_sid)
-    if old_lease is not None:
-        old_lease.close()
+        if not migrated:
+            reason = str(mig.get("error") or "未在 data/_idea/session.jsonl 中找到当前会话记录")
+            warnings.append(
+                f"选题记录未能迁入（{reason}），已中止原地转正并保持在选题会话；"
+                f"新期 {target.name} 已保留为空期，待其他选题会话关闭后可运行 `ava attach-idea {target.name}` 补迁"
+            )
+            return {
+                "episode": target.name,
+                "graduated": False,
+                "migrated": False,
+                "sid": old_sid,
+                "messages": 0,
+                "error": reason,
+                "warnings": warnings,
+            }
+        if not mig.get("ok"):
+            warnings.append(str(mig.get("error") or "迁入后清理 _idea 原记录失败"))
 
     new_lease: EpisodeLease | None = None
     if not host.ephemeral:
@@ -486,13 +575,28 @@ def graduate_host_to_episode(host: Any, ep_dir: Path, *, root: Path | None = Non
             new_lease = EpisodeLease.acquire(target)
             if old_sid is not None:
                 claim_sid(target, old_sid)
-                new_lease.begin(old_sid, resumed_from_seq=last_seq if migrated else 0)
+                new_lease.begin(old_sid, resumed_from_seq=last_seq)
         except Exception as exc:
-            host.lease_error = str(exc)
-            warnings.append(f"新期会话日志接管失败：{exc}")
             if new_lease is not None:
+                if old_sid is not None:
+                    release_sid(target, old_sid)
                 new_lease.close()
-                new_lease = None
+            reason = f"新期会话日志接管失败：{exc}"
+            warnings.append(f"{reason}，已中止原地转正并保持在选题会话")
+            return {
+                "episode": target.name,
+                "graduated": False,
+                "migrated": migrated,
+                "sid": old_sid,
+                "messages": messages,
+                "error": reason,
+                "warnings": warnings,
+            }
+
+    if old_sid is not None and old_log_dir is not None:
+        release_sid(old_log_dir, old_sid)
+    if old_lease is not None:
+        old_lease.close()
 
     host.ep_dir = target
     host.log_dir = target
@@ -505,6 +609,7 @@ def graduate_host_to_episode(host: Any, ep_dir: Path, *, root: Path | None = Non
     host.set_scope_override(None)
     return {
         "episode": target.name,
+        "graduated": True,
         "migrated": migrated,
         "sid": old_sid,
         "messages": messages,
@@ -521,29 +626,56 @@ def graduate_session_after_create(
     root: Path | None,
     extra_prompt: str,
     outcome: dict[str, Any],
+    egress_trusted: list[str] | None = None,
+    approval_latency_s: float | None = None,
+    approval_channel: str | None = None,
 ) -> tuple[dict[str, Any], Path | None]:
-    """供 `AgentSession._post_execute` 调用：完成宿主转正、刷新常驻提示、写审批审计并通知通道。"""
+    """供 `AgentSession._post_execute` 调用：完成宿主转正、刷新常驻提示与出网可信集、写审批审计并通知通道。"""
     res = dict(outcome.get("result") or {})
     raw_dir = res.get("episode_dir")
     if not raw_dir:
         return outcome, None
     ep_dir = Path(str(raw_dir)).resolve()
     grad = host.graduate_to_episode(ep_dir, root=root)
-    if tracker is not None:
-        from pipeline.agent.assembly import assemble_resident_prompt
-
-        tracker.resident_prompt = assemble_resident_prompt(
-            "creative", root=root, extra_prompt=extra_prompt
-        ).content
-        tracker.active_scope = "creative"
-        if messages and messages[0].get("role") == "system":
-            messages[0]["content"] = tracker.get_initial_system_prompt()
     from pipeline.agent.status_card import log_approval_decision
 
     log_approval_decision(
         ep_dir, "create_episode", ep_dir.name, "y",
-        channel=getattr(channel, "name", None),
+        latency_s=approval_latency_s,
+        channel=approval_channel or getattr(channel, "name", None),
     )
+    if not grad.get("graduated"):
+        merged_fail = {
+            **res,
+            "graduated": False,
+            "migrated": bool(grad.get("migrated")),
+            "sid": grad.get("sid"),
+            "messages": int(grad.get("messages") or 0),
+            "scope": "idea",
+        }
+        if grad.get("warnings"):
+            merged_fail["warnings"] = list(grad["warnings"])
+        if grad.get("error"):
+            merged_fail["graduation_error"] = str(grad["error"])
+        return {**outcome, "result": merged_fail}, None
+
+    if tracker is not None:
+        from pipeline.agent.assembly import (
+            assemble_resident_prompt,
+            route_trusted_texts,
+            trusted_texts_of_resident,
+        )
+
+        resident = assemble_resident_prompt("creative", root=root, extra_prompt=extra_prompt)
+        tracker.resident_prompt = resident.content
+        tracker.active_scope = "creative"
+        trusted_resident = trusted_texts_of_resident(resident, root)
+        tracker.trust(trusted_resident)
+        if egress_trusted is not None:
+            egress_trusted.extend(trusted_resident)
+            egress_trusted.extend(route_trusted_texts("creative", root=root))
+        if messages and messages[0].get("role") == "system":
+            messages[0]["content"] = tracker.get_initial_system_prompt()
     if channel is not None:
         channel.show("episode_bound", {
             "episode": ep_dir.name,
@@ -554,6 +686,7 @@ def graduate_session_after_create(
         })
     merged = {
         **res,
+        "graduated": True,
         "migrated": bool(grad.get("migrated")),
         "sid": grad.get("sid"),
         "messages": int(grad.get("messages") or 0),

@@ -728,131 +728,43 @@ def _print_from_idea_marker(migrated: bool, sid: str = "-", messages: int = 0) -
     ))
 
 
-def _write_new_log(dest: Path, raw: bytes) -> None:
-    """整段落盘到新期的 `session.jsonl`：先写同目录临时文件、fsync，再 `os.replace` 到位——
-    任何时刻 `dest` 要么不存在、要么是完整副本，不出现半份（Spec 18 §3.2 原子性约定）。
-    `dest` 已存在一律拒绝：新期刚建好，那里本不该有任何会话记录。"""
-    if dest.exists() or dest.is_symlink():
-        raise FileExistsError(f"{dest} 已存在，拒绝覆盖")
-    tmp = dest.with_name(f".{dest.name}.from-idea.tmp")
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-    try:
-        try:
-            view = memoryview(raw)
-            written = 0
-            while written < len(raw):
-                written += os.write(fd, view[written:])
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(tmp, dest)
-    except BaseException:
-        tmp.unlink(missing_ok=True)  # 只清本函数自己建的临时文件
-        raise
-
-
 def migrate_idea_session(target_dir: Path, sid: str | None = None) -> tuple[int, bool]:
-    """建期成功之后把**一段**选题会话带进新期（Spec 18 §3.2；D58 改为只带一段）。返回 (退出码, 是否带入)。
+    """建期成功之后把**一段**选题会话带进新期（Spec 18 §3.2 / D58）；统一委托 `idea_ops.migrate_idea_to_episode`。"""
+    from pipeline.agent.idea_ops import migrate_idea_to_episode
 
-    D58（人裁决「只带当前这段」）：给了 `sid` 只迁这一段——它不可恢复（还没有回复）或已不在就不带，
-    **不退回**带最近的别的段（那会把另一个选题的讨论带进来）；没给 `sid` 迁最近可恢复段。新期只写这段的行，
-    `_idea` 持租约原子写回其余各段（不再整份清空）。
-
-    顺序写死：先建期（调用方已完成）、后迁移——任何失败都留下一个合法空期，**不回滚建期**。
-    a 取 `_idea` 租约（拿不到 = 选题会话进行中）→ b 先截掉末尾残行（租约既有的截断点；按行拆分
-    会丢它，不如显式截）再读全部字节 → c 该段的行落进新期（sid/seq/ts 一字不改）→ d 持租约把其余
-    各段原子写回 `_idea`（没有其余段则清空）。退出码：0 / 3 选题会话进行中 / 4 迁移失败 / 5 移出失败。
-    """
-    source = paths.ROOT / "data" / IDEA_DIR / LOG_NAME
-    if not source.is_file():
-        _print_from_idea_marker(False)
-        return 0, False
-    # D157：迁入整文件重写走 `_idea` 的管理锁（不阻塞会话 append，但任一选题会话在跑
-    # 都要挡——它随时可能往日志里写，迁移把「其余段」原子重写会把并发写的行丢掉）
-    try:
-        lease = acquire_idea_lease(paths.ROOT)
-    except (DataUnreachable, SessionLogBroken) as exc:
-        print(f"[ERROR] 建期成功、迁移失败：{exc}", file=sys.stderr)
-        return RC_MIGRATE_FAILED, False
-    try:
-        live_dir = lease.ep_dir / "_agent" / "live"
-        if live_dir.is_dir():
-            from pipeline.agent.session_log import sid_alive
-
-            busy = [p.stem for p in live_dir.glob("*.pid") if sid_alive(lease.ep_dir, p.stem)]
-            if busy:
-                lease.close()
-                print(f"[ERROR] 选题会话进行中（会话号 {busy[0][:8]}…），请先退出它再建期带入"
-                      f"（新期 {target_dir.name} 已建为空期，选题记录未动）", file=sys.stderr)
-                return RC_IDEA_BUSY, False
-    except OSError:
-        pass
-    try:
-        with session_admin_lock(lease.ep_dir):
-            pass  # 锁在 try 内进：拿不到 → SessionLocked → RC_IDEA_BUSY（another admin op in flight）
-    except SessionLocked:
-        lease.close()
-        print(f"[ERROR] 选题会话管理操作进行中，请稍后再试"
-              f"（新期 {target_dir.name} 已建为空期，选题记录未动）", file=sys.stderr)
-        return RC_IDEA_BUSY, False
-    try:
-        try:
-            lease.truncate_torn_tail()
-            with open(lease.path, "rb") as handle:
-                raw = handle.read()
-        except OSError as exc:
-            print(f"[ERROR] 建期成功、迁移失败：读取选题会话记录出错：{exc}"
-                  f"（新期 {target_dir.name} 为空期，选题记录未动）", file=sys.stderr)
-            return RC_MIGRATE_FAILED, False
-        summaries = list_sessions(raw)
-        if sid is None:
-            target, _candidates = resume_target(summaries)
+    res = migrate_idea_to_episode(
+        target_dir, sid, root=paths.ROOT, self_sid=None,
+        require_resumable=True, strict_sid=False, conflict_rc=RC_MIGRATE_FAILED,
+    )
+    for w in res.get("warnings") or ():
+        print(f"[WARN] {w}", file=sys.stderr)
+    if not res["ok"]:
+        rc = int(res["rc"])
+        err = str(res.get("error") or "")
+        if rc == RC_IDEA_BUSY:
+            print(f"[ERROR] {err}（新期 {target_dir.name} 已建为空期，选题记录未动）", file=sys.stderr)
+        elif rc == RC_CLEAR_FAILED:
+            if res.get("has_kept"):
+                print(
+                    "[ERROR] 建期成功、迁移成功、移出失败：该段仍留在 _idea，下次 --from-idea 会重复带入，"
+                    f"请在桌面端选题会话列表里删掉它（会话号 {res.get('sid')}；{err}）",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    "[ERROR] 建期成功、迁移成功、清空失败：_idea 记录未清，下次 --from-idea 会重复带入，"
+                    f"请手动清空 data/{IDEA_DIR}/{LOG_NAME}（{err}）",
+                    file=sys.stderr,
+                )
         else:
-            target = next((s for s in summaries if s.sid == sid and s.resumable), None)
-        if target is None:
-            _print_from_idea_marker(False)
-            return 0, False
-        moved, kept = split_by_sid(raw, target.sid)
-        try:
-            _write_new_log(target_dir / LOG_NAME, b"".join(moved))
-        except OSError as exc:
-            print(f"[ERROR] 建期成功、迁移失败：写入新期会话记录出错：{exc}"
-                  f"（新期 {target_dir.name} 为空期，选题记录未动）", file=sys.stderr)
-            return RC_MIGRATE_FAILED, False
-        try:
-            if kept:
-                paths.atomic_write(lease.path, b"".join(kept))
-            else:
-                lease.clear()
-        except OSError as exc:
-            if kept:
-                print("[ERROR] 建期成功、迁移成功、移出失败：该段仍留在 _idea，下次 --from-idea 会重复带入，"
-                      f"请在桌面端选题会话列表里删掉它（会话号 {target.sid}；{exc}）", file=sys.stderr)
-            else:
-                print("[ERROR] 建期成功、迁移成功、清空失败：_idea 记录未清，下次 --from-idea 会重复带入，"
-                      f"请手动清空 data/{IDEA_DIR}/{LOG_NAME}（{exc}）", file=sys.stderr)
-            return RC_CLEAR_FAILED, False
-        # D80：这段的标题跟着进新期（尽力而为：失败只是新期里显示首条消息兜底名，不算迁移失败）
-        idea_dir = paths.ROOT / "data" / IDEA_DIR
-        try:
-            from pipeline.agent import session_titles
-
-            session_titles.copy_entry(idea_dir, target_dir, target.sid)
-        except (OSError, ValueError, RuntimeError):
-            pass
-        # 会话模型 / 推理档设置一并迁入新期（尽力而为：失败只回落默认模型并告警，不阻断建期）
-        try:
-            from pipeline.agent import model_switch
-
-            warn = model_switch.copy_entry(idea_dir, target_dir, target.sid)
-            if warn:
-                print(f"[WARN] 会话模型设置未迁入（将回落默认模型）：{warn}", file=sys.stderr)
-        except (OSError, ValueError, RuntimeError) as exc:
-            print(f"[WARN] 会话模型设置迁移失败（将回落默认模型）：{exc}", file=sys.stderr)
-        _print_from_idea_marker(True, target.sid, target.messages)
-        return 0, True
-    finally:
-        lease.close()
+            print(
+                f"[ERROR] 建期成功、迁移失败：{err}（新期 {target_dir.name} 为空期，选题记录未动）",
+                file=sys.stderr,
+            )
+        return rc, False
+    migrated = bool(res["migrated"])
+    _print_from_idea_marker(migrated, str(res.get("sid") or "-"), int(res.get("messages") or 0))
+    return 0, migrated
 
 
 # /voice 顺听指令表（全部 fullmatch，认小数段号，Spec §3.1）

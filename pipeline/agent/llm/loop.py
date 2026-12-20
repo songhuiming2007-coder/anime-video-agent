@@ -184,8 +184,9 @@ def _execute_serial_call(
             raise
         live["stage"] = "tool"
     if name == "create_episode" and outcome.get("ok"):
-        new_ep = (outcome.get("result") or {}).get("episode_dir")
-        if new_ep:
+        res_data = outcome.get("result") or {}
+        new_ep = res_data.get("episode_dir")
+        if new_ep and res_data.get("graduated", True):
             from pathlib import Path
 
             state.context = replace(
