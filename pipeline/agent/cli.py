@@ -629,14 +629,9 @@ def create_new_episode(ep_name: str, project: str | None = None) -> int:
             print(f"[ERROR] 期目录会落在 {parent} 之外，已删除：{target_dir}", file=sys.stderr)
             return 2
 
-    topic_content = (
-        f"# {ep_name} 选题配置\n\n"
-        "番：\n"
-        "类型：\n"
-        "模式：\n"
-        "张力：\n"
-        "锚点：\n"
-    )
+    from pipeline.agent.idea_ops import render_initial_topic_template
+
+    topic_content = render_initial_topic_template(ep_name)
     topic_file = target_dir / project_mod.TOPIC_FILE
     paths.atomic_write(topic_file, topic_content)
     if adopted:
@@ -3184,6 +3179,7 @@ def _print_cli_help() -> None:
         "  ava                                打开期看板并交互选期\n"
         "  ava idea                           进入无期选题讨论会话\n"
         "  ava new <期名> [--from-idea]       新建一期（可带入最近选题讨论）\n"
+        "  ava attach-idea <期名> [--sid=...] 把选题讨论补迁进已有空期\n"
         "  ava new-project <企划名>           新建多卷企划\n"
         "  ava new --project <企划> <卷名>    在企划下新建一卷\n"
         "  ava --continue [<会话号前缀>]      恢复最近写入期的上次会话\n"
@@ -3236,6 +3232,9 @@ def main(argv: list[str] | None = None) -> int:
         return _continue_repl(ep_dir, args[1] if len(args) > 1 else None)
 
     # D81：ava new-project <企划名>
+    if args and args[0] == "attach-idea":
+        from pipeline.agent.idea_ops import attach_idea_cli
+        return attach_idea_cli(args[1:])
     if args and args[0] == "new-project":
         if len(args) != 2:
             print("[ERROR] 用法: ava new-project <企划名>", file=sys.stderr)

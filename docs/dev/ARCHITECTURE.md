@@ -111,7 +111,7 @@
 - `pipeline/agent/` — 制片运行时 agent 包：
   - 核心子包：`pipeline/agent/session/`（会话状态机、组合协作者 `SessionContextOps` 与人审门控）、`pipeline/agent/llm/`（多服务商线协议与 `loop_state`/`loop_chat`/`loop_parallel`/`loop` 工具循环）
   - 四级 Web 通道：`pipeline/agent/web_common.py`、`pipeline/agent/web.py`、`pipeline/agent/web_crawl.py`、`pipeline/agent/web_browser.py`、`pipeline/agent/web_chrome.py`
-  - 入口、工具与协议：`pipeline/agent/protocol.py`（stdio JSONL 协议入口）、`pipeline/agent/cli.py`（终端 REPL 与停机点命令）、`pipeline/agent/tools.py`（工具路由与白名单）、`pipeline/agent/query_worker.py`（桌面端常驻只读查询 worker）、`pipeline/agent/scopes.py`（工序/会话域定义）、`pipeline/agent/resolver.py`（路径与目标解析）
+  - 入口、工具与协议：`pipeline/agent/protocol.py`（stdio JSONL 协议入口）、`pipeline/agent/cli.py`（终端 REPL 与停机点命令）、`pipeline/agent/tools.py`（工具路由与白名单）、`pipeline/agent/bash_guards.py`（bash 建期防绕过与源码出网硬危险守卫）、`pipeline/agent/idea_ops.py`（选题建期模板、空期补迁与原地转正事务）、`pipeline/agent/query_worker.py`（桌面端常驻只读查询 worker）、`pipeline/agent/scopes.py`（工序/会话域定义）、`pipeline/agent/resolver.py`（路径与目标解析）
   - 认证、模型与探针：`pipeline/agent/auth.py`（多服务商 OAuth/API Key 管理）、`pipeline/agent/model_switch.py`（模型/推理档位切换）、`pipeline/agent/probe_efforts.py`（模型推理档位能力探针）、`pipeline/agent/probe_google_thoughts.py`（Google 思维流能力探针）
   - 上下文、稿件同步与持久化：`pipeline/agent/compact.py`（历史压缩）、`pipeline/agent/aging.py`（上下文老化）、`pipeline/agent/artifact_slice.py`（稿件分片读取与增量漂移对比）、`pipeline/agent/assembly.py`（提示词与手册条件装配）、`pipeline/agent/status_card.py`（状态卡渲染）、`pipeline/agent/memory.py`（长期记忆）、`pipeline/agent/session_log.py`（会话日志与互斥租约）、`pipeline/agent/session_titles.py`（异步会话起名）
   - 抓取、视觉与 OCR：`pipeline/agent/fetch.py`（外部页面/素材抓取编排）、`pipeline/agent/fetch_log.py`（抓取留档记录）、`pipeline/agent/vision.py`（图像输入与批注校验）、`pipeline/agent/screenshot.py`（原片抽帧截图工具）、`pipeline/agent/ocr.py`（macOS Vision OCR 桥接）

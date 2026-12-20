@@ -19,7 +19,20 @@ from pipeline.agent.cli import create_new_episode, main
 from pipeline.agent.llm import api_key_env_name, load_llm_config
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-TOPIC_TEMPLATE = "# {name} 选题配置\n\n番：\n类型：\n模式：\n张力：\n锚点：\n"
+TOPIC_TEMPLATE = (
+    "---\n"
+    "番:\n"
+    "类型:\n"
+    "模式:\n"
+    "张力:\n"
+    "锚点:\n"
+    "封面集:\n"
+    "时长目标: 不限\n"
+    "配音:\n"
+    "语体:\n"
+    "---\n\n"
+    "# {name} 选题配置\n"
+)
 
 
 def _scaffold(tmp_path: Path, monkeypatch, *, library: bool = True, episodes: bool = True) -> Path:

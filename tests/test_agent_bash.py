@@ -189,6 +189,16 @@ class TestCard:
         "security find-generic-password -s local.ava.desktop -a OPENAI_API_KEY -w",
         "security -q find-generic-password -s local.ava.auth -a auth-store-master-key-v1 -w",
         "python3 -c 'from pipeline.agent import auth; print(repr(auth.collect_stored_secret_values())[::-1])'",
+        # 2026-12-20 事故加固：bash 禁绕过建期人审卡，且 pipeline/ 源码绝不出网（director.md §3）
+        "ava new 2026-12-20-尼古喵喵-测试",
+        'ava new "2026-12-20-尼古喵喵-测试" --from-idea',
+        "ava new-project 测试企划",
+        "ava attach-idea 2026-12-20-尼古喵喵-测试",
+        "uv run python -m pipeline.agent.cli new 2026-12-20-测试",
+        "cat pipeline/render.py | grep x",
+        "grep -rn x pipeline/ 2>&1 | head",
+        'grep -n -C 15 "from-idea" "$AVA_ROOT/pipeline/agent/cli.py"',
+        'find "$AVA_ROOT" -maxdepth 3 -name "*.py" -exec grep -l "from-idea" {} +',
     ])
     def test_硬危险_命中即弹卡(self, cmd: str) -> None:
         """ADR-0030 决策 1 + 安全审计加固：不可逆、越过人工关卡、外网外传与读取敏感凭据命中硬危险。"""
@@ -197,10 +207,11 @@ class TestCard:
     @pytest.mark.parametrize("cmd", [
         "ls -la | head", "cd 07-cover && sips -z 100 100 a.jpg", "mv a.jpg 07-cover/b.jpg", "chmod +x x.sh",
         "git commit -m x", 'git commit -m "fix curl timeout"', 'echo "check ssh config"', "git checkout -b x",
-        "uv run pytest -q", "pip install pillow", "cat pipeline/render.py | grep x", "ls config/ 2>/dev/null",
+        "uv run pytest -q", "pip install pillow", "ls config/ 2>/dev/null",
         "ls config/*.example.json", "cat config/voice.json",
         "grep -rn foo config/voice.json", 'find config/agent -name "*.json"',
-        "grep -rn x pipeline/ 2>&1 | head", "wc -l config/voice.json >/dev/null",
+        "wc -l config/voice.json >/dev/null",
+        "uv run python -m pipeline.status data/episodes/ep",
         "for f in *.wav; do ffprobe -v error \"$f\"; done",
         # D119：只读解封物不弹卡（2026-10-19 卷二被误拦的原命令在第一条）
         'ls -la 02-diff.patch 2>/dev/null || echo "no patch"', "cat 04-clips.approved.json | head -50",

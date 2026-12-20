@@ -20,13 +20,9 @@ from pathlib import Path
 from typing import Any
 
 from pipeline import align
+from pipeline.agent.bash_guards import extra_bash_danger_tags
 from pipeline.agent.resolver import scope_of
-from pipeline.agent.tools import (
-    DRAFT_FILENAME,
-    SCRIPT_FILENAME,
-    resolve_write_content,
-    scrub_restricted,
-)
+from pipeline.agent.tools import DRAFT_FILENAME, SCRIPT_FILENAME, resolve_write_content, scrub_restricted
 from pipeline.status import EpisodeStatus, inspect_episode
 
 
@@ -869,7 +865,8 @@ def bash_danger_tags(command: str, *, episode_dir: Path | str | None = None) -> 
         tags.append(_UNSEAL_TAG)
     if _pipeline_force_hit(command):
         tags.append(_FORCE_TAG)
-    if _FREEZE_PATH.search(stripped) and _WRITE_FORM.search(stripped):
+    is_freeze_write = bool(_FREEZE_PATH.search(stripped) and _WRITE_FORM.search(stripped))
+    if is_freeze_write:
         tags.append(_FREEZE_TAG)
     if _gated_pipeline_hit(command):
         tags.append(_GATED_TAG)
@@ -881,6 +878,7 @@ def bash_danger_tags(command: str, *, episode_dir: Path | str | None = None) -> 
         tags.append(_FACTS_TAG)
     if _episode_move_hit(command, episode_dir=episode_dir):
         tags.append(_EPISODE_MOVE_TAG)
+    tags.extend(extra_bash_danger_tags(command, stripped=stripped, is_freeze_write=is_freeze_write))
     return tags
 
 
