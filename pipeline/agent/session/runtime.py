@@ -310,7 +310,7 @@ class AgentSession:
         self._rollback_mark = None
         self._turn_compaction = None
         self._graduated_this_turn = False
-        self._pending_create_approval: tuple[float | None, str | None] | None = None
+        self._pending_create_approval: tuple[str, float | None, str | None] | None = None
         self._discard_text_delta()
         self._discard_thinking_delta()
         self._tool_summaries.clear()
@@ -407,8 +407,8 @@ class AgentSession:
     ) -> None:
         if outcome.get("stopped") == "degraded":
             return
-        if outcome.get("rollback"):
-            self._rollback(messages, snapshot, tracker)
+        if outcome.get("rollback") and not self._rollback(messages, snapshot, tracker):
+            outcome["rollback"] = False
         # 压缩记账以会话层为准：压缩落完后才浮出的中断，工具循环那边记不上（审查 #3）
         compaction = self._turn_compaction or {}
         outcome["compacted"] = bool(compaction)
@@ -472,14 +472,14 @@ class AgentSession:
                     "text": "会话记录已损坏，本轮不再落盘。请开新会话（不加 --continue）。",
                 })
 
-    def _rollback(self, messages: list[dict[str, Any]], snapshot: tuple, tracker: Any) -> None:
+    def _rollback(self, messages: list[dict[str, Any]], snapshot: tuple, tracker: Any) -> bool:
         """回滚 = 恢复到回合开始时的快照（§2.3 第 3 条）；已跨原地转正边界时禁止回滚以保护日志与状态对称。"""
         if getattr(self, "_graduated_this_turn", False):
             self.channel.show("notice", {
                 "level": "warn", "code": "rollback_skipped_after_graduation",
                 "text": "本回合已完成建期并原地转正，保留已落盘的立项与工具记录（不跨转正边界回滚）。",
             })
-            return
+            return False
         mark = self._rollback_mark
         length, saved_tracker = mark if mark is not None else snapshot
         if mark is not None:
@@ -507,6 +507,7 @@ class AgentSession:
             else:
                 setattr(tracker, name, value)
         self._record({"k": "turn_rollback"})
+        return True
 
     # ---- 装配（原 cli.py:887-976 整段搬入，逻辑不改） ----
 
@@ -1018,7 +1019,8 @@ class AgentSession:
             else:
                 bind = {**(verdict.bind or {}), "episode_name": cleaned_ep}
         if approved and name == "create_episode" and self.host.ep_dir is None:
-            self._pending_create_approval = (answer.latency_s, answer.channel)
+            ep_target = str((bind or {}).get("episode_name") or request.fields.get("target", ""))
+            self._pending_create_approval = (ep_target, answer.latency_s, answer.channel)
         else:
             log_approval_decision(
                 self.host.ep_dir, name, str(request.fields.get("target", "")),
@@ -1053,7 +1055,7 @@ class AgentSession:
     # ---- 提议后核对钩子（S6-R1 / §2.4.4；D100 起核对、不下载） ----
 
     def _post_execute(self, name: str, args: dict[str, Any], outcome: dict[str, Any]) -> dict[str, Any]:
-        if name == "create_episode" and outcome.get("ok"):
+        if name == "create_episode":
             return self._graduate_after_create_episode(outcome)
         if name != "acquire_propose" or not outcome.get("ok"):
             return outcome
@@ -1073,17 +1075,16 @@ class AgentSession:
         return outcome
 
     def _graduate_after_create_episode(self, outcome: dict[str, Any]) -> dict[str, Any]:
-        """ADR-0033：建期成功后在延迟区内原地转正宿主与会话上下文，并通知通道切期。"""
+        """ADR-0033：建期后在延迟区内原地转正宿主与会话上下文（失败路径亦消费审批审计），并通知通道切期。"""
         from pipeline.agent.idea_ops import graduate_session_after_create
 
-        lat, ch = getattr(self, "_pending_create_approval", None) or (None, None)
+        pending = getattr(self, "_pending_create_approval", None)
         self._pending_create_approval = None
         with self.interrupt.defer():
             merged, ep_dir = graduate_session_after_create(
                 host=self.host, tracker=self._tracker, messages=self.messages, channel=self.channel,
                 root=self._root, extra_prompt=self.extra_prompt, outcome=outcome,
-                egress_trusted=getattr(self, "_egress_trusted", None),
-                approval_latency_s=lat, approval_channel=ch,
+                egress_trusted=getattr(self, "_egress_trusted", None), pending_approval=pending,
             )
             if ep_dir is not None:
                 self._ep_dir, self._scope, self._scope_override = ep_dir, "creative", None

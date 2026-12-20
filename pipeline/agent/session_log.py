@@ -769,24 +769,30 @@ class EpisodeLease:
         self.ep_dir = ep_dir
         self.path = ep_dir / LOG_NAME
         self._fd = fd
+        self._closed = False
         self._lock = threading.Lock()
         self.sid: str | None = None
         self.seq = 0
 
     @classmethod
-    def acquire(cls, ep_dir: Path | str) -> "EpisodeLease":
+    def acquire_with_status(cls, ep_dir: Path | str) -> tuple["EpisodeLease", bool]:
+        """原子获取期日志句柄，返回 `(lease, created)`（`created=True` 表示本调用新建）。"""
         resolved = Path(ep_dir).resolve()
         key = str(resolved)
         with _LEASES_LOCK:
             existing = _LEASES.get(key)
-            if existing is not None and existing._fd >= 0:
-                return existing
+            if existing is not None and not existing._closed and existing._fd >= 0:
+                return existing, False
             if not resolved.is_dir():
                 raise SessionLogBroken(f"期目录不存在，拒绝建目录与写会话记录: {resolved}")
             fd = os.open(str(resolved / LOG_NAME), os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o644)
             lease = cls(resolved, fd)
             _LEASES[key] = lease
-            return lease
+            return lease, True
+
+    @classmethod
+    def acquire(cls, ep_dir: Path | str) -> "EpisodeLease":
+        return cls.acquire_with_status(ep_dir)[0]
 
     @classmethod
     def is_cached(cls, ep_dir: Path | str) -> bool:
@@ -794,7 +800,7 @@ class EpisodeLease:
         key = str(Path(ep_dir).resolve())
         with _LEASES_LOCK:
             existing = _LEASES.get(key)
-            return existing is not None and existing._fd >= 0
+            return existing is not None and not existing._closed and existing._fd >= 0
 
     @classmethod
     def _reset_for_testing(cls) -> None:
@@ -805,7 +811,7 @@ class EpisodeLease:
             lease.close()
 
     def _same_inode_unlocked(self) -> bool:
-        if self._fd < 0:
+        if self._closed or self._fd < 0:
             return False
         try:
             fd_st = os.fstat(self._fd)
@@ -815,7 +821,9 @@ class EpisodeLease:
             return False
 
     def _refresh_fd_unlocked(self) -> None:
-        """若 fd 已关闭或磁盘文件已换 inode（如外部 atomic_write 删会话），重开至最新文件。"""
+        """若磁盘文件已换 inode（如外部 atomic_write 删会话），重开至最新文件；已关闭租约严禁复活。"""
+        if self._closed or self._fd < 0:
+            raise OSError(errno.EBADF, "租约已关闭")
         if self._same_inode_unlocked():
             return
         new_fd = os.open(str(self.path), os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o644)
@@ -888,11 +896,13 @@ class EpisodeLease:
                     pass
 
     def close(self) -> None:
-        """注销并释放（§2.6：登记的生命期就是上下文管理器的范围）；幂等，杜绝双重 os.close。"""
+        """注销并释放（§2.6：登记的生命期就是上下文管理器的范围）；幂等且不可逆，杜绝双重 os.close 与复活。"""
         with _LEASES_LOCK:
+            self._closed = True
             if _LEASES.get(str(self.ep_dir)) is self:
                 _LEASES.pop(str(self.ep_dir), None)
         with self._lock:
+            self._closed = True
             fd = self._fd
             if fd < 0:
                 return
@@ -1033,13 +1043,8 @@ def session_admin_lock(log_dir: Path | str) -> "Iterator[None]":
         os.close(fd)
 
 
-def acquire_idea_lease(root: Path) -> EpisodeLease:
-    """取选题会话的库级租约（Spec 18 §3.1「启动与降级路径」，终端与协议同口径）。
-
-    - `data/` 不可达 → `DataUnreachable`（与期会话同闸；**绝不**创建 `data/`）；
-    - `data/` 可达而 `_idea/` 不存在 → 由这里创建（先例：`log_approval_decision` 自建 `_agent/`）；
-    - 建不了目录 / 拿不到锁 → 抛出，调用方**必须**报错退出：选题会话不许静默退回「退出即丢」。
-    """
+def acquire_idea_lease_with_status(root: Path) -> tuple[EpisodeLease, bool]:
+    """原子获取选题会话库级租约并返回 `(lease, created)`（同 `_LEASES_LOCK` 临界区，杜绝 owns_lease 竞态）。"""
     data = Path(root) / "data"
     if not data.is_dir():
         raise DataUnreachable(f"data/ 不可达：{data}")
@@ -1049,11 +1054,21 @@ def acquire_idea_lease(root: Path) -> EpisodeLease:
     except OSError as exc:
         raise SessionLogBroken(f"无法建立选题会话记录目录 {log_dir}: {exc}") from None
     try:
-        return EpisodeLease.acquire(log_dir)
+        return EpisodeLease.acquire_with_status(log_dir)
     except SessionLocked:
         raise SessionLocked(
             f"另一个选题会话进行中（{log_dir / LOG_NAME} 被另一个进程持有），请先退出它"
         ) from None
+
+
+def acquire_idea_lease(root: Path) -> EpisodeLease:
+    """取选题会话的库级租约（Spec 18 §3.1「启动与降级路径」，终端与协议同口径）。
+
+    - `data/` 不可达 → `DataUnreachable`（与期会话同闸；**绝不**创建 `data/`）；
+    - `data/` 可达而 `_idea/` 不存在 → 由这里创建（先例：`log_approval_decision` 自建 `_agent/`）；
+    - 建不了目录 / 拿不到锁 → 抛出，调用方**必须**报错退出：选题会话不许静默退回「退出即丢」。
+    """
+    return acquire_idea_lease_with_status(root)[0]
 
 
 def read_log(ep_dir: Path | str) -> bytes:

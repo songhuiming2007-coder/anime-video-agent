@@ -17,7 +17,7 @@ import re
 import secrets
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from pipeline import paths
 from pipeline import project as project_mod
@@ -28,7 +28,7 @@ from pipeline.agent.session_log import (
     LOG_NAME,
     SessionLocked,
     SessionLogBroken,
-    acquire_idea_lease,
+    acquire_idea_lease_with_status,
     list_sessions,
     load_session,
     resume_target,
@@ -169,6 +169,7 @@ def migrate_idea_to_episode(
     strict_sid: bool = False,
     conflict_rc: int = 2,
     lease: EpisodeLease | None = None,
+    before_clear: Callable[[str, int], None] | None = None,
 ) -> dict[str, Any]:
     """把 `_idea` 的一段选题会话原子迁入尚无 `session.jsonl` 的合法期目录。
 
@@ -176,6 +177,8 @@ def migrate_idea_to_episode(
     - 原地转正（`self_sid=<当前会话号>`）：豁免自身活锁，仅在存在**其他** `_idea` 活会话时拒迁；
       `require_resumable=False` 允许首回合即转正（当前回合已落盘但尚未完成首轮 `turn_end`）。
     - 固定锁序：`session_admin_lock(idea_dir)` → `session_admin_lock(target)`，杜绝 TOCTOU 覆盖活期日志。
+    - `before_clear(chosen_sid, last_seq)` 在写妥目标日志后、清理 `_idea` 前于双锁临界区内执行（用于原地转正
+      先拿妥新期 lease + presence）；若回调抛错则删除刚写的目标日志、保持 `_idea` 完整不动，彻底杜绝双向撕裂。
     - 仅关闭本调用自建的 `EpisodeLease`，绝不关闭宿主借出的进程单例句柄。
     """
     base = Path(root) if root is not None else paths.ROOT
@@ -201,11 +204,11 @@ def migrate_idea_to_episode(
             return {"ok": False, "rc": 1, "migrated": False, "error": f"找不到可迁入的选题会话 {sid}"}
         return {"ok": True, "rc": 0, "migrated": False, "sid": None, "messages": 0, "last_seq": 0, "warnings": []}
 
-    owns_lease = lease is None and not EpisodeLease.is_cached(idea_dir)
+    owns_lease = False
     active_lease = lease
     if active_lease is None:
         try:
-            active_lease = acquire_idea_lease(base)
+            active_lease, owns_lease = acquire_idea_lease_with_status(base)
         except (DataUnreachable, SessionLogBroken) as exc:
             return {"ok": False, "rc": RC_MIGRATE_FAILED, "migrated": False, "error": f"选题日志不可用：{exc}"}
 
@@ -286,6 +289,22 @@ def migrate_idea_to_episode(
                                 "error": f"目标期已有会话记录（{LOG_NAME}），拒绝覆盖",
                             }
                         write_new_log_atomic(dest_log, moved_bytes)
+                        if before_clear is not None:
+                            try:
+                                before_clear(chosen_sid, loaded.last_seq)
+                            except Exception as exc:
+                                with contextlib.suppress(OSError):
+                                    dest_log.unlink(missing_ok=True)
+                                return {
+                                    "ok": False,
+                                    "rc": RC_MIGRATE_FAILED,
+                                    "migrated": False,
+                                    "error": f"新期会话日志接管失败：{exc}",
+                                }
+                            except BaseException:
+                                with contextlib.suppress(OSError):
+                                    dest_log.unlink(missing_ok=True)
+                                raise
                 except SessionLocked:
                     return {
                         "ok": False,
@@ -519,11 +538,10 @@ def graduate_host_to_episode(host: Any, ep_dir: Path, *, root: Path | None = Non
     """在 `create_episode` 建目录成功后，将活 `SessionHost` 原地从 `_idea` 切换绑定到新期。
 
     安全不变量：
-    - 非临时且已有 `sid` 的会话，必须先成功把完整会话段（含 `session_start` 与当前回合）迁入新期；
-      若迁入未成功（如 `RC_IDEA_BUSY` / 写目标失败 / 找不到段），**绝不**在新期无头复用 `old_sid`，
-      而是中止原地转正、保持 `host` 原样留在 `_idea` 并提示改用 `ava attach-idea`，让当前回合在
-      `_idea` 内完整收口、目标期保持干净空期。
-    - 先成功拿妥新期 `EpisodeLease` 与 presence，再释放 `_idea` 侧 presence 并关闭旧 lease，杜绝半残态。
+    - 非临时且已有 `sid` 的会话，必须先在双锁内写妥目标日志并经 `before_clear` 成功拿妥新期
+      `EpisodeLease` 与 `claim_sid(target, old_sid)`，确认接管成功后再清 `_idea`；任一步失败都立即
+      删除刚写的目标日志、保持 `_idea` 完整不动并中止原地转正（`graduated=False`），彻底消灭双向撕裂。
+    - 接管完成且 `_idea` 迁移落盘后，再释放 `_idea` 侧 presence 并关闭旧 lease。
     """
     from pipeline.agent.session_log import claim_sid, release_sid
 
@@ -535,10 +553,32 @@ def graduate_host_to_episode(host: Any, ep_dir: Path, *, root: Path | None = Non
 
     migrated = False
     messages = 0
-    last_seq = 0
     warnings: list[str] = []
+    new_lease: EpisodeLease | None = None
+
+    def _acquire_target(sid_to_bind: str | None, resumed_seq: int) -> EpisodeLease:
+        acquired: EpisodeLease | None = None
+        created_new = False
+        claimed = False
+        try:
+            acquired, created_new = EpisodeLease.acquire_with_status(target)
+            if sid_to_bind is not None:
+                claim_sid(target, sid_to_bind)
+                claimed = True
+                acquired.begin(sid_to_bind, resumed_from_seq=resumed_seq)
+            return acquired
+        except BaseException:
+            if claimed and sid_to_bind is not None:
+                release_sid(target, sid_to_bind)
+            if acquired is not None and created_new:
+                acquired.close()
+            raise
 
     if not host.ephemeral and old_sid is not None and old_log_dir is not None:
+        def _takeover_before_clear(chosen_sid: str, seq: int) -> None:
+            nonlocal new_lease
+            new_lease = _acquire_target(chosen_sid, seq)
+
         mig = migrate_idea_to_episode(
             target,
             old_sid,
@@ -546,11 +586,11 @@ def graduate_host_to_episode(host: Any, ep_dir: Path, *, root: Path | None = Non
             self_sid=old_sid,
             require_resumable=False,
             lease=old_lease,
+            before_clear=_takeover_before_clear,
         )
         warnings.extend(mig.get("warnings") or ())
         migrated = bool(mig.get("migrated"))
         messages = int(mig.get("messages") or 0)
-        last_seq = int(mig.get("last_seq") or 0)
         if not migrated:
             reason = str(mig.get("error") or "未在 data/_idea/session.jsonl 中找到当前会话记录")
             warnings.append(
@@ -568,27 +608,18 @@ def graduate_host_to_episode(host: Any, ep_dir: Path, *, root: Path | None = Non
             }
         if not mig.get("ok"):
             warnings.append(str(mig.get("error") or "迁入后清理 _idea 原记录失败"))
-
-    new_lease: EpisodeLease | None = None
-    if not host.ephemeral:
+    elif not host.ephemeral:
         try:
-            new_lease = EpisodeLease.acquire(target)
-            if old_sid is not None:
-                claim_sid(target, old_sid)
-                new_lease.begin(old_sid, resumed_from_seq=last_seq)
+            new_lease = _acquire_target(old_sid, 0)
         except Exception as exc:
-            if new_lease is not None:
-                if old_sid is not None:
-                    release_sid(target, old_sid)
-                new_lease.close()
             reason = f"新期会话日志接管失败：{exc}"
             warnings.append(f"{reason}，已中止原地转正并保持在选题会话")
             return {
                 "episode": target.name,
                 "graduated": False,
-                "migrated": migrated,
+                "migrated": False,
                 "sid": old_sid,
-                "messages": messages,
+                "messages": 0,
                 "error": reason,
                 "warnings": warnings,
             }
@@ -627,22 +658,40 @@ def graduate_session_after_create(
     extra_prompt: str,
     outcome: dict[str, Any],
     egress_trusted: list[str] | None = None,
-    approval_latency_s: float | None = None,
-    approval_channel: str | None = None,
+    pending_approval: tuple[str, float | None, str | None] | None = None,
 ) -> tuple[dict[str, Any], Path | None]:
-    """供 `AgentSession._post_execute` 调用：完成宿主转正、刷新常驻提示与出网可信集、写审批审计并通知通道。"""
+    """供 `AgentSession._post_execute` 调用：完成宿主转正、刷新常驻提示与出网可信集、写审批审计并通知通道。
+
+    当人已批准但 `tool_create_episode` 执行抛错（`outcome["ok"] == False`）时，同样消费 `pending_approval`
+    并补记一次无期 `APPROVAL_RESOLVED` 审计事件，避免遗漏埋点或滞留至下回合。
+    """
+    from pipeline.agent.status_card import log_approval_decision
+
+    pend_target, lat, ch = pending_approval if pending_approval is not None else ("", None, None)
+    if not outcome.get("ok"):
+        if pending_approval is not None:
+            log_approval_decision(
+                None, "create_episode", pend_target, "y",
+                latency_s=lat,
+                channel=ch or getattr(channel, "name", None),
+            )
+        return outcome, None
     res = dict(outcome.get("result") or {})
     raw_dir = res.get("episode_dir")
     if not raw_dir:
+        if pending_approval is not None:
+            log_approval_decision(
+                None, "create_episode", pend_target, "y",
+                latency_s=lat,
+                channel=ch or getattr(channel, "name", None),
+            )
         return outcome, None
     ep_dir = Path(str(raw_dir)).resolve()
     grad = host.graduate_to_episode(ep_dir, root=root)
-    from pipeline.agent.status_card import log_approval_decision
-
     log_approval_decision(
         ep_dir, "create_episode", ep_dir.name, "y",
-        latency_s=approval_latency_s,
-        channel=approval_channel or getattr(channel, "name", None),
+        latency_s=lat,
+        channel=ch or getattr(channel, "name", None),
     )
     if not grad.get("graduated"):
         merged_fail = {

@@ -779,11 +779,11 @@ MUTATIONS: list[dict] = [
     # 落在登记表上：绕过它、每次新开 fd 去 flock，同进程第二次就撞 Errno 35（R3 实测）。
     {"id": "S9-MUT-39", "guard": "同进程主/子会话共用一个租约（acquire 进程级登记，不自我锁死）", "file": SESSION_LOG,
      "old": ("            existing = _LEASES.get(key)\n"
-             "            if existing is not None and existing._fd >= 0:\n"
-             "                return existing\n"),
+             "            if existing is not None and not existing._closed and existing._fd >= 0:\n"
+             "                return existing, False\n"),
      "new": ("            existing = _LEASES.get(key)\n"
              "            if False:  # MUT-39\n"
-             "                return existing\n")},
+             "                return existing, False\n")},
     {"id": "S9-MUT-40", "guard": "免卡写入不清空判重表", "file": LLM_LOOP,
      "old": '    if decision.provenance == "human" or (name == "write_episode_file" and outcome.get("ok")):',
      "new": '    if decision.provenance in ("human", "card_free") or (name == "write_episode_file" and outcome.get("ok")):  # MUT-40'},

@@ -174,7 +174,7 @@ def _execute_serial_call(
     if kind is not None:
         state.lookups[kind] += 1
 
-    if name in ("acquire_propose", "create_episode") and outcome.get("ok") and control.post_execute is not None:
+    if ((name == "acquire_propose" and outcome.get("ok")) or name == "create_episode") and control.post_execute is not None:
         live["stage"] = "hook"
         try:
             outcome = control.post_execute(name, args, outcome)
