@@ -2,7 +2,7 @@
 import type { OutFrame } from "../shared/convFrames";
 import type { ConvKey, CreatedEpisode } from "../shared/protocol";
 
-export type EpisodeBoundEvent = CreatedEpisode;
+export type EpisodeBoundEvent = CreatedEpisode & { wasFocused?: boolean };
 
 export interface RebindableSession {
   stateKey: string;
@@ -47,7 +47,7 @@ export function rebindStateToEpisode<S extends RebindableSession>(
   epKey: string,
   nextGeneration: string,
   nextStateKey: string,
-): { oldKey: ConvKey; newKey: ConvKey } {
+): { oldKey: ConvKey; newKey: ConvKey; wasFocused: boolean } {
   const oldKey = s.key;
   const oldStateKey = s.stateKey;
   const newKey: ConvKey = `ep:${epKey}`;
@@ -58,12 +58,13 @@ export function rebindStateToEpisode<S extends RebindableSession>(
   s.buffered = [];
   s.activityDirty = false;
   states.delete(oldStateKey);
-  if (focused.get(oldKey) === oldStateKey) focused.delete(oldKey);
+  const wasFocused = focused.get(oldKey) === oldStateKey;
+  if (wasFocused) focused.delete(oldKey);
   s.key = newKey;
   s.stateKey = nextStateKey;
   s.generation = nextGeneration;
   s.seq = 0;
   states.set(nextStateKey, s);
   focused.set(newKey, nextStateKey);
-  return { oldKey, newKey };
+  return { oldKey, newKey, wasFocused };
 }

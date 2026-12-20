@@ -448,8 +448,9 @@ function Main() {
   }, [guardDirty, openDirect, refreshIdeaSaved]);
   /** ADR-0033 原地转正通知：仅当用户仍停留在原选题视图（未切去他期、未点新会话）时无缝切入新期，绝不抢焦点 */
   const onBoundEp = useCallback((created: CreatedEpisode) => {
-    if (created.migrated) { setIdeaSavedCount((n) => Math.max(0, n - 1)); setIdeaFreshFlag(false); refreshIdeaSaved(); }
+    if (created.migrated) { setIdeaSavedCount((n) => Math.max(0, n - 1)); refreshIdeaSaved(); }
     if (convKeyRef.current !== "idea" || ideaFreshRef.current) return;
+    if (created.migrated) setIdeaFreshFlag(false);
     setJustCreated(created.migrated ? created : null);
     setIdeaCarriedTo(created.migrated ? created.epKey : null);
     void openDirect(created.epKey);

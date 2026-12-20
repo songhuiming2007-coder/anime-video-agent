@@ -271,10 +271,11 @@ export class HostService {
   }
 
   private handleEpisodeBound(evt: EpisodeBoundEvent): string | null {
-    this.ideaFresh = false;
+    if (evt.wasFocused !== false) this.ideaFresh = false;
     this.refreshEpisodes();
     this.push({ v: 1, kind: "push", topic: "episodes.summary", data: this.episodesList() });
-    this.push({ v: 1, kind: "push", topic: "episode.bound", epKey: evt.epKey, convKey: `ep:${evt.epKey}`, data: evt });
+    const { wasFocused: _w, ...pub } = evt;
+    this.push({ v: 1, kind: "push", topic: "episode.bound", epKey: evt.epKey, convKey: `ep:${evt.epKey}`, data: pub });
     void this.refreshEpisodeStatuses();
     return this.episodes.get(evt.epKey)?.abs ?? (this.dataRoot ? join(this.dataRoot, "episodes", evt.epKey) : null);
   }

@@ -1675,10 +1675,10 @@ export class SessionManager {
     this.n += 1;
     const nextGen = `${this.deps.bootId}:${this.n}`;
     const nextSk = stateKeyOf(`ep:${info.epKey}`, s.sid, this.n);
-    const { oldKey, newKey } = rebindStateToEpisode(this.states, this.focused, s, info.epKey, nextGen, nextSk);
+    const { oldKey, newKey, wasFocused } = rebindStateToEpisode(this.states, this.focused, s, info.epKey, nextGen, nextSk);
     this.pushSnapshot(oldKey);
     this.pushSnapshot(newKey);
-    const abs = this.deps.onEpisodeBound?.({ epKey: info.epKey, migrated: info.migrated, sid: s.sid, messages: info.messages });
+    const abs = this.deps.onEpisodeBound?.({ epKey: info.epKey, migrated: info.migrated, sid: s.sid, messages: info.messages, wasFocused });
     if (typeof abs === "string" && abs.length > 0) s.abs = abs;
     if (!this.deps.onEpisodeBound) this.deps.changed();
   }
