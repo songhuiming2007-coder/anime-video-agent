@@ -1719,7 +1719,7 @@ def _run_turn(host, writer, slots, messages, tracker, ep_dir, frame, rid) -> int
     session = host.session(persist=True, scope_mode=scope)
     # D79：本回合的排队消息出口（工具循环在工具批之后取）与送达通知
     host.steer_source = lambda: _resolve_steer_items(
-        _take_steer(slots), repo_root=host.root, ep_dir=host.ep_dir, writer=writer,
+        _take_steer(slots), repo_root=host.root, ep_dir=getattr(host, "ep_dir", ep_dir), writer=writer,
     )
     host.on_steer_delivered = lambda ids: writer.send(
         {"t": "steer_delivered", "turn_id": turn_id, "ids": list(ids)}
@@ -1750,8 +1750,9 @@ def _run_turn(host, writer, slots, messages, tracker, ep_dir, frame, rid) -> int
             # 中断 / 出错 / 检查点停：没送出去的消息退回输入框（Pi：abort 把排队还给编辑器）
             writer.send({"t": "steer_returned", "items": leftovers})
 
-    if ep_dir is None and host.ep_dir is not None:
-        ep_dir = host.ep_dir
+    bound_ep = getattr(host, "ep_dir", None)
+    if ep_dir is None and bound_ep is not None:
+        ep_dir = bound_ep
         idea = False
         status = inspect_episode(ep_dir)
         scope = "creative"
