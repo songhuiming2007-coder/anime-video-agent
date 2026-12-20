@@ -8,7 +8,7 @@
 - `data/` 在外置盘且不在 git 里，期内跑 `git diff`/`git log` 会报错；比对稿件版本用 `_agent/script-history/` 留底配 `diff`。
 
 ## 二、Code Freeze 与工单
-- 做片期 `pipeline/`、`config/`、`tests/` 只读，`bash` 免卡不等于允许改源码或配置。
+- 做片期 `pipeline/`、`config/`、`tests/` 只读，`bash` 免卡不等于允许改源码或配置；`pipeline/` 源码同样不得经 `bash` 读取出网（命中硬危险必弹卡）。
 - 写 `config/` 仅限四条例外（均经 `run_pipeline` 弹卡人批）：`corrections global`、`calibration set`、`bgm register`、`cloud connect / use`。
 - 确认引擎缺陷时经 `run_pipeline tickets open` 开单（必填 `--call/--blocked/--symptom/--expected/--repro/--why`），不改源码。
 

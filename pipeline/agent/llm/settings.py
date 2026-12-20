@@ -663,7 +663,7 @@ def local_directive_message(scope: str, reason: str) -> dict[str, Any]:
     """降级输出：打开文件 + 打印 checklist，不假装有 LLM 在场。清单随 scope 变。"""
     if scope == "creative":
         steps = (
-            "  1. 01-topic.md：番 / 类型 / 锚点 / 张力 是否填齐（张力是唯一编辑判断，不许代填）；\n"
+            "  1. 01-topic.md：番 / 类型 / 锚点（杂谈另须张力）是否填齐（张力不许代填）；\n"
             "  2. 02-script.draft.md：写完跑 `python -m pipeline.check_script` 至全绿；\n"
         )
     elif scope == "idea":

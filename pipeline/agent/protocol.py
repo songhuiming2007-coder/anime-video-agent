@@ -1026,7 +1026,7 @@ def main(argv: list[str] | None = None) -> int:
             if kind == "user_message":
                 exit_code = _run_turn(host, writer, slots, messages, tracker, ep_dir, frame, rid)
                 if host.ep_dir is not None and ep_dir != host.ep_dir:
-                    ep_dir, lease = host.ep_dir, host.lease
+                    ep_dir, lease, slots["scope_override"] = host.ep_dir, host.lease, None
                 if slots["eof"]:
                     writer.send({"t": "bye", "reason": "eof"})
                     break
@@ -1039,12 +1039,15 @@ def main(argv: list[str] | None = None) -> int:
                     _release_in_flight(slots, writer, host=host, ep_dir=ep_dir)
     finally:
         slots["ready"] = False
-        # D157：释放本进程所占 sid 的 presence（多会话下别的段不受本进程退出影响）；
-        # 新会话首回合才拿到 sid——_open_session 里 claim 后 host.sid 才非空，两条路径都盖
+        # D157 + ADR-0033：始终以 host 当前绑定的 log_dir/lease 释放，防止转正后同回合异常退出漏释新期锁
         sid_to_release = host.sid or claimed_sid
-        if sid_to_release and lease is not None:
-            release_sid(lease.ep_dir, sid_to_release)
-        if lease is not None:
+        active_lease = host.lease if host.lease is not None else lease
+        active_dir = host.log_dir if host.log_dir is not None else (active_lease.ep_dir if active_lease is not None else None)
+        if sid_to_release and active_dir is not None:
+            release_sid(active_dir, sid_to_release)
+        if active_lease is not None:
+            active_lease.close()
+        if lease is not None and lease is not active_lease:
             lease.close()
         sys.stdout.flush()
         writer.close()
@@ -1754,6 +1757,7 @@ def _run_turn(host, writer, slots, messages, tracker, ep_dir, frame, rid) -> int
     if ep_dir is None and bound_ep is not None:
         ep_dir = bound_ep
         idea = False
+        slots["scope_override"] = None
         status = inspect_episode(ep_dir)
         scope = "creative"
     final = outcome.get("final") or {}
@@ -1851,8 +1855,9 @@ def _maybe_title(host, writer: FrameWriter, slots: dict[str, Any], user_text: st
         title = session_titles.generate(user_text, answer, root, scope, config=config)
         if title is None:
             return
+        target_dir = getattr(host, "log_dir", None) or log_dir
         try:
-            if session_titles.write(log_dir, sid, title, "generated"):
+            if session_titles.write(target_dir, sid, title, "generated"):
                 writer.send({"t": "session_title", "sid": sid, "title": title, "source": "generated"})
         except (OSError, session_titles.TitlesBroken, ValueError):
             return  # 落不了盘 / 管道已关（进程在退出）：没有新名而已

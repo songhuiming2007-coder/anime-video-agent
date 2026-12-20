@@ -263,7 +263,7 @@ def _execute_human_tail(
     kind = lookup_kind(name, args)
     if kind is not None:
         state.lookups[kind] += 1
-    if name in ("acquire_propose", "create_episode") and outcome.get("ok") and control.post_execute is not None:
+    if name == "acquire_propose" and outcome.get("ok") and control.post_execute is not None:
         live["stage"] = "hook"
         try:
             outcome = control.post_execute(name, args, outcome)
@@ -271,18 +271,6 @@ def _execute_human_tail(
             live["outcome"] = getattr(exc, "outcome", None) or outcome
             raise
         live["stage"] = "tool"
-    if name == "create_episode" and outcome.get("ok"):
-        new_ep = (outcome.get("result") or {}).get("episode_dir")
-        if new_ep:
-            from pathlib import Path
-
-            state.context = replace(
-                state.context,
-                episode_dir=Path(str(new_ep)).resolve(),
-                scope="creative",
-                session_kind="episode",
-                project_dir=None,
-            )
     loop_types.trace(control, j, name, tail_trace_args, content=vision.split_outcome(outcome)[0])
     raw_outcome = outcome
     outcome, tail_len = state.maybe_spill_single_outcome(

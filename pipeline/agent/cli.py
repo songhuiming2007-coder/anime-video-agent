@@ -2083,6 +2083,10 @@ def activate_host(
             _HOST_DEPTH -= 1
             if _HOST_DEPTH <= 0:
                 _SESSION_HOST = None
+        if host.sid and host.log_dir is not None:
+            from pipeline.agent.session_log import release_sid
+
+            release_sid(host.log_dir, host.sid)
         if host.lease is not None:
             host.lease.close()
 
@@ -2244,18 +2248,19 @@ def _handle_submode_slash(
 ) -> bool:
     """子模式（idea / creative / script）共用斜杠命令，避免与主 REPL 割裂。命中返回 True。"""
     head = line.split(maxsplit=1)[0]
+    can_compact = scope == "idea" or (_SESSION_HOST is not None and messages is _SESSION_HOST.main_messages)
     if head == "/help":
         print("\n当前模式可用命令:")
         print("  /model       查看或切换本会话模型（/model、/model <名>、/model default）")
         print("  /thinking    查看或切换推理强度（/thinking、/thinking <档位|default>）")
         print("  /login       查看或登录模型服务商（/login [<服务商ID>]）")
         print("  /logout      退出服务商登录（/logout <服务商ID>）")
-        if scope == "idea":
+        if can_compact:
             print("  /compact     压缩较早的对话以释放上下文")
         print("  /quit /done  退出当前模式\n")
         return True
     if head == "/compact":
-        if scope == "idea":
+        if can_compact:
             run_compact_command(messages, tracker, ep_dir, scope, root=root)
         else:
             print("[提示] /compact 仅在主会话与选题会话可用；输入 /done 返回主会话后可执行。")
@@ -2337,7 +2342,8 @@ def _run_agent_loop_body(
             print(f"[会话] 选题会话记录无法恢复（{state['status']}），本次开新会话。")
         while True:
             cur_ep = host.ep_dir
-            cur_scope = "creative" if cur_ep is not None else "idea"
+            cur_status = inspect_episode(cur_ep) if cur_ep is not None else None
+            cur_scope = scope_of(cur_status) if cur_status is not None else "idea"
             prompt_str = f"\nava [{cur_ep.name}] ({cur_scope}) > " if cur_ep is not None else "\nava [选题] (idea) > "
             try:
                 line = input(prompt_str).strip()
@@ -2365,7 +2371,7 @@ def _run_agent_loop_body(
                 )
             else:
                 outcome = _dispatch_agent_turn(
-                    line, sub_messages, cur_ep, cur_scope, inspect_episode(cur_ep),
+                    line, sub_messages, cur_ep, cur_scope, cur_status,
                     extra_prompt=extra_prompt, root=root, tracker=tracker,
                 )
             if outcome.get("stopped") == "degraded":

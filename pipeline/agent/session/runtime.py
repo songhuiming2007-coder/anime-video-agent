@@ -309,6 +309,8 @@ class AgentSession:
         self._root = root
         self._rollback_mark = None
         self._turn_compaction = None
+        self._graduated_this_turn = False
+        self._pending_create_approval: tuple[float | None, str | None] | None = None
         self._discard_text_delta()
         self._discard_thinking_delta()
         self._tool_summaries.clear()
@@ -471,12 +473,13 @@ class AgentSession:
                 })
 
     def _rollback(self, messages: list[dict[str, Any]], snapshot: tuple, tracker: Any) -> None:
-        """回滚 = 恢复到回合开始时的快照（§2.3 第 3 条）。
-
-        D62：本回合压缩过 → 回合起点的快照水位已失效（压缩把历史缩到它之下，`del` 成空操作 = 假回滚），
-        改为回到**最近一次压缩点**。这与日志投影一致：压缩事件自带保留尾部，`turn_rollback` 只滤掉
-        本回合在压缩点之后提交的消息。压缩本身不撤销（spec §九 偏离 10）。
-        """
+        """回滚 = 恢复到回合开始时的快照（§2.3 第 3 条）；已跨原地转正边界时禁止回滚以保护日志与状态对称。"""
+        if getattr(self, "_graduated_this_turn", False):
+            self.channel.show("notice", {
+                "level": "warn", "code": "rollback_skipped_after_graduation",
+                "text": "本回合已完成建期并原地转正，保留已落盘的立项与工具记录（不跨转正边界回滚）。",
+            })
+            return
         mark = self._rollback_mark
         length, saved_tracker = mark if mark is not None else snapshot
         if mark is not None:
@@ -1006,20 +1009,30 @@ class AgentSession:
         approved = answer.decision in ("approve", types.SESSION_ALLOW_DECISION)
         if answer.decision == types.SESSION_ALLOW_DECISION and verdict.allow_key is not None:
             self.host.session_allow.add(verdict.allow_key)
-        log_approval_decision(
-            self.host.ep_dir, name, str(request.fields.get("target", "")),
-            "y" if approved else "n", latency_s=answer.latency_s, channel=answer.channel,
-        )
+        bind = verdict.bind
+        blank_ep_fb = False
+        if approved and name == "create_episode" and answer.feedback is not None:
+            cleaned_ep = answer.feedback.strip()
+            if not cleaned_ep:
+                approved, blank_ep_fb = False, True
+            else:
+                bind = {**(verdict.bind or {}), "episode_name": cleaned_ep}
+        if approved and name == "create_episode" and self.host.ep_dir is None:
+            self._pending_create_approval = (answer.latency_s, answer.channel)
+        else:
+            log_approval_decision(
+                self.host.ep_dir, name, str(request.fields.get("target", "")),
+                "y" if approved else "n", latency_s=answer.latency_s, channel=answer.channel,
+            )
         self._close_request(request, reason="answered", decision=answer.decision,
                             latency_s=answer.latency_s, cause=None)
         if approved:
             if is_draft_write:
                 self._draft_writes = 0  # 人看过超限卡并放行：再给一个免卡额度
-            # D81 §4.4 / ADR-0033：卡上绑定只走人在卡上批准的这一支；create_episode 允许人在卡上改期名
-            bind = verdict.bind
-            if name == "create_episode" and answer.feedback and answer.feedback.strip():
-                bind = {**(verdict.bind or {}), "episode_name": answer.feedback.strip()}
             return Decision(ok=True, provenance="human", bind=bind)
+        if blank_ep_fb:
+            self.channel.show("stdout", {"text": "[REJECT] 审批卡确认的期名不能为空"})
+            return Decision(ok=False, provenance="human", reason="审批卡确认的期名不能为空")
         self.channel.show("stdout", {"text": "[CANCEL] 已取消执行"})
         return Decision(
             ok=False, provenance="human",
@@ -1063,21 +1076,18 @@ class AgentSession:
         """ADR-0033：建期成功后在延迟区内原地转正宿主与会话上下文，并通知通道切期。"""
         from pipeline.agent.idea_ops import graduate_session_after_create
 
+        lat, ch = getattr(self, "_pending_create_approval", None) or (None, None)
+        self._pending_create_approval = None
         with self.interrupt.defer():
             merged, ep_dir = graduate_session_after_create(
-                host=self.host,
-                tracker=self._tracker,
-                messages=self.messages,
-                channel=self.channel,
-                root=self._root,
-                extra_prompt=self.extra_prompt,
-                outcome=outcome,
+                host=self.host, tracker=self._tracker, messages=self.messages, channel=self.channel,
+                root=self._root, extra_prompt=self.extra_prompt, outcome=outcome,
+                egress_trusted=getattr(self, "_egress_trusted", None),
+                approval_latency_s=lat, approval_channel=ch,
             )
             if ep_dir is not None:
-                self._ep_dir = ep_dir
-                self._scope = "creative"
-                self._scope_override = None
-                self.scope_mode = "creative"
+                self._ep_dir, self._scope, self._scope_override = ep_dir, "creative", None
+                self.scope_mode, self._graduated_this_turn = "creative", True
         return merged
 
     def _check_batch(self, urls: list[str]) -> dict[str, Any] | None:

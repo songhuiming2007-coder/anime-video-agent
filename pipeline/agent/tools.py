@@ -3379,7 +3379,7 @@ _TOOL_IMPLS: dict[str, Callable[[dict[str, Any], ToolContext], Any]] = {
 NEEDS_EPISODE_TOOLS: frozenset[str] = frozenset(
     {"write_episode_file", "cover_edit", "run_pipeline", "acquire_propose", "view_image"}
 )
-NO_EPISODE_MESSAGE = "当前没有期目录：这一步要先建期（桌面端「＋ 新建一期」/ 终端 `ava new <名>`）"
+NO_EPISODE_MESSAGE = "当前没有期目录：选题定稿后请调用 create_episode 弹卡建期并原地转正（或由人在桌面端点「＋ 新建一期」/ 终端执行 `ava new <名>`）"
 # D81 §4.2（红队 R-3）：企划会话的期目录绑定是企划目录，卷级操作不许落到默认分支写进母目录。
 # D95：acquire_propose 移出（候选与素材全库共用，见 PROJECT_LIBRARY_MODULES）
 PROJECT_VOLUME_ONLY_TOOLS: frozenset[str] = frozenset({"cover_edit", "view_image"})
