@@ -27,18 +27,12 @@
 
 ## 开发态（Developer / 系统迭代专用）
 
-| 我要查 | 主文件 | 说明 |
+| 我要查 | 主文件 / 机检入口 | 说明 |
 |---|---|---|
-| 质量与判据系统权威定义 | [`dev/STANDARD.md`](dev/STANDARD.md) | 每条判据的「为什么」与违反程序（非执行手册） |
-| 代码架构与模块导航 | [`dev/ARCHITECTURE.md`](dev/ARCHITECTURE.md) | 顶层边界、深模块子包 DAG、全量模块地图、跨端协议与防反弹守卫速查 |
-| 依赖升级与向前适配规程 | [`dev/DEPENDENCY-SOP.md`](dev/DEPENDENCY-SOP.md) | 依赖分层契约、阻塞解除条件、二进制能力探测与防回归入口 |
+| 常驻工程边界与验证入口 | [`../AGENTS.md`](../AGENTS.md) | Coding Agent 根约定（唯一常驻 SSOT） |
+| 架构、分层 DAG 与跨端契约 | [`../tests/test_arch_guards.py`](../tests/test_arch_guards.py) / [`../desktop/tests/static/`](../desktop/tests/static/) | 五大子包严格分层 DAG、行数棘轮、跨端帧与桌面安全/视觉守卫 |
+| 依赖升级与向前适配运维手册 | [`dev/DEPENDENCY-SOP.md`](dev/DEPENDENCY-SOP.md) | 阻塞解除条件、暂缓迁移清单与真机/云端验真规程 |
+| 运行时领域判据锚点 | [`dev/STANDARD.md`](dev/STANDARD.md) | 供 `scout` / `web` 运行时及历史复盘引用的精简判据锚点 |
 | 架构决策记录 | [`dev/adr/`](dev/adr/) | 33 项架构决策、推翻条件与论证证据 |
-| 全量踩坑论证与历史背景详注 | [`dev/postmortems/workflow-history.md`](dev/postmortems/workflow-history.md) | 包含 Phase 0 完整参数、历史事故与个案分析 |
-| 活跃问题单 | [`dev/issues/README.md`](dev/issues/README.md) | 待解决系统性缺陷与卡点 |
-| 可执行施工图 | [`dev/plans/README.md`](dev/plans/README.md) | 阶段性架构重构方案 |
-
----
-
-## 常驻与本地事实
-
-- **常驻工程约定**：[`../AGENTS.md`](../AGENTS.md)（每次会话生效，统一 SSOT）
+| 全量踩坑论证与历史背景详注 | [`dev/postmortems/workflow-history.md`](dev/postmortems/workflow-history.md) | Phase 0 完整参数、历史事故与个案分析 |
+| 活跃问题单 | [`dev/issues/README.md`](dev/issues/README.md) | 待解决系统性缺陷与卡点（入口：`uv run python -m pipeline.tickets inbox`） |

@@ -867,70 +867,7 @@ def test_strict_subpackages_zero_unused_imports() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 5. 架构导航文档（docs/dev/ARCHITECTURE.md）与真实代码库一致性
-# ---------------------------------------------------------------------------
-
-_DOC_PATH_RE = re.compile(r"`((?:pipeline|tools|desktop/src|tests|docs)/[^`\s]+)`")
-
-
-def check_architecture_doc(doc_text: str, repo_root: Path) -> list[str]:
-    """纯函数：校验架构文档引用路径全部存在，且覆盖 `pipeline/`、`pipeline/agent/` 与 `tools/` 全量现役模块。"""
-    errors: list[str] = []
-    for raw in sorted(set(_DOC_PATH_RE.findall(doc_text))):
-        if any(ch in raw for ch in ("*", "<", ">", "{", "}", "…")):
-            continue
-        clean = raw.rstrip("/")
-        if not (repo_root / clean).exists():
-            errors.append(f"架构文档引用了不存在的路径: `{raw}`")
-
-    scan_dirs: tuple[tuple[str, bool], ...] = (
-        ("pipeline", True),
-        ("pipeline/agent", True),
-        ("tools", False),
-    )
-    for rel_dir, include_subpkgs in scan_dirs:
-        base_dir = repo_root / rel_dir
-        if not base_dir.is_dir():
-            continue
-        for p in sorted(base_dir.iterdir()):
-            if p.name.startswith("_") or p.name == "__pycache__":
-                continue
-            if p.is_file() and p.suffix == ".py":
-                token = f"{rel_dir}/{p.name}"
-            elif include_subpkgs and p.is_dir() and (p / "__init__.py").is_file():
-                token = f"{rel_dir}/{p.name}/"
-            else:
-                continue
-            if f"`{token}`" not in doc_text:
-                errors.append(f"现役模块未在 docs/dev/ARCHITECTURE.md 登记: `{token}`")
-    return errors
-
-
-def test_architecture_doc_guard_self_test(tmp_path: Path) -> None:
-    """正反例自测：文档路径存在性及 pipeline/、pipeline/agent/、tools/ 全量覆盖校验。"""
-    (tmp_path / "pipeline" / "agent").mkdir(parents=True)
-    (tmp_path / "tools").mkdir()
-    (tmp_path / "pipeline" / "alpha.py").write_text("", encoding="utf-8")
-    (tmp_path / "pipeline" / "agent" / "__init__.py").write_text("", encoding="utf-8")
-    (tmp_path / "pipeline" / "agent" / "beta.py").write_text("", encoding="utf-8")
-    (tmp_path / "tools" / "gamma.py").write_text("", encoding="utf-8")
-
-    ok_doc = "`pipeline/alpha.py` `pipeline/agent/` `pipeline/agent/beta.py` `tools/gamma.py`"
-    assert check_architecture_doc(ok_doc, tmp_path) == []
-    assert any("不存在的路径" in e for e in check_architecture_doc(ok_doc + " `pipeline/ghost.py`", tmp_path))
-    assert any("pipeline/agent/beta.py" in e for e in check_architecture_doc("`pipeline/alpha.py` `pipeline/agent/` `tools/gamma.py`", tmp_path))
-    assert any("tools/gamma.py" in e for e in check_architecture_doc("`pipeline/alpha.py` `pipeline/agent/` `pipeline/agent/beta.py`", tmp_path))
-
-
-def test_architecture_doc_matches_real_repo() -> None:
-    doc_path = ROOT / "docs" / "dev" / "ARCHITECTURE.md"
-    assert doc_path.is_file(), "缺少 docs/dev/ARCHITECTURE.md"
-    errors = check_architecture_doc(doc_path.read_text(encoding="utf-8"), ROOT)
-    assert errors == [], "docs/dev/ARCHITECTURE.md 与真实代码树不一致：\n" + "\n".join(errors)
-
-
-# ---------------------------------------------------------------------------
-# 5b. 全量活动工程文档仓内路径有效性 + plans/ 命名与索引对齐守卫
+# 5. 活动工程文档仓内路径有效性 + plans/ 命名规范守卫
 # ---------------------------------------------------------------------------
 
 _ENG_DOC_PATH_RE = re.compile(
@@ -957,10 +894,8 @@ _GITIGNORED_LOCAL_DOC_PATHS = frozenset({
 ENGINEERING_DOCS_FOR_PATH_CHECK = (
     "AGENTS.md",
     "docs/INDEX.md",
-    "docs/dev/ARCHITECTURE.md",
     "docs/dev/DEPENDENCY-SOP.md",
     "docs/dev/STANDARD.md",
-    "docs/dev/plans/README.md",
 )
 
 
@@ -1034,13 +969,12 @@ _PLAN_FILENAME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}-[a-z0-9]+(?:-[a-z0-9]+)*\.md
 LEGACY_PLAN_NAME_EXEMPT = frozenset({"2026-08-21-检索降级红旗.md"})
 
 
-def check_plans_naming_and_registry(
+def check_plans_naming(
     plan_filenames: list[str],
-    readme_text: str,
     *,
     legacy_exempt: frozenset[str] = LEGACY_PLAN_NAME_EXEMPT,
 ) -> list[str]:
-    """纯函数：校验 `docs/dev/plans/*.md` 命名规范（有界历史豁免）及与 `README.md` 索引表双向一致。"""
+    """纯函数：校验 `docs/dev/plans/*.md` 命名符合 `YYYY-MM-DD-<ascii-kebab>.md`（有界历史豁免）。"""
     errors: list[str] = []
     actual = sorted(f for f in plan_filenames if f != "README.md")
     actual_set = set(actual)
@@ -1053,51 +987,29 @@ def check_plans_naming_and_registry(
             continue
         if not _PLAN_FILENAME_RE.match(name):
             errors.append(f"方案文件名不符合 YYYY-MM-DD-<ascii-kebab>.md 规范: {name}")
-
-    linked = set(re.findall(r"\]\(([^)#/]+\.md)\)", readme_text))
-    for missing_in_readme in sorted(actual_set - linked):
-        errors.append(f"方案文件未在 docs/dev/plans/README.md 登记: {missing_in_readme}")
-    for ghost_in_readme in sorted(linked - actual_set):
-        errors.append(f"docs/dev/plans/README.md 登记了不存在的方案文件: {ghost_in_readme}")
     return errors
 
 
-def test_plans_naming_and_registry_self_test() -> None:
-    """正反例自测：合法命名与历史豁免放行；新增中文/大写/无日期/漏登记/死豁免全拦。"""
-    readme = (
-        "| [A](2026-12-13-dep-forward-compat.md) |\n"
-        "| [B](2026-08-21-检索降级红旗.md) |\n"
-    )
-    assert check_plans_naming_and_registry(
-        ["README.md", "2026-12-13-dep-forward-compat.md", "2026-08-21-检索降级红旗.md"],
-        readme,
+def test_plans_naming_self_test() -> None:
+    """正反例自测：合法命名与历史豁免放行；新增中文/大写/无日期/死豁免全拦。"""
+    assert check_plans_naming(
+        ["2026-12-13-dep-forward-compat.md", "2026-08-21-检索降级红旗.md"],
     ) == []
 
-    errs_bad_name = check_plans_naming_and_registry(
-        ["README.md", "2026-12-13-dep-forward-compat.md", "2026-08-21-检索降级红旗.md", "2026-12-20-Bad_Name.md", "2026-12-20-中文新方案.md"],
-        readme + "| [C](2026-12-20-Bad_Name.md) |\n| [D](2026-12-20-中文新方案.md) |\n",
+    errs_bad_name = check_plans_naming(
+        ["2026-12-13-dep-forward-compat.md", "2026-08-21-检索降级红旗.md", "2026-12-20-Bad_Name.md", "2026-12-20-中文新方案.md"],
     )
     assert len(errs_bad_name) == 2
 
-    errs_unlisted = check_plans_naming_and_registry(
-        ["README.md", "2026-12-13-dep-forward-compat.md", "2026-08-21-检索降级红旗.md", "2026-12-20-unlisted.md"],
-        readme,
-    )
-    assert any("未在 docs/dev/plans/README.md 登记" in e for e in errs_unlisted)
-
-    errs_stale_exempt = check_plans_naming_and_registry(
-        ["README.md", "2026-12-13-dep-forward-compat.md"],
-        "| [A](2026-12-13-dep-forward-compat.md) |\n",
-    )
+    errs_stale_exempt = check_plans_naming(["2026-12-13-dep-forward-compat.md"])
     assert any("已删除死条目" in e for e in errs_stale_exempt)
 
 
-def test_plans_naming_and_readme_registry_parity() -> None:
+def test_plans_naming_real_repo() -> None:
     plans_dir = ROOT / "docs" / "dev" / "plans"
     files = sorted(p.name for p in plans_dir.glob("*.md"))
-    readme_text = (plans_dir / "README.md").read_text(encoding="utf-8")
-    errors = check_plans_naming_and_registry(files, readme_text)
-    assert errors == [], "docs/dev/plans/ 命名或索引登记不一致：\n" + "\n".join(errors)
+    errors = check_plans_naming(files)
+    assert errors == [], "docs/dev/plans/ 文件命名违规：\n" + "\n".join(errors)
 
 
 # ---------------------------------------------------------------------------
