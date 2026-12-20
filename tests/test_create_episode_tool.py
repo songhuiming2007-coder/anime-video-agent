@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 
 from pipeline import paths
-from pipeline.agent import session_log, session_titles, model_switch
+from pipeline.agent import idea_ops, session_log, session_titles, model_switch
 from pipeline.agent.assembly import SessionContextTracker, assemble_resident_prompt
 from pipeline.agent.session import (
     HumanAnswer,
@@ -432,12 +432,16 @@ class TestInPlaceGraduation:
                 creative_res = assemble_resident_prompt("creative", root=root)
                 for txt in trusted_texts_of_resident(creative_res, root):
                     assert txt in tracker.trusted_doc_texts
-                # 对已转正回合调用 _rollback 不得把 tracker 退回 idea 或写入 turn_rollback
+                # 对已转正回合调用 _rollback 返回 False、不回退 tracker 且不写入 turn_rollback
                 before_len = len(messages2)
-                session._rollback(messages2, (0, SessionContextTracker()), tracker)
+                assert session._rollback(messages2, (0, SessionContextTracker()), tracker) is False
                 assert len(messages2) == before_len and tracker.active_scope == "creative"
                 raw_log = (ep_dir / session_log.LOG_NAME).read_text(encoding="utf-8")
                 assert '"turn_rollback"' not in raw_log
+                # _finish_turn 收到 rollback=True 时，跳过回滚后必须同步置 outcome["rollback"]=False
+                fake_out: dict[str, Any] = {"stopped": "blocked", "rollback": True, "error": "blocked"}
+                session._finish_turn((0, SessionContextTracker()), tracker, fake_out, messages2)
+                assert fake_out["rollback"] is False
             finally:
                 if host.sid and host.log_dir is not None:
                     session_log.release_sid(host.log_dir, host.sid)
@@ -511,6 +515,96 @@ class TestInPlaceGraduation:
             assert compacted == ["creative"]
         # 退出 activate_host 后 presence 已释放
         assert not session_log.sid_alive(ep_dir, "fedcba9876543210")
+
+    def test_转正接管新期失败时绝不清空idea且自动删除目标半写日志(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        root = _repo(tmp_path, monkeypatch)
+        idea_dir = root / "data" / session_log.IDEA_DIR
+        ep_dir = root / "data" / "episodes" / "2026-12-20-split-guard"
+        idea_dir.mkdir(parents=True, exist_ok=True)
+        ep_dir.mkdir(parents=True, exist_ok=True)
+        lease = session_log.EpisodeLease.acquire(idea_dir)
+        sid = "1111111111111111"
+        session_log.claim_sid(idea_dir, sid)
+        lease.begin(sid, resumed_from_seq=0)
+        lease.append({"k": "session_start", "schema": 1, "episode": "", "scope_mode": "idea", "pid": 1})
+        lease.append({"k": "turn_start", "turn_id": "t1", "scope": "idea"})
+        lease.append({"k": "msg", "origin": "user", "turn_id": "t1", "message": {"role": "user", "content": "hi"}})
+        lease.append({"k": "msg", "origin": "assistant", "turn_id": "t1", "message": {
+            "role": "assistant", "content": "",
+            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "create_episode", "arguments": "{}"}}],
+        }})
+        host = SessionHost(None, root=root, channel=_RecordingChannel(), log_dir=idea_dir)
+        host.lease, host.sid, host.session_kind = lease, sid, "idea"
+        real_claim = session_log.claim_sid
+
+        def fail_target_claim(d: Path | str, s: str) -> Path:
+            if Path(d).resolve() == ep_dir.resolve():
+                raise OSError("disk hiccup")
+            return real_claim(d, s)
+
+        monkeypatch.setattr(session_log, "claim_sid", fail_target_claim)
+        try:
+            res = idea_ops.graduate_host_to_episode(host, ep_dir, root=root)
+            assert res["graduated"] is False and res["migrated"] is False
+            assert host.ep_dir is None and host.log_dir == idea_dir and host.lease is lease
+            assert not (ep_dir / session_log.LOG_NAME).exists()
+            host.lease.append({"k": "msg", "origin": "tool", "turn_id": "t1", "message": {
+                "role": "tool", "tool_call_id": "c1", "content": "ok",
+            }})
+            recs = [json.loads(l) for l in (idea_dir / session_log.LOG_NAME).read_text(encoding="utf-8").splitlines() if l.strip()]
+            assert recs and recs[0].get("k") == "session_start"
+        finally:
+            session_log.release_sid(idea_dir, sid)
+            lease.close()
+
+    def test_批准建期但执行失败时仍消费审计事件不丢埋点(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from pipeline.agent import status_card
+
+        root = _repo(tmp_path, monkeypatch)
+        (root / "data" / "episodes" / "2026-12-20-已存在期").mkdir(parents=True, exist_ok=True)
+        audit_calls: list[tuple[Any, str, str, str, Any]] = []
+        real_log = status_card.log_approval_decision
+
+        def spy_log(ep: Any, tool: str, target: str, decision: str, **kw: Any) -> None:
+            audit_calls.append((ep, tool, target, decision, kw.get("latency_s")))
+            real_log(ep, tool, target, decision, **kw)
+
+        monkeypatch.setattr(status_card, "log_approval_decision", spy_log)
+        with mock_llm_server([
+            tool_call("create_episode", {"name": "2026-12-20-不冲突建议名"}),
+            {"role": "assistant", "content": "目录已存在，请换个期名。"},
+        ]) as (url, _state):
+            root = _repo(tmp_path / "fail_audit", monkeypatch, url + "/v1")
+            (root / "data" / "episodes" / "2026-12-20-已存在期").mkdir(parents=True, exist_ok=True)
+            # 人在审批卡上把期名改成已存在的期名，导致 tool_create_episode 报 ValueError
+            chan = _RecordingChannel(decision="approve", feedback="2026-12-20-已存在期")
+            idea_lease = session_log.acquire_idea_lease(root)
+            host = SessionHost(None, root=root, channel=chan, log_dir=idea_lease.ep_dir)
+            host.lease = idea_lease
+            tracker = SessionContextTracker()
+            tracker.resident_prompt = assemble_resident_prompt("idea", root=root).content
+            tracker.active_scope = "idea"
+            messages: list[dict[str, Any]] = []
+            host.bind_main(messages)
+            try:
+                session = host.session(persist=True, scope_mode="idea")
+                outcome = session.run_turn("建期", messages=messages, scope="idea", status=None, tracker=tracker, root=root)
+                assert outcome["stopped"] == "done"
+                assert host.ep_dir is None
+                assert session._pending_create_approval is None
+                create_audits = [c for c in audit_calls if c[1] == "create_episode"]
+                assert len(create_audits) == 1
+                assert create_audits[0][0] is None and create_audits[0][2] == "2026-12-20-已存在期"
+                assert create_audits[0][3] == "y" and create_audits[0][4] == pytest.approx(0.1)
+            finally:
+                if host.sid and host.log_dir is not None:
+                    session_log.release_sid(host.log_dir, host.sid)
+                if host.lease is not None:
+                    host.lease.close()
 
 
 def idea_ops_live_empty(d: Path) -> bool:

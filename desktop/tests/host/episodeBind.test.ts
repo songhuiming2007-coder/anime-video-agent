@@ -194,7 +194,7 @@ describe("ADR-0033 episodeBind", () => {
     });
 
     expect(boundEvents).toEqual([
-      { epKey: "2026-12-20-尼古喵喵-人定稿", migrated: true, sid: "aaaabbbbccccdddd", messages: 4 },
+      { epKey: "2026-12-20-尼古喵喵-人定稿", migrated: true, sid: "aaaabbbbccccdddd", messages: 4, wasFocused: true },
     ]);
     expect(mgr.snapshot("idea").phase).toBe("none");
     const epSnap = mgr.snapshot("ep:2026-12-20-尼古喵喵-人定稿");
@@ -304,6 +304,22 @@ describe("ADR-0033 episodeBind", () => {
     expect(mgr.snapshot("ep:2026-12-20-重键隔离").phase).toBe("exited");
     expect(mgr.snapshot("idea").phase).toBe("idle");
     expect(mgr.snapshot("idea").sid).toBe("2222222222222222");
+
+    // 对已 blur 的后台 idea 会话收到 episode_bound，onEpisodeBound 必须收到 wasFocused: false
+    const bgBound: EpisodeBoundEvent[] = [];
+    const origOnBound = (mgr as unknown as { deps: { onEpisodeBound?: (e: EpisodeBoundEvent) => string | null } }).deps.onEpisodeBound;
+    (mgr as unknown as { deps: { onEpisodeBound?: (e: EpisodeBoundEvent) => string | null } }).deps.onEpisodeBound = (evt) => {
+      bgBound.push(evt);
+      return origOnBound?.(evt) ?? null;
+    };
+    mgr.blur("idea");
+    proc2.feed(
+      { t: "episode_bound", episode: "2026-12-20-后台转正", session_kind: "episode", scope: "creative", migrated: true, messages: 1 },
+      "2222222222222222",
+    );
+    expect(bgBound).toEqual([
+      { epKey: "2026-12-20-后台转正", migrated: true, sid: "2222222222222222", messages: 1, wasFocused: false },
+    ]);
     proc2.exit(0);
   });
 
@@ -365,9 +381,21 @@ describe("ADR-0033 episodeBind", () => {
 
       // 场景 2：refreshEpisodes 未扫到（例如瞬间断连 / 目录尚未可见）→ 绝不返回 null，必须回算 dataRoot/episodes/<epKey>
       const fallbackAbs = (svc as unknown as { handleEpisodeBound(e: EpisodeBoundEvent): string | null }).handleEpisodeBound({
-        epKey: "2026-12-20-transient-miss", migrated: true, sid: "1111222233334444", messages: 1,
+        epKey: "2026-12-20-transient-miss", migrated: true, sid: "1111222233334444", messages: 1, wasFocused: true,
       });
       expect(fallbackAbs).toBe(join(repo, "data", "episodes", "2026-12-20-transient-miss"));
+
+      // 场景 3（P1-R2-3）：用户先点「＋ 新会话」（ideaFresh=true 且旧会话已 blur），后台旧会话发来 episode_bound（wasFocused=false）
+      // 绝不清除 ideaFresh，且对外推送的 episode.bound 帧剥离内部字段 wasFocused
+      const svcAny = svc as unknown as { ideaFresh: boolean; handleEpisodeBound(e: EpisodeBoundEvent): string | null };
+      svcAny.ideaFresh = true;
+      pushes.length = 0;
+      svcAny.handleEpisodeBound({
+        epKey: "2026-12-20-bound-ok", migrated: true, sid: "1111222233334444", messages: 2, wasFocused: false,
+      });
+      expect(svcAny.ideaFresh).toBe(true);
+      const boundPush = pushes.find((p) => p.kind === "push" && p.topic === "episode.bound");
+      expect(boundPush && boundPush.kind === "push" && "wasFocused" in (boundPush.data as Record<string, unknown>)).toBe(false);
     } finally {
       cleanup(repo);
     }

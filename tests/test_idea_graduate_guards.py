@@ -41,13 +41,26 @@ class TestBashGuards:
         "uv run ava new 2026-12-20-test",
         "uv run --frozen ava new 2026-12-20-x",
         "uv run --no-sync ava new 2026-12-20-x",
+        "uv -q run ava new 2026-12-20-x",
+        "uv --project . run ava new 2026-12-20-x",
         "ava new-project 测试企划",
         "ava attach-idea 2026-12-20-test",
         "python3 -m pipeline.agent.cli new 2026-12-20-test",
+        "python3 -mpipeline.agent.cli new 2026-12-20-x",
+        "python3 -um pipeline.agent.cli new 2026-12-20-x",
         "uv run python -m pipeline.agent.cli attach-idea 2026-12-20-test",
         'sh -c "ava new 2026-12-20-x"',
+        'sh -c"ava new 2026-12-20-x"',
+        'bash --norc -c "ava new 2026-12-20-x"',
+        "{ ava new 2026-12-20-x; }",
+        "command -p ava new 2026-12-20-x",
         'eval "ava attach-idea 2026-12-20-x"',
         "python3 -c \"from pipeline.agent import cli; cli.create_new_episode('2026-12-20-x')\"",
+        "python3 -c \"from pipeline.agent import cli; cli.main(['new', '2026-12-20-x'])\"",
+        "python3 -c \"import subprocess; subprocess.run(['ava', 'new', '2026-12-20-x'])\"",
+        'echo "ava new 2026-12-20-x" | sh',
+        'bash <<< "ava new 2026-12-20-x"',
+        "python3 - <<EOF\nfrom pipeline.agent import cli\ncli.create_new_episode('2026-12-20-x')\nEOF",
         "echo hi && ava new 2026-12-20-test",
     ])
     def test_建期命令行一律命中且不开放本会话自动放行(self, cmd: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -73,6 +86,18 @@ class TestBashGuards:
         'find . -maxdepth 3 -name "*.py"',
         'find "$AVA_ROOT" -maxdepth 3 -name "*.py" -exec grep -l "from-idea" {} +',
         'python3 -c "import inspect, pipeline.agent.cli as c; print(inspect.getsource(c))"',
+        "git show HEAD:pipeline/agent/cli.py",
+        "git grep from-idea pipeline",
+        "git log -p -n 1 -- pipeline/agent/cli.py",
+        "rg --files pipeline",
+        "grep -efrom-idea pipeline",
+        "rg -efrom-idea pipeline",
+        'rg "def create_new_episode"',
+        'rg -E utf-8 "def create_new_episode"',
+        'grep -rnE "from-idea" pipeline',
+        'grep -rn "from-idea" .',
+        "cat data/episodes/../../pipeline/agent/cli.py",
+        "cat pipeline/__pycache__/../agent/cli.py",
     ])
     def test_读取引擎源码命中且不开放本会话自动放行(self, cmd: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         root = make_agent_root(tmp_path / "repo", "http://127.0.0.1:9/v1")
@@ -92,11 +117,22 @@ class TestBashGuards:
         'git commit -m "fix pipeline bug"',
         'find data/episodes/ep -name "*.py"',
         "uv run python -m pipeline.status data/episodes/ep",
+        "./pipeline/preflight.sh",
+        "uv run python pipeline/check_script.py data/episodes/ep/02-script.md",
+        "cat 01-topic.md | rg 张力",
+        "git status",
+        "cat <<'EOF' > 01-topic.md\nava new 示例\nEOF",
         "cat config/voice.json",
         "ls -la data/library/notes/",
     ])
     def test_正常命令不误报(self, cmd: str) -> None:
         assert bash_danger_tags(cmd) == []
+
+    def test_期内cwd本地rg不误报但显式AVA_ROOT仍拦(self, tmp_path: Path) -> None:
+        ep = tmp_path / "data" / "episodes" / "2026-12-20-ep"
+        assert bash_danger_tags('rg "张力"', episode_dir=ep) == []
+        assert bash_danger_tags('grep -rn "张力" .', episode_dir=ep) == []
+        assert SOURCE_READ_TAG in bash_danger_tags('rg "张力" "$AVA_ROOT"', episode_dir=ep)
 
 
 class TestTopicTemplateAndAttachIdea:
@@ -282,3 +318,20 @@ class TestTopicTemplateAndAttachIdea:
         d, create_err = idea_ops.create_episode_dir_only("2026-12-20-broken-write", root=root)
         assert d is None and create_err is not None
         assert not (root / "data" / "episodes" / "2026-12-20-broken-write").exists()
+
+    def test_已关闭EpisodeLease绝不复活fd且acquire_with_status原子区分新建与复用(self, tmp_path: Path) -> None:
+        ep_dir = tmp_path / "ep"
+        ep_dir.mkdir(parents=True)
+        lease, created1 = session_log.EpisodeLease.acquire_with_status(ep_dir)
+        same_lease, created2 = session_log.EpisodeLease.acquire_with_status(ep_dir)
+        assert created1 is True and created2 is False and same_lease is lease
+        lease.begin("aaaaaaaaaaaaaaaa", resumed_from_seq=0)
+        lease.close()
+        assert lease._fd == -1 and not session_log.EpisodeLease.is_cached(ep_dir)
+        with pytest.raises(session_log.SessionLogBroken):
+            lease.append({"k": "msg", "origin": "user", "message": {"role": "user", "content": "zombie"}})
+        with pytest.raises(OSError):
+            lease.clear()
+        with pytest.raises(OSError):
+            lease.truncate_torn_tail()
+        assert lease._fd == -1
