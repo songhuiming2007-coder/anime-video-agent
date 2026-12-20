@@ -86,7 +86,7 @@ export type ErrCode =
   | "E_SESSION"
   | "E_SESSION_LOCKED";
 
-export type PushTopic = "episode.delta" | "episode.snapshot" | "episodes.summary" | "reach" | "diag" | "conv.snapshot" | "conv.delta";
+export type PushTopic = "episode.delta" | "episode.snapshot" | "episodes.summary" | "episode.bound" | "reach" | "diag" | "conv.snapshot" | "conv.delta";
 
 export interface RpcError {
   code: ErrCode;

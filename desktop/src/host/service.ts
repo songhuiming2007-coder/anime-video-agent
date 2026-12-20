@@ -4,16 +4,8 @@ import * as fs from "node:fs";
 import { join } from "node:path";
 import type { ApprovalRecord, EventRecord, Reach } from "../shared/contracts";
 import type { ConfirmOptions } from "../shared/lifecycle";
-import {
-  ACTIVE_POLL_MS,
-  BACKGROUND_POLL_MS,
-  EPISODE_LIST_REFRESH_MS,
-  EPISODE_STATUS_CONCURRENCY,
-  MAX_PARTIAL_BYTES,
-  REACH_POLL_MS,
-  SESSION_ID_RE,
-  STATUS_REFRESH_MS,
-} from "../shared/constants";
+import { ACTIVE_POLL_MS, BACKGROUND_POLL_MS, EPISODE_LIST_REFRESH_MS, EPISODE_STATUS_CONCURRENCY, MAX_PARTIAL_BYTES, REACH_POLL_MS, SESSION_ID_RE, STATUS_REFRESH_MS } from "../shared/constants";
+import type { EpisodeBoundEvent } from "./episodeBind";
 import { degradedNoticesOf, foldEvents, goneRunningJobIds, parseEventLine } from "../shared/fold";
 import { LineSplitter } from "../shared/jsonl";
 import { losslessSelfCheck, stringifyLossless, toWireApproval, toWireEvent } from "../shared/losslessJson";
@@ -21,14 +13,8 @@ import { epochSeconds } from "../shared/humanTime";
 import { HumanTimers, type FlushReason } from "./humanTime";
 import { validateImageAnnotations, type ImageAnnotation } from "../shared/regionComments";
 import {
-  checkParamKeys,
-  isMethod,
-  type AppPrefs,
-  type DecideParams,
-  PROTOCOL_VERSION,
-  type EpisodeDelta,
-  type EpisodeSnapshot,
-  type EpisodeSummary,
+  checkParamKeys, isMethod, parseFromIdeaMarker, PROTOCOL_VERSION,
+  type AppPrefs, type DecideParams, type EpisodeDelta, type EpisodeSnapshot, type EpisodeSummary,
   type ProjectMeta,
   type EpisodesList,
   type Envelope,
@@ -46,7 +32,6 @@ import {
   type ConvKey,
   type ConvSnapshot,
   type CreatedEpisode,
-  parseFromIdeaMarker,
 } from "../shared/protocol";
 import { decide, DecideFail, parseDecideParams } from "./decide";
 import { errnoOf, realFs, type FsRead } from "./fsio";
@@ -281,7 +266,16 @@ export class HostService {
       onTurnFinished: (key) => {
         if (key.startsWith("proj:")) void this.refreshSingleProjectMeta(key.slice(5));
       },
+      onEpisodeBound: (evt) => this.handleEpisodeBound(evt),
     });
+  }
+
+  private handleEpisodeBound(evt: EpisodeBoundEvent): string | null {
+    this.ideaFresh = false;
+    this.refreshEpisodes();
+    this.push({ v: 1, kind: "push", topic: "episodes.summary", data: this.episodesList() });
+    this.push({ v: 1, kind: "push", topic: "episode.bound", epKey: evt.epKey, convKey: `ep:${evt.epKey}`, data: evt });
+    return this.episodes.get(evt.epKey)?.abs ?? null;
   }
 
   /** 默认 HEAL executor：spawn `ava <期> /approvals`（§3.4），退出码必须 0，输出丢弃。 */

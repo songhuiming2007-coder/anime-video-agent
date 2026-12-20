@@ -55,6 +55,7 @@ export const TOOL_TITLES: Readonly<Record<string, string>> = {
   acquire_propose: "素材获取方案",
   cover_edit: "编辑封面",
   fact_add: "写入事实库",
+  create_episode: "新建一期（带入当前选题对话）",
   browser: "浏览器操作",
   chrome: "浏览器操作",
 };
@@ -596,6 +597,12 @@ export function RequestCard({ convKey, req, rpc, disabled, focusApprove = false,
   const toolHeading = tool ? TOOL_TITLES[tool] ?? `${toolCategory(tool)} · ${tool}` : KIND_LABEL[kind] ?? "请求卡";
   // D76：bash 卡上的命令每行带「│」前缀，手选会连前缀一起复制；按钮复制的是请求参数里的命令原文
   const args = (fields.args ?? {}) as Record<string, unknown>;
+  const isCreateEpisode = tool === "create_episode";
+  const initialEpName = isCreateEpisode && typeof args.name === "string" ? args.name : "";
+  const [epName, setEpName] = useState(initialEpName);
+  useEffect(() => {
+    if (isCreateEpisode) setEpName(initialEpName);
+  }, [requestId, isCreateEpisode, initialEpName]);
   const scriptTarget = tool === "write_episode_file" ? scriptTargetOf(args) : null;
   const bashCommand = tool === "bash" && typeof args.command === "string" ? args.command : null;
   const purpose = tool === "bash" && typeof args.description === "string" && args.description.trim() !== "" ? args.description : null;
@@ -655,6 +662,22 @@ export function RequestCard({ convKey, req, rpc, disabled, focusApprove = false,
             <pre className="request-card-text">{rawText}</pre>
           </Collapsible>
         </>
+      ) : isCreateEpisode ? (
+        <div data-testid="request-card-create-episode">
+          <label className="ui-field">
+            期名（可直接微调后批准）
+            <input
+              className="ui-input"
+              data-testid="create-episode-name"
+              disabled={off}
+              value={epName}
+              onChange={(e) => setEpName(e.target.value)}
+            />
+          </label>
+          <div className="muted">
+            目标目录：<code>data/episodes/{epName.trim() || "…"}/</code>（批准后将当前选题对话原地迁入该期）
+          </div>
+        </div>
       ) : structuredBash ? (
         <div data-testid="request-card-face">
           {purpose ? <p className="card-purpose">{purpose}</p> : null}
@@ -740,10 +763,15 @@ export function RequestCard({ convKey, req, rpc, disabled, focusApprove = false,
             data-request-option="1"
             data-testid={`request-answer-${decision}`}
             title={DECISION_TITLE[decision] ?? (idx === 0 ? "焦点在此按钮时按回车即可确认" : undefined)}
-            disabled={off}
+            disabled={off || (isCreateEpisode && decision === "approve" && epName.trim() === "")}
             onClick={(e) => {
               if (!e.nativeEvent.isTrusted) return;
-              const fb = feedbackAllowed && decision === "reject" && feedback.trim() !== "" ? feedback : null;
+              const fb =
+                isCreateEpisode && decision === "approve"
+                  ? epName.trim() || null
+                  : feedbackAllowed && decision === "reject" && feedback.trim() !== ""
+                    ? feedback
+                    : null;
               setFocusedDecision(null);
               setBusy(true);
               setError(null);
@@ -756,7 +784,7 @@ export function RequestCard({ convKey, req, rpc, disabled, focusApprove = false,
                 });
             }}
           >
-            {DECISION_LABEL[decision] ?? decision}
+            {isCreateEpisode && decision === "approve" ? "批准建期" : (DECISION_LABEL[decision] ?? decision)}
           </button>
         ))}
         {scriptTarget !== null && feedbackAllowed && onEditScript !== undefined && (

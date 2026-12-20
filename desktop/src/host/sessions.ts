@@ -3,19 +3,8 @@
 // 每个会话键（"idea" 或 "ep:<epKey>"）至多一个 Spec 9 协议进程；懒启动（人发第一条消息或点「继续上次会话」才 spawn）；
 // 切期后在后台继续跑。只从 stdout 解析帧（H-9），stderr 只进一个 8 KiB 尾部环形缓冲、从不解析。
 // host 从不自行生成 user_message（H-8）：构造入站帧的入口闭集 = send / interrupt / answer / command / 结束序列。
-import {
-  ANSWER_ACK_TIMEOUT_MS,
-  CONV_BUFFER_MAX_BYTES,
-  CONV_PUSH_COALESCE_MS,
-  FEEDBACK_MAX_BYTES,
-  MAX_INBOUND_LINE_BYTES,
-  SEND_ACK_TIMEOUT_MS,
-  SESSION_END_WAIT_MS,
-  SESSION_FRAME_MAX_BYTES,
-  SESSION_KILL_GRACE_MS,
-  SESSION_READY_TIMEOUT_MS,
-  SETTLE_TIMEOUT_MS,
-} from "../shared/constants";
+import { ANSWER_ACK_TIMEOUT_MS, CONV_BUFFER_MAX_BYTES, CONV_PUSH_COALESCE_MS, FEEDBACK_MAX_BYTES, MAX_INBOUND_LINE_BYTES, SEND_ACK_TIMEOUT_MS, SESSION_END_WAIT_MS, SESSION_FRAME_MAX_BYTES, SESSION_KILL_GRACE_MS, SESSION_READY_TIMEOUT_MS, SETTLE_TIMEOUT_MS } from "../shared/constants";
+import { isFeedbackAllowedForDecision, parseEpisodeBoundFrame, rebindStateToEpisode, type EpisodeBoundEvent } from "./episodeBind";
 import { turnAttention, type Attention } from "../shared/attention";
 import { applyConvEntry, convSummary, frameBlockId } from "../shared/convFold";
 import { parseActivityFrame, parseOutFrame, type ActiveToolInfo, type ConvActivity, type OutFrame } from "../shared/convFrames";
@@ -104,6 +93,8 @@ export interface SessionDeps {
   defaultPrefs?: () => { model: string | null; effort: string | null };
   /** H8：回合结束时回调（用于刷新企划卷表等派生状态） */
   onTurnFinished?: (key: ConvKey) => void;
+  /** ADR-0033：选题会话原地转正绑定到新期时触发（刷新侧栏、推 episode.bound，并返回新期绝对路径） */
+  onEpisodeBound?: (evt: EpisodeBoundEvent) => string | null | void;
 }
 
 interface Pending<T> {
@@ -1224,6 +1215,10 @@ export class SessionManager {
       if (parsed !== null) this.setActivity(s, parsed);
       return;
     }
+    if (f.t === "episode_bound") {
+      this.handleEpisodeBound(s, f);
+      return;
+    }
     const safeFrame: OutFrame =
       f.t === "queued" && typeof f.text === "string"
         ? { ...f, text: redactLoginSecret(f.text) }
@@ -1674,11 +1669,24 @@ export class SessionManager {
     return `r${this.ridSeq}`;
   }
 
+  private handleEpisodeBound(s: SessionState, f: OutFrame): void {
+    const info = parseEpisodeBoundFrame(f);
+    if (!info || s.key !== "idea") return;
+    this.n += 1;
+    const nextGen = `${this.deps.bootId}:${this.n}`;
+    const nextSk = stateKeyOf(`ep:${info.epKey}`, s.sid, this.n);
+    const { oldKey, newKey } = rebindStateToEpisode(this.states, this.focused, s, info.epKey, nextGen, nextSk);
+    this.pushSnapshot(oldKey);
+    this.pushSnapshot(newKey);
+    const abs = this.deps.onEpisodeBound?.({ epKey: info.epKey, migrated: info.migrated, sid: s.sid, messages: info.messages });
+    if (typeof abs === "string" && abs.length > 0) s.abs = abs;
+    this.deps.changed();
+  }
+
   private checkFeedback(req: OutFrame, decision: string, feedback: string | null): string | null {
     if (feedback === null || feedback === undefined) return null;
     if (typeof feedback !== "string") this.fail("E_BAD_REQUEST", "反馈说明必须是文本");
-    const allowed = req.kind === "tool_call" && decision === "reject" && req.feedback_allowed === true;
-    if (!allowed) this.fail("E_BAD_REQUEST", "该请求不支持附加反馈说明");
+    if (!isFeedbackAllowedForDecision(req, decision)) this.fail("E_BAD_REQUEST", "该请求不支持附加反馈说明");
     if (feedback.trim() === "") this.fail("E_BAD_REQUEST", "反馈说明不能为空");
     if (Buffer.byteLength(feedback, "utf-8") > FEEDBACK_MAX_BYTES) this.fail("E_BAD_REQUEST", "反馈说明过长");
     return feedback;
@@ -1688,16 +1696,7 @@ export class SessionManager {
   private race<T>(p: Promise<T>, ms: number, timeoutMessage: string): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => reject(new SessionError("E_TIMEOUT", timeoutMessage)), ms);
-      p.then(
-        (v) => {
-          clearTimeout(timer);
-          resolve(v);
-        },
-        (e) => {
-          clearTimeout(timer);
-          reject(e);
-        },
-      );
+      p.then((v) => { clearTimeout(timer); resolve(v); }, (e) => { clearTimeout(timer); reject(e); });
     });
   }
 }

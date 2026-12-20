@@ -27,6 +27,7 @@ const valid: Record<string, Record<string, unknown>> = {
   session_title: { title: "检查稿件字数", source: "generated" },
   model_config: { model: "kimi-k3", reasoning_effort: null, model_source: "session", effort_source: "default" },
   activity: { turn_id: "t1", phase: "streaming", step: 1, since_ms: 1700000000000 },
+  episode_bound: { episode: "2026-12-20-尼古喵喵-测试", session_kind: "episode", scope: "creative", migrated: true, messages: 6 },
 };
 
 describe("TV-1 parseOutFrame", () => {

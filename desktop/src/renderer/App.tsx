@@ -8,12 +8,7 @@ import { foldOf, emptyConvStore, reduceConvs, type ConvAction, type ConvStore } 
 import { lastContextReading } from "../shared/convFold";
 import { MAX_QUOTES_PER_MESSAGE, normalizeQuoteText, restoreQuoteDrafts, type QuoteDraft } from "../shared/quoteFormat";
 import type { MediaRoot } from "../shared/mediaUrl";
-import {
-  MAX_REGION_COMMENTS_PER_MESSAGE,
-  restoreRegionDrafts,
-  type DraftRegionComment,
-  type ImageAnnotation,
-} from "../shared/regionComments";
+import { MAX_REGION_COMMENTS_PER_MESSAGE, restoreRegionDrafts, type DraftRegionComment, type ImageAnnotation } from "../shared/regionComments";
 import type { ConvDelta, ConvEntry, ConvKey, ConvSnapshot, CreatedEpisode, EpisodeDelta, EpisodeSnapshot, EpisodesList, Health, SessionRow, TreeEntry } from "../shared/protocol";
 import { STOP_PREVIEW } from "../shared/stopPreview";
 import { initialAutoOpen, step, type AutoOpenState } from "./autoOpen";
@@ -37,13 +32,7 @@ import { PreviewPane, type PreviewQuickAction, type PreviewTarget } from "./Prev
 import { PreviewSwitcher } from "./PreviewSwitcher";
 import { generatingOf } from "../shared/artifactGroups";
 import { errText, RpcClient } from "./rpc";
-import {
-  readLayout,
-  readTheme,
-  readThinkingExpanded,
-  saveLayout,
-  saveThinkingExpanded,
-} from "./theme";
+import { readLayout, readTheme, readThinkingExpanded, saveLayout, saveThinkingExpanded } from "./theme";
 import { approvalsOf, emptyStore, reduce, select, type Action, type Store } from "./store";
 import { CrashProbe, installTestHooks } from "./testHooks";
 import { PaneBoundary } from "./PaneBoundary";
@@ -370,6 +359,7 @@ function Main() {
         }
       }),
       rpc.on("episodes.summary", (p) => setList(p.data as EpisodesList)),
+      rpc.on("episode.bound", (p) => onCreatedEpRef.current(p.data as CreatedEpisode)),
       rpc.on("reach", () => {
         void loadHealth();
         void rpc.call<EpisodesList>("episodes.list").then(setList, () => undefined);
@@ -457,6 +447,8 @@ function Main() {
       void openDirect(created.epKey);
     });
   }, [guardDirty, openDirect, refreshIdeaSaved]);
+  const onCreatedEpRef = useRef(onCreatedEp);
+  onCreatedEpRef.current = onCreatedEp;
 
   const refresh = useCallback(async () => {
     if (!active && !activeProject) return;
