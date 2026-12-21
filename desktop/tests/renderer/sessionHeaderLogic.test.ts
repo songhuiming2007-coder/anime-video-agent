@@ -141,6 +141,31 @@ describe("readyInfo", () => {
     });
   });
 
+  it("resets otherSessions and otherLatest when a subsequent ready frame has empty other_sessions", () => {
+    const entries: ConvEntry[] = [
+      frame("ready", {
+        scope: "asset",
+        llm: "degraded",
+        degrade_reason: "missing key",
+        other_sessions: [{ sid: "prior-session-1234" }],
+      }),
+      frame("ready", {
+        scope: "auto",
+        llm: "ok",
+        degrade_reason: null,
+        other_sessions: [],
+      }),
+    ];
+
+    expect(readyInfo(entries)).toEqual({
+      scope: "auto",
+      llm: "ok",
+      degradeReason: null,
+      otherSessions: 0,
+      otherLatest: null,
+    });
+  });
+
   it("handles other_sessions arrays, 8-char sid slicing, missing/non-string sid, and non-array fallbacks", () => {
     // Slices last sid to 8 characters
     expect(
@@ -169,6 +194,16 @@ describe("readyInfo", () => {
       otherSessions: 1,
       otherLatest: "short",
     });
+
+    // Keeps exact 8-character sid intact
+    expect(
+      readyInfo([frame("ready", { scope: "auto", llm: "ok", other_sessions: [{ sid: "12345678" }] })]),
+    ).toMatchObject({ otherSessions: 1, otherLatest: "12345678" });
+
+    // Preserves empty-string sid (typeof "" === "string", distinct from missing/non-string sid)
+    expect(
+      readyInfo([frame("ready", { scope: "auto", llm: "ok", other_sessions: [{ sid: "" }] })]),
+    ).toMatchObject({ otherSessions: 1, otherLatest: "" });
 
     // Missing sid on last element preserves otherSessions count and returns null otherLatest
     expect(
