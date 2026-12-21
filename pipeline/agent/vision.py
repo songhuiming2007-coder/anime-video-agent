@@ -189,8 +189,24 @@ def _encode(abs_path: str, sha: str) -> tuple[str, int, int] | None:
     return _CACHE[key]
 
 
+_HOST_IMAGE_PREFIX = "[宿主附图，不是人发的消息]"
+_HOST_MEDIA_PREFIX = "[宿主附媒体，不是人发的消息]"
+
+
+def _is_host_attachment_user_msg(msg: dict[str, Any]) -> bool:
+    """识别 `attach_images` 或 `media.attach_media` 注入的宿主 user 消息，避免任意组合顺序下误判回合起点。"""
+    content = msg.get("content")
+    if not isinstance(content, list) or not content:
+        return False
+    first = content[0]
+    if not isinstance(first, dict) or first.get("type") != "text":
+        return False
+    txt = str(first.get("text") or "")
+    return txt.startswith(_HOST_IMAGE_PREFIX) or txt.startswith(_HOST_MEDIA_PREFIX)
+
+
 def _turn_boundary(messages: list[Any]) -> int:
-    """本回合起点：最后一条真正的人类 user 消息（跳过收尾 / 排队 / 工作文件同步标记，与 aging 同一判据）。"""
+    """本回合起点：最后一条真正的人类 user 消息（跳过收尾 / 排队 / 工作文件同步 / 宿主附媒标记，与 aging 同一判据）。"""
     from pipeline.agent import compact, llm
 
     for i in range(len(messages) - 1, -1, -1):
@@ -202,6 +218,7 @@ def _turn_boundary(messages: list[Any]) -> int:
             and llm.STEER_KEY not in m
             and compact.FILE_SYNC_KEY not in m
             and compact.MODEL_HANDOFF_KEY not in m
+            and not _is_host_attachment_user_msg(m)
         ):
             return i
     return 0

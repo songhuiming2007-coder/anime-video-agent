@@ -32,7 +32,7 @@ def _anthropic_content_blocks(
             raise settings.LLMError(
                 "Anthropic Messages 协议不支持视频/音频内联输入，请切换至原生多模态模型或改用 view_image 查看关键帧",
                 retryable=False,
-                error_kind="other",
+                error_kind=media_caps.MEDIA_UNSUPPORTED_ERROR_KIND,  # type: ignore[arg-type]
             )
         if isinstance(item, dict) and item.get("type") == "image_url":
             url = str(((item.get("image_url") or {}).get("url")) or "")

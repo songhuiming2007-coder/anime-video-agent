@@ -224,7 +224,7 @@ def test_media_caps_conservative_default_false_for_proxies_and_other_protocols()
     assert not media_caps.check_media_capability(oai_audio, None, "audio", mime_type="audio/flac").supported
     assert not media_caps.check_media_capability(oai_audio, None, "video", mime_type="video/mp4").supported
 
-    # 第三方反代上的 gpt-4o-audio-preview 未显式 opt-in 保持 False
+    # 第三方反代上的 gpt-4o-audio-preview 未显式 opt-in 保持 False（即便 provider="openai" 也须核验 base_url！）
     proxy_oai_audio = LLMConfig(
         base_url="https://proxy.example.org/v1",
         model="gpt-4o-audio-preview",
@@ -232,6 +232,33 @@ def test_media_caps_conservative_default_false_for_proxies_and_other_protocols()
         api_protocol="openai-completions",
     )
     assert media_caps.supports_audio(proxy_oai_audio) is False
+
+    proxy_oai_spoofed_provider = LLMConfig(
+        base_url="http://127.0.0.1:8317/v1",
+        model="gpt-4o-audio-preview",
+        api_key="k",
+        api_protocol="openai-completions",
+        provider="openai",
+    )
+    assert media_caps.supports_audio(proxy_oai_spoofed_provider) is False
+
+    http_oai_non_tls = LLMConfig(
+        base_url="http://api.openai.com/v1",
+        model="gpt-4o-audio-preview",
+        api_key="k",
+        api_protocol="openai-completions",
+        provider="openai",
+    )
+    assert media_caps.supports_audio(http_oai_non_tls) is False
+
+    empty_base_oai = LLMConfig(
+        base_url="",
+        model="gpt-4o-audio-preview",
+        api_key="k",
+        api_protocol="openai-completions",
+        provider="openai",
+    )
+    assert media_caps.supports_audio(empty_base_oai) is True
 
     # OpenAI 协议即使显式 extra_config 也不放行视频（协议无线格式）；音频可显式 opt-in
     proxy_opt_in = LLMConfig(
@@ -639,6 +666,13 @@ def test_attach_media_coexists_with_attach_images_same_turn(ep_repo: tuple[Path,
     assert sum(1 for m in host_users2 for p in m["content"] if p.get("type") == "image_url") == 1
     assert sum(len(_media_parts(m)) for m in host_users2) == 1
 
+    # 反向组合顺序：vision.attach_images(media.attach_media(msgs)) 也须保持两者完整挂载（顺序无关）
+    for combo in (same_batch, two_batches):
+        rev = vision.attach_images(media.attach_media(combo))
+        rev_users = [m for m in rev if m.get("role") == "user" and isinstance(m.get("content"), list)]
+        assert sum(1 for m in rev_users for p in m["content"] if p.get("type") == "image_url") == 1
+        assert sum(len(_media_parts(m)) for m in rev_users) == 1
+
 
 # ---------------------------------------------------------------------------
 # 6. 四家线协议序列化与无能力诚实拒发
@@ -897,9 +931,11 @@ def test_run_tool_loop_unsupported_model_fails_preflight_before_transport(
     out = run_tool_loop(convo, ctx=_ctx(repo, ep), config=unsupported_cfg, control=control)
 
     assert out["stopped"] == "error"
+    assert out["wrapup"] == "skipped"
     assert "不支持原生视频" in str(out.get("error") or "")
-    # 预检在发包前拦截：只发出第 1 次（工具调用）请求，第 2 次与收尾均零发包！
+    # 预检在发包前拦截：只发出第 1 次（工具调用）请求，不触发二次失败，也不污染 convo 塞入 _ava_wrapup
     assert len(script.requests) == 1
+    assert all(_WRAPUP_KEY not in m for m in convo), "不应向 convo 写入悬空 _ava_wrapup 消息"
     assert "media_inline" not in json.dumps(convo, ensure_ascii=False)
 
 
@@ -1028,6 +1064,135 @@ def test_run_tool_loop_clip_oversize_raises_non_retryable_error(
     control = build_control(convo)
     out = run_tool_loop(convo, ctx=_ctx(repo, ep), config=gemini_cfg, control=control)
     assert out["stopped"] == "error"
+    assert out["wrapup"] == "skipped"
     assert "超过单次传输上限" in str(out.get("error") or "")
     assert len(script.requests) == 1
+    assert all(_WRAPUP_KEY not in m for m in convo), "裁剪失败不应向 convo 写入悬空 _ava_wrapup 消息"
+
+
+def test_build_clip_ffmpeg_cmd_selects_non_attached_pic_video_stream(tmp_path: Path) -> None:
+    cmd = media.build_clip_ffmpeg_cmd(
+        tmp_path / "in.mp4",
+        tmp_path / "out.mp4",
+        kind="video",
+        mime_type="video/mp4",
+        start_s=1.0,
+        duration_s=2.0,
+        ffmpeg_exe="ffmpeg",
+    )
+    map_vals = [cmd[i + 1] for i in range(len(cmd) - 1) if cmd[i] == "-map"]
+    assert "0:V:0" in map_vals and "0:v:0" not in map_vals
+    assert "0:a?" in map_vals
+
+
+def test_preflight_and_media_caps_respect_per_purpose_models_tiering(ep_repo: tuple[Path, Path]) -> None:
+    repo, ep = ep_repo
+    tiered_cfg = LLMConfig(
+        base_url="https://generativelanguage.googleapis.com/v1beta",
+        model="gemini-1.0-pro",
+        models={"reasoning": "gemini-2.5-pro", "light": "gemini-1.0-pro"},
+        api_key="sk-test",
+        api_protocol="google-generative-ai",
+    )
+    assert media_caps.supports_video(tiered_cfg, "reasoning") is True
+    assert media_caps.supports_video(tiered_cfg, "light") is False
+
+    tmsg = _seen_media(repo, ep, "m1", {"path": "motion/_scratch/splice-seg1.mp4"})
+    msgs = [{"role": "user", "content": "看片"}, _call_media("m1"), tmsg]
+    media.preflight_check_turn_media(msgs, tiered_cfg, "reasoning", error_cls=LLMError)
+
+    with pytest.raises(LLMError) as exc_info:
+        media.preflight_check_turn_media(msgs, tiered_cfg, "light", error_cls=LLMError)
+    assert exc_info.value.retryable is False
+    assert exc_info.value.error_kind == media_caps.MEDIA_UNSUPPORTED_ERROR_KIND
+    assert "gemini-1.0-pro" in str(exc_info.value)
+
+
+def test_loop_chat_estimate_projected_tokens_and_compact_hint_include_media_delta(
+    ep_repo: tuple[Path, Path],
+) -> None:
+    """直接验证 loop_chat.estimate_projected_tokens（无锚/精确前缀锚/老化前缀锚）与 loop._maybe_compact_before_request hint 计入媒体 delta。"""
+    from pipeline.agent.compact import message_chars
+    from pipeline.agent.llm import loop as loop_mod
+    from pipeline.agent.llm import loop_chat, loop_state
+
+    repo, ep = ep_repo
+    gemini_cfg = LLMConfig(
+        base_url="https://generativelanguage.googleapis.com/v1beta",
+        model="gemini-2.5-pro",
+        api_key="sk-test",
+        api_protocol="google-generative-ai",
+    )
+    tmsg_v = _seen_media(repo, ep, "m1", {"path": "motion/_scratch/splice-seg1.mp4"})
+    tmsg_plain = {k: v for k, v in tmsg_v.items() if k != media.MEDIA_KEY}
+    media_tok = media.estimate_turn_media_tokens([{"role": "user", "content": "看"}, _call_media("m1"), tmsg_v])
+    assert media_tok >= 850  # 3s * 300 tok/s ≈ 900
+
+    base_prefix: list[dict[str, Any]] = [
+        {"role": "system", "content": "s"},
+        {"role": "user", "content": "帮我看连切"},
+    ]
+    aged_with_media = [*base_prefix, _call_media("m1"), tmsg_v]
+    aged_without_media = [*base_prefix, _call_media("m1"), tmsg_plain]
+
+    hints_seen: list[int | None] = []
+
+    def spy_compact(_convo: list[dict[str, Any]], hint: int | None) -> None:
+        hints_seen.append(hint)
+        return None
+
+    convo = list(aged_with_media)
+    control = build_control(convo)
+    control.compact = spy_compact
+    state = loop_state.LoopState.create(
+        convo=convo,
+        context=_ctx(repo, ep),
+        effective_root=repo,
+        cfg=gemini_cfg,
+        tools=[],
+        purpose="reasoning",
+        bare=False,
+        control=control,
+        egress_trusted=(),
+    )
+
+    # 1) 无 usage_anchor：必须把本回合媒体 token 计入预测值
+    est_with = loop_chat.estimate_projected_tokens(state, aged_with_media)
+    est_without = loop_chat.estimate_projected_tokens(state, aged_without_media)
+    assert est_with - est_without == media_tok
+
+    # 2) 有 usage_anchor（步骤 1 时还未看视频，步骤 2 新增 3s 视频）：精确前缀分支必须叠加 delta_media
+    anchor_chars = sum(message_chars(m) for m in base_prefix)
+    state.usage_anchor = (500, len(base_prefix), anchor_chars, 0)
+    est_anchor_with = loop_chat.estimate_projected_tokens(state, aged_with_media)
+    est_anchor_without = loop_chat.estimate_projected_tokens(state, aged_without_media)
+    assert est_anchor_with - est_anchor_without == media_tok
+
+    # 同步验证 sibling loop._maybe_compact_before_request 传给 compact 的 hint 也包含 delta_media
+    hints_seen.clear()
+    loop_mod._maybe_compact_before_request(state)
+    assert len(hints_seen) == 1 and hints_seen[0] is not None
+    assert hints_seen[0] == est_anchor_with
+
+    # 3) 步骤 3 锚点已覆盖该视频且仅追加普通文本工具：delta_media == 0，不重复记账
+    step3_msgs = [
+        *aged_with_media,
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "t2", "type": "function", "function": {"name": "read_status", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "t2", "content": "{\"ok\": true}"},
+    ]
+    step2_chars = sum(message_chars(m) for m in aged_with_media)
+    state.usage_anchor = (1500, len(aged_with_media), step2_chars, 0)
+    est_step3 = loop_chat.estimate_projected_tokens(state, step3_msgs)
+    state.convo = list(step3_msgs)
+    hints_seen.clear()
+    loop_mod._maybe_compact_before_request(state)
+    assert hints_seen == [est_step3]
+    assert est_step3 < 1500 + media_tok, "锚点已含该视频时不得重复累加媒体 token"
+
+    # 4) 老化前缀分支（prefix_chars < anchor_chars，且新增视频在锚点之后）：同样必须计入 delta_media
+    state.usage_anchor = (800, len(base_prefix), anchor_chars + 400, 0)
+    est_aged_with = loop_chat.estimate_projected_tokens(state, aged_with_media)
+    est_aged_without = loop_chat.estimate_projected_tokens(state, aged_without_media)
+    assert est_aged_with - est_aged_without == media_tok
+
 

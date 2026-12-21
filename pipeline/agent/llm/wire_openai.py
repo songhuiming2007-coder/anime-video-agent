@@ -168,7 +168,7 @@ def codex_request(
                         raise settings.LLMError(
                             f"协议 {cfg.api_protocol}（模型 {model_name}）不支持内联音视频输入，请切换至原生多模态模型",
                             retryable=False,
-                            error_kind="other",
+                            error_kind=media_caps.MEDIA_UNSUPPORTED_ERROR_KIND,  # type: ignore[arg-type]
                         )
                     elif isinstance(part, dict):
                         content_parts.append({"type": "input_text", "text": str(part.get("text") or "")})
@@ -484,14 +484,14 @@ def completions_request(
                         raise settings.LLMError(
                             f"媒体载荷为空，无法发往 {cfg.wire_model_for(purpose)}（kind={kind}, mime={mime}）",
                             retryable=False,
-                            error_kind="other",
+                            error_kind=media_caps.MEDIA_ERROR_KIND,  # type: ignore[arg-type]
                         )
                     fmt = media_caps.openai_input_audio_format(mime)
                     if kind != "audio" or fmt is None:
                         raise settings.LLMError(
                             f"OpenAI 协议不支持该媒体格式（kind={kind}, mime={mime}）；仅支持 wav/mp3 音频",
                             retryable=False,
-                            error_kind="other",
+                            error_kind=media_caps.MEDIA_UNSUPPORTED_ERROR_KIND,  # type: ignore[arg-type]
                         )
                     oai_parts.append({"type": "input_audio", "input_audio": {"data": b64, "format": fmt}})
                 else:

@@ -6,7 +6,7 @@ import contextlib
 import math
 from typing import Any
 
-from pipeline.agent import media, model_switch, vision
+from pipeline.agent import media, media_caps, model_switch, vision
 from pipeline.agent.aging import age_current_turn_tool_results
 from pipeline.agent.compact import (
     CHARS_PER_TOKEN,
@@ -318,7 +318,7 @@ def chat_once(
             raise settings.LLMError(
                 f"媒体窗口裁剪或编码失败：{exc}",
                 retryable=False,
-                error_kind="other",
+                error_kind=media_caps.MEDIA_ERROR_KIND,  # type: ignore[arg-type]
             ) from None
         reply = transport.chat_complete(
             projected,
@@ -619,9 +619,10 @@ def stop_turn(
     error: str | None = None,
     overflow: bool = False,
     slim_wrapup: bool = False,
+    skip_wrapup: bool = False,
 ) -> dict[str, Any]:
-    """非正常停止的收尾闸：本轮一条回复都没拿到 → 回滚；否则收尾。"""
-    if getattr(state.control.interrupt, "skip_wrapup", False):
+    """非正常停止的收尾闸：本轮一条回复都没拿到 → 回滚；显式跳过收尾或 SIGTERM → 不污染对话；否则收尾。"""
+    if skip_wrapup or getattr(state.control.interrupt, "skip_wrapup", False):
         return state.build_result(stopped=reason, wrapup="skipped", error=error)
     if state.llm_calls == 0:
         return state.build_result(stopped=reason, rollback=True, error=error)

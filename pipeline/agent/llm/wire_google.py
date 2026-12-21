@@ -510,7 +510,7 @@ def google_request(
                             raise settings.LLMError(
                                 f"媒体载荷为空，无法发往 {model_id}（kind={kind}, mime={mime}）",
                                 retryable=False,
-                                error_kind="other",
+                                error_kind=media_caps.MEDIA_ERROR_KIND,  # type: ignore[arg-type]
                             )
                         u_parts.append({"inlineData": {"mimeType": mime, "data": b64}})
                     elif isinstance(part, dict) and part.get("text"):

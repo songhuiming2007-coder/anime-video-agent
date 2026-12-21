@@ -77,6 +77,12 @@ _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _FALSY = frozenset({"0", "false", "no", "off"})
 
 MEDIA_PART_TYPE = "media_inline"
+MEDIA_UNSUPPORTED_ERROR_KIND = "media_unsupported"
+MEDIA_ERROR_KIND = "media_error"
+NON_WRAPUP_MEDIA_ERROR_KINDS: frozenset[str] = frozenset({
+    MEDIA_UNSUPPORTED_ERROR_KIND,
+    MEDIA_ERROR_KIND,
+})
 
 
 @dataclass(frozen=True)
@@ -141,14 +147,13 @@ def effective_wire_model(cfg: Any, purpose: str | None = None) -> str:
 
 
 def _is_official_openai_target(cfg: Any) -> bool:
-    provider = str(getattr(cfg, "provider", "") or "").strip().lower()
-    if provider == "openai":
-        return True
     base_url = str(getattr(cfg, "base_url", "") or "").strip()
-    if not base_url:
-        return False
-    host = (urllib.parse.urlparse(base_url).hostname or "").lower().rstrip(".")
-    return host == "api.openai.com"
+    if base_url:
+        parsed = urllib.parse.urlparse(base_url)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        return parsed.scheme.lower() == "https" and host == "api.openai.com"
+    provider = str(getattr(cfg, "provider", "") or "").strip().lower()
+    return provider == "openai"
 
 
 def _is_verified_gemini_media_model(model: str) -> bool:
@@ -348,7 +353,7 @@ def assert_media_capability(
 
         exc_type = llm_facade.LLMError
     try:
-        raise exc_type(decision.reason, retryable=False, error_kind="other")  # type: ignore[call-arg]
+        raise exc_type(decision.reason, retryable=False, error_kind=MEDIA_UNSUPPORTED_ERROR_KIND)  # type: ignore[call-arg]
     except TypeError:
         raise exc_type(decision.reason)
 

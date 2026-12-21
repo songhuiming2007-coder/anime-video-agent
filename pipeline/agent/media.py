@@ -516,7 +516,7 @@ def build_clip_ffmpeg_cmd(
         return [
             *base,
             "-map",
-            "0:v:0",
+            "0:V:0",
             "-map",
             "0:a?",
             "-vf",

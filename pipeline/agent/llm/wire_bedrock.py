@@ -284,7 +284,7 @@ def bedrock_request(
                         raise settings.LLMError(
                             f"Amazon Bedrock Converse 协议（模型 {model_name}）不支持视频/音频内联输入，请切换至原生多模态模型",
                             retryable=False,
-                            error_kind="other",
+                            error_kind=media_caps.MEDIA_UNSUPPORTED_ERROR_KIND,  # type: ignore[arg-type]
                         )
                     elif isinstance(part, dict) and part.get("text"):
                         u_blocks.append({"text": str(part["text"])})
