@@ -733,7 +733,7 @@ STRICT_DAG_LAYERS: dict[str, tuple[tuple[str, ...], ...]] = {
         ("host",),
     ),
     "pipeline.render": (
-        ("probe",),
+        ("probe", "motion_sfx"),
         ("video_ops", "subtitles", "audio"),
         ("orchestrator",),
     ),

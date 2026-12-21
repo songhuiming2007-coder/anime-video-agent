@@ -220,11 +220,12 @@ def test_tier_is_static_per_scope_not_content_routed(tmp_path, monkeypatch, llm_
     cfg = load_llm_config(root)
     assert cfg is not None and cfg.tiering_active is True
 
-    # ① 冻结映射全等
+    # ① 冻结映射全等（M3 认知模态分工：idea/creative→writing，asset→visual_motion，project→reasoning，pipeline→light）
     assert SCOPE_PURPOSE == {
-        "idea": "reasoning",
-        "creative": "reasoning",
-        "asset": "reasoning",
+        "idea": "writing",
+        "creative": "writing",
+        "asset": "visual_motion",
+        "project": "reasoning",
         "pipeline": "light",
     }
 
