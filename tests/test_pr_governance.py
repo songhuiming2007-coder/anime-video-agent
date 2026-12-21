@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from pathlib import Path
+
+import yaml
 
 from scripts import pr_governance as gov
 
@@ -553,3 +556,64 @@ def test_check_mutation_report_rejects_survived_aborted_and_missing() -> None:
     assert gov.check_mutation_report("python", [{"id": "M1", "failed": 0, "interrupted": False, "error": None}], ["M1"])
     assert gov.check_mutation_report("python", [{"id": "M1", "failed": 2, "interrupted": True, "error": None}], ["M1"])
     assert gov.check_mutation_report("python", [{"id": "M1", "error": "ANCHOR"}], ["M1"])
+
+
+def test_github_workflows_governance_and_cost_invariants() -> None:
+    """回归守卫：锁定工作流触发过滤、必需检查名、Node 24 Action 版本与 pr-governance 安全条件。"""
+    wf_dir = REPO_ROOT / ".github" / "workflows"
+    wf_files = sorted(wf_dir.glob("*.yml"))
+    assert {p.name for p in wf_files} >= {
+        "test.yml",
+        "pr-governance.yml",
+        "mutation-spot-check.yml",
+        "metrics-snapshot.yml",
+    }
+
+    parsed: dict[str, dict] = {}
+    for path in wf_files:
+        raw = path.read_text(encoding="utf-8")
+        doc = yaml.safe_load(raw)
+        assert isinstance(doc, dict), f"{path.name} 解析结果必须为 YAML 映射"
+        parsed[path.name] = doc
+        # 禁止退回 Node 20 已弃用版本的 actions/upload-artifact@v1~v4
+        assert not re.search(r"actions/upload-artifact@v[1-4]\b", raw), (
+            f"{path.name} 不得使用已弃用 Node 20 的 actions/upload-artifact@v1~v4"
+        )
+
+    # 1. test.yml：push 必须限定 main 分支，禁止裸 on.push 导致 PR 双跑浪费 2x macOS 分钟数
+    test_doc = parsed["test.yml"]
+    test_on = test_doc.get("on", test_doc.get(True))
+    assert isinstance(test_on, dict)
+    assert isinstance(test_on.get("push"), dict), "test.yml on.push 必须配置 branches 过滤，禁止裸 push"
+    assert test_on["push"].get("branches") == ["main"]
+    assert "pull_request" in test_on
+    assert "workflow_dispatch" in test_on
+    assert test_doc.get("permissions") == {"contents": "read"}
+    test_job_names = {job.get("name") for job in (test_doc.get("jobs") or {}).values()}
+    assert {
+        "macos-latest / py3.12",
+        "ubuntu-latest / py3.14 forward-compat",
+        "desktop / typecheck, vitest & build",
+    } <= test_job_names
+
+    # 2. pr-governance.yml：保留必需检查名、用 head.repo.full_name 判 fork、禁在 cancelled 时写标签/评论
+    gov_raw = (wf_dir / "pr-governance.yml").read_text(encoding="utf-8")
+    gov_doc = parsed["pr-governance.yml"]
+    gov_job = (gov_doc.get("jobs") or {})["policy-and-evidence"]
+    assert gov_job.get("name") == "pr-governance / policy-and-evidence"
+    assert "head.repo.full_name" in gov_raw and "head.repo.fork" not in gov_raw
+    steps = gov_job.get("steps") or []
+    for step in steps:
+        assert str(step.get("if", "")).strip() != "always()", (
+            f"pr-governance 步骤 {step.get('name')!r} 不得用 always()（会在并发取消时覆写新轮评论/标签）"
+        )
+    non_cancel_steps = [
+        s for s in steps
+        if "同步风险标签" in str(s.get("name", "")) or "Job Summary" in str(s.get("name", ""))
+    ]
+    assert len(non_cancel_steps) == 2
+    for step in non_cancel_steps:
+        cond = str(step.get("if", "")).strip()
+        assert "failure()" in cond or "!cancelled()" in cond, (
+            f"pr-governance 步骤 {step.get('name')!r} 须在失败时仍执行且取消时跳过，当前 if={cond!r}"
+        )
