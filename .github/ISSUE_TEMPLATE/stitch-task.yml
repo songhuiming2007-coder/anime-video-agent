@@ -1,0 +1,68 @@
+name: Stitch 异步任务（云端可控工单）
+description: 创建给 Stitch Loop 云端异步推进的清晰边界工单（默认带 stitch-ready 标签）
+title: "[stitch] "
+labels: ["stitch-ready"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        仅派发**边界清晰、可在无外置盘/无 MLX 的云端环境通过机械命令验收**的任务。
+        涉四大人工卡点（02.5/03.5/05/09）、凭据/外发安全、或跨模块架构重构的任务请留本地 Antigravity 处理。
+
+  - type: textarea
+    id: goal
+    attributes:
+      label: 目标与根因
+      description: 一两句话说明要解决什么问题、期望产出什么行为变化或守卫沉淀。
+      placeholder: 例如：为 desktop/src/renderer/sessionHeaderLogic.ts 补齐专属 Vitest 单测并完成变异自证。
+    validations:
+      required: true
+
+  - type: textarea
+    id: allowlist
+    attributes:
+      label: 允许修改目录/文件白名单
+      description: 明确限定云端代理允许触碰的文件集合（单 PR 默认 ≤ 8 文件、≤ 350 行）。
+      placeholder: |
+        - desktop/tests/renderer/sessionHeaderLogic.test.ts
+    validations:
+      required: true
+
+  - type: textarea
+    id: blocklist
+    attributes:
+      label: 禁止触碰边界（Out of Scope）
+      description: 显式列出不得顺手修改的邻近文件、刻意保留的暂缓项（docs/dev/issues/README.md §三）或基线数值。
+      placeholder: |
+        - 禁止修改 SessionHeader.tsx、pipeline/agent/auth.py、desktop/package.json
+        - 禁止调高任何行数棘轮上限
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: 可机械执行的验收命令与变异要求
+      description: 写死必须全绿的验证命令，以及需要给出的变异变红证据。
+      placeholder: |
+        - `cd desktop && npm run typecheck && npm run test && npm run build`
+        - 至少提供 2 条变异自证记录（改坏分支条件后新测试变红）
+    validations:
+      required: true
+
+  - type: dropdown
+    id: risk_tier
+    attributes:
+      label: 预期风险等级
+      options:
+        - "T0（纯测试 / 纯叶子函数 / 记录类文档）"
+        - "T1（普通流水线模块 / 非高危渲染组件）"
+        - "T2（高危核心子包 / 协议 / 面向模型文档 —— 须同步贴 stitch-approved 标签）"
+    validations:
+      required: true
+
+  - type: input
+    id: refs
+    attributes:
+      label: 相关 ADR / Issues / 守卫引用
+      placeholder: 例如：D184、tests/test_repo_guards.py、docs/dev/STITCH-CONTEXT.md

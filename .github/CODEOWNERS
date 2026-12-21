@@ -1,0 +1,79 @@
+# 默认全局由仓库维护者作为唯一 Code Owner。
+#
+# ⚠️ 单人仓库 GitHub Ruleset 必读（防自我死锁）：
+# GitHub 禁止 PR 作者批准自己的 PR。若在 main Ruleset 勾选「Require review from Code Owners」，
+# 必须同时将仓库管理员（@songhuiming2007-coder）加入 Ruleset 的 Bypass list，否则本地自提 PR 将无法自批而死锁。
+# 如此配置后，CODEOWNERS 的真实作用是：阻止非 Bypass 的云端 Bot / 外部账号合入（CodeRabbit 的自动 Approve 也无法替你放行）。
+* @songhuiming2007-coder
+
+# --- T3 禁区：四大人工卡点（02.5 / 03.5 / 05 / 09）、审批与质检闸门 ---
+/pipeline/approvals.py @songhuiming2007-coder
+/pipeline/agent/session/gate.py @songhuiming2007-coder
+/pipeline/qc.py @songhuiming2007-coder
+/desktop/src/host/gateCheck.ts @songhuiming2007-coder
+/desktop/src/host/stopPointOps.ts @songhuiming2007-coder
+/desktop/src/host/confirm.ts @songhuiming2007-coder
+/desktop/src/host/decide.ts @songhuiming2007-coder
+/desktop/src/host/settings.ts @songhuiming2007-coder
+/desktop/src/main/confirm.ts @songhuiming2007-coder
+/desktop/src/renderer/HumanCards.tsx @songhuiming2007-coder
+
+# --- T3 禁区：凭据、外发、危险执行与安全渲染边界 ---
+/pipeline/agent/auth.py @songhuiming2007-coder
+/pipeline/agent/bash_guards.py @songhuiming2007-coder
+/pipeline/agent/tools.py @songhuiming2007-coder
+/desktop/src/host/secrets.ts @songhuiming2007-coder
+/desktop/src/shared/secretsRules.ts @songhuiming2007-coder
+/desktop/src/shared/constants.ts @songhuiming2007-coder
+/desktop/src/main/egress.ts @songhuiming2007-coder
+/desktop/src/main/mediaProtocol.ts @songhuiming2007-coder
+/desktop/src/main/index.ts @songhuiming2007-coder
+/desktop/src/preload/ @songhuiming2007-coder
+/desktop/src/renderer/LoginModal.tsx @songhuiming2007-coder
+/desktop/src/renderer/PreviewPane.tsx @songhuiming2007-coder
+
+# --- T3 禁区：CI、依赖锁、忽略规则、打包配置与守卫/变异基建 ---
+/.github/ @songhuiming2007-coder
+/.coderabbit.yaml @songhuiming2007-coder
+/.gitignore @songhuiming2007-coder
+/pyproject.toml @songhuiming2007-coder
+/uv.lock @songhuiming2007-coder
+/desktop/package.json @songhuiming2007-coder
+/desktop/package-lock.json @songhuiming2007-coder
+/desktop/electron-builder.yml @songhuiming2007-coder
+/tests/test_static.py @songhuiming2007-coder
+/tests/test_arch_guards.py @songhuiming2007-coder
+/tests/test_repo_guards.py @songhuiming2007-coder
+/tests/test_docs_invariants.py @songhuiming2007-coder
+/tests/test_desktop_core_isolation.py @songhuiming2007-coder
+/tests/test_tickets_static.py @songhuiming2007-coder
+/tests/test_agent_session_static.py @songhuiming2007-coder
+/tests/test_agent_context_guard.py @songhuiming2007-coder
+/tests/test_idea_graduate_guards.py @songhuiming2007-coder
+/tests/test_verify_mutations.py @songhuiming2007-coder
+/tests/test_pr_governance.py @songhuiming2007-coder
+/desktop/tests/static/ @songhuiming2007-coder
+/desktop/tests/harness/verifyMutations.test.ts @songhuiming2007-coder
+/scripts/pr_governance.py @songhuiming2007-coder
+/scripts/repo_metrics.py @songhuiming2007-coder
+/scripts/verify_mutations.py @songhuiming2007-coder
+/desktop/scripts/verify-mutations.mjs @songhuiming2007-coder
+/desktop/scripts/mutations.mjs @songhuiming2007-coder
+
+# --- T2 高危：核心子包、跨端协议与面向模型的规则文档 ---
+/pipeline/cloud/ @songhuiming2007-coder
+/pipeline/render/ @songhuiming2007-coder
+/pipeline/tts/ @songhuiming2007-coder
+/pipeline/agent/llm/ @songhuiming2007-coder
+/pipeline/agent/session/ @songhuiming2007-coder
+/pipeline/agent/protocol.py @songhuiming2007-coder
+/desktop/src/shared/protocol.ts @songhuiming2007-coder
+/desktop/src/shared/convFrames.ts @songhuiming2007-coder
+/desktop/src/shared/convFold.ts @songhuiming2007-coder
+/desktop/src/host/service.ts @songhuiming2007-coder
+/desktop/src/host/sessions.ts @songhuiming2007-coder
+/desktop/src/host/spawner.ts @songhuiming2007-coder
+/AGENTS.md @songhuiming2007-coder
+/docs/runbook/ @songhuiming2007-coder
+/skills/ @songhuiming2007-coder
+/config/ @songhuiming2007-coder
