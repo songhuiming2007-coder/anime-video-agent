@@ -2,7 +2,7 @@
 
 收口原分散在 `web.py`、`web_browser.py`、`web_crawl.py`、`web_chrome.py` 中的重复实现与跨模块私有导入：
 - 配置路径解析与假 IP 白名单网段解析（`active_web_config_path`、`parse_trusted_ranges`）
-- 出网归一、SSRF/私网拒连守卫与密钥脱敏（`normalized_for_assert`、`guard_url`、`scrub`、`redact_secret`、`redact_all`）
+- 出网归一、SSRF/私网拒连守卫与密钥脱敏（`normalized_for_assert`、`guard_url`、`guard_browser_request_url`、`scrub`、`redact_secret`、`redact_all`）
 - HTML 净文 / 链接 / 图片直链提取与双帽截断（`TextExtractor`、`extract_links`、`extract_images`、`cap_links`、`cap_images`、`clean_refs`）
 """
 
@@ -163,6 +163,42 @@ def guard_url(
             or ip.is_unspecified
         ):
             raise PermissionError(f"拒绝访问内网或保留地址: {host} ({ip})")
+
+
+def guard_browser_request_url(
+    url: str,
+    *,
+    trusted_ranges: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (),
+) -> None:
+    """浏览器内核子请求前置 SSRF 守卫（Playwright `context.route` 专用）。
+
+    - 放行纯内存/空白内置地址：`about:blank`（拒 `about:config` 等特权页）、`data:`、`blob:`；
+    - `ws:`/`wss:` 规范化为 `http:`/`https:` 后复用 `guard_url`（同步拒绝私网/回环/链路本地/内嵌凭据/反斜杠）；
+    - 其余全部交 `guard_url` 校验（拒绝 `file:`/`ftp:` 等非 http(s) 协议与私网/保留 IP）。
+    """
+    raw = str(url or "").strip()
+    if not raw:
+        raise PermissionError("拒绝空浏览器请求 URL")
+    if raw.split("#", 1)[0].split("?", 1)[0].lower() == "about:blank":
+        return
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+    except ValueError as exc:
+        raise PermissionError(f"拒绝非法 URL: {exc}") from exc
+    scheme = (parsed.scheme or "").lower()
+    if scheme in ("data", "blob"):
+        return
+    target = raw
+    if scheme in ("ws", "wss"):
+        mapped = "http" if scheme == "ws" else "https"
+        _, sep, rest = raw.partition(":")
+        if not sep:
+            raise PermissionError(f"拒绝非法 WebSocket URL: {raw}")
+        target = f"{mapped}:{rest}"
+    try:
+        guard_url(target, trusted_ranges=trusted_ranges)
+    except ValueError as exc:
+        raise PermissionError(f"拒绝非法 URL: {exc}") from exc
 
 
 class TextExtractor(HTMLParser):
