@@ -32,7 +32,7 @@ from scripts import l2_watchdog as wd  # noqa: E402
 from scripts import pr_governance as gov  # noqa: E402
 
 SUPPORTED_DRIVERS: tuple[str, ...] = ("gemini", "claude", "codex", "pi")
-DEFAULT_PR_BODY_PATH = "/tmp/ava_pr_body.md"
+DEFAULT_PR_BODY_PATH = "/tmp/ava-pr-evidence/ava_pr_body.md"
 ALL_MODEL_KEY_ENVS: tuple[str, ...] = (
     "GEMINI_API_KEY",
     "ANTHROPIC_API_KEY",
@@ -76,6 +76,7 @@ def select_agent_driver(
     prompt_text: str,
     model: str = "",
     provider: str = "",
+    include_dirs: Iterable[str] = (),
 ) -> AgentDriverSpec:
     """按显式指定或可用 Secret 优先级选择云端无头 Coding Agent CLI 驱动。"""
     has_gemini = bool(env_presence.get("GEMINI_API_KEY"))
@@ -106,11 +107,15 @@ def select_agent_driver(
 
     clean_model = _validate_safe_cli_value("model", model)
     clean_provider = _validate_safe_cli_value("provider", provider)
+    clean_include_dirs = [_validate_safe_cli_value("include_dir", d) for d in include_dirs if (d or "").strip()]
 
     if chosen == "gemini":
         if not has_gemini:
             raise ValueError("驱动 gemini 需要配置 GitHub Secret `GEMINI_API_KEY`")
-        npx_args = ["@google/gemini-cli", "--yolo", "--skip-trust", "-p", prompt_text]
+        npx_args = ["@google/gemini-cli", "--yolo", "--skip-trust", "--output-format", "stream-json"]
+        for inc in clean_include_dirs:
+            npx_args.extend(["--include-directories", inc])
+        npx_args.extend(["-p", prompt_text])
         if clean_model:
             npx_args.extend(["--model", clean_model])
         return AgentDriverSpec(driver="gemini", npm_package="@google/gemini-cli", npx_args=npx_args, auth_env_name="GEMINI_API_KEY")
@@ -225,7 +230,7 @@ def build_develop_prompt(
     extra_block = f"\nAdditional context:\n{extra_notes}\n" if extra_notes else ""
 
     return f"""You are running inside an isolated GitHub Actions sandbox for `{repo}` (Issue #{issue_number}: {issue_title}).
-First read `AGENTS.md` and `docs/dev/STITCH-CONTEXT.md`.
+First read `AGENTS.md` and `docs/dev/STITCH-CONTEXT.md`. Stay tightly scoped: read only the target/reference files mentioned below and the allowlist files; avoid broad repo scans.
 
 ## Task Goal
 {goal}
@@ -299,6 +304,14 @@ First read `AGENTS.md` and `docs/dev/STITCH-CONTEXT.md`.
 1. After fixing all items, run the relevant test/typecheck/build suite (`cd desktop && npm run typecheck && npm run test && npm run build` and/or `uv run pytest -q ...`) until 100% GREEN.
 2. If `pr-governance / policy-and-evidence` reported missing/incomplete PR description sections, write the corrected full 5-section PR description to `{pr_body_out_path}`.
 """
+
+
+def resolve_candidate_pr_body(file_body: str, fallback_body: str) -> str:
+    """证据文件非空时优先采用新正文，否则回退既有 PR 正文（避免 fix 模式的空占位文件清空原正文）。"""
+    clean_file = (file_body or "").strip()
+    if clean_file:
+        return clean_file
+    return (fallback_body or "").strip()
 
 
 def normalize_pr_body(
@@ -554,6 +567,7 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
     else:
         raise SystemExit(f"ERROR: unsupported mode {mode!r}")
 
+    Path(args.pr_body_out).parent.mkdir(parents=True, exist_ok=True)
     Path(args.meta_out).write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     Path(args.prompt_out).write_text(prompt, encoding="utf-8")
     print(json.dumps({"ok": True, "mode": mode, "branch": meta["branch"], "pr_number": meta["pr_number"], "issue_number": meta["issue_number"]}, ensure_ascii=False))
@@ -566,6 +580,8 @@ def _cmd_run_agent(args: argparse.Namespace) -> int:
         print("ERROR: prompt file is empty", file=sys.stderr)
         return 2
 
+    pr_body_dir_path = Path(args.pr_body_out).resolve().parent
+    pr_body_dir_path.mkdir(parents=True, exist_ok=True)
     raw_env = dict(os.environ)
     presence = {k: bool(raw_env.get(k, "").strip()) for k in ALL_MODEL_KEY_ENVS}
     try:
@@ -575,6 +591,7 @@ def _cmd_run_agent(args: argparse.Namespace) -> int:
             prompt_text=prompt_text,
             model=args.model or raw_env.get("CLOUD_AGENT_MODEL", ""),
             provider=args.provider or raw_env.get("CLOUD_AGENT_PROVIDER", ""),
+            include_dirs=[str(pr_body_dir_path)],
         )
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
@@ -594,7 +611,12 @@ def _cmd_run_agent(args: argparse.Namespace) -> int:
             clean_env["OPENAI_BASE_URL"] = base_url
 
     print(f"Running cloud agent driver={spec.driver} package={spec.npm_package} auth={spec.auth_env_name}")
-    proc = subprocess.run(["npx", "--yes", *spec.npx_args], env=clean_env, cwd=Path.cwd())
+    proc = subprocess.run(
+        ["npx", "--yes", *spec.npx_args],
+        env=clean_env,
+        cwd=Path.cwd(),
+        stdin=subprocess.DEVNULL,
+    )
     return int(proc.returncode)
 
 
@@ -633,7 +655,8 @@ def _cmd_verify_diff(args: argparse.Namespace) -> int:
             dele += int(parts[1])
 
     pr_body_path = Path(args.pr_body_file)
-    candidate_body = pr_body_path.read_text(encoding="utf-8") if pr_body_path.is_file() else str(meta.get("pr_body") or "")
+    file_body = pr_body_path.read_text(encoding="utf-8") if pr_body_path.is_file() else ""
+    candidate_body = resolve_candidate_pr_body(file_body, str(meta.get("pr_body") or ""))
     final_body = normalize_pr_body(candidate_body=candidate_body, issue_number=meta.get("issue_number"))
     pr_body_path.write_text(final_body, encoding="utf-8")
 
@@ -792,6 +815,7 @@ def main(argv: list[str] | None = None) -> int:
 
     ra = sub.add_parser("run-agent", help="以最小凭据隔离环境运行无头 Coding Agent CLI")
     ra.add_argument("--prompt-file", default="/tmp/worker_prompt.md")
+    ra.add_argument("--pr-body-out", default=DEFAULT_PR_BODY_PATH)
     ra.add_argument("--driver", default="")
     ra.add_argument("--model", default="")
     ra.add_argument("--provider", default="")
