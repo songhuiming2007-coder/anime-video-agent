@@ -1958,8 +1958,7 @@ def _context_window(host, ep_dir, status, scope: str | None = None) -> int | Non
     from pipeline import paths
     from pipeline.agent.compact import context_window
 
-    if scope is None:
-        scope = "idea" if ep_dir is None else _scope_of(status)
+    scope = _session_scope(host, ep_dir, status) if scope is None else scope
     try:
         # D91：分母按本会话实际模型查（换过模型就换窗口；表里没有就不显示）
         return context_window(scope, paths.ROOT, config=host.effective_llm_config(paths.ROOT))

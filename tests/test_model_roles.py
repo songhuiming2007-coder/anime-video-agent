@@ -396,35 +396,142 @@ def test_resolve_config_for_purpose_routes_cross_provider_modalities(
 # ---------------------------------------------------------------------------
 
 
-def test_notes_review_passes_reasoning_purpose_and_reports_reasoning_model(
+def test_adversarial_fact_and_notes_review_report_exact_modality_models(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """四档分明配置下，三大审查入口的 purpose 与报告落盘模型名必须精确命中各自认知模态（防回落 base-model 漏检）。"""
+    from pipeline import adversarial as adv
+    from pipeline import fact_review as fr
+    from pipeline import facts
+    from pipeline import ingest
     from pipeline import notes_review as nr
+    from pipeline import paths as paths_mod
+    from pipeline.agent import fetch_log
 
-    seen: list[str | None] = []
-    cfg = LLMConfig(
+    four_tier = LLMConfig(
         base_url="http://x/v1",
         model="base-model",
         api_key="k",
-        models={"reasoning": "m-reason", "writing": "m-write", "light": "m-light"},
+        models={
+            "reasoning": "m-reason",
+            "writing": "m-write",
+            "visual_motion": "m-vis",
+            "light": "m-light",
+        },
     )
-    monkeypatch.setattr(llm_mod, "load_llm_config", lambda root=None: cfg)
+    monkeypatch.setattr(llm_mod, "load_llm_config", lambda root=None: four_tier)
 
-    def fake_chat(messages, **kw):
-        seen.append(kw.get("purpose"))
-        return {"content": json.dumps({"items": []})}
+    # ① adversarial.review → purpose="writing" 且报告注明 m-write
+    adv_purposes: list[str | None] = []
+    ep_adv = tmp_path / "adv" / "ep"
+    ep_adv.mkdir(parents=True)
+    (ep_adv / "01-topic.md").write_text("# 选题\n番: 测试番\n", encoding="utf-8")
+    (ep_adv / "02-script.draft.md").write_text(
+        "## 段落 1\n\n配音：这是一段足够完整的测试配音。\n\n画面：\n  锚点: 无（氛围段）\n  查询: 画面\n",
+        encoding="utf-8",
+    )
+    adv_idx = tmp_path / "adv" / "index"
+    adv_notes = tmp_path / "adv" / "notes"
+    adv_idx.mkdir()
+    adv_notes.mkdir()
+    (adv_notes / "测试番.md").write_text("# 测试番\n\n## 角色\n笔记内容。\n", encoding="utf-8")
+    monkeypatch.setattr(adv, "INDEX_DIR", adv_idx)
+    monkeypatch.setattr(adv, "NOTES_DIR", adv_notes)
 
-    monkeypatch.setattr(llm_mod, "chat_complete", fake_chat)
-    sec = nr.Section("S01E01", "标题", 1, "1. 场景\n")
-    nr.llm_review("测试番", sec, [(1.0, "台词")])
-    assert seen == ["reasoning"]
+    def fake_adv_chat(messages, tools=None, **kw):
+        adv_purposes.append(kw.get("purpose"))
+        return {"role": "assistant", "content": '{"items": []}'}
+
+    monkeypatch.setattr(llm_mod, "chat_complete", fake_adv_chat)
+    adv_report, _ = adv.review(ep_adv, "02-script.draft.md")
+    assert adv_purposes == ["writing"]
+    assert "模型 m-write" in adv_report
+    assert "base-model" not in adv_report and "m-reason" not in adv_report
+
+    # ② fact_review.review → purpose="reasoning" 且报告注明 m-reason
+    fr_purposes: list[str | None] = []
+    fr_root = tmp_path / "fr"
+    (fr_root / "data").mkdir(parents=True)
+    url = "https://example.org/interview"
+    page = "原作者在采访中明确表示，这个设定是为了保留创作自由，而不是回应编辑要求。"
+    excerpt = "这个设定是为了保留创作自由"
+    fetch_log.record(url=url, final_url=None, kind="fetch", text=page, sid="s-fr", root=fr_root)
+    vol = fr_root / "data" / "episodes" / "企划" / "01-卷"
+    vol.mkdir(parents=True)
+    facts.add(
+        [{"claim": "设定用于保留创作自由", "url": url, "excerpts": [excerpt], "proposed_level": "一手", "topic": "设定"}],
+        target=vol,
+        sid="s-fr",
+        root=fr_root,
+    )
+    facts.promote(vol, level="一手", ids=["F001"], root=fr_root)
+
+    def fake_fr_chat(messages, tools=None, **kw):
+        fr_purposes.append(kw.get("purpose"))
+        return {
+            "role": "assistant",
+            "content": json.dumps(
+                {"items": [{"id": "F001", "verdict": "支持", "reason": "原文明确支持", "quote": excerpt}]},
+                ensure_ascii=False,
+            ),
+        }
+
+    monkeypatch.setattr(llm_mod, "chat_complete", fake_fr_chat)
+    fr_report, _ = fr.review(vol, root=fr_root)
+    assert fr_purposes == ["reasoning"]
+    assert "m-reason" in fr_report
+    assert "base-model" not in fr_report and "m-write" not in fr_report
+
+    # ③ notes_review.main → purpose="reasoning" 且落盘报告注明 m-reason
+    nr_purposes: list[str | None] = []
+    nr_data = tmp_path / "nr_data"
+    (nr_data / "library" / "notes").mkdir(parents=True)
+    (nr_data / "library" / "index").mkdir(parents=True)
+    (nr_data / "library" / "index" / "测试番_S01E01.json").write_text(
+        json.dumps({"units": [
+            {"start": 60.0, "text": "第一句原台词 第二句原台词"},
+            {"start": 120.0, "text": "第二句原台词"},
+        ]}),
+        encoding="utf-8",
+    )
+    (nr_data / "library" / "sources.json").write_text(
+        json.dumps({"测试番": {"S01E01": {}}}), encoding="utf-8"
+    )
+    (nr_data / "library" / "notes" / "测试番.md").write_text(
+        "# 测试番\n## 分集速查\n### S01E01 起始\n"
+        "1. 开场「第一句原台词」（0:01:00）。\n"
+        "2. 展开「第二句原台词」（0:02:00）。\n"
+        "3. 转折。\n4. 尾声。\n" + "\n".join(f"补充细节行 {i}" for i in range(30)) + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(paths_mod, "DATA", nr_data)
+    monkeypatch.setattr(ingest, "SOURCES", nr_data / "library" / "sources.json")
+
+    def fake_nr_chat(messages, **kw):
+        nr_purposes.append(kw.get("purpose"))
+        return {"content": '{"items": []}'}
+
+    monkeypatch.setattr(llm_mod, "chat_complete", fake_nr_chat)
+    assert nr.main(["测试番"]) == 0
+    assert nr_purposes == ["reasoning"]
+    nr_reports = list((nr_data / "library" / "notes").glob("测试番-对抗审查报告-*.md"))
+    assert len(nr_reports) == 1
+    nr_text = nr_reports[0].read_text(encoding="utf-8")
+    assert "m-reason" in nr_text
+    assert "base-model" not in nr_text and "m-write" not in nr_text
 
 
 def test_compaction_summarizer_uses_light_purpose_while_window_uses_scope_model(
     root: Path, episode: Path, monkeypatch: pytest.MonkeyPatch,  # noqa: F811
 ) -> None:
     _cfg(root)
-    # 写四档配置：creative 的 writing 档映射到 mock-model（窗口表已登记），light 档映射到 cheap-summarizer
+    # 窗口表同时登记 mock-model（writing 档）与 pinned-model（会话钉死模型）
+    compact_path = root / "config" / "agent" / "compact.json"
+    compact_cfg = json.loads(compact_path.read_text(encoding="utf-8"))
+    compact_cfg["models"]["pinned-model"] = {"window": 1000, "reliable_ratio": 1.0}
+    compact_path.write_text(json.dumps(compact_cfg), encoding="utf-8")
+
+    # 写四档配置：creative 的 writing 档映射到 mock-model，light 档映射到 cheap-summarizer
     agent_cfg = json.loads((root / "config" / "agent.json").read_text(encoding="utf-8"))
     agent_cfg["models"] = {
         "reasoning": "mock-model",
@@ -434,7 +541,10 @@ def test_compaction_summarizer_uses_light_purpose_while_window_uses_scope_model(
     }
     (root / "config" / "agent.json").write_text(json.dumps(agent_cfg), encoding="utf-8")
 
-    script = Script(replies=[_say("答" * 100) for _ in range(5)], summaries=[_say("摘要正文")])
+    script = Script(
+        replies=[_say("答" * 100) for _ in range(9)],
+        summaries=[_say("摘要正文一"), _say("摘要正文二")],
+    )
     host, session, messages, tracker = _main(root, episode, monkeypatch, script)
     _turns(session, messages, tracker, root, 5)
 
@@ -444,9 +554,15 @@ def test_compaction_summarizer_uses_light_purpose_while_window_uses_scope_model(
     assert script.summarizer[-1]["purpose"] == "light"
     assert script.summarizer[-1]["config"].model_for("light") == "cheap-summarizer"
 
-    # 会话显式 /model 钉死模型时，摘要器也跟着钉死（不静默走 cheap-summarizer）
-    host.set_model_override(ms.Override(model="mock-model"))
-    assert host.effective_llm_config(root).model_for("light") == "mock-model"
+    # 会话显式 /model 钉死模型后，实际跑一次 session.compact 验证摘要器调用真拿到钉死模型（不静默走 cheap-summarizer）
+    host.set_model_override(ms.Override(model="pinned-model"))
+    _turns(session, messages, tracker, root, 4)
+    result2 = session.compact(messages, tracker=tracker, root=root, scope="creative")
+    assert result2["ok"], result2
+    pinned_summ = script.summarizer[-1]
+    assert pinned_summ["purpose"] == "light"
+    assert pinned_summ["config"].models == {}
+    assert pinned_summ["config"].model_for("light") == "pinned-model"
 
 
 def test_session_titles_uses_light_purpose(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -632,3 +748,56 @@ def test_protocol_scope_asset_updates_model_config_and_resets_via_default(
     proto._run_command(host, writer, slots, {"name": "scope", "arg": "auto"}, "r-auto", ep_dir=episode)
     cfg_frames = [f for f in writer.frames if f.get("t") == "model_config"]
     assert cfg_frames[-1]["model"] == "m-write"
+
+
+def test_protocol_context_window_respects_scope_override_and_project_kind(
+    root: Path, episode: Path, monkeypatch: pytest.MonkeyPatch,  # noqa: F811
+) -> None:
+    """_context_window(scope=None) 须经 _session_scope 同步响应 host.scope_override 与 project 会话。"""
+    from pipeline import paths as paths_mod
+    from pipeline.agent import protocol as proto
+    from pipeline.status import inspect_episode
+
+    (root / "config" / "agent.json").write_text(
+        json.dumps({
+            "base_url": "http://127.0.0.1:9/v1",
+            "model": "base-model",
+            "api_key_env": "AVA_TEST_KEY",
+            "models": {
+                "reasoning": "m-reason",
+                "writing": "m-write",
+                "visual_motion": "m-vis",
+                "light": "m-light",
+            },
+        }),
+        encoding="utf-8",
+    )
+    (root / "config" / "agent" / "compact.json").write_text(
+        json.dumps({
+            "models": {
+                "m-write": {"window": 100_000, "reliable_ratio": 1.0},
+                "m-vis": {"window": 200_000, "reliable_ratio": 1.0},
+                "m-reason": {"window": 300_000, "reliable_ratio": 1.0},
+                "m-light": {"window": 50_000, "reliable_ratio": 1.0},
+            }
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(paths_mod, "ROOT", root)
+
+    host = SessionHost(episode, root=root, channel=FakeChannel())
+    status = inspect_episode(episode)
+    assert proto._context_window(host, episode, status) == 100_000
+
+    host.set_scope_override("asset")
+    assert proto._context_window(host, episode, status) == 200_000
+
+    host.set_scope_override(None)
+    assert proto._context_window(host, episode, status) == 100_000
+
+    proj_dir = root / "data" / "episodes" / "测试企划"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    (proj_dir / "00-project.md").write_text("# 测试企划\n", encoding="utf-8")
+    host_proj = SessionHost(proj_dir, root=root, channel=FakeChannel())
+    assert host_proj.session_kind == "project"
+    assert proto._context_window(host_proj, proj_dir, None) == 300_000
