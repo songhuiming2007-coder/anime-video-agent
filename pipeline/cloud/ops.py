@@ -67,8 +67,8 @@ def cmd_exec(args: argparse.Namespace) -> int:
 
 def cmd_logs(args: argparse.Namespace) -> int:
     """查看或追踪远端 tmux 任务日志（默认过滤第三方 ML 噪音，加 --raw 看全量；支持位置参数与 --session）。"""
-    session_name = task_plan.session_target(args, "session_opt", "session")
     ctx = transport.cloud_context(args)
+    session_name = task_plan.session_target(args, "session_opt", "session", strip_log_suffix=ctx["provider"] != "colab-drive")
     raw_mode = bool(getattr(args, "raw", False))
     lines_n = max(1, int(getattr(args, "lines", 30) or 30))
 
@@ -156,8 +156,8 @@ def cmd_logs(args: argparse.Namespace) -> int:
 
 def cmd_wait(args: argparse.Namespace) -> int:
     """免卡阻塞等待远端任务结束，返回结构化状态、进度与失败根因尾部（取代 bash sleep && ssh 轮询）。"""
-    session_name = task_plan.session_target(args, "session_opt", "session")
     ctx = transport.cloud_context(args)
+    session_name = task_plan.session_target(args, "session_opt", "session", strip_log_suffix=ctx["provider"] != "colab-drive")
     interval = max(1.0, float(getattr(args, "interval", 15) or 15))
     timeout_s = max(0.0, float(getattr(args, "timeout", 1800) if getattr(args, "timeout", None) is not None else 1800))
     raw_mode = bool(getattr(args, "raw", False))

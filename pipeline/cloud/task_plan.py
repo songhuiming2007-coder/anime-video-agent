@@ -18,23 +18,32 @@ from . import config
 SESSION_NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.-]{0,79}\Z")
 
 
-def validate_session_name(raw: str) -> str:
+def validate_session_name(raw: str, *, strip_log_suffix: bool = False) -> str:
     """校验并归一化远端 tmux 会话名、Drive job_id 或任务标识（纯函数，防命令注入与路径穿越）。
 
-    允许可选 `.log` 后缀（统一剥离），仅接受 `[A-Za-z0-9][A-Za-z0-9_.-]{0,79}` 且禁止 `..`。
+    仅接受 `[A-Za-z0-9][A-Za-z0-9_.-]{0,79}` 且禁止 `..` 与控制字符。
+    `strip_log_suffix=True` 时剥离一次可选 `.log` 后缀（仅用于 SSH `logs`/`wait` CLI 入口）。
     """
     if not isinstance(raw, str) or any(ord(c) < 32 for c in raw):
         raise ValueError(f"非法会话名/任务标识: {raw!r}（不得包含控制字符）")
     s = raw.strip()
     if ".." in s:
         raise ValueError(f"非法会话名/任务标识: {raw!r}（禁止包含 '..' 路径穿越片段）")
-    if s.endswith(".log"):
+    if strip_log_suffix and s.endswith(".log"):
         s = s[:-4]
     if not s or not SESSION_NAME_RE.fullmatch(s):
         raise ValueError(
             f"非法会话名/任务标识: {raw!r}（仅允许字母、数字、点、下划线与连字符，长度 1–80，且以字母或数字开头）"
         )
     return s
+
+
+def validate_status_task_name(raw: str, *, provider: str | None = None) -> str:
+    """校验 `cloud status --task` 参数（纯函数）：非 `colab-drive` 后端会补 `ava-` 前缀，需确保补齐后总长 <= 80。"""
+    clean = validate_session_name(raw)
+    if provider != "colab-drive" and not clean.startswith("ava-"):
+        return validate_session_name(f"ava-{clean}")
+    return clean
 
 
 def build_exec_tmux_command(
@@ -1014,7 +1023,12 @@ def lib_target(args: argparse.Namespace) -> list[str]:
     except ValueError as exc:
         raise SystemExit(f"FAIL {exc}") from exc
 
-def session_target(args: argparse.Namespace, *attrs: str, default: str = "ava-tts") -> str:
+def session_target(
+    args: argparse.Namespace,
+    *attrs: str,
+    default: str = "ava-tts",
+    strip_log_suffix: bool = False,
+) -> str:
     raw: Any = None
     for attr in attrs:
         val = getattr(args, attr, None)
@@ -1024,6 +1038,6 @@ def session_target(args: argparse.Namespace, *attrs: str, default: str = "ava-tt
     if raw is None:
         raw = default
     try:
-        return validate_session_name(raw)
+        return validate_session_name(raw, strip_log_suffix=strip_log_suffix)
     except ValueError as exc:
         raise SystemExit(f"FAIL {exc}") from exc

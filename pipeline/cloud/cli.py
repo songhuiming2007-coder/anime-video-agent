@@ -249,14 +249,16 @@ def validate_cloud_cli_args(
                 return False, f"--timeout 不能为负数: {timeout_val}"
 
         elif ns.cmd == "logs":
-            task_plan.validate_session_name(ns.session)
+            strip_log = getattr(ns, "provider", None) != "colab-drive"
+            task_plan.validate_session_name(ns.session, strip_log_suffix=strip_log)
             if ns.session_opt is not None:
-                task_plan.validate_session_name(ns.session_opt)
+                task_plan.validate_session_name(ns.session_opt, strip_log_suffix=strip_log)
 
         elif ns.cmd == "wait":
-            task_plan.validate_session_name(ns.session)
+            strip_log = getattr(ns, "provider", None) != "colab-drive"
+            task_plan.validate_session_name(ns.session, strip_log_suffix=strip_log)
             if ns.session_opt is not None:
-                task_plan.validate_session_name(ns.session_opt)
+                task_plan.validate_session_name(ns.session_opt, strip_log_suffix=strip_log)
             if ns.interval <= 0:
                 return False, f"--interval 必须大于 0: {ns.interval}"
             if ns.timeout < 0:
@@ -270,7 +272,7 @@ def validate_cloud_cli_args(
 
         elif ns.cmd == "status":
             if ns.task is not None:
-                task_plan.validate_session_name(ns.task)
+                task_plan.validate_status_task_name(ns.task, provider=getattr(ns, "provider", None))
 
         elif ns.cmd in ("push", "pull", "run"):
             slots_val = getattr(ns, "slots", None)
