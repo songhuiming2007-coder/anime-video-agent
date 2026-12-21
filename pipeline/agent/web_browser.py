@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import atexit
+import inspect
 import ipaddress
 import json
 import os
@@ -31,6 +32,7 @@ from pipeline.agent.web_common import (
     clean_refs,
     extract_images,
     extract_links,
+    guard_browser_request_url,
     guard_url,
     is_int,
     is_number,
@@ -224,15 +226,50 @@ class _PlaywrightSessionAdapter:
     不发 RPC，context 关闭后访问仍不抛异常）。因此初始化时订阅 context.on("close", ...)，
     关闭回调触发时置 _dead = True；probe() 返回 not self._dead。
     严禁使用 context.cookies() 探活（违反 spec 不触碰 cookie 本体纪律）。
+    同时在初始化时注册 `context.route("**/*", ...)` 前置拦截子资源/iframe/XHR/JS 跳转 SSRF。
     """
 
-    def __init__(self, pw: Any, context: Any) -> None:
+    def __init__(
+        self,
+        pw: Any,
+        context: Any,
+        *,
+        trusted_ranges: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (),
+    ) -> None:
         self._pw = pw
         self._context = context
+        self._trusted_ranges = tuple(trusted_ranges)
         self.pid: int | None = None
         self._dead: bool = False
         if hasattr(context, "on"):
             context.on("close", self._mark_dead)
+        context.route("**/*", self._handle_route)
+
+    def set_trusted_ranges(
+        self, trusted_ranges: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]
+    ) -> None:
+        self._trusted_ranges = tuple(trusted_ranges)
+
+    def _finish_route(self, route: Any, *, allow: bool) -> None:
+        try:
+            if allow:
+                route.continue_()
+            else:
+                route.abort("blockedbyclient")
+        except Exception as exc:
+            pw_errs = _pw_error_types()
+            if pw_errs and isinstance(exc, pw_errs):
+                return
+            raise
+
+    def _handle_route(self, route: Any) -> None:
+        url = str(getattr(getattr(route, "request", None), "url", "") or "")
+        try:
+            guard_browser_request_url(url, trusted_ranges=self._trusted_ranges)
+        except Exception:
+            self._finish_route(route, allow=False)
+            return
+        self._finish_route(route, allow=True)
 
     def _mark_dead(self, *_args: Any) -> None:
         self._dead = True
@@ -339,7 +376,46 @@ def browser_env() -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if k not in drop}
 
 
-def _default_launch_fn(*, user_data_dir: Path, headed: bool, prefs: dict[str, Any] | None = None) -> Any:
+def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
+    """判断可调用对象是否接受指定关键字参数（或 `**kwargs`），兼容只收旧签名的测试替身。"""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == name and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
+def _call_launch_fn(
+    fn: Callable[..., Any],
+    *,
+    user_data_dir: Path,
+    headed: bool,
+    trusted_ranges: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...],
+    prefs: dict[str, Any] | None = None,
+) -> Any:
+    kwargs: dict[str, Any] = {"user_data_dir": user_data_dir, "headed": headed}
+    if prefs is not None:
+        kwargs["prefs"] = prefs
+    if _accepts_kwarg(fn, "trusted_ranges"):
+        kwargs["trusted_ranges"] = tuple(trusted_ranges)
+    return fn(**kwargs)
+
+
+def _default_launch_fn(
+    *,
+    user_data_dir: Path,
+    headed: bool,
+    prefs: dict[str, Any] | None = None,
+    trusted_ranges: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (),
+) -> Any:
     """Camoufox 持久配置（D96；函数级延迟 import，基于实测版本 camoufox 0.5.6 + playwright 1.62.0 钉死）：
     sync_playwright().start() + camoufox NewBrowser(pw, persistent_context=True, user_data_dir=...,
     headless=not headed, os="macos")，返回的仍是 playwright BrowserContext，探活回调照旧。
@@ -362,6 +438,7 @@ def _default_launch_fn(*, user_data_dir: Path, headed: bool, prefs: dict[str, An
         raise ValueError(f"browser 操作失败（启动失败: {exc}）{CAMOUFOX_FETCH_HINT}") from exc
 
     pw = None
+    ctx = None
     try:
         pw = sync_playwright().start()
         ctx = NewBrowser(
@@ -373,8 +450,13 @@ def _default_launch_fn(*, user_data_dir: Path, headed: bool, prefs: dict[str, An
             env=browser_env(),
             **({"firefox_user_prefs": prefs} if prefs else {}),
         )
-        return _PlaywrightSessionAdapter(pw, ctx)
+        return _PlaywrightSessionAdapter(pw, ctx, trusted_ranges=trusted_ranges)
     except Exception as exc:
+        if ctx is not None:
+            try:
+                ctx.close()
+            except Exception:
+                pass
         if pw is not None:
             try:
                 pw.stop()
@@ -448,7 +530,12 @@ def _start_new_session(
     fn = _default_launch_fn if launch_fn is None else launch_fn
     pw_errs = _pw_error_types()
     try:
-        sess = fn(user_data_dir=resolved_profile_dir, headed=cfg.headed)
+        sess = _call_launch_fn(
+            fn,
+            user_data_dir=resolved_profile_dir,
+            headed=cfg.headed,
+            trusted_ranges=cfg.trusted_fake_ip_ranges,
+        )
     except Exception as exc:
         if pw_errs and isinstance(exc, pw_errs):
             raise ValueError(f"browser 操作失败（启动失败: {exc}）") from exc
@@ -530,7 +617,13 @@ def _screenshot_action(
     pw_errs = _pw_error_types()
     try:
         prefs = SHOT_PREFS if scale == 2 else {**SHOT_PREFS, "layout.css.devPixelsPerPx": f"{scale}.0"}
-        sess = fn(user_data_dir=resolved_profile_dir, headed=cfg.headed, prefs=prefs)
+        sess = _call_launch_fn(
+            fn,
+            user_data_dir=resolved_profile_dir,
+            headed=cfg.headed,
+            trusted_ranges=cfg.trusted_fake_ip_ranges,
+            prefs=prefs,
+        )
     except Exception as exc:
         if pw_errs and isinstance(exc, pw_errs):
             raise ValueError(f"browser 截图失败（启动失败: {exc}）") from exc
@@ -727,6 +820,8 @@ def browser_action(
             scope=scope,
             trigger=trigger_info,
         )
+    elif hasattr(_SESSION, "set_trusted_ranges"):
+        _SESSION.set_trusted_ranges(cfg.trusted_fake_ip_ranges)
 
     pw_errs = _pw_error_types()
     try:
@@ -814,7 +909,12 @@ def login_main(argv: list[str], *, root: Path | None = None, launch_fn: Callable
     os.chmod(profile, 0o700)
     fn = _default_launch_fn if launch_fn is None else launch_fn
     try:
-        sess = fn(user_data_dir=profile, headed=True)
+        sess = _call_launch_fn(
+            fn,
+            user_data_dir=profile,
+            headed=True,
+            trusted_ranges=cfg.trusted_fake_ip_ranges,
+        )
     except ValueError as exc:
         print(str(exc), flush=True)
         return 1

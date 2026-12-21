@@ -14,11 +14,13 @@ from __future__ import annotations
 
 import atexit
 import contextlib
+import inspect
 import ipaddress
 import json
 import os
 import sys
 import threading
+import weakref
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -31,6 +33,7 @@ from pipeline.agent.web_common import (
     clean_refs,
     extract_images,
     extract_links,
+    guard_browser_request_url,
     guard_url,
     is_int,
     is_number,
@@ -131,16 +134,133 @@ class _CrawlerSlot:
         self.closed = False
 
 
+def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
+    """判断可调用对象是否接受指定关键字参数（或 `**kwargs`），兼容只收旧签名的测试替身。"""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == name and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
+def _async_pw_error_types() -> tuple[type[BaseException], ...]:
+    """playwright async 异常族（函数级延迟 import；未安装 → 空元组）。"""
+    try:
+        from playwright.async_api import (  # type: ignore[import-not-found]
+            Error as AsyncPWError,
+            TimeoutError as AsyncPWTimeoutError,
+        )
+        return (AsyncPWError, AsyncPWTimeoutError)
+    except ImportError:
+        return ()
+
+
+def _is_context_guarded(target: Any, guarded: weakref.WeakSet[Any]) -> bool:
+    if getattr(target, "_ava_ssrf_route_installed", False):
+        return True
+    try:
+        return target in guarded
+    except TypeError:
+        return False
+
+
+def _mark_context_guarded(target: Any, guarded: weakref.WeakSet[Any]) -> None:
+    try:
+        setattr(target, "_ava_ssrf_route_installed", True)
+        return
+    except (AttributeError, TypeError):
+        pass
+    try:
+        guarded.add(target)
+    except TypeError:
+        pass
+
+
+async def _finish_async_route(route: Any, *, allow: bool) -> None:
+    try:
+        if allow:
+            await route.continue_()
+        else:
+            await route.abort("blockedbyclient")
+    except Exception as exc:
+        pw_errs = _async_pw_error_types()
+        if pw_errs and isinstance(exc, pw_errs):
+            return
+        raise
+
+
+def _install_crawler_route_guard(
+    crawler: Any,
+    *,
+    trusted_ranges: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...],
+    require_route_guard: bool,
+) -> None:
+    """为 crawl4ai 的 Playwright 策略挂载 `on_page_context_created` 前置 SSRF 路由守卫。
+
+    实测 crawl4ai 0.9.4 调用签名为 `hook(page, context=context, config=config)`，且同配置多次 `arun`
+    会复用同一个 `BrowserContext`；故以协程锁与上下文标记保证每个 `context` 仅安装一次
+    `context.route("**/*", ...)`，且并发任务不会在路由挂载完成前开始导航。
+    """
+    strategy = getattr(crawler, "crawler_strategy", None)
+    if strategy is None or not hasattr(strategy, "set_hook"):
+        if require_route_guard:
+            raise RuntimeError("crawl4ai crawler_strategy 缺少 set_hook，拒绝无 SSRF 路由守卫启动")
+        return
+
+    import asyncio
+
+    ranges = tuple(trusted_ranges)
+    hook_lock = asyncio.Lock()
+    guarded: weakref.WeakSet[Any] = weakref.WeakSet()
+
+    async def _handle_route(route: Any) -> None:
+        req_url = str(getattr(getattr(route, "request", None), "url", "") or "")
+        try:
+            await asyncio.to_thread(guard_browser_request_url, req_url, trusted_ranges=ranges)
+        except Exception:
+            await _finish_async_route(route, allow=False)
+            return
+        await _finish_async_route(route, allow=True)
+
+    async def _on_page_context_created(page: Any, context: Any = None, **_kwargs: Any) -> Any:
+        target = context if context is not None else getattr(page, "context", None)
+        if target is None or not hasattr(target, "route"):
+            raise RuntimeError("crawl4ai 页面上下文缺少 route 方法，拒绝无 SSRF 路由守卫导航")
+        async with hook_lock:
+            if _is_context_guarded(target, guarded):
+                return page
+            await target.route("**/*", _handle_route)
+            _mark_context_guarded(target, guarded)
+        return page
+
+    strategy.set_hook("on_page_context_created", _on_page_context_created)
+
+
+_CrawlerCacheKey = tuple[
+    str,
+    bool,
+    tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...],
+]
+
+
 class _PersistentCrawlerRuntime:
-    """独立后台事件循环线程，按 `(base_dir, stealth)` 复用 `AsyncWebCrawler` 实例。"""
+    """独立后台事件循环线程，按 `(base_dir, stealth, trusted_ranges)` 复用 `AsyncWebCrawler` 实例。"""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._loop: Any = None
         self._thread: threading.Thread | None = None
-        self._crawlers: dict[tuple[str, bool], _CrawlerSlot] = {}
+        self._crawlers: dict[_CrawlerCacheKey, _CrawlerSlot] = {}
         self._retired_slots: set[_CrawlerSlot] = set()
-        self._key_locks: dict[tuple[str, bool], Any] = {}
+        self._key_locks: dict[_CrawlerCacheKey, Any] = {}
         self._sem: Any = None
 
     def _ensure_loop_locked(self) -> Any:
@@ -179,10 +299,13 @@ class _PersistentCrawlerRuntime:
         crawler_cls: Any,
         browser_cfg_cls: Any,
         run_cfg_cls: Any,
+        trusted_ranges: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (),
+        require_route_guard: bool = False,
     ) -> dict[str, str]:
         import asyncio
 
-        key = (target_base_dir, bool(stealth))
+        ranges_key = tuple(trusted_ranges)
+        key: _CrawlerCacheKey = (target_base_dir, bool(stealth), ranges_key)
 
         async def _acquire() -> tuple[_CrawlerSlot, bool]:
             lock = self._key_locks.get(key)
@@ -196,6 +319,11 @@ class _PersistentCrawlerRuntime:
                     return existing, True
                 browser_cfg = browser_cfg_cls(headless=True, enable_stealth=bool(stealth))
                 crawler = crawler_cls(config=browser_cfg)
+                _install_crawler_route_guard(
+                    crawler,
+                    trusted_ranges=ranges_key,
+                    require_route_guard=require_route_guard,
+                )
                 await crawler.__aenter__()
                 slot = _CrawlerSlot(crawler)
                 slot.in_flight = 1
@@ -330,7 +458,13 @@ def close_crawlers() -> None:
     _CRAWLER_RUNTIME.close_all()
 
 
-def _default_crawl_fn(url: str, *, stealth: bool, timeout_s: float) -> dict[str, str]:
+def _default_crawl_fn(
+    url: str,
+    *,
+    stealth: bool,
+    timeout_s: float,
+    trusted_ranges: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (),
+) -> dict[str, str]:
     """crawl4ai 封装（函数级延迟 import，基于实测版本 crawl4ai 0.9.4 钉死，S16 🔵-6）。
 
     1. 复用 data/ 可达检查（S16 🟡-3 / 🔵-5）：data/ 不可达立即报错，绝不自动创建 data/；
@@ -379,6 +513,8 @@ def _default_crawl_fn(url: str, *, stealth: bool, timeout_s: float) -> dict[str,
             crawler_cls=AsyncWebCrawler,
             browser_cfg_cls=BrowserConfig,
             run_cfg_cls=CrawlerRunConfig,
+            trusted_ranges=tuple(trusted_ranges),
+            require_route_guard=True,
         )
     except PermissionError:
         raise
@@ -436,7 +572,10 @@ def crawl_page(
 
     fn = _default_crawl_fn if crawl_fn is None else crawl_fn
     try:
-        raw = fn(clean_url, stealth=bool(stealth), timeout_s=cfg.timeout_s)
+        call_kwargs: dict[str, Any] = {"stealth": bool(stealth), "timeout_s": cfg.timeout_s}
+        if _accepts_kwarg(fn, "trusted_ranges"):
+            call_kwargs["trusted_ranges"] = cfg.trusted_fake_ip_ranges
+        raw = fn(clean_url, **call_kwargs)
     except PermissionError:
         raise
     except Exception as exc:
