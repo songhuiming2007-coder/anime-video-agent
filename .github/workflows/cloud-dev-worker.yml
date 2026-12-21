@@ -93,7 +93,7 @@ jobs:
             "${EXTRA[@]}" \
             --meta-out /tmp/worker_meta.json \
             --prompt-out /tmp/worker_prompt.md \
-            --pr-body-out /tmp/ava_pr_body.md
+            --pr-body-out /tmp/ava-pr-evidence/ava_pr_body.md
 
           BRANCH=$(python3 -c 'import json; print(json.load(open("/tmp/worker_meta.json"))["branch"])')
           echo "branch=${BRANCH}" >> "$GITHUB_OUTPUT"
@@ -169,15 +169,16 @@ jobs:
         run: |
           set -euo pipefail
           python3 scripts/cloud_worker.py run-agent \
-            --prompt-file /tmp/worker_prompt.md
+            --prompt-file /tmp/worker_prompt.md \
+            --pr-body-out /tmp/ava-pr-evidence/ava_pr_body.md
 
       - name: 仅导出纯文本 diff patch 与证据文件供独立 publish VM 消费
         run: |
           set -euo pipefail
           mkdir -p /tmp/worker_bundle
           cp /tmp/worker_meta.json /tmp/worker_bundle/worker_meta.json
-          if [ -f /tmp/ava_pr_body.md ]; then
-            cp /tmp/ava_pr_body.md /tmp/worker_bundle/ava_pr_body.md
+          if [ -f /tmp/ava-pr-evidence/ava_pr_body.md ]; then
+            cp /tmp/ava-pr-evidence/ava_pr_body.md /tmp/worker_bundle/ava_pr_body.md
           else
             : > /tmp/worker_bundle/ava_pr_body.md
           fi

@@ -36,8 +36,11 @@ def test_select_agent_driver_priority_explicit_and_missing_secret() -> None:
         env_presence={"GEMINI_API_KEY": True, "ANTHROPIC_API_KEY": True},
         prompt_text="hello",
         model="gemini-3.8-flash",
+        include_dirs=["/tmp/ava-pr-evidence"],
     )
     assert g.driver == "gemini" and "@google/gemini-cli" in g.argv and "--skip-trust" in g.argv
+    assert _flag_value(g.argv, "--output-format") == "stream-json"
+    assert _flag_value(g.argv, "--include-directories") == "/tmp/ava-pr-evidence"
     assert _flag_value(g.argv, "--model") == "gemini-3.8-flash"
 
     c = wk.select_agent_driver(
@@ -87,6 +90,14 @@ def test_select_agent_driver_priority_explicit_and_missing_secret() -> None:
             model="bad;rm -rf /",
         )
 
+    with pytest.raises(ValueError, match="非法的 include_dir"):
+        wk.select_agent_driver(
+            explicit_driver="gemini",
+            env_presence={"GEMINI_API_KEY": True},
+            prompt_text="x",
+            include_dirs=["/tmp/bad;rm -rf /"],
+        )
+
 
 def test_sanitize_env_trusted_issue_and_safe_push_branch_guards() -> None:
     # 1. LLM 子进程环境必须剥离所有 GitHub 写 Token 及未被选中驱动的其余模型 Key
@@ -120,8 +131,11 @@ def test_sanitize_env_trusted_issue_and_safe_push_branch_guards() -> None:
 
 
 def test_pre_push_diff_enforces_allowlist_t3_guards_and_honest_evidence() -> None:
-    # 诚实证据规范化：空白正文不得伪造验证/变异声明
+    # 诚实证据规范化：空白正文不得伪造验证/变异声明；空占位文件在 fix 模式下回退既有正文
     assert wk.normalize_pr_body(candidate_body="", issue_number=18) == ""
+    assert wk.resolve_candidate_pr_body("   \n", VALID_PR_BODY) == VALID_PR_BODY.strip()
+    assert wk.resolve_candidate_pr_body("updated body", VALID_PR_BODY) == "updated body"
+    assert wk.resolve_candidate_pr_body("", "") == ""
     assert "Closes #18" in wk.normalize_pr_body(candidate_body=VALID_PR_BODY.replace("Closes #18", "Goal"), issue_number=18)
     assert gov.validate_pr_evidence(VALID_PR_BODY) == []
 
