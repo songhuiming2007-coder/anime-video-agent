@@ -87,6 +87,10 @@ def test_classify_path_risk_tiers_and_chinese_quotepath() -> None:
         "pyproject.toml",
         "scripts/pr_governance.py",
         "scripts/l2_watchdog.py",
+        "scripts/cloud_dispatch.py",
+        "scripts/cloud_worker.py",
+        "scripts/cloud_feedback_bridge.py",
+        "scripts/cloud_auto_merge.py",
         "scripts/repo_metrics.py",
         "tests/test_repo_guards.py",
         "tests/test_tickets_static.py",
@@ -94,12 +98,16 @@ def test_classify_path_risk_tiers_and_chinese_quotepath() -> None:
         "tests/test_verify_mutations.py",
         "tests/test_pr_governance.py",
         "tests/test_l2_watchdog.py",
+        "tests/test_cloud_dispatch.py",
+        "tests/test_cloud_worker.py",
+        "tests/test_cloud_feedback_bridge.py",
+        "tests/test_cloud_auto_merge.py",
         "desktop/tests/static/guards.test.ts",
         "desktop/tests/harness/verifyMutations.test.ts",
     ):
         assert gov.classify_path_risk(t3_path) == "T3", f"{t3_path} 应为 T3"
 
-    # T2：五大 DAG 子包、跨端协议、宿主核心、面向模型文档（含中文 quotepath）
+    # T2：五大 DAG 子包、跨端协议、宿主核心、面向模型文档、本地派单 Skill（含中文 quotepath）
     for t2_path in (
         "pipeline/tts/runner.py",
         "pipeline/render/audio.py",
@@ -107,6 +115,7 @@ def test_classify_path_risk_tiers_and_chinese_quotepath() -> None:
         "desktop/src/shared/convFrames.ts",
         "desktop/src/host/sessions.ts",
         "AGENTS.md",
+        ".agents/skills/cloud-dispatch/SKILL.md",
         "docs/runbook/05-timecode.md",
         "docs/dev/STITCH-CONTEXT.md",
         "skills/write-script/SKILL.md",
@@ -573,6 +582,9 @@ def test_github_workflows_governance_and_cost_invariants() -> None:
         "mutation-spot-check.yml",
         "metrics-snapshot.yml",
         "l2-review-watchdog.yml",
+        "cloud-dev-worker.yml",
+        "cloud-feedback-bridge.yml",
+        "cloud-auto-merge.yml",
     }
 
     parsed: dict[str, dict] = {}
@@ -659,3 +671,78 @@ def test_github_workflows_governance_and_cost_invariants() -> None:
             f"check_run 看门狗自带写权限 token，actions/checkout 严禁指定 with.ref（实得 {with_cfg.get('ref')!r}）"
         )
     assert "refs/pull/" not in wd_raw, "check_run 看门狗自带写权限 token，严禁检出 PR head 代码"
+
+    # 4. mutation-spot-check.yml：必须提供 always() 汇总门禁 `mutation-spot-check / gate`
+    mut_doc = parsed["mutation-spot-check.yml"]
+    mut_gate = (mut_doc.get("jobs") or {}).get("gate")
+    assert isinstance(mut_gate, dict) and mut_gate.get("name") == "mutation-spot-check / gate"
+    assert "always()" in str(mut_gate.get("if", ""))
+    assert set(mut_gate.get("needs") or []) == {"select", "desktop", "python"}
+
+    # 5. cloud-feedback-bridge.yml 与 cloud-auto-merge.yml：自带特权 token/secret，严禁检出 PR head 代码，
+    #    必须串行并发且不取消运行中任务，并严格过滤受信任事件来源
+    for wf_name, job_key, must_have_write_contents in (
+        ("cloud-feedback-bridge.yml", "bridge", False),
+        ("cloud-auto-merge.yml", "auto-merge", True),
+    ):
+        raw = (wf_dir / wf_name).read_text(encoding="utf-8")
+        doc = parsed[wf_name]
+        perms = doc.get("permissions") or {}
+        assert perms.get("contents") == ("write" if must_have_write_contents else "read")
+        assert perms.get("pull-requests") == "write"
+        conc = doc.get("concurrency") or {}
+        assert conc.get("cancel-in-progress") is False
+        job = (doc.get("jobs") or {})[job_key]
+        ck_steps = [
+            s for s in (job.get("steps") or [])
+            if str(s.get("uses", "")).startswith("actions/checkout@")
+        ]
+        assert len(ck_steps) == 1, f"{wf_name} 必须且仅有一个 actions/checkout 步骤"
+        for cs in ck_steps:
+            with_cfg = cs.get("with") if isinstance(cs.get("with"), dict) else {}
+            assert "ref" not in with_cfg, f"{wf_name} 严禁指定 checkout with.ref"
+        assert "refs/pull/" not in raw, f"{wf_name} 严禁检出 PR head 代码"
+        assert "PRS_JSON=\"$PRS_JSON\" python3" in raw, f"{wf_name} 须将 PRS_JSON 作为环境变量传给 python3"
+
+    # 6. cloud-dev-worker.yml：仅 workflow_dispatch、checkout 不落盘凭据、LLM 步骤绝不注入 CLOUD_BOT_TOKEN、推前用 /tmp 备份脚本校验
+    wk_raw = (wf_dir / "cloud-dev-worker.yml").read_text(encoding="utf-8")
+    wk_doc = parsed["cloud-dev-worker.yml"]
+    wk_on = wk_doc.get("on", wk_doc.get(True))
+    assert set(wk_on.keys()) == {"workflow_dispatch"}, "cloud-dev-worker.yml 仅允许 workflow_dispatch 触发"
+    wk_job = (wk_doc.get("jobs") or {})["worker"]
+    wk_steps = wk_job.get("steps") or []
+    agent_steps = [s for s in wk_steps if "run-agent" in str(s.get("run", ""))]
+    assert len(agent_steps) == 1
+    agent_env = agent_steps[0].get("env") or {}
+    assert "CLOUD_BOT_TOKEN" not in agent_env and "GH_TOKEN" not in agent_env and "GITHUB_TOKEN" not in agent_env
+    assert "persist-credentials: false" in wk_raw
+    assert "/tmp/trusted_ava/scripts/cloud_worker.py verify-diff" in wk_raw
+
+
+def test_codeowners_matches_t2_t3_patterns_without_global_wildcard() -> None:
+    """分层平台锁守卫：.github/CODEOWNERS 不得含全局 `*`（否则卡死 T0/T1 自动合入），且须覆盖全部 T2/T3 路径。"""
+    co_path = REPO_ROOT / ".github" / "CODEOWNERS"
+    entries: set[str] = set()
+    for raw in co_path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        pattern = line.split()[0]
+        assert pattern != "*", ".github/CODEOWNERS 不得包含全局 `*`（会阻止 T0/T1 全自动 Squash 合入）"
+        entries.add(pattern)
+
+    def _to_codeowner_pattern(pat: str) -> str:
+        if pat.endswith("/**"):
+            return "/" + pat[:-2]
+        return "/" + pat
+
+    expected_locked = (
+        list(gov.T3_HARD_BLOCK_PATTERNS)
+        + list(gov.GUARD_FILES)
+        + list(gov.T2_PATTERNS)
+    )
+    missing = [
+        pat for pat in expected_locked
+        if _to_codeowner_pattern(pat) not in entries
+    ]
+    assert not missing, f".github/CODEOWNERS 漏锁以下 T2/T3 路径（与 pr_governance.py 漂移）：{missing}"

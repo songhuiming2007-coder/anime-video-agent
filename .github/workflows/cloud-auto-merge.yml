@@ -1,0 +1,92 @@
+# 云端 PR 全自动 Squash 合入工作流（仅放行 T0 + T1，T2/T3 由 CODEOWNERS 与脚本双锁）：
+# 安全边界：仅从默认分支 main 运行受信任脚本（严禁检出 PR head 代码），严格拒绝 fork PR；
+# 无需给 Actions 开启 Ruleset Admin Bypass，全绿且 Sourcery 0 未解评论时原子执行 Squash 合并。
+
+name: cloud-auto-merge
+
+on:
+  workflow_run:
+    workflows: ["tests", "pr-governance", "mutation-spot-check"]
+    types: [completed]
+  check_run:
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "手动触发自动合入评估的 PR 编号"
+        required: true
+        type: string
+
+concurrency:
+  group: >-
+    cloud-auto-merge-${{
+      github.event.workflow_run.head_sha ||
+      github.event.check_run.head_sha ||
+      github.event.inputs.pr_number
+    }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  checks: read
+
+jobs:
+  auto-merge:
+    name: cloud-auto-merge / evaluate-and-merge
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_run' && (github.event.workflow_run.event == 'pull_request' || github.event.workflow_run.event == 'pull_request_review') && github.event.workflow_run.conclusion == 'success') ||
+      (github.event_name == 'check_run' && github.event.check_run.app.slug == 'sourcery-ai' && github.event.check_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+
+    steps:
+      # 安全边界：具备 contents:write，只检出默认分支受信任脚本，绝不检出 PR head 代码。
+      - uses: actions/checkout@v7
+
+      - name: 校验全门禁与 Sourcery 清零状态并自动 Squash 合入
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CLOUD_BOT_TOKEN: ${{ secrets.CLOUD_BOT_TOKEN }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_PR: ${{ github.event.inputs.pr_number }}
+          WF_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          WF_PRS_JSON: ${{ toJson(github.event.workflow_run.pull_requests) }}
+          CR_HEAD_SHA: ${{ github.event.check_run.head_sha }}
+          CR_PRS_JSON: ${{ toJson(github.event.check_run.pull_requests) }}
+        run: |
+          set -euo pipefail
+          HEAD_SHA=""
+          PRS_JSON="[]"
+          PR_ARGS=()
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            PR_ARGS+=(--pr "$INPUT_PR")
+          elif [ "$EVENT_NAME" = "workflow_run" ]; then
+            HEAD_SHA="$WF_HEAD_SHA"
+            PRS_JSON="$WF_PRS_JSON"
+          else
+            HEAD_SHA="$CR_HEAD_SHA"
+            PRS_JSON="$CR_PRS_JSON"
+          fi
+
+          while IFS= read -r pr_num; do
+            [ -n "$pr_num" ] && PR_ARGS+=(--pr "$pr_num")
+          done < <(PRS_JSON="$PRS_JSON" python3 -c '
+          import json, os
+          prs = json.loads(os.environ.get("PRS_JSON", "[]") or "[]")
+          if isinstance(prs, list):
+              for p in prs:
+                  if isinstance(p, dict) and isinstance(p.get("number"), int) and not isinstance(p.get("number"), bool):
+                      print(p["number"])
+          ')
+
+          SHA_ARGS=()
+          if [ -n "$HEAD_SHA" ]; then
+            SHA_ARGS=(--head-sha "$HEAD_SHA")
+          fi
+          python3 scripts/cloud_auto_merge.py sync \
+            --repo "$REPO" \
+            "${SHA_ARGS[@]}" \
+            "${PR_ARGS[@]}"

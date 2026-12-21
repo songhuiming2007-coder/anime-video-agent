@@ -36,4 +36,4 @@
 | 架构决策记录 | [`dev/adr/`](dev/adr/) | 33 项架构决策、推翻条件与论证证据 |
 | 全量踩坑论证与历史背景详注 | [`dev/postmortems/workflow-history.md`](dev/postmortems/workflow-history.md) | Phase 0 完整参数、历史事故与个案分析 |
 | 活跃问题单 | [`dev/issues/README.md`](dev/issues/README.md) | 待解决系统性缺陷与卡点（入口：`uv run python -m pipeline.tickets inbox`） |
-| 云端异步协作上下文 | [`dev/STITCH-CONTEXT.md`](dev/STITCH-CONTEXT.md) | Stitch Loop 风险分层、刻意设计保护清单、离线指标与防失控刹车 |
+| 云端异步协作上下文 | [`dev/STITCH-CONTEXT.md`](dev/STITCH-CONTEXT.md) | 自托管云端开发 Worker 零 UI 派单、自动返修桥接、分层平台锁与自动 Squash 合入闭环 |

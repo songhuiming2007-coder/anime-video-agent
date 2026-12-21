@@ -179,3 +179,31 @@ jobs:
             --kind python \
             --report /tmp/py_mut.json \
             --expect "${IDS[@]}"
+
+  gate:
+    name: mutation-spot-check / gate
+    needs: [select, desktop, python]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 汇总定向变异点检结果（供 Ruleset Required Status Check 与自动合入核验）
+        env:
+          RES_SELECT: ${{ needs.select.result }}
+          RES_DESKTOP: ${{ needs.desktop.result }}
+          RES_PYTHON: ${{ needs.python.result }}
+        run: |
+          echo "select=${RES_SELECT}, desktop=${RES_DESKTOP}, python=${RES_PYTHON}"
+          if [ "$RES_SELECT" != "success" ]; then
+            echo "FAIL: mutation-spot-check / select did not succeed ($RES_SELECT)" >&2
+            exit 1
+          fi
+          case "$RES_DESKTOP" in
+            success|skipped) ;;
+            *) echo "FAIL: mutation-spot-check / desktop did not succeed ($RES_DESKTOP)" >&2; exit 1 ;;
+          esac
+          case "$RES_PYTHON" in
+            success|skipped) ;;
+            *) echo "FAIL: mutation-spot-check / python did not succeed ($RES_PYTHON)" >&2; exit 1 ;;
+          esac
+          echo "OK: mutation-spot-check gate passed"
