@@ -6,6 +6,8 @@ reviews:
   profile: "chill"
   # 发现真缺陷时提交正式 Request Changes 阻塞合入；须配合 main Ruleset（单人仓库需维护者进 Bypass list）防止 Bot 替代人工放行
   request_changes_workflow: true
+  # 抑制 Bot PR / <10 stars 开源仓上的「Review skipped」状态噪音评论；仍支持随时手动 @coderabbitai review 深度复审
+  review_status: false
   high_level_summary: true
   collapse_walkthrough: true
   auto_review:
