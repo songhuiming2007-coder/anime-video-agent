@@ -23,7 +23,7 @@
 场景页约定（完整规范见 `skills/make-motion-asset/SKILL.md`）：
 - 定义全局 `renderFrame(t)`，t 是秒（可选异步 `initScene()` 在字体就绪后执行一次）；支持 Canvas 2D / WebGL2（`window.motionGL`）/ SVG。
 - 运行时拦截 `Math.random`、`Date`、`performance.now`、`requestAnimationFrame`、CSS 动画与过渡、联网请求。
-- `window.MOTION` 注入画幅、帧率、时长、逐句起点、`safeTop`/`safeBottom`、`hasChapters`、`fonts`、`params`、`assets`、`shutterSamples`。
+- `window.MOTION` 注入画幅、帧率、时长、逐句起点、词级时间轴（`words` / `wordMs` / `wordSec` / `findWord`）、`safeTop`/`safeBottom`、`hasChapters`、`fonts`、`params`、`assets`、`shutterSamples`。
 - `window.motion`（`tools/motion/runtime.js`）提供确定性缓动、弹簧、微震、2D 相机、离屏细颗粒与带种子随机数。
 - `window.motionGL`（`tools/motion/gl.js`）提供 WebGL2 上下文初始化、Shader 编译、全屏四边形与 `mat4`。
 - `window.cine`（`tools/motion/cine.js`）提供风格中立的 HDR 浮点目标、GPU 线性快门运动模糊、5 级 CoD 13-tap/9-tap Bloom、Anamorphic 光晕、可选 ACES 色调映射、各向异性纹理与 3D 展板盒体原语。
@@ -50,8 +50,9 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from pipeline import ffmpeg_env, paths  # noqa: E402
+from pipeline import ffmpeg_env, motion_words, paths  # noqa: E402
 from pipeline.chapters import BAR_HEIGHT  # noqa: E402
+from pipeline.motion_words import resolve_segment_wav  # noqa: E402
 from pipeline.qc import BLACK_MAX  # noqa: E402
 
 W = paths.conf("video.width", 1920)
@@ -434,26 +435,6 @@ def neighbor_clip_targets(
     return out
 
 
-def resolve_segment_wav(
-    episode: Path,
-    seg_idx: int,
-    manifest_data: dict[str, Any] | None = None,
-) -> Path | None:
-    """定位第 seg_idx 段配音 WAV：优先用 manifest.json 的 file 字段，再按零填充与非零填充回退。"""
-    audio_dir = episode / "03-audio"
-    if manifest_data:
-        for s in manifest_data.get("segments") or []:
-            if s.get("index") == seg_idx and s.get("file"):
-                cand = audio_dir / str(s["file"])
-                if cand.is_file():
-                    return cand
-    for name in (f"seg-{seg_idx:02d}.wav", f"seg-{seg_idx}.wav"):
-        cand = audio_dir / name
-        if cand.is_file():
-            return cand
-    return None
-
-
 def find_fallback_thumb(thumbs_dir: Path, seg_idx: int, want_last: bool) -> Path | None:
     """在 04-thumbs/ 中定位第 seg_idx 段的缩略图（兼容零填充 s07c0 与非零填充 s153c0 并按数值排序）。"""
     if not thumbs_dir.is_dir():
@@ -642,6 +623,7 @@ def build_motion_payload(
     sentences: list[dict[str, Any]],
     has_chapters: bool,
     params: dict[str, str],
+    words: list[dict[str, Any]] | None = None,
     fonts: list[str] | None = None,
     assets: dict[str, str] | None = None,
     shutter_samples: int = 1,
@@ -659,6 +641,7 @@ def build_motion_payload(
         "fps": str(fps),
         "duration": duration,
         "sentences": sentences,
+        "words": motion_words.normalize_payload_words(words),
         "hasChapters": bool(has_chapters),
         "chapterBarHeight": chapter_bar_h,
         "safeTop": chapter_bar_h if has_chapters else 0,
@@ -894,27 +877,13 @@ def render_context_sheet(
 # ---------- I/O、媒体与无头浏览器执行层 ----------
 
 
-def _episode_script_text(episode: Path) -> str:
-    for name in ("02-script.md", "02-script.draft.md"):
-        p = episode / name
-        if p.is_file():
-            return p.read_text(encoding="utf-8")
-    return ""
+_episode_script_text = motion_words.read_episode_script
+_load_episode_manifest = motion_words.load_episode_manifest
 
 
 def _episode_topic_text(episode: Path) -> str:
     p = episode / "01-topic.md"
     return p.read_text(encoding="utf-8") if p.is_file() else ""
-
-
-def _load_episode_manifest(episode: Path) -> dict[str, Any] | None:
-    mf = episode / "03-audio" / "manifest.json"
-    if not mf.is_file():
-        return None
-    try:
-        return json.loads(mf.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
 
 
 def _load_episode_clips(episode: Path) -> dict[str, Any] | None:
@@ -974,8 +943,8 @@ def _fallback_thumb(episode: Path, seg_idx: int, want_last: bool) -> Image.Image
         return None
 
 
-def run_context(episode: Path, seg: int, out_dir: Path) -> int:
-    """提取相邻段落真实画面、主色/亮度、配乐情绪与配音句轴，产出视觉上下文参考图与 JSON。"""
+def run_context(episode: Path, seg: int, out_dir: Path, *, word_timings: bool = False) -> int:
+    """提取相邻段落真实画面、主色/亮度、配乐情绪与配音句轴/词轴，产出视觉上下文参考图与 JSON。"""
     script_text = _episode_script_text(episode)
     ctx_info = parse_script_context(script_text, seg)
 
@@ -990,18 +959,27 @@ def run_context(episode: Path, seg: int, out_dir: Path) -> int:
     # 若 03-audio/manifest.json 已存在，顺带提取本段实测时长与分句起点写入 context-segN.json，
     # 供 AVA 在不直接访问 03-audio/ 的前提下精确对齐分句节奏与 --stills 时刻。
     manifest_data = _load_episode_manifest(episode)
-    seg_duration: float | None = None
-    seg_sentences: list[dict[str, Any]] = []
-    if manifest_data:
-        hit = next((s for s in manifest_data.get("segments") or [] if s.get("index") == seg), None)
-        if hit is not None:
-            seg_duration = float(hit["duration"])
-            seg_sentences = [
-                {"text": x["text"], "start": float(x["start"]), "duration": float(x["duration"])}
-                for x in hit.get("sentences") or []
-            ]
+    seg_duration, seg_sentences = motion_words.extract_segment_timing(manifest_data, seg)
     ctx_info["duration"] = seg_duration
     ctx_info["sentences"] = seg_sentences
+
+    cur_vo = (ctx_info.get("current") or {}).get("text") or "".join(s["text"] for s in seg_sentences)
+    try:
+        word_res = motion_words.resolve_episode_word_timings(
+            episode,
+            seg,
+            script_text=cur_vo,
+            manifest_data=manifest_data,
+            duration=seg_duration,
+            compute=word_timings,
+        )
+    except (FileNotFoundError, RuntimeError, ValueError) as exc:
+        fail(str(exc))
+    if word_res.get("warning"):
+        print(f"[WARN] {word_res['warning']}")
+    seg_words = word_res["words"]
+    ctx_info["words"] = seg_words
+    ctx_info["words_cache"] = word_res["cache_path"]
 
     clips_data = _load_episode_clips(episode)
     targets = (
@@ -1102,6 +1080,8 @@ def run_context(episode: Path, seg: int, out_dir: Path) -> int:
         print(f"    TIME: {seg_duration:.3f}s ({len(seg_sentences)} 句，起点: {beats})")
     else:
         print("    TIME: 尚未配音（缺少 03-audio/manifest.json）")
+    if seg_words:
+        print(f"    WORDS: {len(seg_words)} 词元（{word_res['status']}，{word_res['cache_path']}）")
     for key in ("prev", "next"):
         st = stats[key]
         if st:
@@ -1427,13 +1407,10 @@ def segment_timing(episode: Path, seg: int) -> tuple[float, list[dict]]:
     mf = episode / "03-audio" / "manifest.json"
     if not mf.is_file():
         fail(f"找不到 {mf}（--episode 要指向已配音的期目录）")
-    segs = [s for s in json.loads(mf.read_text(encoding="utf-8"))["segments"] if s["index"] == seg]
-    if not segs:
+    dur, sentences = motion_words.extract_segment_timing(json.loads(mf.read_text(encoding="utf-8")), seg)
+    if dur is None:
         fail(f"{mf} 里没有段落 {seg}")
-    s = segs[0]
-    sentences = [{"text": x["text"], "start": x["start"], "duration": x["duration"]}
-                 for x in s.get("sentences") or []]
-    return s["duration"], sentences
+    return dur, sentences
 
 
 def open_scene(p, scene: Path, motion: dict, debug: bool, *, gpu: str = "auto"):
@@ -1469,6 +1446,7 @@ def open_scene(p, scene: Path, motion: dict, debug: bool, *, gpu: str = "auto"):
         page.route("**/*", on_route)
         page.on("pageerror", lambda e: errors.append(f"页面异常 {e}"))
         page.add_init_script(GUARD_JS.replace("__MOTION__", json.dumps(init_motion, ensure_ascii=False)))
+        page.add_init_script(motion_words.MOTION_WORDS_HELPER_JS)
         for script_src in js_scripts:
             page.add_init_script(script_src)
         page.goto(scene.resolve().as_uri(), wait_until="load")
@@ -1661,6 +1639,8 @@ def main() -> int:
     ap.add_argument("--seg", type=int, help="段落号（--episode 时必填）")
     ap.add_argument("--chapters", action="store_true", help="--duration 模式下显式启用顶部 64px 章节安全带")
     ap.add_argument("--context", type=Path, help="仅提取相邻段落画面、主色与配乐情绪，输出参考图与 JSON 到此目录")
+    ap.add_argument("--word-timings", action="store_true",
+                    help="按需运行本地 mlx-whisper 对本段配音做关键词毫秒级对齐并缓存到 motion/_scratch/words-segN.json")
     ap.add_argument("--motion", type=Path, help="配合 --splice 独立生成连切预览时指定已有 *-motion.mp4")
     ap.add_argument("--splice", type=Path, help="输出前后连切预览 .mp4 与 <名>-seams.png 接缝图（禁止落在 patch_assets/）")
     ap.add_argument("--splice-pad", type=float, default=3.0, help="连切预览截取前后相邻段的秒数（默认 3.0）")
@@ -1688,10 +1668,12 @@ def main() -> int:
     if a.context is not None:
         if a.episode is None or a.seg is None:
             fail("--context 必须配 --episode 和 --seg")
-        return run_context(a.episode, a.seg, a.context)
+        return run_context(a.episode, a.seg, a.context, word_timings=a.word_timings)
 
     # 模式 2：对已有动效成片单独生成前后连切预览（不需要 HTML）
     if a.splice is not None and a.scene is None:
+        if a.word_timings:
+            fail("--word-timings 仅适用于 --context 或场景渲染（--stills / --out），不用于独立 --splice")
         if a.episode is None or a.seg is None or a.motion is None:
             fail("独立跑 --splice 必须配 --episode、--seg 与 --motion")
         return run_splice_preview(
@@ -1709,10 +1691,22 @@ def main() -> int:
         duration, sentences = segment_timing(a.episode, a.seg)
         ctx = parse_script_context(_episode_script_text(a.episode), a.seg)
         has_chapters = bool(ctx["has_chapters"])
+        cur_vo = (ctx.get("current") or {}).get("text") or "".join(s["text"] for s in sentences)
+        try:
+            word_res = motion_words.resolve_episode_word_timings(
+                a.episode, a.seg, script_text=cur_vo, duration=duration, compute=a.word_timings,
+            )
+        except (FileNotFoundError, RuntimeError, ValueError) as exc:
+            fail(str(exc))
+        if word_res.get("warning"):
+            print(f"[WARN] {word_res['warning']}")
+        words = word_res["words"]
     else:
+        if a.word_timings:
+            fail("--word-timings 必须配 --episode 和 --seg")
         if a.duration is None or not math.isfinite(a.duration) or a.duration <= 0:
             fail(f"--duration 必须大于 0（当前 {a.duration}）")
-        duration, sentences = a.duration, []
+        duration, sentences, words = a.duration, [], []
         has_chapters = bool(a.chapters)
 
     try:
@@ -1725,6 +1719,7 @@ def main() -> int:
     motion = build_motion_payload(
         duration=duration,
         sentences=sentences,
+        words=words,
         has_chapters=has_chapters,
         params=params,
         assets=assets,

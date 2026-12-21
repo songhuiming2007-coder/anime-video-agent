@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import math
 import os
 import re
 import shutil
@@ -28,10 +29,18 @@ import subprocess
 import tempfile
 import wave
 from pathlib import Path
+from typing import Any
 
 from . import ffmpeg_env, paths  # 必须在 mlx_whisper 之前：把模型缓存钉到 SSD
 
 REPO = "mlx-community/whisper-large-v3-turbo"
+
+# 2026-07-28 模块头实测注记：mlx-whisper large-v3-turbo（word_timestamps=True）相对参考音轨
+# 起点中位偏早约 0.340s（离散度 0.17s）。此处如实保留原始观测时间戳，不拍脑袋套用未标定补偿值。
+WORD_TIMING_BIAS_NOTE = (
+    "2026-07-28 实测 mlx-whisper large-v3-turbo (word_timestamps=True) 相对真值中位偏早约 0.340s"
+    "（离散度 0.17s）；保留原始观测时间戳，不硬填未标定偏置魔数。"
+)
 
 
 def _srt_time(t: float) -> str:
@@ -409,3 +418,107 @@ def transcribe_audio(path: Path, backend: str | None = None) -> tuple[str, str]:
 
     primary, _ = pick_backends()
     return BACKENDS[primary](path), primary
+
+
+def _finite_float(val: object) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    f = float(val)
+    return f if math.isfinite(f) else None
+
+
+def extract_whisper_words(
+    result: dict[str, Any],
+    *,
+    max_duration: float | None = None,
+) -> list[dict[str, Any]]:
+    """纯函数：把 Whisper (`word_timestamps=True`) 原始输出归一为 `[{"word", "start", "end"}]`。
+
+    - 剥离控制标签与空白，过滤空词；
+    - 当给定 `max_duration` 时，沿用 `run()` 同口径丢弃尾部越界幻觉段/词（`> max_duration + 1.0`），
+      并将有效时间钳制在 `[0.0, max_duration]` 内；
+    - 若某段缺失 `words` 明细但存在非空段文本，则回退为整段条目，确保不静默丢失。
+    """
+    if not isinstance(result, dict):
+        return []
+    cap = _finite_float(max_duration)
+    if cap is not None and cap < 0.0:
+        cap = 0.0
+
+    out: list[dict[str, Any]] = []
+    for seg in result.get("segments") or []:
+        if not isinstance(seg, dict):
+            continue
+        seg_start = _finite_float(seg.get("start"))
+        seg_end = _finite_float(seg.get("end"))
+        if cap is not None and seg_start is not None and seg_start > cap + 1.0:
+            continue
+
+        raw_words = seg.get("words")
+        if isinstance(raw_words, list) and raw_words:
+            for item in raw_words:
+                if not isinstance(item, dict):
+                    continue
+                word = strip_asr_tags(str(item.get("word", ""))).strip()
+                if not word:
+                    continue
+                st = _finite_float(item.get("start"))
+                ed = _finite_float(item.get("end"))
+                if st is None or ed is None:
+                    continue
+                if cap is not None and (st > cap + 1.0 or ed > cap + 1.0):
+                    continue
+                st = max(0.0, st)
+                ed = max(st, ed)
+                if cap is not None:
+                    st = min(st, cap)
+                    ed = max(st, min(ed, cap))
+                out.append({"word": word, "start": round(st, 3), "end": round(ed, 3)})
+            continue
+
+        seg_text = strip_asr_tags(str(seg.get("text", ""))).strip()
+        if not seg_text or seg_start is None or seg_end is None:
+            continue
+        if cap is not None and seg_end > cap + 1.0:
+            continue
+        st = max(0.0, seg_start)
+        ed = max(st, seg_end)
+        if cap is not None:
+            st = min(st, cap)
+            ed = max(st, min(ed, cap))
+        out.append({"word": seg_text, "start": round(st, 3), "end": round(ed, 3)})
+    return out
+
+
+def _audio_duration_hint(audio_path: Path) -> float | None:
+    """尽量用标准库读 WAV 时长；非 PCM WAV 时静默返回 None，不强依赖 ffprobe。"""
+    try:
+        return _wav_seconds(audio_path)
+    except (wave.Error, EOFError, OSError, ZeroDivisionError):
+        return None
+
+
+def transcribe_words(audio_path: Path, *, language: str = "zh") -> list[dict[str, Any]]:
+    """单段配音音频（如 `03-audio/segN.wav`）→ 本地 `mlx_whisper` 词级时间戳列表。
+
+    复用既有 `mlx-whisper`（`word_timestamps=True`, `condition_on_previous_text=False`）能力，
+    仅按需对单段音频运行，无全期开销；时间偏置详见 `WORD_TIMING_BIAS_NOTE`。
+    """
+    if not audio_path.is_file():
+        raise FileNotFoundError(f"找不到音频文件：{audio_path}")
+    reason = backend_unavailable_reason("mlx_whisper_local")
+    if reason:
+        raise RuntimeError(f"无法提取词级时间戳（mlx_whisper_local 不可用）：{reason}")
+
+    import mlx_whisper
+
+    dur = _audio_duration_hint(audio_path)
+    result = mlx_whisper.transcribe(
+        str(audio_path),
+        path_or_hf_repo=REPO,
+        language=language,
+        word_timestamps=True,
+        condition_on_previous_text=False,
+        verbose=None,
+    )
+    return extract_whisper_words(result, max_duration=dur)
