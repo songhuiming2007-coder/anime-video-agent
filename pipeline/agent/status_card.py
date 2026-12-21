@@ -879,7 +879,7 @@ def bash_danger_tags(command: str, *, episode_dir: Path | str | None = None) -> 
     if _episode_move_hit(command, episode_dir=episode_dir):
         tags.append(_EPISODE_MOVE_TAG)
     tags.extend(extra_bash_danger_tags(command, stripped=stripped, is_freeze_write=is_freeze_write, episode_dir=episode_dir))
-    return tags
+    return list(dict.fromkeys(tags))
 
 
 def chrome_danger_tags(args: dict[str, Any], *, root: Path | None = None) -> list[str]:

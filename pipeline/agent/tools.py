@@ -3302,10 +3302,10 @@ def _secret_values(root: Path | None = None) -> list[str]:
 
 
 def scrub_secrets(text: str, root: Path | None = None) -> str:
-    """把已知密钥值换成 [已脱敏]（ADR-0029 决策 5：出网断言只比文件名不看内容，bash 输出要自己脱）。"""
-    for v in _secret_values(root):
-        text = text.replace(v, "[已脱敏]")
-    return text
+    """把已知密钥值及其编码变体换成 [已脱敏]（ADR-0029 决策 5：bash 输出须纵深脱敏）。"""
+    from pipeline.agent.secret_scrub import scrub_text_with_secrets
+
+    return scrub_text_with_secrets(text, _secret_values(root))
 
 
 #: 回合报错原文落盘 / 下发桌面端的长度上限：够放服务商的一句错误说明（模型名不存在、额度用尽、HTTP 状态），
