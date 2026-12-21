@@ -83,12 +83,28 @@ def test_evaluate_l2_check_runs_all_decision_states() -> None:
     assert d_fail.status == "reviewed"
     assert d_fail.reviewed_by == ["cubic-dev-ai (cubic: failure)"]
 
-    # 4. 全部非成功结束类型（neutral / cancelled / timed_out / action_required / stale）必报 needs_l2_review
-    for concl in ("skipped", "neutral", "cancelled", "timed_out", "action_required", "stale"):
+    # 4. 全部非成功结束类型（含 startup_failure）必报 needs_l2_review
+    for concl in ("skipped", "neutral", "cancelled", "timed_out", "action_required", "stale", "startup_failure"):
         dec = wd.evaluate_l2_check_runs([_run("sourcery-ai", name="Sourcery review", conclusion=concl, title=f"t-{concl}")])
         assert dec.status == "needs_l2_review", f"conclusion={concl!r} 必须触发 needs_l2_review"
 
-    # 5. 同一 (app, name) 多次跳过或重跑只保留最新 id，不重复刷屏
+    # 5. 同一 (app, name) 多次运行必须按最新 id 判定：
+    #    - 较旧卡死的 in_progress 不得压制较新的 skipped
+    #    - 较旧的 skipped 被较新的 in_progress 替代时仍应等待 pending
+    #    - 多次跳过/重跑只保留最新一条，不重复刷屏
+    d_stuck_old = wd.evaluate_l2_check_runs([
+        _run("coderabbitai", name="CodeRabbit", status="in_progress", conclusion=None, run_id=100),
+        _run("coderabbitai", name="CodeRabbit", status="completed", conclusion="skipped", title="new skip", run_id=200),
+    ])
+    assert d_stuck_old.status == "needs_l2_review"
+    assert len(d_stuck_old.skipped_runs) == 1 and d_stuck_old.skipped_runs[0]["title"] == "new skip"
+
+    d_rerun_pending = wd.evaluate_l2_check_runs([
+        _run("coderabbitai", name="CodeRabbit", status="completed", conclusion="skipped", title="old skip", run_id=100),
+        _run("coderabbitai", name="CodeRabbit", status="in_progress", conclusion=None, run_id=200),
+    ])
+    assert d_rerun_pending.status == "pending"
+
     d_dedup = wd.evaluate_l2_check_runs([
         _run("coderabbitai", name="CodeRabbit", conclusion="skipped", title="old reason", run_id=100),
         _run("coderabbitai", name="CodeRabbit", conclusion="skipped", title="new reason", run_id=200),
@@ -160,11 +176,29 @@ def test_filter_target_prs_blocks_draft_closed_stale_and_forks() -> None:
     got = wd.filter_target_prs(prs, head_sha=sha, repo=repo)
     assert [p["number"] for p in got] == [2]
 
+    # 写前二次核验：PR HEAD 前移或转 Draft/关闭后必须返回 False 拒写
+    assert wd.is_pr_still_target(_pr(2, state="open", draft=False, head_sha=sha, head_repo=repo), head_sha=sha, repo=repo) is True
+    assert wd.is_pr_still_target(_pr(2, state="open", draft=False, head_sha="1111111111111111111111111111111111111111", head_repo=repo), head_sha=sha, repo=repo) is False
+    assert wd.is_pr_still_target(_pr(2, state="open", draft=True, head_sha=sha, head_repo=repo), head_sha=sha, repo=repo) is False
+    assert wd.is_pr_still_target(_pr(2, state="closed", draft=False, head_sha=sha, head_repo=repo), head_sha=sha, repo=repo) is False
+    assert wd.is_pr_still_target(None, head_sha=sha, repo=repo) is False
+
 
 def test_pagination_comment_rendering_sanitization_and_cli(tmp_path: Path, capsys) -> None:
-    # 分页展平：check-runs 对象数组 + 列表嵌套数组
+    # 分页展平：check-runs 对象数组 + 列表嵌套数组 + HTML/Markdown 链接转义
     paginated_runs = [
-        {"total_count": 2, "check_runs": [_run("coderabbitai", name="CodeRabbit", conclusion="skipped", title="Bot `user`\n@everyone <!-- fake -->", run_id=1)]},
+        {
+            "total_count": 2,
+            "check_runs": [
+                _run(
+                    "coderabbitai",
+                    name="CodeRabbit",
+                    conclusion="skipped",
+                    title="Bot `user` [click](https://evil.example) <a href='x'>x</a>\n@everyone <!-- fake -->",
+                    run_id=1,
+                )
+            ],
+        },
         {"total_count": 2, "check_runs": [_run("sourcery-ai", name="Sourcery review", conclusion="timed_out", title="Quota", run_id=2)]},
     ]
     flat_runs = wd.flatten_paginated_check_runs(paginated_runs)
@@ -178,6 +212,8 @@ def test_pagination_comment_rendering_sanitization_and_cli(tmp_path: Path, capsy
     assert "`39c5b758`" in comment
     assert "@coderabbitai review" in comment and "@sourcery-ai review" in comment
     assert "@everyone" not in comment and "<!-- fake -->" not in comment
+    assert "[click](" not in comment and r"\[click\]" in comment
+    assert "<a " not in comment and "&lt;a " in comment
     assert wd.NEEDS_L2_LABEL in comment
 
     # resolved 评论渲染 + pending/noop 返回 None
@@ -189,13 +225,20 @@ def test_pagination_comment_rendering_sanitization_and_cli(tmp_path: Path, capsy
     assert wd.render_watchdog_comment(wd.L2Decision(status="pending"), head_sha="39c5b758") is None
     assert wd.render_watchdog_comment(wd.L2Decision(status="noop"), head_sha="39c5b758") is None
 
-    # 评论查找 + 分页列表展平
+    # 评论查找仅认 github-actions[bot]，忽略普通参与者引用 watchdog marker（防 403 / 覆写用户评论）
+    bot = {"login": "github-actions[bot]"}
+    human = {"login": "songhuiming2007-coder"}
     comments = wd.flatten_paginated_list([
-        [{"id": 10, "body": "normal"}, {"id": 20, "body": f"{wd.WATCHDOG_COMMENT_MARKER}\nold"}],
-        [{"id": 30, "body": f"{wd.WATCHDOG_COMMENT_MARKER}\nlatest"}],
+        [{"id": 10, "user": human, "body": "normal"}, {"id": 20, "user": bot, "body": f"{wd.WATCHDOG_COMMENT_MARKER}\nold"}],
+        [
+            {"id": 30, "user": bot, "body": f"{wd.WATCHDOG_COMMENT_MARKER}\nlatest"},
+            {"id": 40, "user": human, "body": f"quoting {wd.WATCHDOG_COMMENT_MARKER}"},
+        ],
     ])
     assert wd.find_watchdog_comment_id(comments) == 30
-    assert wd.find_watchdog_comment_id([{"id": 1, "body": "<!-- ava-pr-governance -->"}]) is None
+    assert wd.find_watchdog_comment_id([{"id": 41, "user": human, "body": f"{wd.WATCHDOG_COMMENT_MARKER}\nspoof"}]) is None
+    assert wd.find_watchdog_comment_id([{"id": 42, "body": f"{wd.WATCHDOG_COMMENT_MARKER}\nno-user"}]) is None
+    assert wd.find_watchdog_comment_id([{"id": 1, "user": bot, "body": "<!-- ava-pr-governance -->"}]) is None
 
     # CLI evaluate 端到端冒烟 + 非法 SHA 拦截
     runs_file = tmp_path / "runs.json"
@@ -206,3 +249,50 @@ def test_pagination_comment_rendering_sanitization_and_cli(tmp_path: Path, capsy
     assert wd.WATCHDOG_COMMENT_MARKER in cli_out["comment"]
 
     assert wd.main(["sync", "--repo", "owner/repo", "--head-sha", "not-a-sha;rm"]) == 2
+
+
+def test_sync_single_pr_gh_aborts_on_stale_head_and_reads_fresh_labels(monkeypatch) -> None:
+    repo = "songhuiming2007-coder/anime-video-agent"
+    old_sha = "39c5b758c214682d4d72f6ca0846054cede8fd7f"
+    new_sha = "1111111111111111111111111111111111111111"
+    stale_pr = {**_pr(2, head_sha=old_sha, head_repo=repo), "labels": []}
+    dec = wd.L2Decision(
+        status="needs_l2_review",
+        skipped_runs=[{"app": "coderabbitai", "name": "CodeRabbit", "conclusion": "skipped", "title": "skip"}],
+    )
+
+    # 1. 写前重查发现 HEAD 已前移 -> 立即中止，不发任何 label/comment 写请求
+    calls: list[list[str]] = []
+
+    class _FakeProc:
+        def __init__(self, stdout: str) -> None:
+            self.stdout = stdout
+
+    def fake_gh_stale(args: list[str], *, input_text: str | None = None):
+        calls.append(args)
+        assert args == ["api", f"repos/{repo}/pulls/2"]
+        return _FakeProc(json.dumps({**_pr(2, head_sha=new_sha, head_repo=repo), "labels": []}))
+
+    monkeypatch.setattr(wd, "_run_gh", fake_gh_stale)
+    msg = wd._sync_single_pr_gh(repo, stale_pr, dec, head_sha=old_sha)
+    assert "skipped" in msg and len(calls) == 1
+
+    # 2. 写前重查 HEAD 一致且已有 needs-l2-review 标签 + 既有 bot 评论 -> 不重复 add-label，只 PATCH bot 评论
+    calls2: list[list[str]] = []
+
+    def fake_gh_fresh(args: list[str], *, input_text: str | None = None):
+        calls2.append(args)
+        if args == ["api", f"repos/{repo}/pulls/2"]:
+            return _FakeProc(json.dumps({**_pr(2, head_sha=old_sha, head_repo=repo), "labels": [{"name": "needs-l2-review"}]}))
+        if args[:2] == ["api", f"repos/{repo}/issues/2/comments"]:
+            return _FakeProc(json.dumps([[
+                {"id": 77, "user": {"login": "github-actions[bot]"}, "body": f"{wd.WATCHDOG_COMMENT_MARKER}\nprev"},
+                {"id": 88, "user": {"login": "someone"}, "body": f"{wd.WATCHDOG_COMMENT_MARKER}\nquote"},
+            ]]))
+        return _FakeProc("{}")
+
+    monkeypatch.setattr(wd, "_run_gh", fake_gh_fresh)
+    msg2 = wd._sync_single_pr_gh(repo, stale_pr, dec, head_sha=old_sha)
+    assert "patched comment 77" in msg2
+    assert not any("--add-label" in c for c in calls2)
+    assert any(c[:4] == ["api", "-X", "PATCH", f"repos/{repo}/issues/comments/77"] for c in calls2)

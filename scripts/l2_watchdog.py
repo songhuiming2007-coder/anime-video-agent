@@ -30,12 +30,14 @@ SKIP_OR_INCOMPLETE_CONCLUSIONS: frozenset[str] = frozenset({
     "timed_out",
     "action_required",
     "stale",
+    "startup_failure",
 })
 
 NEEDS_L2_LABEL = "needs-l2-review"
 NEEDS_L2_LABEL_COLOR = "d93f0b"
 NEEDS_L2_LABEL_DESC = "L2 AI code review skipped or incomplete; manual review trigger required"
 WATCHDOG_COMMENT_MARKER = "<!-- ava-l2-watchdog -->"
+WATCHDOG_BOT_LOGIN = "github-actions[bot]"
 
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
@@ -88,14 +90,20 @@ def flatten_paginated_check_runs(payload: object) -> list[dict]:
 
 
 def _sanitize_inline(raw: object, *, max_len: int = 160) -> str:
-    """清洗外部 App 的 output.title，防止换行、反引号、HTML 注释或 @mention 污染评论。"""
+    """清洗外部 App 的 output.title，防止换行、反引号、HTML 标签、Markdown 链接或 @mention 污染评论。"""
     text = str(raw or "")
     text = _HTML_COMMENT_RE.sub("", text)
     text = text.replace("<!--", "").replace("-->", "").replace("`", "'").replace("@", "")
     text = _WHITESPACE_RE.sub(" ", text).strip()
     if len(text) > max_len:
         text = text[: max_len - 1].rstrip() + "…"
-    return text
+    return (
+        text.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("[", r"\[")
+        .replace("]", r"\]")
+    )
 
 
 def filter_target_prs(
@@ -147,9 +155,8 @@ def evaluate_l2_check_runs(
     """
     allowed = {a.strip().lower() for a in trusted_apps if a.strip()}
     reviewed_latest: dict[tuple[str, str], tuple[int, str]] = {}
-    pending: set[str] = set()
-    # 按 (app_slug, check_name) 保留最新一条 skipped/incomplete，避免重复触发刷屏
-    skipped_latest: dict[tuple[str, str], tuple[int, dict[str, str]]] = {}
+    # 先按 (app_slug, check_name) 选出最新一条运行（最高 id/order_key），防止卡死的旧 in_progress 压制更新的 skipped
+    latest_by_key: dict[tuple[str, str], tuple[int, dict[str, str]]] = {}
 
     for idx, run in enumerate(check_runs):
         if not isinstance(run, dict):
@@ -171,27 +178,40 @@ def evaluate_l2_check_runs(
             prev_rev = reviewed_latest.get(key)
             if prev_rev is None or order_key >= prev_rev[0]:
                 reviewed_latest[key] = (order_key, label)
-        elif status != "completed":
-            pending.add(f"{slug} ({name}: {status or 'pending'})")
-        elif conclusion in SKIP_OR_INCOMPLETE_CONCLUSIONS or not conclusion:
-            output = run.get("output") if isinstance(run.get("output"), dict) else {}
-            title = _sanitize_inline(output.get("title") or "")
-            entry = {
-                "app": slug,
-                "name": name,
-                "conclusion": conclusion or "unknown",
-                "title": title,
-            }
-            prev = skipped_latest.get(key)
-            if prev is None or order_key >= prev[0]:
-                skipped_latest[key] = (order_key, entry)
+
+        output = run.get("output") if isinstance(run.get("output"), dict) else {}
+        title = _sanitize_inline(output.get("title") or "")
+        snapshot = {
+            "app": slug,
+            "name": name,
+            "status": status,
+            "conclusion": conclusion,
+            "title": title,
+        }
+        prev_latest = latest_by_key.get(key)
+        if prev_latest is None or order_key >= prev_latest[0]:
+            latest_by_key[key] = (order_key, snapshot)
 
     if reviewed_latest:
         return L2Decision(status="reviewed", reviewed_by=sorted(v for _, v in reviewed_latest.values()))
+
+    pending: list[str] = []
+    skipped_list: list[dict[str, str]] = []
+    for key in sorted(latest_by_key):
+        snap = latest_by_key[key][1]
+        if snap["status"] != "completed":
+            pending.append(f"{snap['app']} ({snap['name']}: {snap['status'] or 'pending'})")
+        elif snap["conclusion"] in SKIP_OR_INCOMPLETE_CONCLUSIONS or not snap["conclusion"]:
+            skipped_list.append({
+                "app": snap["app"],
+                "name": snap["name"],
+                "conclusion": snap["conclusion"] or "unknown",
+                "title": snap["title"],
+            })
+
     if pending:
         return L2Decision(status="pending", pending_apps=sorted(pending))
-    if skipped_latest:
-        skipped_list = [skipped_latest[k][1] for k in sorted(skipped_latest)]
+    if skipped_list:
         return L2Decision(status="needs_l2_review", skipped_runs=skipped_list)
     return L2Decision(status="noop")
 
@@ -225,17 +245,33 @@ def render_watchdog_comment(decision: L2Decision, *, head_sha: str) -> str | Non
     return None
 
 
-def find_watchdog_comment_id(comments: Iterable[dict]) -> int | None:
-    """查找已有 `<!-- ava-l2-watchdog -->` 固定评论 ID（若有多条取最后一条）。"""
+def find_watchdog_comment_id(
+    comments: Iterable[dict],
+    *,
+    author_login: str = WATCHDOG_BOT_LOGIN,
+) -> int | None:
+    """查找由看门狗机器人发布的 `<!-- ava-l2-watchdog -->` 固定评论 ID（忽略普通用户引用，防 403/覆写）。"""
+    want_author = author_login.strip().lower()
     found: int | None = None
     for c in comments:
         if not isinstance(c, dict):
+            continue
+        user = c.get("user") if isinstance(c.get("user"), dict) else {}
+        login = str(user.get("login") or "").strip().lower()
+        if login != want_author:
             continue
         if WATCHDOG_COMMENT_MARKER in str(c.get("body") or ""):
             cid = c.get("id")
             if isinstance(cid, int) and not isinstance(cid, bool):
                 found = cid
     return found
+
+
+def is_pr_still_target(fresh_pr: object, *, head_sha: str, repo: str) -> bool:
+    """写前二次核验：确认 PR 仍处于 open、非 Draft、同仓且 head.sha 未前移。"""
+    if not isinstance(fresh_pr, dict):
+        return False
+    return bool(filter_target_prs([fresh_pr], head_sha=head_sha, repo=repo))
 
 
 def plan_pr_sync_actions(
@@ -324,14 +360,20 @@ def _resolve_target_prs_gh(repo: str, head_sha: str, pr_numbers: list[int]) -> l
 
 def _sync_single_pr_gh(repo: str, pr: dict, decision: L2Decision, *, head_sha: str) -> str:
     pr_num = str(pr["number"])
-    cur_labels = [
-        str(lb.get("name") or "")
-        for lb in (pr.get("labels") or [])
-        if isinstance(lb, dict) and str(lb.get("name") or "").strip()
-    ]
-
     if decision.status in ("pending", "noop"):
         return f"PR #{pr_num}: {decision.status} (no action)"
+
+    # 写前二次核验权威 PR 状态与最新标签，防止旧提交事件覆盖已前移 HEAD 的新状态
+    fresh_proc = _run_gh(["api", f"repos/{repo}/pulls/{pr_num}"])
+    fresh_pr = json.loads(fresh_proc.stdout or "{}")
+    if not is_pr_still_target(fresh_pr, head_sha=head_sha, repo=repo):
+        return f"PR #{pr_num}: skipped (PR head/state changed before write)"
+
+    cur_labels = [
+        str(lb.get("name") or "")
+        for lb in (fresh_pr.get("labels") or [])
+        if isinstance(lb, dict) and str(lb.get("name") or "").strip()
+    ]
 
     comments_proc = _run_gh(["api", f"repos/{repo}/issues/{pr_num}/comments", "--paginate", "--slurp"])
     existing_id = find_watchdog_comment_id(flatten_paginated_list(json.loads(comments_proc.stdout or "[]")))

@@ -627,7 +627,7 @@ def test_github_workflows_governance_and_cost_invariants() -> None:
             f"pr-governance 步骤 {step.get('name')!r} 须在 success()/failure() 或 !cancelled() 下执行，当前 if={cond!r}"
         )
 
-    # 3. l2-review-watchdog.yml：监听 check_run.completed、作业级过滤受信任 L2 App、不检出 PR 代码、串行并发与最小权限
+    # 3. l2-review-watchdog.yml：监听 check_run.completed、作业级过滤受信任 L2 App、不检出 PR 代码、按 PR 串行并发与最小权限
     wd_raw = (wf_dir / "l2-review-watchdog.yml").read_text(encoding="utf-8")
     wd_doc = parsed["l2-review-watchdog.yml"]
     wd_on = wd_doc.get("on", wd_doc.get(True))
@@ -639,9 +639,23 @@ def test_github_workflows_governance_and_cost_invariants() -> None:
         "issues": "write",
         "checks": "read",
     }
-    assert (wd_doc.get("concurrency") or {}).get("cancel-in-progress") is False
+    wd_conc = wd_doc.get("concurrency") or {}
+    assert wd_conc.get("cancel-in-progress") is False
+    wd_group = str(wd_conc.get("group") or "")
+    assert "github.event.check_run.pull_requests[0].number" in wd_group
+    assert "github.event.check_run.head_sha" in wd_group
     wd_job = (wd_doc.get("jobs") or {})["watchdog"]
     wd_if = str(wd_job.get("if", ""))
     for slug in ("sourcery-ai", "cubic-dev-ai", "coderabbitai"):
         assert slug in wd_if, f"l2-review-watchdog 作业级 if 缺少受信任 L2 App: {slug}"
+    checkout_steps = [
+        s for s in (wd_job.get("steps") or [])
+        if str(s.get("uses", "")).startswith("actions/checkout@")
+    ]
+    assert len(checkout_steps) == 1, "l2-review-watchdog 必须且仅有一个 actions/checkout 步骤"
+    for cs in checkout_steps:
+        with_cfg = cs.get("with") if isinstance(cs.get("with"), dict) else {}
+        assert "ref" not in with_cfg, (
+            f"check_run 看门狗自带写权限 token，actions/checkout 严禁指定 with.ref（实得 {with_cfg.get('ref')!r}）"
+        )
     assert "refs/pull/" not in wd_raw, "check_run 看门狗自带写权限 token，严禁检出 PR head 代码"
