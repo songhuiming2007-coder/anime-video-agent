@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from pipeline.agent import media
 from pipeline.agent.aging import (
     age_tool_results,
     age_tool_results_at_indices,
@@ -187,6 +188,41 @@ class LoopState:
         self.dedup_index_to_entry.clear()
         self.aged_releases.clear()
         self.aged_exhausted.clear()
+
+    def maybe_release_stale_media_dedup(self, name: str, key: tuple[str, str]) -> None:
+        """若同回合先前 `inspect_media` 对应的媒体文件已变更、缺失或被软链替换，则释放判重键允许重读现状。"""
+        if name != "inspect_media" or key not in self.dedup:
+            return
+        prev_idx = self.dedup[key]
+        if prev_idx is None or not (0 <= prev_idx < len(self.convo)):
+            return
+        prev_msg = self.convo[prev_idx]
+        prev_ref = prev_msg.get(settings.MEDIA_KEY) if isinstance(prev_msg, dict) else None
+        if isinstance(prev_ref, dict) and not media.is_media_ref_fresh(prev_ref):
+            self.dedup.pop(key, None)
+            self.aged_exhausted.discard(key)
+
+    def release_media_dedup_for_call_ids(self, call_ids: set[str]) -> None:
+        """`attach_media` 因文件变脏或单回合段数/字节预算省略而未附媒时，按原因释放对应 `inspect_media` 判重键。"""
+        if not call_ids or not self.dedup_index_to_entry:
+            return
+        for idx, (key, msg_obj) in list(self.dedup_index_to_entry.items()):
+            if key[0] != "inspect_media" or self.dedup.get(key) != idx:
+                continue
+            cid = str(msg_obj.get("tool_call_id") or "")
+            if not cid or cid not in call_ids:
+                continue
+            ref = msg_obj.get(settings.MEDIA_KEY)
+            if isinstance(ref, dict) and not media.is_media_ref_fresh(ref):
+                self.dedup.pop(key, None)
+                self.aged_exhausted.discard(key)
+            else:
+                count = self.aged_releases.get(key, 0)
+                if count < settings.MAX_AGED_DEDUP_RELEASES:
+                    self.aged_releases[key] = count + 1
+                    self.dedup.pop(key, None)
+                else:
+                    self.aged_exhausted.add(key)
 
     def reconcile_dedup_after_compaction(self) -> None:
         """D175：回合内自动压缩原地改写 convo 后，重置老化重读配额、重映射保留在 tail 的只读下标并释放已压进摘要的键。"""

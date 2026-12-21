@@ -312,14 +312,17 @@ def chat_once(
             eff_cfg = settings.resolve_config_for_purpose(cfg, state.purpose, root=state.effective_root)
             media.preflight_check_turn_media(aged, eff_cfg, state.purpose, error_cls=settings.LLMError)
         projected = vision.attach_images(aged)
+        omitted_media_cids: set[str] = set()
         try:
-            projected = media.attach_media(projected)
+            projected = media.attach_media(projected, omitted_tool_call_ids=omitted_media_cids)
         except (ValueError, OSError) as exc:
             raise settings.LLMError(
                 f"媒体窗口裁剪或编码失败：{exc}",
                 retryable=False,
                 error_kind=media_caps.MEDIA_ERROR_KIND,  # type: ignore[arg-type]
             ) from None
+        if omitted_media_cids:
+            state.release_media_dedup_for_call_ids(omitted_media_cids)
         reply = transport.chat_complete(
             projected,
             **call_kwargs,

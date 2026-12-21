@@ -73,6 +73,13 @@ _OPENAI_AUDIO_MODEL_RE = re.compile(
     re.IGNORECASE,
 )
 
+# 官方 Google Vertex AI 端点（全局 aiplatform.googleapis.com、区域 <loc>-aiplatform.googleapis.com 与子域 *.aiplatform.googleapis.com）
+_GOOGLE_VERTEX_HOST_RE = re.compile(
+    r"^(?:aiplatform|[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?-aiplatform"
+    r"|[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.aiplatform)"
+    r"\.googleapis\.com$"
+)
+
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _FALSY = frozenset({"0", "false", "no", "off"})
 
@@ -146,14 +153,41 @@ def effective_wire_model(cfg: Any, purpose: str | None = None) -> str:
     return str(getattr(cfg, "model", "") or "").strip()
 
 
+def _is_official_https_port(parsed: urllib.parse.ParseResult) -> bool:
+    if parsed.scheme.lower() != "https":
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    return port in (None, 443)
+
+
 def _is_official_openai_target(cfg: Any) -> bool:
     base_url = str(getattr(cfg, "base_url", "") or "").strip()
     if base_url:
         parsed = urllib.parse.urlparse(base_url)
         host = (parsed.hostname or "").lower().rstrip(".")
-        return parsed.scheme.lower() == "https" and host == "api.openai.com"
+        return _is_official_https_port(parsed) and host == "api.openai.com"
     provider = str(getattr(cfg, "provider", "") or "").strip().lower()
     return provider == "openai"
+
+
+def _is_official_google_target(cfg: Any, protocol: str) -> bool:
+    base_url = str(getattr(cfg, "base_url", "") or "").strip()
+    if not base_url:
+        return True
+    parsed = urllib.parse.urlparse(base_url)
+    if not _is_official_https_port(parsed):
+        return False
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if protocol == "google-generative-ai":
+        return host == "generativelanguage.googleapis.com"
+    if protocol == "google-vertex":
+        return bool(_GOOGLE_VERTEX_HOST_RE.match(host))
+    return False
 
 
 def _is_verified_gemini_media_model(model: str) -> bool:
@@ -187,14 +221,20 @@ def resolve_capabilities(cfg: Any, purpose: str | None = None) -> MediaCapabilit
     audio_override = _parse_override(extra, "media_supports_audio")
 
     if protocol in GOOGLE_MEDIA_PROTOCOLS:
-        default_ok = _is_verified_gemini_media_model(model)
+        official_target = _is_official_google_target(cfg, protocol)
+        default_ok = _is_verified_gemini_media_model(model) and official_target
         can_video = default_ok if video_override is None else video_override
         can_audio = default_ok if audio_override is None else audio_override
-        reason = (
-            "Google 原生 Gemini 2.x/3.x+ 协议支持内联视频与音频（inlineData）"
-            if (can_video or can_audio)
-            else f"Google 协议上的模型 {model or '<unknown>'} 不在已验证原生音视频模型列表内"
-        )
+        if can_video or can_audio:
+            reason = "Google 原生 Gemini 2.x/3.x+ 协议支持内联视频与音频（inlineData）"
+        elif not official_target:
+            base_url = str(getattr(cfg, "base_url", "") or "").strip()
+            reason = (
+                f"协议 {protocol} 指向非官方端点（{base_url}），保守默认关闭原生音视频能力"
+                "（如需开启请在 extra_config 显式声明 media_supports_video / media_supports_audio）"
+            )
+        else:
+            reason = f"Google 协议上的模型 {model or '<unknown>'} 不在已验证原生音视频模型列表内"
         return MediaCapabilities(
             supports_video=can_video,
             supports_audio=can_audio,

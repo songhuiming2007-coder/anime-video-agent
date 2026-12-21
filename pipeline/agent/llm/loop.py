@@ -113,6 +113,7 @@ def _execute_serial_call(
     key: tuple[str, str] | None = None
     if not state.bare:
         key = loop_types.dedup_key(name, args)
+        state.maybe_release_stale_media_dedup(name, key)
         if key in state.dedup:
             state.duplicates_rejected += 1
             dup_out = loop_types.duplicate_outcome(name, aged_exhausted=key in state.aged_exhausted)
