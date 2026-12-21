@@ -60,6 +60,14 @@ STOP_LABELS: frozenset[str] = frozenset({
 })
 
 BRIDGE_BOT_LOGIN = "github-actions[bot]"
+TRUSTED_REVIEW_AUTHORS: frozenset[str] = frozenset({
+    "sourcery-ai",
+    "sourcery-ai[bot]",
+    "coderabbitai",
+    "coderabbitai[bot]",
+    "cubic-dev-ai",
+    "cubic-dev-ai[bot]",
+}) | gov.LOCAL_MAINTAINERS
 GOV_COMMENT_MARKER = "<!-- ava-pr-governance -->"
 FEEDBACK_MARKER_RE = re.compile(
     r"<!--\s*ava-cloud-feedback\s+sha=([0-9a-fA-F]{7,40})\s+fp=([0-9a-fA-F]{8,16})\s+round=(\d+)"
@@ -155,8 +163,10 @@ def evaluate_checks_settle_state(
         if status != "completed":
             pending.append(f"{req_name} ({status or 'pending'})")
         elif conclusion != "success":
+            app_obj = run.get("app") if isinstance(run.get("app"), dict) else {}
             failed.append({
                 "name": req_name,
+                "app": str(app_obj.get("slug") or "").strip().lower(),
                 "conclusion": conclusion or "unknown",
                 "id": str(run.get("id") or ""),
                 "html_url": str(run.get("html_url") or ""),
@@ -168,8 +178,17 @@ def evaluate_checks_settle_state(
             pending.append(f"{l2_app} (awaiting_start)")
     else:
         l2_status = str(l2_run.get("status") or "").strip().lower()
+        l2_concl = str(l2_run.get("conclusion") or "").strip().lower()
         if l2_status != "completed":
             pending.append(f"{l2_app} ({l2_status or 'pending'})")
+        elif l2_concl != "success":
+            failed.append({
+                "name": str(l2_run.get("name") or l2_app),
+                "app": l2_app.lower(),
+                "conclusion": l2_concl or "unknown",
+                "id": str(l2_run.get("id") or ""),
+                "html_url": str(l2_run.get("html_url") or ""),
+            })
 
     if pending:
         return ("pending", [], sorted(pending))
@@ -181,8 +200,10 @@ def evaluate_checks_settle_state(
         status = str(drun.get("status") or "").strip().lower()
         conclusion = str(drun.get("conclusion") or "").strip().lower()
         if status == "completed" and conclusion not in ("success", "skipped", "neutral"):
+            app_obj = drun.get("app") if isinstance(drun.get("app"), dict) else {}
             failed.append({
                 "name": detail_name,
+                "app": str(app_obj.get("slug") or "").strip().lower(),
                 "conclusion": conclusion or "unknown",
                 "id": str(drun.get("id") or ""),
                 "html_url": str(drun.get("html_url") or ""),
@@ -212,8 +233,12 @@ def extract_sourcery_agent_prompt(comment_body: str, *, max_chars: int = 900) ->
     return (cleaned or body)[:max_chars]
 
 
-def extract_unresolved_threads(review_threads: Iterable[dict]) -> list[dict[str, object]]:
-    """提取全部未解决（isResolved=False）的行内评审线程（含 Low 级别，匹配 3.A 与 Ruleset）。"""
+def extract_unresolved_threads(
+    review_threads: Iterable[dict],
+    *,
+    trusted_authors_only: bool = False,
+) -> list[dict[str, object]]:
+    """提取未解决（isResolved=False）的行内评审线程；转发给 LLM 时须设 `trusted_authors_only=True` 防公仓提示注入。"""
     out: list[dict[str, object]] = []
     for th in review_threads:
         if not isinstance(th, dict):
@@ -225,6 +250,8 @@ def extract_unresolved_threads(review_threads: Iterable[dict]) -> list[dict[str,
         first = nodes[0] if nodes and isinstance(nodes[0], dict) else {}
         author_obj = first.get("author") if isinstance(first.get("author"), dict) else {}
         author = str(author_obj.get("login") or "unknown").strip()
+        if trusted_authors_only and author.lower() not in TRUSTED_REVIEW_AUTHORS:
+            continue
         path = str(th.get("path") or first.get("path") or "").strip()
         line = th.get("line") or th.get("originalLine") or first.get("line") or first.get("originalLine")
         body = str(first.get("body") or "").strip()
@@ -240,7 +267,11 @@ def extract_unresolved_threads(review_threads: Iterable[dict]) -> list[dict[str,
     return out
 
 
-def extract_blocking_reviews(reviews: Iterable[dict]) -> list[dict[str, str]]:
+def extract_blocking_reviews(
+    reviews: Iterable[dict],
+    *,
+    trusted_authors_only: bool = False,
+) -> list[dict[str, str]]:
     """按提交者归并最新实质 Review，提取当前仍生效的 CHANGES_REQUESTED 意见。"""
     latest_by_user: dict[str, dict] = {}
     for rev in reviews:
@@ -257,6 +288,8 @@ def extract_blocking_reviews(reviews: Iterable[dict]) -> list[dict[str, str]]:
 
     blocking: list[dict[str, str]] = []
     for login in sorted(latest_by_user):
+        if trusted_authors_only and login not in TRUSTED_REVIEW_AUTHORS:
+            continue
         rev = latest_by_user[login]
         if str(rev.get("state") or "").strip().upper() == "CHANGES_REQUESTED":
             body = str(rev.get("body") or "").strip()
@@ -408,8 +441,8 @@ def evaluate_feedback_action(
             pending_checks=pending_checks,
         )
 
-    unresolved = extract_unresolved_threads(review_threads)
-    blocking_revs = extract_blocking_reviews(reviews)
+    unresolved = extract_unresolved_threads(review_threads, trusted_authors_only=True)
+    blocking_revs = extract_blocking_reviews(reviews, trusted_authors_only=True)
     if not failed_checks and not unresolved and not blocking_revs:
         return FeedbackDecision(action="clean", reason="all_checks_green_and_zero_unresolved_feedback")
 
@@ -578,64 +611,99 @@ def _run_gh(args: list[str], *, input_text: str | None = None, token_override: s
 
 
 def _fetch_pr_graphql(repo: str, pr_number: int) -> dict:
+    """分页拉取 PR 全部 reviewThreads 与 latestReviews（防超 100 线程/20 评审漏判）。"""
     owner, name = repo.split("/", 1)
-    query = """
-    query($owner: String!, $name: String!, $number: Int!) {
-      repository(owner: $owner, name: $name) {
-        pullRequest(number: $number) {
-          headRefOid
-          commits(last: 1) {
-            nodes {
-              commit {
-                committedDate
-              }
-            }
-          }
-          reviewThreads(first: 100) {
-            nodes {
-              id
-              isResolved
-              isOutdated
-              path
-              line
-              originalLine
-              comments(first: 1) {
+    head_oid = ""
+    merge_state = ""
+    commits_nodes: list[dict] = []
+    all_threads: list[dict] = []
+    all_reviews: list[dict] = []
+
+    thread_cursor: str | None = None
+    for _ in range(10):
+        q_threads = """
+        query($owner: String!, $name: String!, $number: Int!, $after: String) {
+          repository(owner: $owner, name: $name) {
+            pullRequest(number: $number) {
+              headRefOid
+              mergeStateStatus
+              commits(last: 1) { nodes { commit { committedDate } } }
+              reviewThreads(first: 100, after: $after) {
+                pageInfo { hasNextPage endCursor }
                 nodes {
-                  author { login }
+                  id
+                  isResolved
+                  isOutdated
                   path
                   line
                   originalLine
-                  body
+                  comments(first: 1) {
+                    nodes {
+                      author { login }
+                      path
+                      line
+                      originalLine
+                      body
+                    }
+                  }
                 }
               }
             }
           }
-          latestReviews(first: 20) {
-            nodes {
-              id
-              state
-              body
-              author { login }
+        }
+        """
+        args = ["api", "graphql", "-f", f"query={q_threads}", "-f", f"owner={owner}", "-f", f"name={name}", "-F", f"number={pr_number}"]
+        if thread_cursor:
+            args.extend(["-f", f"after={thread_cursor}"])
+        pr_data = ((json.loads(_run_gh(args).stdout or "{}").get("data") or {}).get("repository") or {}).get("pullRequest") or {}
+        if not head_oid:
+            head_oid = str(pr_data.get("headRefOid") or "")
+            merge_state = str(pr_data.get("mergeStateStatus") or "")
+            commits_nodes = ((pr_data.get("commits") or {}).get("nodes") or [])
+        conn = pr_data.get("reviewThreads") or {}
+        all_threads.extend(n for n in (conn.get("nodes") or []) if isinstance(n, dict))
+        pi = conn.get("pageInfo") or {}
+        if not pi.get("hasNextPage") or not pi.get("endCursor"):
+            break
+        thread_cursor = str(pi["endCursor"])
+
+    rev_cursor: str | None = None
+    for _ in range(10):
+        q_revs = """
+        query($owner: String!, $name: String!, $number: Int!, $after: String) {
+          repository(owner: $owner, name: $name) {
+            pullRequest(number: $number) {
+              latestReviews(first: 100, after: $after) {
+                pageInfo { hasNextPage endCursor }
+                nodes {
+                  id
+                  state
+                  body
+                  author { login }
+                }
+              }
             }
           }
         }
-      }
+        """
+        args = ["api", "graphql", "-f", f"query={q_revs}", "-f", f"owner={owner}", "-f", f"name={name}", "-F", f"number={pr_number}"]
+        if rev_cursor:
+            args.extend(["-f", f"after={rev_cursor}"])
+        pr_data = ((json.loads(_run_gh(args).stdout or "{}").get("data") or {}).get("repository") or {}).get("pullRequest") or {}
+        conn = pr_data.get("latestReviews") or {}
+        all_reviews.extend(n for n in (conn.get("nodes") or []) if isinstance(n, dict))
+        pi = conn.get("pageInfo") or {}
+        if not pi.get("hasNextPage") or not pi.get("endCursor"):
+            break
+        rev_cursor = str(pi["endCursor"])
+
+    return {
+        "headRefOid": head_oid,
+        "mergeStateStatus": merge_state,
+        "commits": {"nodes": commits_nodes},
+        "reviewThreads": {"nodes": all_threads},
+        "latestReviews": {"nodes": all_reviews},
     }
-    """
-    proc = _run_gh([
-        "api",
-        "graphql",
-        "-f",
-        f"query={query}",
-        "-f",
-        f"owner={owner}",
-        "-f",
-        f"name={name}",
-        "-F",
-        f"number={pr_number}",
-    ])
-    data = json.loads(proc.stdout or "{}")
-    return ((data.get("data") or {}).get("repository") or {}).get("pullRequest") or {}
 
 
 def _fetch_failed_job_logs(repo: str, failed_checks: list[dict[str, str]]) -> dict[str, str]:
@@ -643,7 +711,10 @@ def _fetch_failed_job_logs(repo: str, failed_checks: list[dict[str, str]]) -> di
     for chk in failed_checks:
         name = chk.get("name", "")
         jid = chk.get("id", "")
+        app_slug = chk.get("app", "")
         if not jid.isdigit() or name in ("pr-governance / policy-and-evidence", "mutation-spot-check / gate"):
+            continue
+        if app_slug and app_slug != "github-actions":
             continue
         proc = subprocess.run(
             ["gh", "api", f"repos/{repo}/actions/jobs/{jid}/logs"],
@@ -654,6 +725,9 @@ def _fetch_failed_job_logs(repo: str, failed_checks: list[dict[str, str]]) -> di
         )
         if proc.returncode == 0 and proc.stdout:
             excerpts[name] = scrub_log_excerpt(proc.stdout)
+        else:
+            err = (proc.stderr or proc.stdout or "empty output").strip()[:200]
+            excerpts[name] = f"[job log fetch failed (job_id={jid}, exit={proc.returncode}): {err}]"
     return excerpts
 
 

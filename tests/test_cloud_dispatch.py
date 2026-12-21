@@ -69,9 +69,12 @@ def test_preflight_blocks_t3_unapproved_t2_cross_stack_and_file_cap() -> None:
         cross_stack=True,
     ).ok
 
-    # 5. 目标过短拦截 & 刻意设计关键字提醒
+    # 5. 目标过短拦截、空白名单 fail-closed 拦截 & 刻意设计关键字提醒
     short_goal = disp.preflight_dispatch(goal="修bug", allowlist=["tests/test_acquire.py"])
     assert not short_goal.ok
+
+    empty_allow = disp.preflight_dispatch(goal="未指定白名单文件的合法长度目标", allowlist=[])
+    assert not empty_allow.ok and any("--allow" in e for e in empty_allow.errors)
 
     n4_warn = disp.preflight_dispatch(
         goal="评估 ONNX 能否切换到 CoreML 加速",

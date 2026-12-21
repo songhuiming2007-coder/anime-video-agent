@@ -124,7 +124,7 @@ def preflight_dispatch(
         errors.append("任务目标（--goal）过短或为空，请写清根因与预期行为变化")
 
     if not norm_allow:
-        warnings.append("未指定允许修改文件白名单（--allow），建议显式限定目标文件以防云端越界")
+        errors.append("必须通过 --allow 指定至少一个允许修改的仓内相对路径（fail-closed，禁止无边界派单）")
 
     if hard_t3:
         errors.append(
@@ -369,11 +369,18 @@ def _create_tracking_issue(
     effective_tier: str,
 ) -> tuple[int, str]:
     risk_label = f"risk:{effective_tier}"
+    risk_colors = {"risk:T0": "0e8a16", "risk:T1": "fbca04", "risk:T2": "d93f0b", "risk:T3": "b60205"}
     _run_gh([
         "label", "create", "cloud-dispatch",
         "--repo", repo,
         "--color", "1d76db",
         "--description", "Dispatched to GitHub Actions cloud dev worker",
+        "--force",
+    ])
+    _run_gh([
+        "label", "create", risk_label,
+        "--repo", repo,
+        "--color", risk_colors.get(risk_label, "ededed"),
         "--force",
     ])
     proc = _run_gh(
@@ -466,7 +473,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
     dispatch_worker_workflow(
         args.repo,
         mode="develop",
-        ref=args.starting_branch,
+        ref="main",
         issue_number=issue_number,
         driver=args.driver or "",
     )

@@ -10,6 +10,10 @@ on:
     types: [completed]
   check_run:
     types: [completed]
+  pull_request_review:
+    types: [submitted, dismissed]
+  pull_request_target:
+    types: [unlabeled]
   workflow_dispatch:
     inputs:
       pr_number:
@@ -22,6 +26,7 @@ concurrency:
     cloud-auto-merge-${{
       github.event.workflow_run.head_sha ||
       github.event.check_run.head_sha ||
+      github.event.pull_request.head.sha ||
       github.event.inputs.pr_number
     }}
   cancel-in-progress: false
@@ -36,9 +41,11 @@ jobs:
   auto-merge:
     name: cloud-auto-merge / evaluate-and-merge
     if: >-
-      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'workflow_run' && (github.event.workflow_run.event == 'pull_request' || github.event.workflow_run.event == 'pull_request_review') && github.event.workflow_run.conclusion == 'success') ||
-      (github.event_name == 'check_run' && github.event.check_run.app.slug == 'sourcery-ai' && github.event.check_run.conclusion == 'success')
+      (github.event_name == 'check_run' && github.event.check_run.app.slug == 'sourcery-ai' && github.event.check_run.conclusion == 'success') ||
+      (github.event_name == 'pull_request_review' && github.event.pull_request.head.repo.full_name == github.repository) ||
+      (github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
 
     steps:
@@ -56,6 +63,8 @@ jobs:
           WF_PRS_JSON: ${{ toJson(github.event.workflow_run.pull_requests) }}
           CR_HEAD_SHA: ${{ github.event.check_run.head_sha }}
           CR_PRS_JSON: ${{ toJson(github.event.check_run.pull_requests) }}
+          PR_EVENT_NUM: ${{ github.event.pull_request.number }}
+          PR_EVENT_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
           HEAD_SHA=""
@@ -66,9 +75,12 @@ jobs:
           elif [ "$EVENT_NAME" = "workflow_run" ]; then
             HEAD_SHA="$WF_HEAD_SHA"
             PRS_JSON="$WF_PRS_JSON"
-          else
+          elif [ "$EVENT_NAME" = "check_run" ]; then
             HEAD_SHA="$CR_HEAD_SHA"
             PRS_JSON="$CR_PRS_JSON"
+          else
+            HEAD_SHA="$PR_EVENT_SHA"
+            [ -n "$PR_EVENT_NUM" ] && PR_ARGS+=(--pr "$PR_EVENT_NUM")
           fi
 
           while IFS= read -r pr_num; do

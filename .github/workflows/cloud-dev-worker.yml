@@ -1,7 +1,8 @@
-# 自托管云端异步开发 Worker（免费公开仓 GitHub Actions Runner + 零信任分步隔离）：
-# - 仅支持 workflow_dispatch（GitHub 原生限定仓库写权限者/受信任桥接触发，公仓路人无法触发）；
-# - Token 物理隔离：LLM 代理运行步骤不注入 CLOUD_BOT_TOKEN，仅推前治理红线全通过后由独立确定性步骤推送 cloud/* 分支并开 PR；
-# - 自动适配任意已配置模型 Secret：GEMINI_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY / OPENROUTER_API_KEY。
+# 自托管云端异步开发 Worker（免费公开仓 GitHub Actions Runner + 双 VM 零信任隔离）：
+# - 仅允许在 refs/heads/main 上通过 workflow_dispatch 触发（禁止非 main 分支携 secret 运行）；
+# - Job 1 (`agent`)：一次性沙箱 VM，物理无 CLOUD_BOT_TOKEN，仅传递纯文本 diff patch + PR 正文给 Job 2；
+# - Job 2 (`publish`)：全新干净 VM 检出 pristine main，应用 patch 并用未污染的 main 治理脚本校验通过后，
+#   才在最后一步以禁用 git hooks 的方式注入 CLOUD_BOT_TOKEN 推送 cloud/* 分支并开/更新 PR。
 
 name: cloud-dev-worker
 
@@ -55,26 +56,21 @@ permissions:
   actions: read
 
 jobs:
-  worker:
-    name: cloud-dev-worker / ${{ github.event.inputs.mode }}
+  agent:
+    name: cloud-dev-worker / agent (${{ github.event.inputs.mode }})
+    if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    outputs:
+      branch: ${{ steps.prep.outputs.branch }}
 
     steps:
-      - name: 检出默认分支受信任代码（不持久化写凭据）
+      - name: 检出受信任 main 代码（不持久化写凭据）
         uses: actions/checkout@v7
         with:
+          ref: main
           fetch-depth: 0
           persist-credentials: false
-
-      - name: 备份受信任治理与发布脚本到 /tmp（防代理篡改工作区脚本绕过推前门禁）
-        run: |
-          set -euo pipefail
-          rm -rf /tmp/trusted_ava
-          mkdir -p /tmp/trusted_ava/scripts
-          cp scripts/pr_governance.py scripts/l2_watchdog.py scripts/cloud_dispatch.py \
-             scripts/cloud_feedback_bridge.py scripts/cloud_worker.py /tmp/trusted_ava/scripts/
-          touch /tmp/trusted_ava/scripts/__init__.py
 
       - name: 校验授权并准备任务上下文（只读 GITHUB_TOKEN）
         id: prep
@@ -91,7 +87,7 @@ jobs:
           [ -n "$ISSUE_NUM" ] && EXTRA+=(--issue-number "$ISSUE_NUM")
           [ -n "$PR_NUM" ] && EXTRA+=(--pr-number "$PR_NUM")
           [ -n "$ROUND_NUM" ] && EXTRA+=(--round "$ROUND_NUM")
-          python3 /tmp/trusted_ava/scripts/cloud_worker.py prepare \
+          python3 scripts/cloud_worker.py prepare \
             --repo "$REPO" \
             --mode "$MODE" \
             "${EXTRA[@]}" \
@@ -102,27 +98,23 @@ jobs:
           BRANCH=$(python3 -c 'import json; print(json.load(open("/tmp/worker_meta.json"))["branch"])')
           echo "branch=${BRANCH}" >> "$GITHUB_OUTPUT"
 
-      - name: 切到目标工作分支（develop 新建 cloud/*；fix/sync-main 检出 PR 分支）
+      - name: 切到目标工作分支（保留远端已有 develop 分支提交防非快进覆盖）
+        if: ${{ github.event.inputs.mode != 'sync-main' }}
         env:
           MODE: ${{ github.event.inputs.mode }}
           BRANCH: ${{ steps.prep.outputs.branch }}
         run: |
           set -euo pipefail
           git fetch origin main
-          if [ "$MODE" = "develop" ]; then
-            git checkout -B "$BRANCH" origin/main
-          else
+          if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null 2>&1; then
             git fetch origin "$BRANCH"
             git checkout -B "$BRANCH" "origin/$BRANCH"
+          elif [ "$MODE" = "develop" ]; then
+            git checkout -B "$BRANCH" origin/main
+          else
+            echo "ERROR: remote PR branch $BRANCH not found" >&2
+            exit 1
           fi
-
-      - name: 仅同步最新 main（sync-main 模式，零 LLM 消耗）
-        if: ${{ github.event.inputs.mode == 'sync-main' }}
-        run: |
-          set -euo pipefail
-          git config user.name "ava-cloud-worker[bot]"
-          git config user.email "ava-cloud-worker[bot]@users.noreply.github.com"
-          git merge --no-edit origin/main
 
       - name: 装 uv 与轻量 Python 3.12 环境
         if: ${{ github.event.inputs.mode != 'sync-main' }}
@@ -162,7 +154,7 @@ jobs:
         working-directory: desktop
         run: npm ci
 
-      - name: 运行无头 Coding Agent（零 GitHub 写 Token 隔离沙箱）
+      - name: 运行无头 Coding Agent（一次性沙箱 VM，零 GitHub 写 Token）
         if: ${{ github.event.inputs.mode != 'sync-main' }}
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -176,24 +168,112 @@ jobs:
           CLOUD_AGENT_BASE_URL: ${{ vars.CLOUD_AGENT_BASE_URL }}
         run: |
           set -euo pipefail
-          python3 /tmp/trusted_ava/scripts/cloud_worker.py run-agent \
+          python3 scripts/cloud_worker.py run-agent \
             --prompt-file /tmp/worker_prompt.md
 
-      - name: 推前确定性治理与白名单校验（阻断越权改动进入远端）
+      - name: 仅导出纯文本 diff patch 与证据文件供独立 publish VM 消费
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/worker_bundle
+          cp /tmp/worker_meta.json /tmp/worker_bundle/worker_meta.json
+          if [ -f /tmp/ava_pr_body.md ]; then
+            cp /tmp/ava_pr_body.md /tmp/worker_bundle/ava_pr_body.md
+          else
+            : > /tmp/worker_bundle/ava_pr_body.md
+          fi
+          if [ "${{ github.event.inputs.mode }}" != "sync-main" ]; then
+            python3 scripts/cloud_worker.py export-patch \
+              --meta-file /tmp/worker_meta.json \
+              --patch-out /tmp/worker_bundle/worker_changes.patch
+          else
+            : > /tmp/worker_bundle/worker_changes.patch
+          fi
+
+      - name: 上传纯文本产物包到独立 publish 作业
+        uses: actions/upload-artifact@v7
+        with:
+          name: worker-bundle-${{ github.run_id }}-${{ github.run_attempt }}
+          path: /tmp/worker_bundle
+          retention-days: 1
+
+  publish:
+    name: cloud-dev-worker / verify-and-publish (${{ github.event.inputs.mode }})
+    needs: agent
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: 全新干净 VM 检出受信任 main（不持久化凭据，完全隔离 agent 沙箱）
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 下载纯文本产物包
+        uses: actions/download-artifact@v7
+        with:
+          name: worker-bundle-${{ github.run_id }}-${{ github.run_attempt }}
+          path: /tmp/worker_bundle
+
+      - name: 准备干净目标分支并应用 patch（或同步最新 main）
+        env:
+          MODE: ${{ github.event.inputs.mode }}
+          BRANCH: ${{ needs.agent.outputs.branch }}
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null 2>&1; then
+            git fetch origin "$BRANCH"
+            git checkout -B "$BRANCH" "origin/$BRANCH"
+          elif [ "$MODE" = "develop" ]; then
+            git checkout -B "$BRANCH" origin/main
+          else
+            echo "ERROR: remote PR branch $BRANCH not found" >&2
+            exit 1
+          fi
+
+          if [ "$MODE" = "sync-main" ]; then
+            git -c core.hooksPath=/dev/null config user.name "ava-cloud-worker[bot]"
+            git -c core.hooksPath=/dev/null config user.email "ava-cloud-worker[bot]@users.noreply.github.com"
+            git -c core.hooksPath=/dev/null merge --no-edit origin/main
+          elif [ -s /tmp/worker_bundle/worker_changes.patch ]; then
+            git -c core.hooksPath=/dev/null apply --check /tmp/worker_bundle/worker_changes.patch
+            git -c core.hooksPath=/dev/null apply /tmp/worker_bundle/worker_changes.patch
+          fi
+
+      - name: 推前确定性治理与白名单校验（使用 pristine main 脚本，零写 Token）
         if: ${{ github.event.inputs.mode != 'sync-main' }}
         run: |
           set -euo pipefail
-          python3 /tmp/trusted_ava/scripts/cloud_worker.py verify-diff \
-            --meta-file /tmp/worker_meta.json \
-            --pr-body-file /tmp/ava_pr_body.md
+          mkdir -p /tmp/pristine_ava/scripts
+          git show origin/main:scripts/pr_governance.py > /tmp/pristine_ava/scripts/pr_governance.py
+          git show origin/main:scripts/l2_watchdog.py > /tmp/pristine_ava/scripts/l2_watchdog.py
+          git show origin/main:scripts/cloud_dispatch.py > /tmp/pristine_ava/scripts/cloud_dispatch.py
+          git show origin/main:scripts/cloud_feedback_bridge.py > /tmp/pristine_ava/scripts/cloud_feedback_bridge.py
+          git show origin/main:scripts/cloud_worker.py > /tmp/pristine_ava/scripts/cloud_worker.py
+          touch /tmp/pristine_ava/scripts/__init__.py
+          python3 /tmp/pristine_ava/scripts/cloud_worker.py verify-diff \
+            --meta-file /tmp/worker_bundle/worker_meta.json \
+            --pr-body-file /tmp/worker_bundle/ava_pr_body.md
 
-      - name: 推送 cloud/* 分支并开/更新 PR（仅此步骤注入 CLOUD_BOT_TOKEN）
+      - name: 推送 cloud/* 分支并开/更新 PR（仅此步注入 CLOUD_BOT_TOKEN，禁 git hooks）
         env:
           GH_TOKEN: ${{ secrets.CLOUD_BOT_TOKEN || secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git"
-          python3 /tmp/trusted_ava/scripts/cloud_worker.py publish \
-            --meta-file /tmp/worker_meta.json \
-            --pr-body-file /tmp/ava_pr_body.md
+          if [ ! -f /tmp/pristine_ava/scripts/cloud_worker.py ]; then
+            mkdir -p /tmp/pristine_ava/scripts
+            git show origin/main:scripts/pr_governance.py > /tmp/pristine_ava/scripts/pr_governance.py
+            git show origin/main:scripts/l2_watchdog.py > /tmp/pristine_ava/scripts/l2_watchdog.py
+            git show origin/main:scripts/cloud_dispatch.py > /tmp/pristine_ava/scripts/cloud_dispatch.py
+            git show origin/main:scripts/cloud_feedback_bridge.py > /tmp/pristine_ava/scripts/cloud_feedback_bridge.py
+            git show origin/main:scripts/cloud_worker.py > /tmp/pristine_ava/scripts/cloud_worker.py
+            touch /tmp/pristine_ava/scripts/__init__.py
+          fi
+          git -c core.hooksPath=/dev/null remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git"
+          python3 /tmp/pristine_ava/scripts/cloud_worker.py publish \
+            --meta-file /tmp/worker_bundle/worker_meta.json \
+            --pr-body-file /tmp/worker_bundle/ava_pr_body.md

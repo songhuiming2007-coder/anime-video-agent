@@ -704,19 +704,25 @@ def test_github_workflows_governance_and_cost_invariants() -> None:
         assert "refs/pull/" not in raw, f"{wf_name} 严禁检出 PR head 代码"
         assert "PRS_JSON=\"$PRS_JSON\" python3" in raw, f"{wf_name} 须将 PRS_JSON 作为环境变量传给 python3"
 
-    # 6. cloud-dev-worker.yml：仅 workflow_dispatch、checkout 不落盘凭据、LLM 步骤绝不注入 CLOUD_BOT_TOKEN、推前用 /tmp 备份脚本校验
+    # 6. cloud-dev-worker.yml：仅 workflow_dispatch、双 VM 隔离（agent 作业无写 Token、publish 作业全新检出 pristine main 后验真发布）
     wk_raw = (wf_dir / "cloud-dev-worker.yml").read_text(encoding="utf-8")
     wk_doc = parsed["cloud-dev-worker.yml"]
     wk_on = wk_doc.get("on", wk_doc.get(True))
     assert set(wk_on.keys()) == {"workflow_dispatch"}, "cloud-dev-worker.yml 仅允许 workflow_dispatch 触发"
-    wk_job = (wk_doc.get("jobs") or {})["worker"]
-    wk_steps = wk_job.get("steps") or []
-    agent_steps = [s for s in wk_steps if "run-agent" in str(s.get("run", ""))]
+    wk_jobs = wk_doc.get("jobs") or {}
+    assert {"agent", "publish"} <= set(wk_jobs.keys())
+    agent_job = wk_jobs["agent"]
+    publish_job = wk_jobs["publish"]
+    assert "refs/heads/main" in str(agent_job.get("if", ""))
+    assert "refs/heads/main" in str(publish_job.get("if", ""))
+    assert "CLOUD_BOT_TOKEN" not in str(agent_job), "agent 沙箱作业中严禁出现 CLOUD_BOT_TOKEN"
+    agent_steps = [s for s in (agent_job.get("steps") or []) if "run-agent" in str(s.get("run", ""))]
     assert len(agent_steps) == 1
     agent_env = agent_steps[0].get("env") or {}
     assert "CLOUD_BOT_TOKEN" not in agent_env and "GH_TOKEN" not in agent_env and "GITHUB_TOKEN" not in agent_env
     assert "persist-credentials: false" in wk_raw
-    assert "/tmp/trusted_ava/scripts/cloud_worker.py verify-diff" in wk_raw
+    assert "core.hooksPath=/dev/null" in wk_raw
+    assert "/tmp/pristine_ava/scripts/cloud_worker.py verify-diff" in wk_raw
 
 
 def test_codeowners_matches_t2_t3_patterns_without_global_wildcard() -> None:

@@ -269,58 +269,7 @@ def _run_gh(args: list[str], *, input_text: str | None = None) -> subprocess.Com
 
 
 def _fetch_pr_merge_gql(repo: str, pr_number: int) -> dict:
-    owner, name = repo.split("/", 1)
-    query = """
-    query($owner: String!, $name: String!, $number: Int!) {
-      repository(owner: $owner, name: $name) {
-        pullRequest(number: $number) {
-          headRefOid
-          mergeStateStatus
-          reviewThreads(first: 100) {
-            nodes {
-              id
-              isResolved
-              isOutdated
-              path
-              line
-              originalLine
-              comments(first: 1) {
-                nodes {
-                  author { login }
-                  path
-                  line
-                  originalLine
-                  body
-                }
-              }
-            }
-          }
-          latestReviews(first: 20) {
-            nodes {
-              id
-              state
-              body
-              author { login }
-            }
-          }
-        }
-      }
-    }
-    """
-    proc = _run_gh([
-        "api",
-        "graphql",
-        "-f",
-        f"query={query}",
-        "-f",
-        f"owner={owner}",
-        "-f",
-        f"name={name}",
-        "-F",
-        f"number={pr_number}",
-    ])
-    data = json.loads(proc.stdout or "{}")
-    return ((data.get("data") or {}).get("repository") or {}).get("pullRequest") or {}
+    return bridge._fetch_pr_graphql(repo, pr_number)
 
 
 def _fetch_changed_files(repo: str, pr_number: int) -> list[str]:
@@ -414,10 +363,24 @@ def _sync_single_pr(repo: str, pr: dict, *, head_sha: str, dispatch_token: str |
     if decision.action != "merge_squash":
         return f"PR #{pr_num}: {decision.action} ({decision.reason})"
 
-    # 写前二次核验 HEAD 与开放状态，防竞态合入未审新提交
+    # 写前二次全量核验 HEAD、评审线程与 CHANGES_REQUESTED 状态（防竞态合入新阻断评审）
     fresh_pr = json.loads(_run_gh(["api", f"repos/{repo}/pulls/{pr_num}"]).stdout or "{}")
     if not wd.is_pr_still_target(fresh_pr, head_sha=head_sha, repo=repo):
         return f"PR #{pr_num}: skipped (PR head/state changed before merge)"
+    fresh_gql = _fetch_pr_merge_gql(repo, pr_num)
+    if str(fresh_gql.get("headRefOid") or "") != head_sha:
+        return f"PR #{pr_num}: skipped (PR head moved before merge)"
+    fresh_decision = evaluate_auto_merge(
+        pr=fresh_pr,
+        repo=repo,
+        changed_files=changed_files,
+        check_runs=check_runs,
+        review_threads=((fresh_gql.get("reviewThreads") or {}).get("nodes") or []),
+        reviews=((fresh_gql.get("latestReviews") or {}).get("nodes") or []),
+        merge_state_status=str(fresh_gql.get("mergeStateStatus") or ""),
+    )
+    if fresh_decision.action != "merge_squash":
+        return f"PR #{pr_num}: deferred_before_merge ({fresh_decision.reason})"
 
     pr_title = str(fresh_pr.get("title") or f"PR #{pr_num}").strip()
     commit_title = f"{pr_title} (#{pr_num})"

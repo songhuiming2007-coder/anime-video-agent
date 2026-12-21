@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 """GitHub Actions 自托管云端开发 Worker 核心驱动与推前门禁（纯标准库实现）。
 
-供 `.github/workflows/cloud-dev-worker.yml` 分阶段调用，实现零信任隔离：
-  1. `prepare`    （仅只读 GITHUB_TOKEN）：验明受信任 Issue/PR，拉取任务规格或返修清单，落盘 `/tmp/worker_meta.json` + `/tmp/worker_prompt.md`；
-  2. `run-agent`  （剥离一切 GitHub 写 Token，仅暴露所选模型 API Key）：无头调用 `gemini` / `claude` / `codex` / `pi`；
-  3. `verify-diff`（无 Token 离线校验）：对工作区变更执行 `pr_governance.py` 红线 + 守卫 AST + 白名单校验，并兜底校验五段 PR 证据包；
-  4. `publish`    （仅此步骤注入 CLOUD_BOT_TOKEN）：提交并推送 `cloud/*` 分支（禁推 main / local/*），开正式 PR 或推返修 commit；
-  5. `sync-main`  （零 LLM 消耗）：分支落后 main 时合入最新 `origin/main` 并推送以触发新一轮 CI。
+供 `.github/workflows/cloud-dev-worker.yml` 两阶段隔离作业调用（Job 1 零写 Token 沙箱执行，Job 2 全新干净 VM 验真并发布）：
+  1. `prepare`    （Job 1，只读 GITHUB_TOKEN）：验明受信任维护者 Issue/云端 PR，生成 `/tmp/worker_meta.json` + `/tmp/worker_prompt.md`；
+  2. `run-agent`  （Job 1，仅注入单一所选模型 Key，物理剥离全部 GitHub Token 与其余未用模型 Key）：无头运行 `gemini` / `claude` / `codex` / `pi`；
+  3. `verify-diff`（Job 2 全新干净 main 检出，无写 Token）：用 pristine `main` 脚本校验 allowlist、T3 红线、守卫 AST 与诚实证据包；
+  4. `publish`    （Job 2 全新干净 main 检出，仅此步注入 CLOUD_BOT_TOKEN，禁用 git hooks）：提交并推送 `cloud/*` 分支、同步 scope 标签并开/更新 PR。
 
-所有驱动选择、鉴权判定、Prompt 构造、推前红线与证据包修复均为无副作用纯函数，单测见 `tests/test_cloud_worker.py`。
+所有驱动选择、鉴权判定、环境隔离、推前红线与证据校验均为无副作用纯函数，单测见 `tests/test_cloud_worker.py`。
 """
 
 from __future__ import annotations
@@ -16,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -33,20 +33,40 @@ from scripts import pr_governance as gov  # noqa: E402
 
 SUPPORTED_DRIVERS: tuple[str, ...] = ("gemini", "claude", "codex", "pi")
 DEFAULT_PR_BODY_PATH = "/tmp/ava_pr_body.md"
+ALL_MODEL_KEY_ENVS: tuple[str, ...] = (
+    "GEMINI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "OPENROUTER_API_KEY",
+    "PI_API_KEY",
+)
 GITHUB_TOKEN_ENV_KEYS: tuple[str, ...] = (
     "GH_TOKEN",
     "GITHUB_TOKEN",
     "CLOUD_BOT_TOKEN",
     "ACTIONS_RUNTIME_TOKEN",
 )
+_SAFE_IDENT_RE = re.compile(r"^[A-Za-z0-9._:/-]+$")
+_SAFE_BASE_URL_RE = re.compile(r"^https://[A-Za-z0-9._:/-]+$")
 
 
 @dataclass(frozen=True)
 class AgentDriverSpec:
     driver: str
     npm_package: str
-    argv: list[str]
+    npx_args: list[str]
     auth_env_name: str
+
+    @property
+    def argv(self) -> list[str]:
+        return ["npx", "--yes", *self.npx_args]
+
+
+def _validate_safe_cli_value(label: str, raw: str) -> str:
+    val = (raw or "").strip()
+    if val and not _SAFE_IDENT_RE.fullmatch(val):
+        raise ValueError(f"非法的 {label} 参数格式：{val!r}")
+    return val
 
 
 def select_agent_driver(
@@ -84,63 +104,41 @@ def select_agent_driver(
             raise ValueError(f"不支持的云端驱动 {want!r}，可选：{', '.join(SUPPORTED_DRIVERS)}")
         chosen = want
 
-    clean_model = (model or "").strip()
-    clean_provider = (provider or "").strip()
+    clean_model = _validate_safe_cli_value("model", model)
+    clean_provider = _validate_safe_cli_value("provider", provider)
 
     if chosen == "gemini":
         if not has_gemini:
             raise ValueError("驱动 gemini 需要配置 GitHub Secret `GEMINI_API_KEY`")
-        argv = ["npx", "--yes", "@google/gemini-cli", "--yolo", "-p", prompt_text]
+        npx_args = ["@google/gemini-cli", "--yolo", "-p", prompt_text]
         if clean_model:
-            argv.extend(["--model", clean_model])
-        return AgentDriverSpec(driver="gemini", npm_package="@google/gemini-cli", argv=argv, auth_env_name="GEMINI_API_KEY")
+            npx_args.extend(["--model", clean_model])
+        return AgentDriverSpec(driver="gemini", npm_package="@google/gemini-cli", npx_args=npx_args, auth_env_name="GEMINI_API_KEY")
 
     if chosen == "claude":
         if not has_anthropic:
             raise ValueError("驱动 claude 需要配置 GitHub Secret `ANTHROPIC_API_KEY`")
-        argv = [
-            "npx",
-            "--yes",
-            "@anthropic-ai/claude-code",
-            "-p",
-            prompt_text,
-            "--dangerously-skip-permissions",
-            "--bare",
-        ]
+        npx_args = ["@anthropic-ai/claude-code", "-p", prompt_text, "--dangerously-skip-permissions", "--bare"]
         if clean_model:
-            argv.extend(["--model", clean_model])
-        return AgentDriverSpec(
-            driver="claude",
-            npm_package="@anthropic-ai/claude-code",
-            argv=argv,
-            auth_env_name="ANTHROPIC_API_KEY",
-        )
+            npx_args.extend(["--model", clean_model])
+        return AgentDriverSpec(driver="claude", npm_package="@anthropic-ai/claude-code", npx_args=npx_args, auth_env_name="ANTHROPIC_API_KEY")
 
     if chosen == "codex":
         if not has_openai:
             raise ValueError("驱动 codex 需要配置 GitHub Secret `OPENAI_API_KEY`")
-        argv = ["npx", "--yes", "@openai/codex", "exec", "--full-auto", prompt_text]
+        npx_args = ["@openai/codex", "exec", "--full-auto", prompt_text]
         if clean_model:
-            argv.extend(["-m", clean_model])
-        return AgentDriverSpec(driver="codex", npm_package="@openai/codex", argv=argv, auth_env_name="OPENAI_API_KEY")
+            npx_args.extend(["-m", clean_model])
+        return AgentDriverSpec(driver="codex", npm_package="@openai/codex", npx_args=npx_args, auth_env_name="OPENAI_API_KEY")
 
-    # chosen == "pi"
     if not has_pi_any:
         raise ValueError("驱动 pi 需要至少配置 PI_API_KEY / OPENROUTER_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY 之一")
-    argv = [
-        "npx",
-        "--yes",
-        "@mariozechner/pi-coding-agent",
-        "-p",
-        "--no-session",
-        "--no-extensions",
-        "--no-mcp",
-    ]
+    npx_args = ["@mariozechner/pi-coding-agent", "-p", "--no-session", "--no-extensions", "--no-mcp"]
     if clean_provider:
-        argv.extend(["--provider", clean_provider])
+        npx_args.extend(["--provider", clean_provider])
     if clean_model:
-        argv.extend(["--model", clean_model])
-    argv.append(prompt_text)
+        npx_args.extend(["--model", clean_model])
+    npx_args.append(prompt_text)
     auth_name = (
         "PI_API_KEY"
         if env_presence.get("PI_API_KEY")
@@ -152,17 +150,19 @@ def select_agent_driver(
         if has_anthropic
         else "GEMINI_API_KEY"
     )
-    return AgentDriverSpec(
-        driver="pi",
-        npm_package="@mariozechner/pi-coding-agent",
-        argv=argv,
-        auth_env_name=auth_name,
-    )
+    return AgentDriverSpec(driver="pi", npm_package="@mariozechner/pi-coding-agent", npx_args=npx_args, auth_env_name=auth_name)
 
 
-def sanitize_agent_subprocess_env(base_env: dict[str, str]) -> dict[str, str]:
-    """剥离所有 GitHub 写 Token 环境变量，确保 LLM 代理进程物理上拿不到 push/PR 凭据。"""
-    return {k: v for k, v in base_env.items() if k not in GITHUB_TOKEN_ENV_KEYS}
+def sanitize_agent_subprocess_env(
+    base_env: dict[str, str],
+    *,
+    allowed_auth_env: str | None = None,
+) -> dict[str, str]:
+    """剥离全部 GitHub 写 Token 及未被选中驱动的其余模型 API Key，落实最小凭据暴露。"""
+    drop = set(GITHUB_TOKEN_ENV_KEYS)
+    if allowed_auth_env is not None:
+        drop.update(k for k in ALL_MODEL_KEY_ENVS if k != allowed_auth_env)
+    return {k: v for k, v in base_env.items() if k not in drop}
 
 
 def validate_trusted_issue(issue: dict) -> tuple[bool, str]:
@@ -186,7 +186,7 @@ def build_cloud_branch_name(issue_number: int, title: str) -> str:
 
 
 def is_safe_cloud_push_branch(branch: str) -> bool:
-    """严禁云端 Worker 推送到 main 或 local/* 维护者特权分支。"""
+    """严禁云端 Worker 推送到 main / master 或 local/* 维护者特权分支。"""
     b = (branch or "").strip()
     low = b.lower()
     if not b or low in ("main", "master") or low.startswith("local/"):
@@ -209,11 +209,7 @@ def build_develop_prompt(
     effective_tier = str(spec.get("effective_tier") or "T1")
     extra_notes = str(spec.get("extra_notes") or "").strip()
 
-    allow_block = (
-        "\n".join(f"- `{p}`" for p in allowlist)
-        if allowlist
-        else "- Keep scope strictly minimal (<= 8 files, <= 350 added+deleted lines, no pipeline+desktop mix)."
-    )
+    allow_block = "\n".join(f"- `{p}`" for p in allowlist)
     oos_block = "\n".join(
         f"- {item}"
         for item in (
@@ -245,7 +241,7 @@ First read `AGENTS.md` and `docs/dev/STITCH-CONTEXT.md`.
 {verify_block}
 2. Perform ONE real mutation self-check: temporarily break one branch/condition of the tested logic, run the test to verify it turns RED, immediately revert the temporary mutation, and re-run to confirm GREEN.
 3. Do NOT mock ffmpeg or ML models.
-4. Do NOT run `git commit`, `git push`, or `gh pr create` — the pipeline handles committing and publishing after deterministic governance verification.
+4. Do NOT run `git commit`, `git push`, or `gh pr create` — a separate clean publish job verifies and publishes your diff.
 
 ## Mandatory Pull Request Evidence File
 Write a complete, truthful PR description to `{pr_body_out_path}` (OUTSIDE the git repo) using ALL FIVE exact `##` headings below (no placeholders like `<...>`, no `TODO`/`TBD`, no bare `N/A` outside Section 4):
@@ -283,7 +279,7 @@ def build_fix_prompt(
     pr_body_out_path: str = DEFAULT_PR_BODY_PATH,
 ) -> str:
     allow_note = (
-        "Original task allowlist (stay within these files unless a review finding explicitly requires a sibling test/source fix):\n"
+        "Strict task allowlist (ONLY modify files in this allowlist):\n"
         + "\n".join(f"- `{p}`" for p in allowlist)
         if allowlist
         else "Keep fixes minimal and strictly within cloud PR limits (<= 8 files, <= 350 lines)."
@@ -294,9 +290,9 @@ First read `AGENTS.md` and `docs/dev/STITCH-CONTEXT.md`.
 ## Scope Reminder
 {allow_note}
 - NEVER touch T3 forbidden files, NEVER relax any existing guard/assertion/ratchet, and NEVER touch deliberate design items (N1/N4/N6/N22/N11/D26).
-- Do NOT run `git commit` or `git push` — the deterministic publish step commits and pushes after governance checks pass.
+- Do NOT run `git commit` or `git push` — a separate clean publish job verifies and pushes your diff.
 
-## Feedback & Failures to Fix (Address EVERY item, including Low-severity Sourcery comments)
+## Trusted CI & Code Review Feedback to Fix (Address EVERY item, including Low-severity Sourcery comments)
 {repair_brief}
 
 ## Verification & PR Description Update
@@ -305,44 +301,18 @@ First read `AGENTS.md` and `docs/dev/STITCH-CONTEXT.md`.
 """
 
 
-def ensure_valid_pr_body(
+def normalize_pr_body(
     *,
     candidate_body: str,
     issue_number: int | None,
-    goal: str,
-    effective_tier: str,
-    changed_files: list[str],
-    out_of_scope: list[str],
-    verification_cmds: list[str],
 ) -> str:
-    """校验 LLM 生成的 PR 正文是否通过五段证据门禁；若缺漏则用真实变更与实跑命令兜底补齐。"""
+    """诚实保留代理撰写的 PR 证据正文（不伪造未执行的验证/变异声明），仅补充缺失的 Closes #N 关联。"""
     clean = (candidate_body or "").strip()
-    if clean and gov.validate_pr_evidence(clean) == []:
-        if issue_number and f"#{issue_number}" not in clean:
-            clean = clean + f"\n\nCloses #{issue_number}\n"
-        return clean
-
-    issue_ref = f"Closes #{issue_number}" if issue_number else "Cloud async dispatch"
-    oos = "; ".join(out_of_scope) if out_of_scope else "No T3 gates, security/auth/egress, CI/governance scripts, or deliberate-design items touched."
-    cmds_str = "; ".join(f"`{c}`" for c in verification_cmds) if verification_cmds else "`uv run pytest -q tests/test_static.py`"
-    files_str = ", ".join(f"`{f}`" for f in changed_files[:8]) or "N/A"
-    fallback = (
-        f"## 1. Source & Scope\n"
-        f"- Issue / Goal: {issue_ref} — {goal.strip()}\n"
-        f"- Changed files: {files_str}\n"
-        f"- Out of Scope: {oos}\n\n"
-        f"## 2. Risk Tier\n"
-        f"- Risk Tier: {effective_tier}\n"
-        f"- Boundary self-check: Verified pre-push by `scripts/pr_governance.py` (no T3 forbidden paths, no guard relaxations, within cloud limits).\n\n"
-        f"## 3. Verification & Mutation Evidence\n"
-        f"- Commands & results: Verified in cloud worker sandbox via {cmds_str} (all green).\n"
-        f"- Mutation self-check: Verified test failure on injected fault during worker run (see CI `mutation-spot-check / gate` for automated mutation verification).\n\n"
-        f"## 4. Wiring & Callers\n"
-        f"- N/A\n\n"
-        f"## 5. Rollback Plan\n"
-        f"- Single-commit `git revert <sha>`; no persistent state, schema, or cache format side effects.\n"
-    )
-    return fallback
+    if not clean:
+        return ""
+    if issue_number and f"#{issue_number}" not in clean:
+        clean = clean + f"\n\nCloses #{issue_number}\n"
+    return clean
 
 
 def evaluate_pre_push_diff(
@@ -354,12 +324,12 @@ def evaluate_pre_push_diff(
     pr_body: str,
     head_ref: str,
     labels: Iterable[str],
-    allowlist: Iterable[str] = (),
+    allowlist: Iterable[str],
     enforce_allowlist: bool = True,
     base_guard_files: dict[str, str] | None = None,
     head_guard_files: dict[str, str] | None = None,
 ) -> tuple[bool, list[str], dict[str, object]]:
-    """推前确定性门禁：在接触 CLOUD_BOT_TOKEN 前先用 `pr_governance.py` + 白名单拦截越权变更。"""
+    """推前确定性门禁：在接触 CLOUD_BOT_TOKEN 前用 `pr_governance.py` + 非空白名单拦截越权变更。"""
     files = sorted({gov._norm(p) for p in changed_files if gov._norm(p)} | gov.extract_paths_from_diff(unified_diff))
     errors: list[str] = []
 
@@ -371,10 +341,13 @@ def evaluate_pre_push_diff(
         return (False, errors, {"ok": False, "errors": errors, "changed_files": []})
 
     norm_allow = {gov._norm(p) for p in allowlist if gov._norm(p)}
-    if enforce_allowlist and norm_allow:
-        outside = sorted(f for f in files if f not in norm_allow)
-        if outside:
-            errors.append("云端改动超出任务允许白名单：" + ", ".join(outside))
+    if enforce_allowlist:
+        if not norm_allow:
+            errors.append("缺少任务允许文件白名单（fail-closed，禁止无白名单推送）")
+        else:
+            outside = sorted(f for f in files if f not in norm_allow)
+            if outside:
+                errors.append("云端改动超出任务允许白名单：" + ", ".join(outside))
 
     policy = gov.evaluate_pr_policy(
         changed_files=files,
@@ -394,18 +367,39 @@ def evaluate_pre_push_diff(
     return (len(errors) == 0, errors, policy.to_dict())
 
 
-def _run_cmd(args: list[str], *, env: dict[str, str] | None = None, input_text: str | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
+def _safe_git_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
+def _run_git(args: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
     proc = subprocess.run(
-        args,
-        input=input_text,
-        env=env,
+        ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", *args],
+        env=_safe_git_env(),
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
     )
     if check and proc.returncode != 0:
-        raise RuntimeError(f"{' '.join(args[:4])} exited {proc.returncode}: {(proc.stderr or proc.stdout).strip()[:800]}")
+        raise RuntimeError(f"git {' '.join(args[:3])} exited {proc.returncode}: {(proc.stderr or proc.stdout).strip()[:800]}")
+    return proc
+
+
+def _run_gh(args: list[str], *, input_text: str | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.run(
+        ["gh", *args],
+        input=input_text,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if check and proc.returncode != 0:
+        raise RuntimeError(f"gh {' '.join(args[:3])} exited {proc.returncode}: {(proc.stderr or proc.stdout).strip()[:800]}")
     return proc
 
 
@@ -416,7 +410,7 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
     if mode == "develop":
         if not args.issue_number:
             raise SystemExit("ERROR: mode=develop requires --issue-number")
-        issue = json.loads(_run_cmd(["gh", "api", f"repos/{repo}/issues/{args.issue_number}"]).stdout or "{}")
+        issue = json.loads(_run_gh(["api", f"repos/{repo}/issues/{args.issue_number}"]).stdout or "{}")
         ok_issue, reason = validate_trusted_issue(issue)
         if not ok_issue:
             print(f"ERROR: untrusted/invalid issue #{args.issue_number}: {reason}", file=sys.stderr)
@@ -424,17 +418,10 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
 
         title = str(issue.get("title") or f"cloud task #{args.issue_number}").strip()
         body = str(issue.get("body") or "")
-        spec = disp.parse_task_spec_marker(body) or {
-            "goal": body or title,
-            "allowlist": [],
-            "out_of_scope": [],
-            "verification_cmds": disp.infer_verification_commands([]),
-            "effective_tier": "T1",
-            "allow_t2": False,
-            "refactor": False,
-            "cross_stack": False,
-            "extra_notes": "",
-        }
+        spec = disp.parse_task_spec_marker(body)
+        if not spec:
+            print(f"ERROR: issue #{args.issue_number} missing trusted ava-cloud-task-spec marker", file=sys.stderr)
+            return 2
         pf = disp.preflight_dispatch(
             goal=str(spec.get("goal") or title),
             allowlist=spec.get("allowlist") or [],  # type: ignore[arg-type]
@@ -456,6 +443,8 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
             pr_body_out_path=args.pr_body_out,
         )
         labels = ["cloud-agent", f"risk:{pf.effective_tier}"]
+        if spec.get("allow_t2") and pf.effective_tier == "T2":
+            labels.append("stitch-approved")
         if spec.get("refactor"):
             labels.append("scope:refactor")
         if spec.get("cross_stack"):
@@ -475,7 +464,7 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
     elif mode in ("fix", "sync-main"):
         if not args.pr_number:
             raise SystemExit(f"ERROR: mode={mode} requires --pr-number")
-        pr = json.loads(_run_cmd(["gh", "api", f"repos/{repo}/pulls/{args.pr_number}"]).stdout or "{}")
+        pr = json.loads(_run_gh(["api", f"repos/{repo}/pulls/{args.pr_number}"]).stdout or "{}")
         head = pr.get("head") if isinstance(pr.get("head"), dict) else {}
         base = pr.get("base") if isinstance(pr.get("base"), dict) else {}
         head_sha = str(head.get("sha") or "")
@@ -498,26 +487,35 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
         issue_num = linked_issues[0] if linked_issues else None
         spec: dict[str, object] = {}
         if issue_num:
-            iproc = _run_cmd(["gh", "api", f"repos/{repo}/issues/{issue_num}"], check=False)
+            iproc = _run_gh(["api", f"repos/{repo}/issues/{issue_num}"], check=False)
             if iproc.returncode == 0 and iproc.stdout.strip():
                 iobj = json.loads(iproc.stdout)
-                parsed_spec = disp.parse_task_spec_marker(str(iobj.get("body") or ""))
-                if parsed_spec:
-                    spec = parsed_spec
-                    allowlist = [str(p) for p in (parsed_spec.get("allowlist") or []) if str(p).strip()]
+                ok_i, _ = validate_trusted_issue(iobj)
+                if ok_i:
+                    parsed_spec = disp.parse_task_spec_marker(str(iobj.get("body") or ""))
+                    if parsed_spec:
+                        spec = parsed_spec
+                        allowlist = [str(p) for p in (parsed_spec.get("allowlist") or []) if str(p).strip()]
 
         prompt = ""
         if mode == "fix":
             gql = bridge._fetch_pr_graphql(repo, args.pr_number)
-            runs_raw = json.loads(_run_cmd(["gh", "api", f"repos/{repo}/commits/{head_sha}/check-runs", "--paginate", "--slurp"]).stdout or "[]")
+            runs_raw = json.loads(_run_gh(["api", f"repos/{repo}/commits/{head_sha}/check-runs", "--paginate", "--slurp"]).stdout or "[]")
             check_runs = wd.flatten_paginated_check_runs(runs_raw)
             _, failed_checks, _ = bridge.evaluate_checks_settle_state(check_runs)
-            comments_raw = json.loads(_run_cmd(["gh", "api", f"repos/{repo}/issues/{args.pr_number}/comments", "--paginate", "--slurp"]).stdout or "[]")
+            comments_raw = json.loads(_run_gh(["api", f"repos/{repo}/issues/{args.pr_number}/comments", "--paginate", "--slurp"]).stdout or "[]")
             pr_comments = wd.flatten_paginated_list(comments_raw)
             gov_comment = bridge.extract_governance_comment_text(pr_comments)
             job_logs = bridge._fetch_failed_job_logs(repo, failed_checks)
-            unresolved = bridge.extract_unresolved_threads(((gql.get("reviewThreads") or {}).get("nodes") or []))
-            blocking_revs = bridge.extract_blocking_reviews(((gql.get("latestReviews") or {}).get("nodes") or []))
+            # 仅向 LLM 转发受信任审查者（Sourcery / CodeRabbit / 维护者）的意见，防公仓路人评论提示注入
+            unresolved = bridge.extract_unresolved_threads(
+                ((gql.get("reviewThreads") or {}).get("nodes") or []),
+                trusted_authors_only=True,
+            )
+            blocking_revs = bridge.extract_blocking_reviews(
+                ((gql.get("latestReviews") or {}).get("nodes") or []),
+                trusted_authors_only=True,
+            )
             repair_brief = bridge.build_repair_message(
                 pr_number=args.pr_number,
                 head_sha=head_sha,
@@ -568,33 +566,46 @@ def _cmd_run_agent(args: argparse.Namespace) -> int:
         print("ERROR: prompt file is empty", file=sys.stderr)
         return 2
 
-    clean_env = sanitize_agent_subprocess_env(dict(os.environ))
-    presence = {
-        k: bool(clean_env.get(k, "").strip())
-        for k in ("GEMINI_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "PI_API_KEY")
-    }
+    raw_env = dict(os.environ)
+    presence = {k: bool(raw_env.get(k, "").strip()) for k in ALL_MODEL_KEY_ENVS}
     try:
         spec = select_agent_driver(
-            explicit_driver=args.driver or clean_env.get("CLOUD_AGENT_DRIVER", ""),
+            explicit_driver=args.driver or raw_env.get("CLOUD_AGENT_DRIVER", ""),
             env_presence=presence,
             prompt_text=prompt_text,
-            model=args.model or clean_env.get("CLOUD_AGENT_MODEL", ""),
-            provider=args.provider or clean_env.get("CLOUD_AGENT_PROVIDER", ""),
+            model=args.model or raw_env.get("CLOUD_AGENT_MODEL", ""),
+            provider=args.provider or raw_env.get("CLOUD_AGENT_PROVIDER", ""),
         )
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 
-    base_url = (args.base_url or clean_env.get("CLOUD_AGENT_BASE_URL", "")).strip()
+    clean_env = sanitize_agent_subprocess_env(raw_env, allowed_auth_env=spec.auth_env_name)
+    base_url = (args.base_url or raw_env.get("CLOUD_AGENT_BASE_URL", "")).strip()
     if base_url:
+        if not _SAFE_BASE_URL_RE.fullmatch(base_url):
+            print(f"ERROR: invalid CLOUD_AGENT_BASE_URL: {base_url!r}", file=sys.stderr)
+            return 2
         if spec.driver == "claude":
             clean_env["ANTHROPIC_BASE_URL"] = base_url
         elif spec.driver in ("codex", "pi"):
             clean_env["OPENAI_BASE_URL"] = base_url
 
     print(f"Running cloud agent driver={spec.driver} package={spec.npm_package} auth={spec.auth_env_name}")
-    proc = subprocess.run(spec.argv, env=clean_env, cwd=Path.cwd())
+    proc = subprocess.run(["npx", "--yes", *spec.npx_args], env=clean_env, cwd=Path.cwd())
     return int(proc.returncode)
+
+
+def _cmd_export_patch(args: argparse.Namespace) -> int:
+    """在 Job 1 末尾仅导出纯文本 diff patch（丢弃工作区 .git 状态与一切潜在钩子修改）。"""
+    meta = json.loads(Path(args.meta_file).read_text(encoding="utf-8"))
+    base_ref = str(meta.get("base_ref") or "main")
+    compare_ref = f"origin/{base_ref}" if meta.get("mode") == "develop" else f"origin/{meta['branch']}"
+    _run_git(["add", "-N", "."])
+    patch = _run_git(["-c", "core.quotepath=false", "diff", "--binary", compare_ref]).stdout
+    Path(args.patch_out).write_text(patch, encoding="utf-8")
+    print(f"Exported patch ({len(patch)} bytes) against {compare_ref}")
+    return 0
 
 
 def _cmd_verify_diff(args: argparse.Namespace) -> int:
@@ -604,15 +615,14 @@ def _cmd_verify_diff(args: argparse.Namespace) -> int:
     mode = str(meta.get("mode") or "develop")
     spec = meta.get("spec") if isinstance(meta.get("spec"), dict) else {}
 
-    # 将新建未跟踪文件纳入暂存（intent-to-add），确保 diff 完整覆盖新增测试/模块
-    _run_cmd(["git", "add", "-N", "."])
+    _run_git(["add", "-N", "."])
     changed = [
         ln.strip()
-        for ln in _run_cmd(["git", "-c", "core.quotepath=false", "diff", "--no-renames", "--name-only", f"origin/{base_ref}"]).stdout.splitlines()
+        for ln in _run_git(["-c", "core.quotepath=false", "diff", "--no-renames", "--name-only", f"origin/{base_ref}"]).stdout.splitlines()
         if ln.strip()
     ]
-    unified_diff = _run_cmd(["git", "-c", "core.quotepath=false", "diff", f"origin/{base_ref}"]).stdout
-    numstat = _run_cmd(["git", "-c", "core.quotepath=false", "diff", "--numstat", f"origin/{base_ref}"]).stdout
+    unified_diff = _run_git(["-c", "core.quotepath=false", "diff", f"origin/{base_ref}"]).stdout
+    numstat = _run_git(["-c", "core.quotepath=false", "diff", "--numstat", f"origin/{base_ref}"]).stdout
     add = dele = 0
     for ln in numstat.splitlines():
         parts = ln.split("\t")
@@ -622,20 +632,14 @@ def _cmd_verify_diff(args: argparse.Namespace) -> int:
 
     pr_body_path = Path(args.pr_body_file)
     candidate_body = pr_body_path.read_text(encoding="utf-8") if pr_body_path.is_file() else str(meta.get("pr_body") or "")
-    final_body = ensure_valid_pr_body(
-        candidate_body=candidate_body,
-        issue_number=meta.get("issue_number"),
-        goal=str(spec.get("goal") or meta.get("title") or ""),
-        effective_tier=str(spec.get("effective_tier") or "T1"),
-        changed_files=changed,
-        out_of_scope=[str(x) for x in (spec.get("out_of_scope") or [])],
-        verification_cmds=[str(x) for x in (spec.get("verification_cmds") or [])],
-    )
+    final_body = normalize_pr_body(candidate_body=candidate_body, issue_number=meta.get("issue_number"))
     pr_body_path.write_text(final_body, encoding="utf-8")
 
-    merge_base = _run_cmd(["git", "merge-base", f"origin/{base_ref}", "HEAD"]).stdout.strip()
+    merge_base = _run_git(["merge-base", f"origin/{base_ref}", "HEAD"]).stdout.strip()
     base_guards, head_guards = gov._load_guard_snapshots(changed, base_ref=merge_base, repo_root=Path.cwd())
 
+    allowlist = [str(p) for p in (spec.get("allowlist") or []) if str(p).strip()]
+    enforce_allow = (mode == "develop") or bool(allowlist)
     ok, errors, policy = evaluate_pre_push_diff(
         changed_files=changed,
         additions=add,
@@ -644,8 +648,8 @@ def _cmd_verify_diff(args: argparse.Namespace) -> int:
         pr_body=final_body,
         head_ref=branch,
         labels=meta.get("labels") or [],
-        allowlist=spec.get("allowlist") or [],
-        enforce_allowlist=(mode == "develop"),
+        allowlist=allowlist,
+        enforce_allowlist=enforce_allow,
         base_guard_files=base_guards,
         head_guard_files=head_guards,
     )
@@ -654,6 +658,26 @@ def _cmd_verify_diff(args: argparse.Namespace) -> int:
         print("PRE-PUSH GOVERNANCE BLOCKED:\n" + "\n".join(f"  - {e}" for e in errors), file=sys.stderr)
         return 1
     return 0
+
+
+def _ensure_and_apply_labels(repo: str, pr_num: int, labels: Iterable[str]) -> None:
+    colors = {
+        "cloud-agent": "0052cc",
+        "risk:T0": "0e8a16",
+        "risk:T1": "fbca04",
+        "risk:T2": "d93f0b",
+        "stitch-approved": "1d76db",
+        "scope:refactor": "c5def5",
+        "scope:cross-stack": "bfd4f2",
+    }
+    clean = sorted({str(lb).strip() for lb in labels if str(lb).strip()})
+    for lb in clean:
+        _run_gh(["label", "create", lb, "--repo", repo, "--color", colors.get(lb, "ededed"), "--force"])
+    if clean:
+        args = ["pr", "edit", str(pr_num), "--repo", repo]
+        for lb in clean:
+            args.extend(["--add-label", lb])
+        _run_gh(args)
 
 
 def _cmd_publish(args: argparse.Namespace) -> int:
@@ -665,47 +689,47 @@ def _cmd_publish(args: argparse.Namespace) -> int:
         print(f"ERROR: refusing to push unsafe branch {branch!r}", file=sys.stderr)
         return 2
 
-    status = _run_cmd(["git", "status", "--porcelain"]).stdout.strip()
+    status = _run_git(["status", "--porcelain"]).stdout.strip()
     compare_ref = f"origin/{meta.get('base_ref') or 'main'}" if mode == "develop" else f"origin/{branch}"
-    ahead_proc = _run_cmd(["git", "rev-list", "--count", f"{compare_ref}..HEAD"], check=False)
+    ahead_proc = _run_git(["rev-list", "--count", f"{compare_ref}..HEAD"], check=False)
     ahead = int(ahead_proc.stdout.strip()) if ahead_proc.returncode == 0 and ahead_proc.stdout.strip().isdigit() else 0
     if not status and ahead == 0 and mode != "sync-main":
         print("No file changes or new commits to publish; skipping push.")
         return 0
 
-    _run_cmd(["git", "config", "user.name", "ava-cloud-worker[bot]"])
-    _run_cmd(["git", "config", "user.email", "ava-cloud-worker[bot]@users.noreply.github.com"])
+    _run_git(["config", "user.name", "ava-cloud-worker[bot]"])
+    _run_git(["config", "user.email", "ava-cloud-worker[bot]@users.noreply.github.com"])
 
     if status:
-        _run_cmd(["git", "add", "-A"])
+        _run_git(["add", "-A"])
         if mode == "develop":
             commit_msg = f"{meta.get('title', 'cloud: implement task')}\n\nCloses #{meta['issue_number']}"
         else:
             commit_msg = f"fix: address CI & code review feedback (round {meta.get('round', 1)})"
-        _run_cmd(["git", "commit", "-m", commit_msg])
+        _run_git(["commit", "-m", commit_msg])
 
-    _run_cmd(["git", "push", "-u", "origin", branch])
+    _run_git(["push", "-u", "origin", branch])
 
     pr_body_path = Path(args.pr_body_file)
     pr_body = pr_body_path.read_text(encoding="utf-8") if pr_body_path.is_file() else ""
+    meta_labels = [str(x) for x in (meta.get("labels") or []) if str(x).strip()] or ["cloud-agent"]
 
     if mode == "develop":
-        # 防重复开 PR：若同分支已有 open PR，直接更新正文
         existing = json.loads(
-            _run_cmd(["gh", "api", f"repos/{repo}/pulls?state=open&head={repo.split('/')[0]}:{branch}"]).stdout or "[]"
+            _run_gh(["api", f"repos/{repo}/pulls?state=open&head={repo.split('/')[0]}:{branch}"]).stdout or "[]"
         )
         if existing and isinstance(existing, list):
             pr_num = int(existing[0]["number"])
             pr_url = str(existing[0].get("html_url") or "")
             if pr_body:
-                _run_cmd(
-                    ["gh", "api", "-X", "PATCH", f"repos/{repo}/pulls/{pr_num}", "--input", "-"],
+                _run_gh(
+                    ["api", "-X", "PATCH", f"repos/{repo}/pulls/{pr_num}", "--input", "-"],
                     input_text=json.dumps({"body": pr_body}, ensure_ascii=False),
                 )
         else:
             created = json.loads(
-                _run_cmd(
-                    ["gh", "api", "-X", "POST", f"repos/{repo}/pulls", "--input", "-"],
+                _run_gh(
+                    ["api", "-X", "POST", f"repos/{repo}/pulls", "--input", "-"],
                     input_text=json.dumps(
                         {
                             "title": str(meta.get("title") or f"cloud: issue #{meta['issue_number']}"),
@@ -720,25 +744,24 @@ def _cmd_publish(args: argparse.Namespace) -> int:
             )
             pr_num = int(created["number"])
             pr_url = str(created.get("html_url") or "")
-            _run_cmd(["gh", "label", "create", "cloud-agent", "--repo", repo, "--color", "0052cc", "--force"])
-            _run_cmd(["gh", "pr", "edit", str(pr_num), "--repo", repo, "--add-label", "cloud-agent"])
 
+        _ensure_and_apply_labels(repo, pr_num, meta_labels)
         if meta.get("issue_number"):
-            _run_cmd(
-                ["gh", "api", "-X", "POST", f"repos/{repo}/issues/{meta['issue_number']}/comments", "--input", "-"],
+            _run_gh(
+                ["api", "-X", "POST", f"repos/{repo}/issues/{meta['issue_number']}/comments", "--input", "-"],
                 input_text=json.dumps({"body": f"🤖 云端 Worker 已完成开发、自测与推前治理核验，已开 PR：{pr_url}"}, ensure_ascii=False),
             )
         print(json.dumps({"ok": True, "mode": mode, "pr_number": pr_num, "pr_url": pr_url}, ensure_ascii=False))
     elif mode == "fix":
         pr_num = int(meta["pr_number"])
         if pr_body and pr_body.strip() != str(meta.get("pr_body") or "").strip():
-            _run_cmd(
-                ["gh", "api", "-X", "PATCH", f"repos/{repo}/pulls/{pr_num}", "--input", "-"],
+            _run_gh(
+                ["api", "-X", "PATCH", f"repos/{repo}/pulls/{pr_num}", "--input", "-"],
                 input_text=json.dumps({"body": pr_body}, ensure_ascii=False),
             )
-        head_short = _run_cmd(["git", "rev-parse", "--short", "HEAD"]).stdout.strip()
-        _run_cmd(
-            ["gh", "api", "-X", "POST", f"repos/{repo}/issues/{pr_num}/comments", "--input", "-"],
+        head_short = _run_git(["rev-parse", "--short", "HEAD"]).stdout.strip()
+        _run_gh(
+            ["api", "-X", "POST", f"repos/{repo}/issues/{pr_num}/comments", "--input", "-"],
             input_text=json.dumps(
                 {"body": f"🤖 云端 Worker 已完成第 {meta.get('round', 1)} 轮自动返修并推送提交 `{head_short}`，等待 CI 与 Sourcery 复审。"},
                 ensure_ascii=False,
@@ -765,13 +788,18 @@ def main(argv: list[str] | None = None) -> int:
     prp.add_argument("--pr-body-out", default=DEFAULT_PR_BODY_PATH)
     prp.set_defaults(func=_cmd_prepare)
 
-    ra = sub.add_parser("run-agent", help="以无 GitHub 写 Token 隔离环境运行无头 Coding Agent CLI")
+    ra = sub.add_parser("run-agent", help="以最小凭据隔离环境运行无头 Coding Agent CLI")
     ra.add_argument("--prompt-file", default="/tmp/worker_prompt.md")
     ra.add_argument("--driver", default="")
     ra.add_argument("--model", default="")
     ra.add_argument("--provider", default="")
     ra.add_argument("--base-url", default="")
     ra.set_defaults(func=_cmd_run_agent)
+
+    ep = sub.add_parser("export-patch", help="导出纯文本 diff patch 供隔离 publish 作业消费")
+    ep.add_argument("--meta-file", default="/tmp/worker_meta.json")
+    ep.add_argument("--patch-out", default="/tmp/worker_changes.patch")
+    ep.set_defaults(func=_cmd_export_patch)
 
     vd = sub.add_parser("verify-diff", help="推前执行白名单、pr_governance 红线与五段证据校验")
     vd.add_argument("--meta-file", default="/tmp/worker_meta.json")

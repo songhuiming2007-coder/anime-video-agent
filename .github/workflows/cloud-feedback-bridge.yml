@@ -37,7 +37,7 @@ jobs:
   bridge:
     name: cloud-feedback-bridge / sync
     if: >-
-      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'workflow_run' && (github.event.workflow_run.event == 'pull_request' || github.event.workflow_run.event == 'pull_request_review')) ||
       (github.event_name == 'check_run' && github.event.check_run.app.slug == 'sourcery-ai')
     runs-on: ubuntu-latest

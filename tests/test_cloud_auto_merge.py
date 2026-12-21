@@ -39,10 +39,20 @@ def _pr(
     }
 
 
+EXPECTED_REQUIRED_CHECKS = (
+    "macos-latest / py3.12",
+    "ubuntu-latest / py3.14 forward-compat",
+    "desktop / typecheck, vitest & build",
+    "pr-governance / policy-and-evidence",
+    "mutation-spot-check / gate",
+)
+
+
 def _all_green_checks(*, sourcery_concl: str = "success") -> list[dict]:
+    assert am.REQUIRED_CHECKS == EXPECTED_REQUIRED_CHECKS
     runs = [
         {"id": idx + 1, "name": name, "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}}
-        for idx, name in enumerate(am.REQUIRED_CHECKS)
+        for idx, name in enumerate(EXPECTED_REQUIRED_CHECKS)
     ]
     runs.append({
         "id": 99,
