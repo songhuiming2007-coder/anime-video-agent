@@ -52,7 +52,7 @@ if str(ROOT) not in sys.path:
 
 from pipeline import ffmpeg_env, motion_words, paths  # noqa: E402
 from pipeline.chapters import BAR_HEIGHT  # noqa: E402
-from pipeline.motion_words import resolve_segment_wav  # noqa: E402
+from pipeline.motion_words import GUARD_JS, resolve_segment_wav  # noqa: E402
 from pipeline.qc import BLACK_MAX  # noqa: E402
 
 W = paths.conf("video.width", 1920)
@@ -95,29 +95,6 @@ PRESET = "slow"
 # 上下文亮度分区阈值（ITU-R BT.709 均值 0–255）
 LUMA_DARK_MAX = 75.0
 LUMA_MID_MAX = 165.0
-
-# 渲染期间禁用的非确定性来源：调用即抛错，不静默替换成固定值——
-# 替换会让「页面写错了」变成「画面不动」，后者肉眼才看得出。
-GUARD_JS = """
-(() => {
-  const ban = (name) => () => {
-    throw new Error(`motion: 渲染期间不能调用 ${name}，画面只能是 renderFrame(t) 的 t 的函数`);
-  };
-  Math.random = ban('Math.random');
-  const RealDate = Date;
-  globalThis.Date = new Proxy(RealDate, {
-    construct(target, args) {
-      if (!args.length) ban('new Date()')();
-      return Reflect.construct(target, args);
-    },
-    apply() { ban('Date()')(); },
-  });
-  RealDate.now = ban('Date.now');
-  performance.now = ban('performance.now');
-  window.requestAnimationFrame = ban('requestAnimationFrame');
-  window.MOTION = __MOTION__;
-})();
-"""
 
 _RE_CHAP_END = re.compile(r"^##\s*章节结束(?:\s|$)")
 _RE_CHAP = re.compile(r"^##\s*章节(?:\s*[·:：].*)?$")
@@ -943,6 +920,22 @@ def _fallback_thumb(episode: Path, seg_idx: int, want_last: bool) -> Image.Image
         return None
 
 
+def _resolve_seg_words(
+    episode: Path, seg: int, *, script_text: str, duration: float | None,
+    compute: bool, manifest_data: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    try:
+        res = motion_words.resolve_episode_word_timings(
+            episode, seg, script_text=script_text, manifest_data=manifest_data,
+            duration=duration, compute=compute,
+        )
+    except (FileNotFoundError, RuntimeError, ValueError) as exc:
+        fail(str(exc))
+    if res.get("warning"):
+        print(f"[WARN] {res['warning']}")
+    return res
+
+
 def run_context(episode: Path, seg: int, out_dir: Path, *, word_timings: bool = False) -> int:
     """提取相邻段落真实画面、主色/亮度、配乐情绪与配音句轴/词轴，产出视觉上下文参考图与 JSON。"""
     script_text = _episode_script_text(episode)
@@ -964,19 +957,10 @@ def run_context(episode: Path, seg: int, out_dir: Path, *, word_timings: bool = 
     ctx_info["sentences"] = seg_sentences
 
     cur_vo = (ctx_info.get("current") or {}).get("text") or "".join(s["text"] for s in seg_sentences)
-    try:
-        word_res = motion_words.resolve_episode_word_timings(
-            episode,
-            seg,
-            script_text=cur_vo,
-            manifest_data=manifest_data,
-            duration=seg_duration,
-            compute=word_timings,
-        )
-    except (FileNotFoundError, RuntimeError, ValueError) as exc:
-        fail(str(exc))
-    if word_res.get("warning"):
-        print(f"[WARN] {word_res['warning']}")
+    word_res = _resolve_seg_words(
+        episode, seg, script_text=cur_vo, duration=seg_duration,
+        compute=word_timings, manifest_data=manifest_data,
+    )
     seg_words = word_res["words"]
     ctx_info["words"] = seg_words
     ctx_info["words_cache"] = word_res["cache_path"]
@@ -1404,13 +1388,18 @@ def run_splice_preview(
 
 def segment_timing(episode: Path, seg: int) -> tuple[float, list[dict]]:
     """第 seg 段配音的总时长与逐句起点（03 按句合成后 ffprobe 复核过的值）。"""
-    mf = episode / "03-audio" / "manifest.json"
-    if not mf.is_file():
-        fail(f"找不到 {mf}（--episode 要指向已配音的期目录）")
-    dur, sentences = motion_words.extract_segment_timing(json.loads(mf.read_text(encoding="utf-8")), seg)
-    if dur is None:
-        fail(f"{mf} 里没有段落 {seg}")
-    return dur, sentences
+    try:
+        return motion_words.load_segment_timing(episode, seg)
+    except ValueError as exc:
+        fail(str(exc))
+
+
+def scene_init_scripts(motion: dict[str, Any]) -> list[str]:
+    """返回 `open_scene` 在页面脚本之前注入的初始化脚本序列（纯函数：禁令 + 词级查词助手）。"""
+    return [
+        GUARD_JS.replace("__MOTION__", json.dumps(motion, ensure_ascii=False)),
+        motion_words.MOTION_WORDS_HELPER_JS,
+    ]
 
 
 def open_scene(p, scene: Path, motion: dict, debug: bool, *, gpu: str = "auto"):
@@ -1445,8 +1434,8 @@ def open_scene(p, scene: Path, motion: dict, debug: bool, *, gpu: str = "auto"):
 
         page.route("**/*", on_route)
         page.on("pageerror", lambda e: errors.append(f"页面异常 {e}"))
-        page.add_init_script(GUARD_JS.replace("__MOTION__", json.dumps(init_motion, ensure_ascii=False)))
-        page.add_init_script(motion_words.MOTION_WORDS_HELPER_JS)
+        for init_src in scene_init_scripts(init_motion):
+            page.add_init_script(init_src)
         for script_src in js_scripts:
             page.add_init_script(script_src)
         page.goto(scene.resolve().as_uri(), wait_until="load")
@@ -1630,6 +1619,49 @@ def check_output(out: Path, n: int) -> None:
         fail(f"{out.name} 不合约：" + "；".join(problems))
 
 
+def prepare_scene_motion(
+    *,
+    episode: Path | None,
+    seg: int | None,
+    duration: float | None,
+    chapters: bool = False,
+    word_timings: bool = False,
+    raw_params: list[str] | None = None,
+    raw_assets: list[str] | None = None,
+    shutter_samples: int = 1,
+    gpu: str = "auto",
+) -> tuple[dict[str, Any], float, int]:
+    """为场景渲染模式（`--stills`/`--out`）解析时长、句轴、词轴与 `window.MOTION` 载荷。"""
+    if episode is not None:
+        if seg is None:
+            fail("--episode 要配 --seg")
+        eff_dur, sentences = segment_timing(episode, seg)
+        ctx = parse_script_context(_episode_script_text(episode), seg)
+        has_chapters = bool(ctx["has_chapters"])
+        cur_vo = (ctx.get("current") or {}).get("text") or "".join(s["text"] for s in sentences)
+        words = _resolve_seg_words(episode, seg, script_text=cur_vo, duration=eff_dur, compute=word_timings)["words"]
+    else:
+        if word_timings:
+            fail("--word-timings 必须配 --episode 和 --seg")
+        if duration is None or not math.isfinite(duration) or duration <= 0:
+            fail(f"--duration 必须大于 0（当前 {duration}）")
+        eff_dur, sentences, words = duration, [], []
+        has_chapters = bool(chapters)
+
+    try:
+        params = parse_cli_params(raw_params or [])
+        assets = parse_assets(raw_assets or [], base_dir=episode)
+        eff_shutter = validate_shutter_samples(shutter_samples)
+        chromium_launch_args(gpu)
+    except ValueError as exc:
+        fail(str(exc))
+    motion = build_motion_payload(
+        duration=eff_dur, sentences=sentences, words=words, has_chapters=has_chapters,
+        params=params, assets=assets, shutter_samples=eff_shutter,
+    )
+    return motion, eff_dur, eff_shutter
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("scene", nargs="?", type=Path, help="场景页 HTML（仅跑 --context 或独立 --splice 时可省）")
@@ -1685,45 +1717,10 @@ def main() -> int:
     if not a.scene.is_file():
         fail(f"找不到场景页 {a.scene}")
 
-    if a.episode is not None:
-        if a.seg is None:
-            fail("--episode 要配 --seg")
-        duration, sentences = segment_timing(a.episode, a.seg)
-        ctx = parse_script_context(_episode_script_text(a.episode), a.seg)
-        has_chapters = bool(ctx["has_chapters"])
-        cur_vo = (ctx.get("current") or {}).get("text") or "".join(s["text"] for s in sentences)
-        try:
-            word_res = motion_words.resolve_episode_word_timings(
-                a.episode, a.seg, script_text=cur_vo, duration=duration, compute=a.word_timings,
-            )
-        except (FileNotFoundError, RuntimeError, ValueError) as exc:
-            fail(str(exc))
-        if word_res.get("warning"):
-            print(f"[WARN] {word_res['warning']}")
-        words = word_res["words"]
-    else:
-        if a.word_timings:
-            fail("--word-timings 必须配 --episode 和 --seg")
-        if a.duration is None or not math.isfinite(a.duration) or a.duration <= 0:
-            fail(f"--duration 必须大于 0（当前 {a.duration}）")
-        duration, sentences, words = a.duration, [], []
-        has_chapters = bool(a.chapters)
-
-    try:
-        params = parse_cli_params(a.param)
-        assets = parse_assets(a.asset, base_dir=a.episode)
-        shutter_samples = validate_shutter_samples(a.shutter_samples)
-        chromium_launch_args(a.gpu)
-    except ValueError as exc:
-        fail(str(exc))
-    motion = build_motion_payload(
-        duration=duration,
-        sentences=sentences,
-        words=words,
-        has_chapters=has_chapters,
-        params=params,
-        assets=assets,
-        shutter_samples=shutter_samples,
+    motion, duration, shutter_samples = prepare_scene_motion(
+        episode=a.episode, seg=a.seg, duration=a.duration, chapters=a.chapters,
+        word_timings=a.word_timings, raw_params=a.param, raw_assets=a.asset,
+        shutter_samples=a.shutter_samples, gpu=a.gpu,
     )
     n = frame_count(duration)
 

@@ -99,13 +99,51 @@ def test_extract_whisper_words_normalizes_clamps_and_drops_hallucinations():
     assert asr.extract_whisper_words(fallback_raw, max_duration=3.0) == [
         {"word": "整段回退", "start": 0.3, "end": 1.2}
     ]
+    # words 非空但全为控制标签/缺失时间戳（且非越界丢弃）时，仍应回退整段而非静默丢段
+    tag_only_words = {
+        "segments": [
+            {
+                "start": 0.1,
+                "end": 1.0,
+                "text": "你好",
+                "words": [{"word": "<|zh|>", "start": 0.1, "end": 0.2}],
+            },
+            {
+                "start": 1.2,
+                "end": 2.0,
+                "text": "世界",
+                "words": [{"word": "世界", "start": None, "end": 2.0}],
+            },
+        ]
+    }
+    assert asr.extract_whisper_words(tag_only_words, max_duration=3.0) == [
+        {"word": "你好", "start": 0.1, "end": 1.0},
+        {"word": "世界", "start": 1.2, "end": 2.0},
+    ]
+    # words 全部因超过 max_duration + 1.0 被丢弃时，绝不可回退复活尾部幻觉段
+    oob_only_words = {
+        "segments": [
+            {
+                "start": 2.2,
+                "end": 2.4,
+                "text": "幻觉不应复活",
+                "words": [{"word": "幻觉", "start": 2.2, "end": 15.0}],
+            }
+        ]
+    }
+    assert asr.extract_whisper_words(oob_only_words, max_duration=2.5) == []
     assert asr.extract_whisper_words({}, max_duration=3.0) == []
     assert "0.340s" in asr.WORD_TIMING_BIAS_NOTE
 
 
-def test_transcribe_words_missing_file_raises_honestly(tmp_path: Path):
+def test_transcribe_words_missing_file_and_invalid_max_duration_raise_honestly(tmp_path: Path):
     with pytest.raises(FileNotFoundError, match="找不到音频文件"):
         asr.transcribe_words(tmp_path / "does-not-exist.wav")
+
+    wav = _write_pcm_wav(tmp_path / "ok.wav", duration_s=0.5)
+    for bad in (-0.1, True, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="max_duration"):
+            asr.transcribe_words(wav, max_duration=bad)  # type: ignore[arg-type]
 
 
 # ---------------------------------------------------------------------------
@@ -337,18 +375,48 @@ def test_find_word_timing_exact_subentry_interpolation_and_fuzzy_modes():
     assert cross is not None
     assert cross["startMs"] == 1000 and cross["endMs"] == 2000
 
-    # 未对齐原始 ASR 同音错字：fuzzy=True 走拼音层命中，fuzzy=False 严格返回 None
+    # 未对齐原始 ASR 同音错字：fuzzy=True 按文档顺序单趟计数，不与后续精确命中碰撞
     raw_asr = [
         {"word": "之剩下", "start": 0.5, "end": 1.1},
         {"word": "回忆", "start": 1.2, "end": 1.6},
-        {"word": "之剩下", "start": 2.0, "end": 2.6},
+        {"word": "只剩下", "start": 2.0, "end": 2.6},
     ]
-    assert MW.find_word_timing(raw_asr, "只剩下", fuzzy=False) is None
+    # fuzzy=False 只认精确命中
+    ex0 = MW.find_word_timing(raw_asr, "只剩下", occurrence=0, fuzzy=False)
+    assert ex0 is not None and ex0["startMs"] == 2000 and ex0["matchMode"] == "exact"
+    assert MW.find_word_timing(raw_asr, "只剩下", occurrence=1, fuzzy=False) is None
+
+    # fuzzy=True 同音在前、精确在后：occurrence=0 -> 500ms (pinyin)，occurrence=1 -> 2000ms (exact)，永不碰撞
     f0 = MW.find_word_timing(raw_asr, "只剩下", occurrence=0, fuzzy=True)
     f1 = MW.find_word_timing(raw_asr, "只剩下", occurrence=1, fuzzy=True)
     assert f0 is not None and f0["startMs"] == 500 and f0["matchMode"] == "pinyin"
-    assert f1 is not None and f1["startMs"] == 2000 and f1["matchMode"] == "pinyin"
+    assert f1 is not None and f1["startMs"] == 2000 and f1["matchMode"] == "exact"
+    assert MW.find_word_timing(raw_asr, "只剩下", occurrence=2, fuzzy=True) is None
+
+    # 反向（精确在前、同音在后）：同样保持文档顺序不碰撞
+    raw_rev = [
+        {"word": "只剩下", "start": 0.5, "end": 1.1},
+        {"word": "回忆", "start": 1.2, "end": 1.6},
+        {"word": "之剩下", "start": 2.0, "end": 2.6},
+    ]
+    r0 = MW.find_word_timing(raw_rev, "只剩下", occurrence=0, fuzzy=True)
+    r1 = MW.find_word_timing(raw_rev, "只剩下", occurrence=1, fuzzy=True)
+    assert r0 is not None and r0["startMs"] == 500 and r0["matchMode"] == "exact"
+    assert r1 is not None and r1["startMs"] == 2000 and r1["matchMode"] == "pinyin"
     assert MW.find_word_timing(raw_asr, "不存在", fuzzy=True) is None
+
+    # 畸形词条（None / bool / 字符串 / 负时间戳）在查找时必须被跳过，不强转为 0/1
+    malformed = [
+        {"word": "坏空", "start": None, "end": 0.5},
+        {"word": "坏布尔", "start": False, "end": True},
+        {"word": "坏负", "start": -0.2, "end": 0.4},
+        {"word": "正常", "start": 1.5, "end": 1.9},
+    ]
+    assert MW.find_word_timing(malformed, "坏空") is None
+    assert MW.find_word_timing(malformed, "坏布尔") is None
+    assert MW.find_word_timing(malformed, "坏负") is None
+    ok_hit = MW.find_word_timing(malformed, "正常")
+    assert ok_hit is not None and ok_hit["startMs"] == 1500
 
     # 非法 occurrence 与 fallback 语义
     assert MW.find_word_timing(multi_entry, "四十八", occurrence=-1) is None
@@ -413,14 +481,31 @@ def test_wav_fingerprint_cache_hit_and_all_invalidation_reasons(tmp_path: Path):
     loaded, reason = MW.load_cached_word_timings(cache, wav_path=wav, seg=7, script_text="四十八")
     assert loaded is None and reason == "wav_changed"
 
-    # 6. schema 版本失配 / 损坏 JSON / 空 words 均拒收
+    # 6. schema 版本失配 / JSON 布尔冒充整型 / 损坏 JSON / 空 words 均拒收
     MW.save_word_timings_cache(cache, seg=7, wav_path=wav, script_text="四十八", words=sample_words)
     raw_json = json.loads(cache.read_text(encoding="utf-8"))
     raw_json["schema_version"] = 999
     cache.write_text(json.dumps(raw_json), encoding="utf-8")
     assert MW.load_cached_word_timings(cache, wav_path=wav, seg=7) == (None, "schema_mismatch")
 
+    # JSON true == 1 不得绕过 schema_version=1 或 seg=1/0 校验
+    raw_json["schema_version"] = True
+    cache.write_text(json.dumps(raw_json), encoding="utf-8")
+    assert MW.load_cached_word_timings(cache, wav_path=wav, seg=7) == (None, "schema_mismatch")
+
     raw_json["schema_version"] = MW.CACHE_SCHEMA_VERSION
+    raw_json["seg"] = True
+    cache.write_text(json.dumps(raw_json), encoding="utf-8")
+    assert MW.load_cached_word_timings(cache, wav_path=wav, seg=1) == (None, "seg_mismatch")
+
+    raw_json["seg"] = False
+    cache.write_text(json.dumps(raw_json), encoding="utf-8")
+    assert MW.load_cached_word_timings(cache, wav_path=wav, seg=0) == (None, "seg_mismatch")
+
+    assert MW.fingerprint_matches({"sha256": "abc", "size": True, "mtime_ns": 1}, {"sha256": "abc", "size": 1, "mtime_ns": 1}) is False
+    assert MW.fingerprint_matches({"sha256": "abc", "size": 1, "mtime_ns": False}, {"sha256": "abc", "size": 1, "mtime_ns": 0}) is False
+
+    raw_json["seg"] = 7
     raw_json["words"] = []
     cache.write_text(json.dumps(raw_json), encoding="utf-8")
     assert MW.load_cached_word_timings(cache, wav_path=wav, seg=7) == (None, "invalid_words")
@@ -673,6 +758,93 @@ def test_motion_render_cli_word_timings_wiring_and_guards(tmp_path: Path):
     assert r_miss.returncode != 0
     assert "--word-timings 找不到段落 88" in (r_miss.stdout + r_miss.stderr)
 
+    # 4. CLI 场景模式（main() -> prepare_scene_motion）真实接线验证：
+    #    seg 99 在 manifest.json 中有记录但缺 WAV，传 --word-timings 必须在进入 Playwright 前诚实报错
+    mf_with_99 = {
+        "segments": [
+            {"index": 4, "file": "seg-04.wav", "duration": 1.5, "sentences": [{"text": "测试词轴。", "start": 0.0, "duration": 1.5}]},
+            {"index": 99, "file": "seg-99.wav", "duration": 2.0, "sentences": [{"text": "缺音频段。", "start": 0.0, "duration": 2.0}]},
+        ]
+    }
+    (ep / "03-audio" / "manifest.json").write_text(json.dumps(mf_with_99), encoding="utf-8")
+    r_scene_miss = subprocess.run(
+        [
+            sys.executable,
+            "tools/motion_render.py",
+            str(scene),
+            "--episode",
+            str(ep),
+            "--seg",
+            "99",
+            "--word-timings",
+            "--stills",
+            "0.5",
+            "--stills-dir",
+            str(out_dir),
+        ],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+    )
+    assert r_scene_miss.returncode != 0
+    assert "--word-timings 找不到段落 99" in (r_scene_miss.stdout + r_scene_miss.stderr)
+
+
+def test_prepare_scene_motion_wires_words_cache_stale_warning_and_errors(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    """直接测 main() 场景模式所调的 prepare_scene_motion：缓存命中注入 words、脏缓存告警回落 []、缺音频硬失败。"""
+    ep = tmp_path / "ep_scene"
+    ep.mkdir()
+    (ep / "02-script.md").write_text("## 段落 5\n配音：落点关键词。\n", encoding="utf-8")
+    wav = _write_pcm_wav(ep / "03-audio" / "seg-05.wav", duration_s=2.0, fill=b"\x09\x00")
+    (ep / "03-audio" / "manifest.json").write_text(
+        json.dumps(
+            {
+                "segments": [
+                    {"index": 5, "file": "seg-05.wav", "duration": 2.0, "sentences": [{"text": "落点关键词。", "start": 0.0, "duration": 2.0}]},
+                    {"index": 6, "file": "seg-06.wav", "duration": 2.0, "sentences": [{"text": "无音频。", "start": 0.0, "duration": 2.0}]},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. 无缓存时 words == []
+    m0, dur0, _ = MR.prepare_scene_motion(episode=ep, seg=5, duration=None)
+    assert dur0 == 2.0 and m0["words"] == []
+
+    # 2. 有有效缓存时，word_timings=False 自动注入 words，word_timings=True 直接命中缓存
+    cache = MW.words_cache_path(ep, 5)
+    MW.save_word_timings_cache(
+        cache,
+        seg=5,
+        wav_path=wav,
+        script_text="落点关键词。",
+        words=[{"word": "落", "start": 0.2, "end": 0.4}, {"word": "点", "start": 0.4, "end": 0.6}],
+        duration=2.0,
+    )
+    m_hit, _, _ = MR.prepare_scene_motion(episode=ep, seg=5, duration=None, word_timings=False)
+    assert [w["word"] for w in m_hit["words"]] == ["落", "点"]
+    assert m_hit["words"][0]["startMs"] == 200
+
+    m_hit2, _, _ = MR.prepare_scene_motion(episode=ep, seg=5, duration=None, word_timings=True)
+    assert [w["word"] for w in m_hit2["words"]] == ["落", "点"]
+
+    # 3. 改音频使缓存失效后，word_timings=False 告警并回落 []（绝不喂脏词轴）
+    _write_pcm_wav(wav, duration_s=2.1, fill=b"\x0a\x00")
+    capsys.readouterr()
+    m_stale, _, _ = MR.prepare_scene_motion(episode=ep, seg=5, duration=None, word_timings=False)
+    assert m_stale["words"] == []
+    assert "wav_changed" in capsys.readouterr().out
+
+    # 4. 缺音频且 word_timings=True 时诚实退出；--duration 模式默认 words=[]
+    with pytest.raises(SystemExit, match="FAIL --word-timings 找不到段落 6"):
+        MR.prepare_scene_motion(episode=ep, seg=6, duration=None, word_timings=True)
+
+    m_dur, _, _ = MR.prepare_scene_motion(episode=None, seg=None, duration=3.0, word_timings=False)
+    assert m_dur["words"] == []
+    with pytest.raises(SystemExit, match="--word-timings 必须配 --episode 和 --seg"):
+        MR.prepare_scene_motion(episode=None, seg=None, duration=3.0, word_timings=True)
+
 
 # ---------------------------------------------------------------------------
 # 6. 浏览器端 JS 查词助手确定性与 Python 同口径校验
@@ -722,15 +894,17 @@ def test_motion_words_js_helper_deterministic_and_matches_python_contract():
     py_pct = MW.find_word_timing(aligned, "50%", 0, fuzzy=False)
     assert py_hit0 and py_hit1 and py_track and py_pct
 
-    guard_with_payload = MR.GUARD_JS.replace("__MOTION__", json.dumps(payload, ensure_ascii=False))
+    init_scripts = MR.scene_init_scripts(payload)
+    empty_init_scripts = MR.scene_init_scripts(empty_payload)
     probe = f"""
 const assert = require('assert');
 global.window = {{}};
 global.performance = {{ now: () => 0 }};
 
-// 1. 真实 GUARD_JS + MOTION_WORDS_HELPER_JS 组合注入
-eval({json.dumps(guard_with_payload)});
-eval({json.dumps(MW.MOTION_WORDS_HELPER_JS)});
+// 1. 直接执行 tools/motion_render.py::scene_init_scripts 产出的初始化脚本链（确保 open_scene 接线受单测保护）
+for (const src of {json.dumps(init_scripts, ensure_ascii=False)}) {{
+  eval(src);
+}}
 
 const M = window.MOTION;
 assert.ok(Array.isArray(M.words) && M.words.length > 0);
@@ -767,15 +941,31 @@ assert.strictEqual(M.findWord('冲击', 1.5), null);
 assert.strictEqual(M.findWord('冲击', NaN), null);
 assert.strictEqual(M.findWord(null, 0), null);
 
-// 4. 多字词元内部子串线性插值
-M.words = [{{ word: '四十八', start: 1.0, end: 1.6 }}, {{ word: '分钟', start: 1.6, end: 2.0 }}];
+// 4. 畸形时间戳（null / '' / bool / 字符串 / 负数 / NaN）必须跳过，绝不强转为 0 或 1
+M.words = [
+  {{ word: '空值', start: null, end: 0.5 }},
+  {{ word: '空串', start: '', end: 0.5 }},
+  {{ word: '假值', start: false, end: true }},
+  {{ word: '字串', start: '1.0', end: '1.5' }},
+  {{ word: '负数', start: -0.2, end: 0.3 }},
+  {{ word: '四十八', start: 1.0, end: 1.6 }},
+  {{ word: '分钟', start: 1.6, end: 2.0 }},
+];
+assert.strictEqual(M.findWord('空值'), null);
+assert.strictEqual(M.findWord('空串'), null);
+assert.strictEqual(M.findWord('假值'), null);
+assert.strictEqual(M.findWord('字串'), null);
+assert.strictEqual(M.findWord('负数'), null);
 const sub = M.findWord('十八');
 assert.strictEqual(sub.startMs, 1200);
 assert.strictEqual(sub.endMs, 1600);
 
-// 5. 空 words 向后兼容（未开启词对齐时零报错）
-global.window = {{ MOTION: {json.dumps(empty_payload, ensure_ascii=False)} }};
-eval({json.dumps(MW.MOTION_WORDS_HELPER_JS)});
+// 5. 空 words 向后兼容（走 scene_init_scripts 完整链路，未开启词对齐时零报错）
+global.window = {{}};
+global.performance = {{ now: () => 0 }};
+for (const src of {json.dumps(empty_init_scripts, ensure_ascii=False)}) {{
+  eval(src);
+}}
 assert.deepStrictEqual(window.MOTION.words, []);
 assert.strictEqual(window.MOTION.findWord('任何词'), null);
 assert.strictEqual(window.MOTION.wordMs('任何词', 0, 900), 900);

@@ -93,6 +93,17 @@ def extract_segment_timing(
     return duration, sentences
 
 
+def load_segment_timing(episode: Path, seg: int) -> tuple[float, list[dict[str, Any]]]:
+    """读取期目录 `03-audio/manifest.json` 中第 seg 段的总时长与逐句起点（缺失时抛 ValueError）。"""
+    mf = episode / "03-audio" / "manifest.json"
+    if not mf.is_file():
+        raise ValueError(f"找不到 {mf}（--episode 要指向已配音的期目录）")
+    dur, sentences = extract_segment_timing(json.loads(mf.read_text(encoding="utf-8")), seg)
+    if dur is None:
+        raise ValueError(f"{mf} 里没有段落 {seg}")
+    return dur, sentences
+
+
 def resolve_segment_wav(
     episode: Path,
     seg_idx: int,
@@ -307,7 +318,7 @@ def _expand_asr_units(asr_words: list[dict[str, Any]]) -> list[_AsrUnit]:
             continue
         st = _finite_float(item.get("start"))
         ed = _finite_float(item.get("end"))
-        if st is None or ed is None:
+        if st is None or ed is None or st < 0.0 or ed < 0.0:
             continue
         st = max(0.0, st)
         ed = max(st, ed)
@@ -583,7 +594,7 @@ def _build_lookup_index(
             continue
         st = _finite_float(item.get("start"))
         ed = _finite_float(item.get("end"))
-        if st is None or ed is None:
+        if st is None or ed is None or st < 0.0 or ed < 0.0:
             continue
         raw_w = str(item.get("word", ""))
         norm = normalize_lookup_text(zhconv.convert(raw_w, "zh-cn") if simp else raw_w)
@@ -657,9 +668,9 @@ def find_word_timing(
 ) -> dict[str, Any] | None:
     """按原文子串查询第 `occurrence`（0-based）次出现的毫秒起止区间（纯函数）。
 
-    - 第 1 层（exact）：去标点/空白/大小写（并兼容繁简字）的精确子串匹配；
-    - 第 2 层（pinyin，仅当 `fuzzy=True` 且第 1 层未命中）：按无调拼音序列（含多音字）匹配，
-      用于直接查询未对齐的原始 ASR 同音错字结果。
+    - `fuzzy=False`：仅做去标点/空白/大小写（兼容繁简字）的精确子串匹配；
+    - `fuzzy=True`：按文档出现顺序单趟扫描，精确子串标记 `matchMode="exact"`，
+      无调拼音序列命中（含多音字）标记 `matchMode="pinyin"`，保证不同 `occurrence` 严格递增不碰撞。
     """
     if isinstance(occurrence, bool) or not isinstance(occurrence, int) or occurrence < 0:
         return None
@@ -673,34 +684,39 @@ def find_word_timing(
     if not haystack or len(needle) > len(haystack):
         return None
 
-    # Tier 1: exact normalized substring
-    pos = -1
-    search_from = 0
-    for _ in range(occurrence + 1):
-        pos = haystack.find(needle, search_from)
-        if pos == -1:
-            break
-        search_from = pos + len(needle)
-    if pos != -1:
+    n_len = len(needle)
+    if not fuzzy:
+        pos = -1
+        search_from = 0
+        for _ in range(occurrence + 1):
+            pos = haystack.find(needle, search_from)
+            if pos == -1:
+                return None
+            search_from = pos + n_len
         return _materialize_lookup_hit(
-            words, query, occurrence, pos, len(needle), entry_idx, char_off, entry_len, match_mode="exact"
+            words, query, occurrence, pos, n_len, entry_idx, char_off, entry_len, match_mode="exact"
         )
 
-    if not fuzzy:
-        return None
-
-    # Tier 2: homophone / base-pinyin sequence match
     needle_pys = [_char_base_py_set(ch) for ch in needle]
     hay_pys = [_char_base_py_set(ch) for ch in haystack]
-    n_len = len(needle_pys)
     h_len = len(hay_pys)
     seen = 0
     i = 0
     while i <= h_len - n_len:
-        if all(bool(hay_pys[i + k] & needle_pys[k]) for k in range(n_len)):
+        is_exact = haystack[i : i + n_len] == needle
+        is_pinyin = (not is_exact) and all(bool(hay_pys[i + k] & needle_pys[k]) for k in range(n_len))
+        if is_exact or is_pinyin:
             if seen == occurrence:
                 return _materialize_lookup_hit(
-                    words, query, occurrence, i, n_len, entry_idx, char_off, entry_len, match_mode="pinyin"
+                    words,
+                    query,
+                    occurrence,
+                    i,
+                    n_len,
+                    entry_idx,
+                    char_off,
+                    entry_len,
+                    match_mode="exact" if is_exact else "pinyin",
                 )
             seen += 1
             i += n_len
@@ -739,6 +755,29 @@ def word_start_sec(
 # 浏览器端 window.MOTION 确定性查词助手（紧随 GUARD_JS 注入）
 # ---------------------------------------------------------------------------
 
+# 渲染期间禁用的非确定性来源：调用即抛错，不静默替换成固定值——
+# 替换会让「页面写错了」变成「画面不动」，后者肉眼才看得出。
+GUARD_JS = """
+(() => {
+  const ban = (name) => () => {
+    throw new Error(`motion: 渲染期间不能调用 ${name}，画面只能是 renderFrame(t) 的 t 的函数`);
+  };
+  Math.random = ban('Math.random');
+  const RealDate = Date;
+  globalThis.Date = new Proxy(RealDate, {
+    construct(target, args) {
+      if (!args.length) ban('new Date()')();
+      return Reflect.construct(target, args);
+    },
+    apply() { ban('Date()')(); },
+  });
+  RealDate.now = ban('Date.now');
+  performance.now = ban('performance.now');
+  window.requestAnimationFrame = ban('requestAnimationFrame');
+  window.MOTION = __MOTION__;
+})();
+"""
+
 MOTION_WORDS_HELPER_JS = """
 (() => {
   const M = window.MOTION;
@@ -750,6 +789,8 @@ MOTION_WORDS_HELPER_JS = """
       .replace(/[^\\p{L}\\p{N}%]+/gu, '')
       .toLowerCase();
 
+  const isValidSec = (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0;
+
   const buildIndex = (words) => {
     const chars = [];
     const entryIdx = [];
@@ -758,9 +799,7 @@ MOTION_WORDS_HELPER_JS = """
     for (let i = 0; i < words.length; i++) {
       const e = words[i];
       if (!e || typeof e !== 'object') continue;
-      const start = Number(e.start);
-      const end = Number(e.end);
-      if (!Number.isFinite(start) || !Number.isFinite(end)) continue;
+      if (!isValidSec(e.start) || !isValidSec(e.end)) continue;
       const t = norm(e.word);
       if (!t) continue;
       for (let k = 0; k < t.length; k++) {
@@ -899,10 +938,13 @@ def fingerprint_matches(cached: object, current: dict[str, Any]) -> bool:
     """校验缓存记录的 WAV 指纹与当前磁盘 WAV 是否完全一致（sha256 + size + mtime_ns）。"""
     if not isinstance(cached, dict):
         return False
+    c_sha, c_size, c_mtime = cached.get("sha256"), cached.get("size"), cached.get("mtime_ns")
+    if not isinstance(c_sha, str) or isinstance(c_size, bool) or isinstance(c_mtime, bool):
+        return False
     return (
-        cached.get("sha256") == current.get("sha256")
-        and cached.get("size") == current.get("size")
-        and cached.get("mtime_ns") == current.get("mtime_ns")
+        c_sha == current.get("sha256")
+        and c_size == current.get("size")
+        and c_mtime == current.get("mtime_ns")
     )
 
 
@@ -924,9 +966,11 @@ def load_cached_word_timings(
         return None, "corrupt"
     if not isinstance(data, dict):
         return None, "corrupt"
-    if data.get("schema_version") != CACHE_SCHEMA_VERSION:
+    schema_ver = data.get("schema_version")
+    if isinstance(schema_ver, bool) or schema_ver != CACHE_SCHEMA_VERSION:
         return None, "schema_mismatch"
-    if data.get("seg") != seg:
+    cached_seg = data.get("seg")
+    if isinstance(cached_seg, bool) or cached_seg != seg:
         return None, "seg_mismatch"
 
     cur_fp = wav_fingerprint(wav_path)
@@ -1075,7 +1119,7 @@ def resolve_episode_word_timings(
 
     from pipeline import asr
 
-    raw_words = asr.transcribe_words(wav_path, language=language)
+    raw_words = asr.transcribe_words(wav_path, language=language, max_duration=eff_dur)
     aligned, stats = align_script_words_with_stats(eff_script, raw_words, duration=eff_dur)
     if not aligned:
         raise RuntimeError(f"--word-timings 未能从 {wav_path.name} 提取到有效词级时间轴")

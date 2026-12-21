@@ -456,17 +456,21 @@ def extract_whisper_words(
 
         raw_words = seg.get("words")
         if isinstance(raw_words, list) and raw_words:
+            emitted_in_seg = 0
+            dropped_oob_in_seg = 0
             for item in raw_words:
                 if not isinstance(item, dict):
                     continue
-                word = strip_asr_tags(str(item.get("word", ""))).strip()
-                if not word:
-                    continue
                 st = _finite_float(item.get("start"))
                 ed = _finite_float(item.get("end"))
-                if st is None or ed is None:
+                if cap is not None and (
+                    (st is not None and st > cap + 1.0)
+                    or (ed is not None and ed > cap + 1.0)
+                ):
+                    dropped_oob_in_seg += 1
                     continue
-                if cap is not None and (st > cap + 1.0 or ed > cap + 1.0):
+                word = strip_asr_tags(str(item.get("word", ""))).strip()
+                if not word or st is None or ed is None:
                     continue
                 st = max(0.0, st)
                 ed = max(st, ed)
@@ -474,7 +478,9 @@ def extract_whisper_words(
                     st = min(st, cap)
                     ed = max(st, min(ed, cap))
                 out.append({"word": word, "start": round(st, 3), "end": round(ed, 3)})
-            continue
+                emitted_in_seg += 1
+            if emitted_in_seg > 0 or dropped_oob_in_seg > 0:
+                continue
 
         seg_text = strip_asr_tags(str(seg.get("text", ""))).strip()
         if not seg_text or seg_start is None or seg_end is None:
@@ -498,21 +504,33 @@ def _audio_duration_hint(audio_path: Path) -> float | None:
         return None
 
 
-def transcribe_words(audio_path: Path, *, language: str = "zh") -> list[dict[str, Any]]:
+def transcribe_words(
+    audio_path: Path,
+    *,
+    language: str = "zh",
+    max_duration: float | None = None,
+) -> list[dict[str, Any]]:
     """单段配音音频（如 `03-audio/segN.wav`）→ 本地 `mlx_whisper` 词级时间戳列表。
 
     复用既有 `mlx-whisper`（`word_timestamps=True`, `condition_on_previous_text=False`）能力，
     仅按需对单段音频运行，无全期开销；时间偏置详见 `WORD_TIMING_BIAS_NOTE`。
+    `max_duration` 显式传入时作为越界幻觉上限（避免非 PCM WAV 时 `wave.open` 失败导致守卫失效），
+    未传时回退 `_audio_duration_hint(audio_path)`。
     """
     if not audio_path.is_file():
         raise FileNotFoundError(f"找不到音频文件：{audio_path}")
+    cap: float | None = None
+    if max_duration is not None:
+        cap = _finite_float(max_duration)
+        if cap is None or cap < 0.0:
+            raise ValueError(f"max_duration 必须为非负有限数（实得 {max_duration!r}）")
     reason = backend_unavailable_reason("mlx_whisper_local")
     if reason:
         raise RuntimeError(f"无法提取词级时间戳（mlx_whisper_local 不可用）：{reason}")
 
     import mlx_whisper
 
-    dur = _audio_duration_hint(audio_path)
+    dur = cap if cap is not None else _audio_duration_hint(audio_path)
     result = mlx_whisper.transcribe(
         str(audio_path),
         path_or_hf_repo=REPO,
