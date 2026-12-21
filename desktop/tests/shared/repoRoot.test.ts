@@ -92,13 +92,13 @@ describe("repoRootProblem", () => {
       ["空文件内容", ""],
       ["缺少 name 字段", "[project]\nversion = \"0.1.0\"\n"],
       ["其他项目名称", '[project]\nname = "other-video-agent"\nversion = "0.1.0"\n'],
-      ["单引号语法（不符合严格正则要求）", "name = 'anime-video-agent'\n"],
-      ["名称前缀不匹配", 'name = "prefix-anime-video-agent"\n'],
-      ["名称后缀不匹配", 'name = "anime-video-agent-fork"\n'],
-      ["下划线变体", 'name = "anime_video_agent"\n'],
-      ["行首包含缩进或空格（正则严格以 ^name 开头）", '   name = "anime-video-agent"\n'],
-      ["同一行包含行内注释或尾随字符", 'name = "anime-video-agent" # inline comment\n'],
-      ["变量名前缀变形", 'project_name = "anime-video-agent"\n'],
+      ["单引号语法（不符合严格正则要求）", "[project]\nname = 'anime-video-agent'\n"],
+      ["名称前缀不匹配", '[project]\nname = "prefix-anime-video-agent"\n'],
+      ["名称后缀不匹配", '[project]\nname = "anime-video-agent-fork"\n'],
+      ["下划线变体", '[project]\nname = "anime_video_agent"\n'],
+      ["行首包含缩进或空格（正则严格以 ^name 开头）", '[project]\n   name = "anime-video-agent"\n'],
+      ["同一行包含行内注释或尾随字符", '[project]\nname = "anime-video-agent" # inline comment\n'],
+      ["变量名前缀变形", '[project]\nproject_name = "anime-video-agent"\n'],
     ])("拒绝不匹配的 pyproject.toml 内容（%s）", (_desc, content) => {
       const calls: string[] = [];
       const probe: RepoRootProbe = {
@@ -122,12 +122,15 @@ describe("repoRootProblem", () => {
     });
 
     it.each([
-      ["标准格式", 'name = "anime-video-agent"\n'],
-      ["紧凑无空格", 'name="anime-video-agent"\n'],
-      ["等号两边多空格", 'name    =    "anime-video-agent"\n'],
-      ["尾随空白", 'name = "anime-video-agent"   \n'],
-      ["位于多行 TOML 任意中间行", VALID_PYPROJECT],
-    ])("允许符合正则的各种空白变体（%s）", (_desc, content) => {
+      ["标准完整配置", VALID_PYPROJECT],
+      ["紧凑无空格", '[project]\nname="anime-video-agent"\nversion = "0.1.0"\n'],
+      ["等号两边多空格", '[project]\nname    =    "anime-video-agent"\nversion = "0.1.0"\n'],
+      ["尾随空白", '[project]\nname = "anime-video-agent"   \nversion = "0.1.0"\n'],
+      [
+        "位于 [project] 表内多字段中间",
+        `[build-system]\nrequires = ["hatchling"]\n\n[project]\nversion = "0.1.0"\nname = "anime-video-agent"\ndescription = "Anime video generation agent"\n`,
+      ],
+    ])("允许 [project] 下符合正则的各种空白变体（%s）", (_desc, content) => {
       const probe = makeProbe({
         readText: () => content,
       });
