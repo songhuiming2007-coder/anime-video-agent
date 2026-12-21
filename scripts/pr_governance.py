@@ -28,11 +28,12 @@ from typing import Iterable
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 RISK_ORDER: dict[str, int] = {"T0": 0, "T1": 1, "T2": 2, "T3": 3}
+AUTO_MERGE_ALLOWED_TIERS: frozenset[str] = frozenset({"T0", "T1"})
 
 # 本地维护者白名单：仅当作者在此白名单、分支为 local/* 且无云端标签时按本地 PR 放宽；
 # 其余未知来源（含 OAuth 以维护者账号在非 local/* 分支开的 PR）默认按云端红线校验（fail-closed）。
 LOCAL_MAINTAINERS: frozenset[str] = frozenset({"songhuiming2007-coder"})
-CLOUD_LABELS: frozenset[str] = frozenset({"stitch-pr", "stitch-loop", "cloud-agent"})
+CLOUD_LABELS: frozenset[str] = frozenset({"stitch-pr", "stitch-loop", "cloud-agent", "jules", "jules-pr"})
 
 # 既有可机械执行守卫文件：禁止任何 PR 删除测试或放宽棘轮；云端 PR 仅允许「只紧不松」追加。
 GUARD_FILES: tuple[str, ...] = (
@@ -48,6 +49,10 @@ GUARD_FILES: tuple[str, ...] = (
     "tests/test_verify_mutations.py",
     "tests/test_pr_governance.py",
     "tests/test_l2_watchdog.py",
+    "tests/test_cloud_dispatch.py",
+    "tests/test_cloud_worker.py",
+    "tests/test_cloud_feedback_bridge.py",
+    "tests/test_cloud_auto_merge.py",
     "desktop/tests/static/**",
     "desktop/tests/harness/verifyMutations.test.ts",
 )
@@ -92,13 +97,17 @@ T3_HARD_BLOCK_PATTERNS: tuple[str, ...] = (
     "desktop/electron-builder.yml",
     "scripts/pr_governance.py",
     "scripts/l2_watchdog.py",
+    "scripts/cloud_dispatch.py",
+    "scripts/cloud_worker.py",
+    "scripts/cloud_feedback_bridge.py",
+    "scripts/cloud_auto_merge.py",
     "scripts/repo_metrics.py",
     "scripts/verify_mutations.py",
     "desktop/scripts/verify-mutations.mjs",
     "desktop/scripts/mutations.mjs",
 )
 
-# T2 高危：五大严格 DAG 子包、跨端帧协议、桌面端宿主核心、全部面向模型文档与配置。
+# T2 高危：五大严格 DAG 子包、跨端帧协议、桌面端宿主核心、全部面向模型文档、本地派单 Skill 与配置。
 T2_PATTERNS: tuple[str, ...] = (
     "pipeline/cloud/**",
     "pipeline/render/**",
@@ -113,6 +122,7 @@ T2_PATTERNS: tuple[str, ...] = (
     "desktop/src/host/sessions.ts",
     "desktop/src/host/spawner.ts",
     "AGENTS.md",
+    ".agents/**",
     "docs/INDEX.md",
     "docs/WORKFLOW.md",
     "docs/runbook/**",

@@ -1,10 +1,8 @@
-# 默认全局由仓库维护者作为唯一 Code Owner。
-#
-# ⚠️ 单人仓库 GitHub Ruleset 必读（防自我死锁）：
-# GitHub 禁止 PR 作者批准自己的 PR。若在 main Ruleset 勾选「Require review from Code Owners」，
-# 必须同时将仓库管理员（@songhuiming2007-coder）加入 Ruleset 的 Bypass list，否则本地自提 PR 将无法自批而死锁。
-# 如此配置后，CODEOWNERS 的真实作用是：阻止非 Bypass 的云端 Bot / 外部账号合入（CodeRabbit 的自动 Approve 也无法替你放行）。
-* @songhuiming2007-coder
+# 分层平台锁（配合 main Ruleset：`required_approving_review_count: 0` + `require_code_owner_review: true`）：
+# - T0 / T1 路径不在本清单内：满足全套 CI、治理门禁、变异门禁与 Sourcery 0 未解评论后，由
+#   `.github/workflows/cloud-auto-merge.yml` 自动 Squash 合并入 `main`（零人工审批、无需 Actions Bypass）；
+# - T2 / T3 路径全部归属 `@songhuiming2007-coder`：GitHub 平台原生锁死，必须由维护者显式审批（本地自提 PR 走 Admin Bypass）。
+# - 与 `scripts/pr_governance.py` 的 `T3_HARD_BLOCK_PATTERNS` / `GUARD_FILES` / `T2_PATTERNS` 保持一一对应（受单测机械锁死）。
 
 # --- T3 禁区：四大人工卡点（02.5 / 03.5 / 05 / 09）、审批与质检闸门 ---
 /pipeline/approvals.py @songhuiming2007-coder
@@ -35,7 +33,7 @@
 /desktop/src/renderer/LoginModal.tsx @songhuiming2007-coder
 /desktop/src/renderer/PreviewPane.tsx @songhuiming2007-coder
 
-# --- T3 禁区：CI、依赖锁、忽略规则、打包配置与守卫/变异基建 ---
+# --- T3 禁区：CI、依赖锁、忽略规则、打包配置与守卫/治理/自动合入基建 ---
 /.github/ @songhuiming2007-coder
 /.coderabbit.yaml @songhuiming2007-coder
 /.gitignore @songhuiming2007-coder
@@ -56,16 +54,24 @@
 /tests/test_verify_mutations.py @songhuiming2007-coder
 /tests/test_pr_governance.py @songhuiming2007-coder
 /tests/test_l2_watchdog.py @songhuiming2007-coder
+/tests/test_cloud_dispatch.py @songhuiming2007-coder
+/tests/test_cloud_worker.py @songhuiming2007-coder
+/tests/test_cloud_feedback_bridge.py @songhuiming2007-coder
+/tests/test_cloud_auto_merge.py @songhuiming2007-coder
 /desktop/tests/static/ @songhuiming2007-coder
 /desktop/tests/harness/verifyMutations.test.ts @songhuiming2007-coder
 /scripts/pr_governance.py @songhuiming2007-coder
 /scripts/l2_watchdog.py @songhuiming2007-coder
+/scripts/cloud_dispatch.py @songhuiming2007-coder
+/scripts/cloud_worker.py @songhuiming2007-coder
+/scripts/cloud_feedback_bridge.py @songhuiming2007-coder
+/scripts/cloud_auto_merge.py @songhuiming2007-coder
 /scripts/repo_metrics.py @songhuiming2007-coder
 /scripts/verify_mutations.py @songhuiming2007-coder
 /desktop/scripts/verify-mutations.mjs @songhuiming2007-coder
 /desktop/scripts/mutations.mjs @songhuiming2007-coder
 
-# --- T2 高危：核心子包、跨端协议与面向模型的规则文档 ---
+# --- T2 高危：核心子包、跨端协议与面向模型的规则文档/Skill/配置 ---
 /pipeline/cloud/ @songhuiming2007-coder
 /pipeline/render/ @songhuiming2007-coder
 /pipeline/tts/ @songhuiming2007-coder
@@ -79,6 +85,12 @@
 /desktop/src/host/sessions.ts @songhuiming2007-coder
 /desktop/src/host/spawner.ts @songhuiming2007-coder
 /AGENTS.md @songhuiming2007-coder
+/.agents/ @songhuiming2007-coder
+/docs/INDEX.md @songhuiming2007-coder
+/docs/WORKFLOW.md @songhuiming2007-coder
 /docs/runbook/ @songhuiming2007-coder
+/docs/dev/STANDARD.md @songhuiming2007-coder
+/docs/dev/DEPENDENCY-SOP.md @songhuiming2007-coder
+/docs/dev/STITCH-CONTEXT.md @songhuiming2007-coder
 /skills/ @songhuiming2007-coder
 /config/ @songhuiming2007-coder
