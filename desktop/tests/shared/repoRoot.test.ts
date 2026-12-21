@@ -87,19 +87,21 @@ describe("repoRootProblem", () => {
     });
   });
 
-  describe("pyproject.toml 名称校验", () => {
+  describe("pyproject.toml [project].name 校验", () => {
+    // Spec 8 §3.6 纯函数形状探查：pyproject.toml 必须存在且包含标准 [project].name 标识。
+    // 桌面宿主保持 TG-1 无多余外部 TOML 解析依赖，采用轻量级合规探查。
     it.each([
       ["空文件内容", ""],
       ["缺少 name 字段", "[project]\nversion = \"0.1.0\"\n"],
       ["其他项目名称", '[project]\nname = "other-video-agent"\nversion = "0.1.0"\n'],
-      ["单引号语法（不符合严格正则要求）", "[project]\nname = 'anime-video-agent'\n"],
+      ["单引号语法", "[project]\nname = 'anime-video-agent'\n"],
       ["名称前缀不匹配", '[project]\nname = "prefix-anime-video-agent"\n'],
       ["名称后缀不匹配", '[project]\nname = "anime-video-agent-fork"\n'],
       ["下划线变体", '[project]\nname = "anime_video_agent"\n'],
-      ["行首包含缩进或空格（正则严格以 ^name 开头）", '[project]\n   name = "anime-video-agent"\n'],
-      ["同一行包含行内注释或尾随字符", '[project]\nname = "anime-video-agent" # inline comment\n'],
+      ["行首包含缩进", '[project]\n   name = "anime-video-agent"\n'],
+      ["同一行包含行内注释", '[project]\nname = "anime-video-agent" # inline comment\n'],
       ["变量名前缀变形", '[project]\nproject_name = "anime-video-agent"\n'],
-    ])("拒绝不匹配的 pyproject.toml 内容（%s）", (_desc, content) => {
+    ])("拒绝不匹配的 [project].name 配置（%s）", (_desc, content) => {
       const calls: string[] = [];
       const probe: RepoRootProbe = {
         readText: (p) => {
@@ -123,14 +125,48 @@ describe("repoRootProblem", () => {
 
     it.each([
       ["标准完整配置", VALID_PYPROJECT],
-      ["紧凑无空格", '[project]\nname="anime-video-agent"\nversion = "0.1.0"\n'],
-      ["等号两边多空格", '[project]\nname    =    "anime-video-agent"\nversion = "0.1.0"\n'],
-      ["尾随空白", '[project]\nname = "anime-video-agent"   \nversion = "0.1.0"\n'],
+      [
+        "紧凑无空格",
+        `[build-system]
+requires = ["hatchling"]
+
+[project]
+name="anime-video-agent"
+version = "0.1.0"
+`,
+      ],
+      [
+        "等号两边多空格",
+        `[build-system]
+requires = ["hatchling"]
+
+[project]
+name    =    "anime-video-agent"
+version = "0.1.0"
+`,
+      ],
+      [
+        "尾随空白",
+        `[build-system]
+requires = ["hatchling"]
+
+[project]
+name = "anime-video-agent"   
+version = "0.1.0"
+`,
+      ],
       [
         "位于 [project] 表内多字段中间",
-        `[build-system]\nrequires = ["hatchling"]\n\n[project]\nversion = "0.1.0"\nname = "anime-video-agent"\ndescription = "Anime video generation agent"\n`,
+        `[build-system]
+requires = ["hatchling"]
+
+[project]
+version = "0.1.0"
+name = "anime-video-agent"
+description = "Anime video generation agent"
+`,
       ],
-    ])("允许 [project] 下符合正则的各种空白变体（%s）", (_desc, content) => {
+    ])("验证 [project].name 匹配时的合法 pyproject.toml 格式（%s）", (_desc, content) => {
       const probe = makeProbe({
         readText: () => content,
       });
