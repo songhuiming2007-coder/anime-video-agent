@@ -307,6 +307,14 @@ def tokenize_shell(command: str) -> tuple[list[ShellToken], bool, bool]:
                 i += 1
             continue
 
+        if ch in ("<", ">") and i + 1 < n and command[i + 1] == "(":
+            flush_word()
+            sl, i, unclosed = _consume_balanced(command, i, "(", ")")
+            tokens.append(ShellToken(sl, sl, "word"))
+            if unclosed:
+                parse_error = True
+            continue
+
         if ch in ("<", ">"):
             fd = ""
             if has_word and raw_buf and "".join(raw_buf).isdigit():
@@ -606,6 +614,13 @@ def extract_command_substitutions(command: str) -> list[str]:
                 while i < n and command[i] != "\n":
                     i += 1
                 continue
+        if not in_double and ch in ("<", ">") and i + 1 < n and command[i + 1] == "(":
+            sl, nxt_i, unclosed = _consume_balanced(command, i, "(", ")")
+            inner = sl[2:] if unclosed else sl[2:-1]
+            if inner.strip():
+                out.append(inner)
+            i = nxt_i
+            continue
         if ch == "$" and i + 1 < n and command[i + 1] == "(":
             if i + 2 < n and command[i + 2] == "(":
                 _, i, _ = _consume_balanced(command, i, "(", ")")
@@ -662,8 +677,8 @@ def _is_single_balanced_quote(raw: str) -> bool:
 
 
 def is_obfuscated_command_word(raw_tok: str) -> bool:
-    """判定命令位原始词元是否含混淆原语：词中空引号、非空白反斜杠转义、或可执行名段内拆引号。"""
-    if not raw_tok:
+    """判定命令位原始词元是否含混淆原语：词中空引号、非空白反斜杠转义、通配符/花括号展开或可执行名段内拆引号。"""
+    if not raw_tok or raw_tok in ("[", "[["):
         return False
     if raw_tok in ('""', "''"):
         return True
@@ -694,6 +709,24 @@ def is_obfuscated_command_word(raw_tok: str) -> bool:
                 return True
             i += 2
             continue
+        if ch == "$" and i + 1 < n and raw_tok[i + 1] == "{":
+            _, i, _ = _consume_balanced(raw_tok, i, "{", "}")
+            continue
+        if ch in ("*", "?", "["):
+            return True
+        if ch == "{":
+            depth_b = 1
+            k = i + 1
+            while k < n and depth_b > 0:
+                if raw_tok[k] == "{":
+                    depth_b += 1
+                elif raw_tok[k] == "}":
+                    depth_b -= 1
+                k += 1
+            if depth_b == 0:
+                inner = raw_tok[i + 1 : k - 1]
+                if "," in inner or ".." in inner:
+                    return True
         if ch == "'":
             if i + 1 < n and raw_tok[i + 1] == "'":
                 return True
@@ -732,3 +765,58 @@ def has_dynamic_command_indirection(head_val: str) -> bool:
 def eval_has_indirection(eval_args: list[str]) -> bool:
     """判定 `eval` 参数中是否含变量展开或命令替换（动态代码求值）。"""
     return any("$" in a or "`" in a for a in eval_args)
+
+
+_OPAQUE_ESCAPE_RE = re.compile(r"\\(?:x[0-9A-Fa-f]|u[0-9A-Fa-f]|U[0-9A-Fa-f]|[0-7])")
+
+
+def raw_has_shell_expansion(raw_tok: str) -> bool:
+    """检查原始词元在单引号之外是否含 `$` 或反引号展开。"""
+    in_single = False
+    i = 0
+    n = len(raw_tok)
+    while i < n:
+        ch = raw_tok[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch in ("$", "`"):
+            return True
+        i += 1
+    return False
+
+
+def echo_pipe_payload(base: str, rest_toks: list[ShellToken]) -> str | None:
+    """仅当上游 echo/printf 输出为静态可判定字面量时返回载荷；动态格式化/转义/变量展开返回 None。"""
+    if any(raw_has_shell_expansion(t.raw) for t in rest_toks):
+        return None
+    rest = [t.val for t in rest_toks]
+    if base == "printf":
+        args = rest[1:] if rest and rest[0] == "--" else rest
+        if len(args) != 1:
+            return None
+        fmt = args[0]
+        if "%" in fmt.replace("%%", "") or _OPAQUE_ESCAPE_RE.search(fmt):
+            return None
+        return fmt.replace("%%", "%").replace("\\n", "\n").replace("\\t", "\t")
+    idx = 0
+    decode_escapes = False
+    while idx < len(rest) and rest[idx].startswith("-") and set(rest[idx][1:]) <= {"n", "e", "E"}:
+        if "e" in rest[idx]:
+            decode_escapes = True
+        idx += 1
+    text = " ".join(rest[idx:])
+    if decode_escapes:
+        if _OPAQUE_ESCAPE_RE.search(text):
+            return None
+        return text.replace("\\n", "\n").replace("\\t", "\t")
+    return text

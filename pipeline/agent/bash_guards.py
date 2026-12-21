@@ -37,6 +37,7 @@ from pipeline.agent.bash_danger_tokens import (
 )
 from pipeline.agent.bash_lexer import (
     ShellToken,
+    echo_pipe_payload,
     eval_has_indirection,
     extract_command_substitutions,
     extract_heredocs,
@@ -691,16 +692,61 @@ def _subshell_c_script(rest: list[str]) -> str | None:
     return None
 
 
-def _echo_pipe_payload(base: str, rest: list[str]) -> str:
-    idx = 0
-    decode_escapes = base == "printf"
-    if base == "echo":
-        while idx < len(rest) and rest[idx].startswith("-") and set(rest[idx][1:]) <= {"n", "e", "E"}:
-            if "e" in rest[idx]:
-                decode_escapes = True
-            idx += 1
-    text = " ".join(rest[idx:])
-    return text.replace("\\n", "\n").replace("\\t", "\t") if decode_escapes else text
+_NODE_VALUE_FLAGS = frozenset({"-r", "--require", "--import", "--loader", "--conditions", "-C", "--env-file"})
+
+
+def _python_runs_stdin(args: list[str]) -> bool:
+    """判断 `python [opts]` 是否从 stdin 执行代码（排除 `-c`/`-m`/脚本文件，保留 `python3` 与 `python3 -`）。"""
+    i = 0
+    n = len(args)
+    while i < n:
+        a = args[i]
+        if a == "-":
+            return True
+        if a == "--":
+            return i + 1 >= n
+        if a.startswith("-") and not a.startswith("--") and len(a) > 1:
+            consumed_next = False
+            for idx_c, ch in enumerate(a[1:]):
+                if ch in ("m", "c"):
+                    return False
+                if ch in ("W", "X"):
+                    if idx_c == len(a) - 2:
+                        consumed_next = True
+                    break
+            i += 2 if consumed_next else 1
+            continue
+        if a.startswith("--"):
+            i += 1
+            continue
+        return False
+    return True
+
+
+def _node_runs_stdin(args: list[str]) -> bool:
+    """判断 `node [opts]` 是否从 stdin 执行代码（排除 `-e`/`--eval`/`-p`/`--print`/脚本文件，保留 `node` 与 `node -`）。"""
+    i = 0
+    n = len(args)
+    while i < n:
+        a = args[i]
+        if a == "-":
+            return True
+        if a == "--":
+            return i + 1 >= n
+        if a in ("-e", "--eval", "-p", "--print") or a.startswith(("--eval=", "--print=")):
+            return False
+        if a in _NODE_VALUE_FLAGS:
+            i += 2
+            continue
+        if a.startswith("-"):
+            i += 1
+            continue
+        return False
+    return True
+
+
+def _has_proc_subst_input(toks: list[ShellToken], in_redirs: list[str]) -> bool:
+    return any(t.raw.startswith("<(") for t in toks) or any(r.startswith("<(") for r in in_redirs)
 
 
 def _header_interpreters(
@@ -745,6 +791,7 @@ def _scan_core_segment(
     cwd_state: str,
     from_pipe: bool,
     has_stdin_redir: bool,
+    in_redirs: list[str],
     herestrings: list[str],
     incoming_payload: str | None,
     depth: int,
@@ -759,6 +806,19 @@ def _scan_core_segment(
 
     if is_obfuscated_command_word(head_tok.raw) or has_dynamic_command_indirection(head):
         tags.add(SHELL_OBFUSCATION_TAG)
+
+    if base in ("source", "."):
+        if _has_proc_subst_input(rest_toks, in_redirs):
+            tags.add(SHELL_OBFUSCATION_TAG)
+        tags.update(
+            evaluate_segment_danger_tags(
+                "cat", rest, rel_cwd=rel_cwd, repo_cwd=repo_cwd, from_pipe=from_pipe, has_stdin_redir=has_stdin_redir
+            )
+            & {SECRET_ACCESS_TAG}
+        )
+        if any(_is_pipeline_path_token(tok, allow_bare=False, rel_cwd=rel_cwd, repo_cwd=repo_cwd) for tok in rest):
+            tags.add(SOURCE_READ_TAG)
+        return
 
     if base == "eval":
         eval_args = rest[1:] if rest and rest[0] == "--" else rest
@@ -788,7 +848,9 @@ def _scan_core_segment(
                     init_cwd_state=cwd_state,
                 )
             )
-        if from_pipe and incoming_payload is None and not sub_script and not herestrings:
+        if (from_pipe and incoming_payload is None and not sub_script and not herestrings) or _has_proc_subst_input(
+            rest_toks, in_redirs
+        ):
             tags.add(SHELL_OBFUSCATION_TAG)
         if not sub_script:
             tags.update(
@@ -811,11 +873,19 @@ def _scan_core_segment(
         tags.update(_python_segment_tags(rest, rel_cwd=rel_cwd, repo_cwd=repo_cwd))
         for code in [*herestrings, *([] if not incoming_payload else [incoming_payload])]:
             tags.update(_check_python_code(code, rel_cwd=rel_cwd, repo_cwd=repo_cwd))
+        if (
+            from_pipe and incoming_payload is None and not herestrings and _python_runs_stdin(rest)
+        ) or _has_proc_subst_input(rest_toks, in_redirs):
+            tags.add(SHELL_OBFUSCATION_TAG)
         return
 
     if base == "node":
         for code in [*_node_inline_codes(rest), *herestrings, *([] if not incoming_payload else [incoming_payload])]:
             tags.update(evaluate_node_danger_tags(code, rel_cwd=rel_cwd, repo_cwd=repo_cwd))
+        if (
+            from_pipe and incoming_payload is None and not herestrings and _node_runs_stdin(rest)
+        ) or _has_proc_subst_input(rest_toks, in_redirs):
+            tags.add(SHELL_OBFUSCATION_TAG)
         tags.update(
             evaluate_segment_danger_tags(
                 "cat", rest, rel_cwd=rel_cwd, repo_cwd=repo_cwd, from_pipe=from_pipe, has_stdin_redir=has_stdin_redir
@@ -866,6 +936,7 @@ def _scan_core_segment(
                 cwd_state=eff_state,
                 from_pipe=False,
                 has_stdin_redir=False,
+                in_redirs=[],
                 herestrings=[],
                 incoming_payload=None,
                 depth=depth + 1,
@@ -921,7 +992,10 @@ def _scan_command(
 ) -> set[str]:
     """递归扫描命令及其子 shell / heredoc / herestring / 管道喂解释器，返回命中的所有硬危险标签集合。"""
     tags: set[str] = set()
-    if _depth > 4 or not command.strip():
+    if not command.strip():
+        return tags
+    if _depth > 4:
+        tags.add(SHELL_OBFUSCATION_TAG)
         return tags
 
     stripped_cmd, heredocs = extract_heredocs(command)
@@ -975,9 +1049,9 @@ def _scan_command(
             advance_virtual_cwd(rel_cwd, repo_cwd, temp_chdir) if temp_chdir else (rel_cwd, repo_cwd, cwd_state)
         )
 
-        # 按当前段实时虚拟目录扫描所有 `$(...)` 与反引号命令替换体
+        # 按当前段实时虚拟目录扫描所有 `$(...)`、`<(...)`、`>(...)` 与反引号命令替换体
         for tok in raw_seg:
-            if "$(" in tok.raw or "`" in tok.raw:
+            if "$(" in tok.raw or "`" in tok.raw or "<(" in tok.raw or ">(" in tok.raw:
                 for sub_cmd in extract_command_substitutions(tok.raw):
                     tags.update(
                         _scan_command(
@@ -1007,7 +1081,7 @@ def _scan_command(
         rest = [t.val for t in core[1:]]
 
         if base in ("echo", "printf") and next_sep == "|":
-            pipe_payload = _echo_pipe_payload(base, rest)
+            pipe_payload = echo_pipe_payload(base, core[1:])
 
         if base in ("cd", "pushd"):
             if is_obfuscated_command_word(core[0].raw) or has_dynamic_command_indirection(head):
@@ -1036,6 +1110,7 @@ def _scan_command(
             cwd_state=eff_state,
             from_pipe=from_pipe,
             has_stdin_redir=has_stdin_redir,
+            in_redirs=in_redirs,
             herestrings=herestrings,
             incoming_payload=incoming_payload,
             depth=_depth,

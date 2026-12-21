@@ -69,7 +69,7 @@ def expand_secret_variants(
         variants.add(hex_lower)
         variants.add(hex_lower.upper())
 
-        # 3) Base64 编码变体（标准 / URL-safe / 无填充 / 带尾换行 / 3 偏移对齐内核）
+        # 3) Base64 编码变体（标准 / URL-safe / 无填充 / 带尾换行 / 64&76 列折行 / 3 偏移对齐内核）
         for payload in (raw_bytes, raw_bytes + b"\n"):
             for b64 in (
                 base64.b64encode(payload).decode("ascii"),
@@ -79,13 +79,25 @@ def expand_secret_variants(
                 unpadded = b64.rstrip("=")
                 if unpadded:
                     variants.add(unpadded)
+                for width in (64, 76):
+                    if len(b64) > width:
+                        lines = [b64[j : j + width] for j in range(0, len(b64), width)]
+                        variants.add("\n".join(lines))
+                        variants.add("\r\n".join(lines))
 
         for skip in (0, 1, 2):
             end = skip + ((len(raw_bytes) - skip) // 3) * 3
             chunk = raw_bytes[skip:end]
             if len(chunk) >= 9:  # >= 9 bytes -> >= 12 Base64 chars (72 bits entropy)
-                variants.add(base64.b64encode(chunk).decode("ascii"))
-                variants.add(base64.urlsafe_b64encode(chunk).decode("ascii"))
+                for cb64 in (
+                    base64.b64encode(chunk).decode("ascii"),
+                    base64.urlsafe_b64encode(chunk).decode("ascii"),
+                ):
+                    variants.add(cb64)
+                    # 超长密钥在 64/76 列任意偏移折行时，至少有一段 24 字符（18 字节 / 144 bit）连续落在一行内
+                    if len(cb64) > 48:
+                        for j in range(0, len(cb64) - 23, 24):
+                            variants.add(cb64[j : j + 24])
 
     return sorted(variants, key=lambda s: (-len(s), s))
 

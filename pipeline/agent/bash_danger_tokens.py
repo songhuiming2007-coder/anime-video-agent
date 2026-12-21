@@ -310,7 +310,7 @@ def is_secret_path(norm_path: str) -> bool:
         if cfg_tail is not None:
             if "local" in cfg_tail:
                 return True
-            if any(ch in cfg_tail for ch in ("*", "?", "[")) and not cfg_tail.endswith(".example.json"):
+            if any(ch in cfg_tail for ch in ("*", "?", "[", "$")) and not cfg_tail.endswith(".example.json"):
                 return True
     return False
 
