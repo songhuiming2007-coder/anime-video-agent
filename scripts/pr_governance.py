@@ -163,14 +163,21 @@ _MAX_LINES_CONST_RE = re.compile(
 _PY_TEST_DEF_RE = re.compile(r"^([+-])\s*(?:async\s+)?def\s+(test_[A-Za-z0-9_\u4e00-\u9fff]+)\s*\(")
 _TS_TEST_DEF_RE = re.compile(r"""^([+-])\s*(?:it|test|describe)\s*\(\s*["'`]([^"'`]+)["'`]""")
 _ADDED_SKIP_RE = re.compile(
-    r"^\+\s*(?:@pytest\.mark\.(?:skip|skipif|xfail)\b|pytest\.skip\s*\(|(?:it|test|describe)\.skip\s*\(|(?:xit|xdescribe|xtest)\s*\()"
+    r"^\+\s*(?:"
+    r"@pytest\.mark\.(?:skip|skipif|xfail)\b|"
+    r"pytestmark\s*=.*mark\.(?:skip|skipif|xfail)\b|"
+    r"pytest\.skip\s*\(|"
+    r"(?:it|test|describe)\.skip\s*\(|"
+    r"(?:xit|xdescribe|xtest)\s*\()"
 )
 _ADDED_TRIVIAL_BYPASS_RE = re.compile(
     r"^\+\s*(?:"
     r"assert\s+True(?:\s*(?:#.*)?$)|"
+    r"assert\b.*\bor\s+True\b|"
     r"if\s+False\s*:|"
     r"if\s*\(\s*false\s*\)|"
-    r"expect\s*\(\s*(?:true|1)\s*\)\s*\.\s*toBe\s*\(\s*(?:true|1)\s*\)"
+    r"expect\s*\(\s*(?:true|1)\s*\)\s*\.\s*toBe\s*\(\s*(?:true|1)\s*\)|"
+    r"expect\s*\([^)]*\|\|\s*true\s*\)"
     r")"
 )
 _TS_TEST_OPEN_RE = re.compile(r"""^[ +]\s*(?:it|test)\s*\(.*=>\s*\{\s*$""")
@@ -340,6 +347,38 @@ def _is_pure_constant_expr(expr: ast.AST) -> bool:
     return True
 
 
+def _eval_const_truthiness(expr: ast.AST) -> bool | None:
+    """对纯常量表达式求真值（仅处理安全字面量/一元非/布尔运算/常量比较，非纯常量返回 None）。"""
+    if not _is_pure_constant_expr(expr):
+        return None
+    if isinstance(expr, ast.Constant):
+        return bool(expr.value)
+    if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
+        inner = _eval_const_truthiness(expr.operand)
+        return (not inner) if inner is not None else None
+    if isinstance(expr, ast.BoolOp):
+        vals = [_eval_const_truthiness(v) for v in expr.values]
+        if any(v is None for v in vals):
+            return None
+        return any(vals) if isinstance(expr.op, ast.Or) else all(vals)
+    if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+        return len(expr.elts) > 0
+    if isinstance(expr, ast.Dict):
+        return len(expr.keys) > 0
+    return None
+
+
+def _is_tautology_assert_expr(expr: ast.AST) -> bool:
+    """判断断言表达式是否为纯常量恒真或含恒真短路分支（如 `expr or True`、`True or expr`）。"""
+    if _is_pure_constant_expr(expr):
+        return True
+    if isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.Or):
+        for val in expr.values:
+            if _eval_const_truthiness(val) is True or _is_tautology_assert_expr(val):
+                return True
+    return False
+
+
 def _strip_docstring(stmts: list[ast.stmt]) -> list[ast.stmt]:
     if (
         stmts
@@ -442,7 +481,7 @@ def _analyze_python_guard_ast(
         count = 0
         for node in ast.walk(fn):
             if isinstance(node, ast.Assert):
-                if not _is_pure_constant_expr(node.test):
+                if not _is_tautology_assert_expr(node.test):
                     count += 1
             elif isinstance(node, ast.Call):
                 call_src = ast.unparse(node.func)
@@ -475,8 +514,8 @@ def _analyze_python_guard_ast(
                     break
 
         for node in ast.walk(head_fn):
-            if isinstance(node, ast.Assert) and _is_pure_constant_expr(node.test):
-                reasons.append(f"{rel_path}: `{head_fn.name}` 含纯常量恒真断言 `assert {ast.unparse(node.test)}`")
+            if isinstance(node, ast.Assert) and _is_tautology_assert_expr(node.test):
+                reasons.append(f"{rel_path}: `{head_fn.name}` 含恒真或短路恒真断言 `assert {ast.unparse(node.test)}`")
             elif isinstance(node, ast.If) and isinstance(node.test, ast.Constant) and node.test.value is False:
                 reasons.append(f"{rel_path}: `{head_fn.name}` 含死分支 `if False:`")
             elif isinstance(node, ast.Call):
@@ -507,6 +546,13 @@ def _analyze_python_guard_ast(
 
     base_consts = _top_constants(base_tree)
     head_consts = _top_constants(head_tree)
+    # 拦截模块顶层新增/修改的 `pytestmark = pytest.mark.skip(...)` 跳过整个守卫模块
+    head_pytestmark = head_consts.get("pytestmark")
+    if head_pytestmark is not None:
+        mark_src = ast.unparse(head_pytestmark)
+        if any(tok in mark_src for tok in ("mark.skip", "mark.skipif", "mark.xfail")):
+            violations.append(f"{rel_path}: 禁止通过模块顶层 `pytestmark` 跳过守卫模块（{mark_src[:80]}）")
+
     for cname, bnode in sorted(base_consts.items()):
         hnode = head_consts.get(cname)
         if cname.endswith("MAX_LINES"):
@@ -1024,7 +1070,7 @@ def _extract_changed_line_ranges(unified_diff: str) -> dict[str, list[tuple[int,
             if m_h:
                 start = int(m_h.group(1))
                 span = int(m_h.group(2)) if m_h.group(2) is not None else 1
-                ranges.setdefault(cur_file, []).append((start, start + max(span, 1)))
+                ranges.setdefault(cur_file, []).append((start, start + max(span - 1, 0)))
     return ranges
 
 
@@ -1048,12 +1094,12 @@ def _anchor_distance(
             continue
         p = repo_root / rel
         if not p.is_file():
-            return 0
+            return -1
         text = p.read_text(encoding="utf-8", errors="replace")
         pos = text.find(old)
         if pos < 0:
-            # 锚点被 PR 改写/破坏 -> 最高优先级（dist=0）
-            return 0
+            # 锚点被 PR 改写/破坏 -> 最高优先级（-1，严格排在所有完好锚点之前）
+            return -1
         anc_start = text.count("\n", 0, pos) + 1
         anc_end = anc_start + old.count("\n")
         for r_start, r_end in line_ranges[rel]:

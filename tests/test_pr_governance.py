@@ -183,7 +183,9 @@ def test_find_guard_relaxations_diff_bypass_and_no_false_positive() -> None:
         ("ts_if_false", "+++ b/desktop/tests/static/guards.test.ts\n+  if (false) {\n"),
         ("ts_early_return", '+++ b/desktop/tests/static/guards.test.ts\n it("TG-1", () => {\n+  return;\n'),
         ("pytest_skip", "+++ b/tests/test_repo_guards.py\n+    pytest.skip('bypass')\n"),
+        ("pytestmark_skip", "+++ b/tests/test_repo_guards.py\n+pytestmark = pytest.mark.skip(reason='disabled')\n"),
         ("assert_true", "+++ b/tests/test_repo_guards.py\n-    assert not violations\n+    assert True\n"),
+        ("assert_or_true", "+++ b/tests/test_repo_guards.py\n-    assert not violations\n+    assert (not violations) or True\n"),
         ("if_false", "+++ b/tests/test_repo_guards.py\n+    if False:\n"),
         ("del_file", "diff --git a/tests/test_static.py b/tests/test_static.py\n--- a/tests/test_static.py\n+++ /dev/null\n-def test_a():\n"),
         ("rename_out", "diff --git a/tests/test_static.py b/tests/disabled.py\nrename from tests/test_static.py\nrename to tests/disabled.py\n"),
@@ -245,7 +247,11 @@ def test_find_guard_relaxations_ast_mode_and_bad_base_ref() -> None:
         ("delete_assert", base.replace("    assert res == []\n", "")),
         ("line2_return", base.replace("    assert res == []", "    return\n    assert res == []")),
         ("assert_true", base.replace("    assert res == []", "    assert True")),
+        ("assert_or_true", base.replace("    assert res == []", "    assert (res == []) or True")),
+        ("assert_or_not_false", base.replace("    assert res == []", "    assert (res == []) or (not False)")),
         ("assert_const_eq", base.replace("    assert res == []", "    assert 1 == 1")),
+        ("pytestmark_skip", "import pytest\npytestmark = pytest.mark.skip(reason='disabled')\n" + base),
+        ("pytestmark_list_skip", "import pytest\npytestmark = [pytest.mark.skipif(True, reason='x')]\n" + base),
         ("gut_helper", base.replace("    return [i for i in x if i < 0]", "    return []")),
         ("shrink_forbidden", base.replace('"flask", "django"', '"flask"')),
         ("raise_max", base.replace("1200", "2000")),
@@ -487,29 +493,31 @@ def test_select_affected_mutations_proximity_and_cli(tmp_path: Path, capsys) -> 
         "line1\nline2\nMODIFIED_LINE\nNEAR_ANCHOR\n" + "pad = 1\n" * 100 + "FAR_ANCHOR\n",
         encoding="utf-8",
     )
-    ranges = {"pipeline/foo.py": [(3, 4)]}
+    ranges = {"pipeline/foo.py": [(3, 3)]}
     d_broken = gov._anchor_distance([{"file": "pipeline/foo.py", "old": "OLD_BROKEN_ANCHOR"}], ranges, fake_repo)
     d_near = gov._anchor_distance([{"file": "pipeline/foo.py", "old": "NEAR_ANCHOR"}], ranges, fake_repo)
     d_far = gov._anchor_distance([{"file": "pipeline/foo.py", "old": "FAR_ANCHOR"}], ranges, fake_repo)
-    assert d_broken == 0
-    assert d_broken <= d_near < d_far
+    assert d_broken < 0 < d_near < d_far
 
-    # 真实仓库下传 unified_diff：定位到 cli.py 中靠后某条变异锚点所在行，验证该条目排到第 1 位
-    cli_text = (REPO_ROOT / "pipeline" / "agent" / "cli.py").read_text(encoding="utf-8")
-    py_muts = [m for m in gov._load_python_mutations(REPO_ROOT) if m.get("file") == "pipeline/agent/cli.py"]
-    target_mut = py_muts[-1]
-    pos = cli_text.find(str(target_mut["old"]))
-    assert pos >= 0
-    lineno = cli_text.count("\n", 0, pos) + 1
-    synth_diff = (
-        "diff --git a/pipeline/agent/cli.py b/pipeline/agent/cli.py\n"
-        "--- a/pipeline/agent/cli.py\n"
-        "+++ b/pipeline/agent/cli.py\n"
-        f"@@ -{lineno},1 +{lineno},1 @@\n"
-        "+# touched\n"
+    # 合成仓库下传 unified_diff：验证选点按邻近度排序且绝不读真实源码锚点污染 verify_mutations 评分
+    (fake_repo / "scripts").mkdir(parents=True)
+    (fake_repo / "scripts" / "verify_mutations.py").write_text(
+        'MUTATIONS = [\n'
+        '    {"id": "S-FAR", "file": "pipeline/foo.py", "old": "FAR_ANCHOR", "new": "X"},\n'
+        '    {"id": "S-NEAR", "file": "pipeline/foo.py", "old": "NEAR_ANCHOR", "new": "Y"},\n'
+        '    {"id": "S-BROKEN", "file": "pipeline/foo.py", "old": "OLD_BROKEN_ANCHOR", "new": "Z"},\n'
+        ']\n',
+        encoding="utf-8",
     )
-    ranked = gov.select_affected_mutations(["pipeline/agent/cli.py"], REPO_ROOT, unified_diff=synth_diff)
-    assert ranked["python"][0] == target_mut["id"]
+    synth_diff = (
+        "diff --git a/pipeline/foo.py b/pipeline/foo.py\n"
+        "--- a/pipeline/foo.py\n"
+        "+++ b/pipeline/foo.py\n"
+        "@@ -3,1 +3,1 @@\n"
+        "+MODIFIED_LINE\n"
+    )
+    ranked = gov.select_affected_mutations(["pipeline/foo.py"], fake_repo, unified_diff=synth_diff)
+    assert ranked["python"] == ["S-BROKEN", "S-NEAR", "S-FAR"]
 
     # P0-A + CLI 端到端测试：空 --additions="" / --deletions="" 不得 argparse exit 2 崩溃
     body_f = tmp_path / "body.md"

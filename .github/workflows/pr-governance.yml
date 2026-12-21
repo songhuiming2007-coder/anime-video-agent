@@ -41,6 +41,7 @@ jobs:
           BASE_REF: ${{ github.event.pull_request.base.ref }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
           PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_LABELS_JSON: ${{ toJson(github.event.pull_request.labels.*.name) }}
         run: |
           set -euo pipefail
           git fetch origin "$BASE_REF"
@@ -62,13 +63,18 @@ jobs:
           print(f"Computed from numstat: additions={add}, deletions={dele}")
           '
 
-          # 仅当非 local/* 维护者 PR 触及 scripts/pr_governance.py 时强制跑基准版（防云端自篡改），
-          # 未触及脚本或维护者在 local/* 升级治理脚本时直接跑 HEAD，避免 CLI 演进自卡死。
+          # 仅当无云端标签的维护者 local/* PR 升级治理脚本时跑 HEAD（避免 CLI 演进自卡死）；
+          # 其余凡触及 scripts/pr_governance.py 的 PR（含带 stitch-pr 等云端标签的 PR）强制跑 origin/$BASE_REF 基准版。
           TOUCHES_GOV=$(grep -qx 'scripts/pr_governance.py' /tmp/changed_files.txt && echo "yes" || echo "no")
-          IS_LOCAL_MAINT="no"
-          if [ "${PR_AUTHOR,,}" = "songhuiming2007-coder" ] && [[ "${PR_HEAD_REF,,}" == local/* ]]; then
-            IS_LOCAL_MAINT="yes"
-          fi
+          IS_LOCAL_MAINT=$(python3 -c '
+          import json, os
+          author = os.environ.get("PR_AUTHOR", "").strip().lower()
+          ref = os.environ.get("PR_HEAD_REF", "").strip().lower()
+          labels = {str(x).strip().lower() for x in json.loads(os.environ.get("PR_LABELS_JSON", "[]") or "[]")}
+          cloud_labels = {"stitch-pr", "stitch-loop", "cloud-agent"}
+          ok = (author == "songhuiming2007-coder") and ref.startswith("local/") and not (labels & cloud_labels)
+          print("yes" if ok else "no")
+          ')
           if [ "$TOUCHES_GOV" = "yes" ] && [ "$IS_LOCAL_MAINT" = "no" ] && git cat-file -e "origin/$BASE_REF:scripts/pr_governance.py" 2>/dev/null; then
             git show "origin/$BASE_REF:scripts/pr_governance.py" > /tmp/gov_script.py
             echo "Non-local PR touched scripts/pr_governance.py -> enforcing base-branch script from origin/$BASE_REF"
