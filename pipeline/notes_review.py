@@ -279,7 +279,7 @@ def llm_review(anime: str, sec: Section, lines: list[tuple[float, str]]) -> list
         raise NotesReviewError("缺少 LLM 配置（config/agent.json 与密钥环境变量）")
     try:
         reply = chat_complete([{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user}],
-                              config=cfg, purpose="adversarial", timeout=LLM_TIMEOUT_S)
+                              config=cfg, purpose="reasoning", timeout=LLM_TIMEOUT_S)
         items = parse_reply(str(reply.get("content") or ""))
     except PermissionError as exc:
         raise NotesReviewError(f"出网断言拦下了这次审查：{exc}") from None
@@ -459,7 +459,7 @@ def main(argv: list[str] | None = None) -> int:
         from pipeline.agent.llm import load_llm_config
 
         cfg = load_llm_config()
-        model = cfg.model_for("adversarial") if cfg else None
+        model = cfg.model_for("reasoning") if cfg else None
     dest = report_path(a.anime, now)
     tmp = dest.with_name(dest.name + ".tmp")
     tmp.write_text(render(res, now, model), encoding="utf-8")

@@ -748,7 +748,7 @@ def review(ep: Path, script_name: str, *, now: datetime | None = None, out_dir: 
         raise AdversarialError("缺少 LLM 配置（config/agent.json 与密钥环境变量）")
     messages = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user}]
     try:
-        reply = chat_complete(messages, config=cfg, purpose="adversarial", timeout=LLM_TIMEOUT_S)
+        reply = chat_complete(messages, config=cfg, purpose="writing", timeout=LLM_TIMEOUT_S)
     except PermissionError as exc:
         raise AdversarialError(f"出网断言拦下了这次审查：{exc}") from None
     except LLMError as exc:
@@ -762,7 +762,7 @@ def review(ep: Path, script_name: str, *, now: datetime | None = None, out_dir: 
         raw.write_text(content, encoding="utf-8")
         raise
     items = [verify_item(it, ev) for it in raw_items]
-    return render_report(ev, items, cfg.model_for("adversarial"), now or datetime.now()), items
+    return render_report(ev, items, cfg.model_for("writing"), now or datetime.now()), items
 
 
 def write_report(ep: Path, text: str, now: datetime) -> Path:

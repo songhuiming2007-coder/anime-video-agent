@@ -71,7 +71,7 @@ jobs:
           author = os.environ.get("PR_AUTHOR", "").strip().lower()
           ref = os.environ.get("PR_HEAD_REF", "").strip().lower()
           labels = {str(x).strip().lower() for x in json.loads(os.environ.get("PR_LABELS_JSON", "[]") or "[]")}
-          cloud_labels = {"stitch-pr", "stitch-loop", "cloud-agent"}
+          cloud_labels = {"stitch-pr", "stitch-loop", "cloud-agent", "jules", "jules-pr"}
           ok = (author == "songhuiming2007-coder") and ref.startswith("local/") and not (labels & cloud_labels)
           print("yes" if ok else "no")
           ')
@@ -163,7 +163,10 @@ jobs:
                   t = parse_ts(str(ev.get("submitted_at") or ev.get("created_at") or ""))
                   if t and (first_feedback_ts is None or t < first_feedback_ts):
                       first_feedback_ts = t
-              elif etype == "commented" and "<!-- ava-pr-governance -->" in str(ev.get("body", "")):
+              elif etype == "commented" and (
+                  "<!-- ava-pr-governance -->" in str(ev.get("body", ""))
+                  or "<!-- ava-cloud-feedback " in str(ev.get("body", ""))
+              ):
                   t = parse_ts(str(ev.get("created_at", "")))
                   if t and (first_feedback_ts is None or t < first_feedback_ts):
                       first_feedback_ts = t
