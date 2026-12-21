@@ -110,7 +110,7 @@ def select_agent_driver(
     if chosen == "gemini":
         if not has_gemini:
             raise ValueError("驱动 gemini 需要配置 GitHub Secret `GEMINI_API_KEY`")
-        npx_args = ["@google/gemini-cli", "--yolo", "-p", prompt_text]
+        npx_args = ["@google/gemini-cli", "--yolo", "--skip-trust", "-p", prompt_text]
         if clean_model:
             npx_args.extend(["--model", clean_model])
         return AgentDriverSpec(driver="gemini", npm_package="@google/gemini-cli", npx_args=npx_args, auth_env_name="GEMINI_API_KEY")
@@ -133,7 +133,7 @@ def select_agent_driver(
 
     if not has_pi_any:
         raise ValueError("驱动 pi 需要至少配置 PI_API_KEY / OPENROUTER_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY 之一")
-    npx_args = ["@mariozechner/pi-coding-agent", "-p", "--no-session", "--no-extensions", "--no-mcp"]
+    npx_args = ["@mariozechner/pi-coding-agent", "-p", "--approve", "--no-session", "--no-extensions", "--no-mcp"]
     if clean_provider:
         npx_args.extend(["--provider", clean_provider])
     if clean_model:
@@ -581,6 +581,8 @@ def _cmd_run_agent(args: argparse.Namespace) -> int:
         return 2
 
     clean_env = sanitize_agent_subprocess_env(raw_env, allowed_auth_env=spec.auth_env_name)
+    if spec.driver == "gemini":
+        clean_env["GEMINI_CLI_TRUST_WORKSPACE"] = "true"
     base_url = (args.base_url or raw_env.get("CLOUD_AGENT_BASE_URL", "")).strip()
     if base_url:
         if not _SAFE_BASE_URL_RE.fullmatch(base_url):

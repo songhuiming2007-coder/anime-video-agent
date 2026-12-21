@@ -37,7 +37,7 @@ def test_select_agent_driver_priority_explicit_and_missing_secret() -> None:
         prompt_text="hello",
         model="gemini-3.8-flash",
     )
-    assert g.driver == "gemini" and "@google/gemini-cli" in g.argv
+    assert g.driver == "gemini" and "@google/gemini-cli" in g.argv and "--skip-trust" in g.argv
     assert _flag_value(g.argv, "--model") == "gemini-3.8-flash"
 
     c = wk.select_agent_driver(
@@ -65,7 +65,7 @@ def test_select_agent_driver_priority_explicit_and_missing_secret() -> None:
         provider="openrouter",
         model="anthropic/claude-sonnet-4.5",
     )
-    assert p.driver == "pi" and "@mariozechner/pi-coding-agent" in p.argv
+    assert p.driver == "pi" and "@mariozechner/pi-coding-agent" in p.argv and "--approve" in p.argv
     assert _flag_value(p.argv, "--provider") == "openrouter"
     assert _flag_value(p.argv, "--model") == "anthropic/claude-sonnet-4.5"
 
