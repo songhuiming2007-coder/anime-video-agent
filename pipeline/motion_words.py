@@ -150,11 +150,38 @@ def extract_segment_script_text(script_text: str, seg: int) -> str:
 # ---------------------------------------------------------------------------
 
 
+@lru_cache(maxsize=1)
+def _zh_single_char_tables() -> tuple[dict[str, str], dict[str, tuple[str, ...]]]:
+    """返回 `(t2s, s2trads)` 单字繁→简映射及反向表（源自 zhconv `zh-cn`，仅含字母数字单字）。"""
+    t2s: dict[str, str] = {}
+    rev: dict[str, list[str]] = {}
+    for k, v in zhconv.zhconv.getdict("zh-cn").items():
+        if len(k) == 1 and len(v) == 1 and k != v and k.isalnum() and v.isalnum():
+            t2s[k] = v
+            rev.setdefault(v, []).append(k)
+    return t2s, {s: tuple(sorted(ts)) for s, ts in rev.items()}
+
+
 def normalize_lookup_text(text: str) -> str:
-    """关键词查找统一归一化（与浏览器端 JS `MOTION.findWord` 语义 100% 一致）：
-    剥离空白与标点（保留字母、数字、汉字、假名与 `%`），拉丁字母转小写。
-    """
-    return "".join(ch for ch in str(text) if ch.isalnum() or ch == "%").lower()
+    """关键词精确查找统一归一化（单字繁→简折叠、去标点空白、拉丁小写；与 JS `MOTION.findWord` 同口径）。"""
+    t2s, _ = _zh_single_char_tables()
+    return "".join(t2s.get(ch, ch) for ch in str(text) if ch.isalnum() or ch == "%").lower()
+
+
+def build_segment_zh_map(words: list[dict[str, Any]] | None) -> dict[str, str]:
+    """为当前段词表提取最小繁→简映射表（仅覆盖段内汉字及其繁体变体，供 JS 端零依赖同口径查找）。"""
+    if not words:
+        return {}
+    t2s, s2trads = _zh_single_char_tables()
+    out: dict[str, str] = {}
+    for item in words:
+        if not isinstance(item, dict):
+            continue
+        for ch in str(item.get("word", "")):
+            simp = t2s.get(ch, ch)
+            for trad in s2trads.get(simp, ()):
+                out[trad] = simp
+    return out
 
 
 def tokenize_script_units(script_text: str) -> list[str]:
@@ -361,17 +388,8 @@ def align_script_words_with_stats(
       `interpolated_tokens` / `coverage`。
     """
     tokens = tokenize_script_units(script_text)
-    if not tokens or not asr_words:
-        return [], {
-            "total_tokens": len(tokens),
-            "matched_tokens": 0,
-            "aligned_tokens": 0,
-            "interpolated_tokens": 0,
-            "coverage": 0.0,
-        }
-
-    a_units = _expand_asr_units(asr_words)
-    if not a_units:
+    a_units = _expand_asr_units(asr_words) if (tokens and asr_words) else []
+    if not tokens or not a_units:
         return [], {
             "total_tokens": len(tokens),
             "matched_tokens": 0,
@@ -580,24 +598,34 @@ def normalize_payload_words(words: list[dict[str, Any]] | None) -> list[dict[str
     return out
 
 
+_LOOKUP_GAP_SENTINEL = "\x00"
+
+
 def _build_lookup_index(
     words: list[dict[str, Any]],
-    *,
-    simp: bool,
 ) -> tuple[str, list[int], list[int], list[int]]:
     chars: list[str] = []
     entry_idx: list[int] = []
     char_off: list[int] = []
     entry_len: list[int] = []
+
+    def _push_gap() -> None:
+        if chars and chars[-1] != _LOOKUP_GAP_SENTINEL:
+            chars.append(_LOOKUP_GAP_SENTINEL)
+            entry_idx.append(-1)
+            char_off.append(0)
+            entry_len.append(0)
+
     for idx, item in enumerate(words):
         if not isinstance(item, dict):
+            _push_gap()
             continue
         st = _finite_float(item.get("start"))
         ed = _finite_float(item.get("end"))
         if st is None or ed is None or st < 0.0 or ed < 0.0:
+            _push_gap()
             continue
-        raw_w = str(item.get("word", ""))
-        norm = normalize_lookup_text(zhconv.convert(raw_w, "zh-cn") if simp else raw_w)
+        norm = normalize_lookup_text(str(item.get("word", "")))
         if not norm:
             continue
         n = len(norm)
@@ -622,10 +650,8 @@ def _materialize_lookup_hit(
     match_mode: str,
 ) -> dict[str, Any]:
     end_pos = pos + match_len - 1
-    first_i = entry_idx[pos]
-    last_i = entry_idx[end_pos]
-    first_e = words[first_i]
-    last_e = words[last_i]
+    first_i, last_i = entry_idx[pos], entry_idx[end_pos]
+    first_e, last_e = words[first_i], words[last_i]
     f_st = float(first_e["start"])
     f_ed = max(f_st, float(first_e["end"]))
     l_st = float(last_e["start"])
@@ -639,7 +665,11 @@ def _materialize_lookup_hit(
     )
     r_start = round(start, 3)
     r_end = round(max(start, end), 3)
-    raw_slice = "".join(str(w.get("word", "")) for w in words[first_i : last_i + 1])
+    seen_i: list[int] = []
+    for ei in entry_idx[pos : end_pos + 1]:
+        if ei >= 0 and (not seen_i or seen_i[-1] != ei):
+            seen_i.append(ei)
+    raw_slice = "".join(str(words[ei].get("word", "")) for ei in seen_i)
     return {
         "word": raw_slice,
         "query": query,
@@ -668,19 +698,20 @@ def find_word_timing(
 ) -> dict[str, Any] | None:
     """按原文子串查询第 `occurrence`（0-based）次出现的毫秒起止区间（纯函数）。
 
-    - `fuzzy=False`：仅做去标点/空白/大小写（兼容繁简字）的精确子串匹配；
-    - `fuzzy=True`：按文档出现顺序单趟扫描，精确子串标记 `matchMode="exact"`，
-      无调拼音序列命中（含多音字）标记 `matchMode="pinyin"`，保证不同 `occurrence` 严格递增不碰撞。
+    - `fuzzy=False`：精确子串匹配（去标点/空白/英文大小写，单字繁→简归一），与浏览器端 JS
+      `MOTION.findWord`（经 `build_words_helper_js` 注入段内繁简映射表后）保持 100% 同口径；
+    - `fuzzy=True`：仅 Python 侧 API 支持的无调拼音序列回退（含多音字，按文档顺序单趟扫描不碰撞；
+      浏览器端 JS `MOTION.findWord` 不做拼音模糊匹配）。
     """
     if isinstance(occurrence, bool) or not isinstance(occurrence, int) or occurrence < 0:
         return None
     if not words or not isinstance(query, str):
         return None
-    needle = normalize_lookup_text(zhconv.convert(query, "zh-cn"))
+    needle = normalize_lookup_text(query)
     if not needle:
         return None
 
-    haystack, entry_idx, char_off, entry_len = _build_lookup_index(words, simp=True)
+    haystack, entry_idx, char_off, entry_len = _build_lookup_index(words)
     if not haystack or len(needle) > len(haystack):
         return None
 
@@ -708,14 +739,7 @@ def find_word_timing(
         if is_exact or is_pinyin:
             if seen == occurrence:
                 return _materialize_lookup_hit(
-                    words,
-                    query,
-                    occurrence,
-                    i,
-                    n_len,
-                    entry_idx,
-                    char_off,
-                    entry_len,
+                    words, query, occurrence, i, n_len, entry_idx, char_off, entry_len,
                     match_mode="exact" if is_exact else "pinyin",
                 )
             seen += 1
@@ -784,11 +808,12 @@ MOTION_WORDS_HELPER_JS = """
   if (!M || typeof M !== 'object') return;
   if (!Array.isArray(M.words)) M.words = [];
 
-  const norm = (s) =>
-    String(s == null ? '' : s)
-      .replace(/[^\\p{L}\\p{N}%]+/gu, '')
-      .toLowerCase();
-
+  const zhMap = Object.assign(Object.create(null), /*__ZH_T2S__*/{});
+  const hasZhMap = Object.keys(zhMap).length > 0;
+  const norm = (s) => {
+    const cleaned = String(s == null ? '' : s).replace(/[^\\p{L}\\p{N}%]+/gu, '').toLowerCase();
+    return hasZhMap ? Array.from(cleaned, (c) => zhMap[c] || c).join('') : cleaned;
+  };
   const isValidSec = (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0;
 
   const buildIndex = (words) => {
@@ -796,10 +821,20 @@ MOTION_WORDS_HELPER_JS = """
     const entryIdx = [];
     const charOff = [];
     const entryLen = [];
+    const pushGap = () => {
+      if (chars.length && chars[chars.length - 1] !== '\\x00') {
+        chars.push('\\x00');
+        entryIdx.push(-1);
+        charOff.push(0);
+        entryLen.push(0);
+      }
+    };
     for (let i = 0; i < words.length; i++) {
       const e = words[i];
-      if (!e || typeof e !== 'object') continue;
-      if (!isValidSec(e.start) || !isValidSec(e.end)) continue;
+      if (!e || typeof e !== 'object' || !isValidSec(e.start) || !isValidSec(e.end)) {
+        pushGap();
+        continue;
+      }
       const t = norm(e.word);
       if (!t) continue;
       for (let k = 0; k < t.length; k++) {
@@ -812,26 +847,13 @@ MOTION_WORDS_HELPER_JS = """
     return { haystack: chars.join(''), entryIdx, charOff, entryLen };
   };
 
-  let cachedRef = null;
-  let cachedLen = -1;
-  let cachedIdx = null;
-
-  const getIndex = () => {
-    const words = Array.isArray(M.words) ? M.words : [];
-    if (words !== cachedRef || words.length !== cachedLen) {
-      cachedRef = words;
-      cachedLen = words.length;
-      cachedIdx = buildIndex(words);
-    }
-    return { words, idx: cachedIdx };
-  };
-
   const findWord = (query, occurrence = 0) => {
     if (!Number.isInteger(occurrence) || occurrence < 0) return null;
     if (typeof query !== 'string') return null;
     const needle = norm(query);
     if (!needle) return null;
-    const { words, idx } = getIndex();
+    const words = Array.isArray(M.words) ? M.words : [];
+    const idx = buildIndex(words);
     if (!idx.haystack) return null;
 
     let from = 0;
@@ -863,20 +885,20 @@ MOTION_WORDS_HELPER_JS = """
 
     const rStart = Math.round(start * 1000) / 1000;
     const rEnd = Math.round(Math.max(start, end) * 1000) / 1000;
-    const rawSlice = words
-      .slice(firstI, lastI + 1)
-      .map((w) => (w && typeof w.word === 'string' ? w.word : ''))
-      .join('');
+    let rawSlice = '';
+    let prevEi = -1;
+    for (let p = pos; p <= endPos; p++) {
+      const ei = idx.entryIdx[p];
+      if (ei >= 0 && ei !== prevEi) {
+        const w = words[ei];
+        if (w && typeof w.word === 'string') rawSlice += w.word;
+        prevEi = ei;
+      }
+    }
     return {
-      word: rawSlice,
-      query,
-      start: rStart,
-      end: rEnd,
-      startMs: Math.round(rStart * 1000),
-      endMs: Math.round(rEnd * 1000),
-      index: firstI,
-      endIndex: lastI,
-      occurrence,
+      word: rawSlice, query, start: rStart, end: rEnd,
+      startMs: Math.round(rStart * 1000), endMs: Math.round(rEnd * 1000),
+      index: firstI, endIndex: lastI, occurrence,
     };
   };
 
@@ -884,12 +906,10 @@ MOTION_WORDS_HELPER_JS = """
     const hit = findWord(query, occurrence);
     return hit ? hit.startMs : fallback;
   };
-
   const wordSec = (query, occurrence = 0, fallback = null) => {
     const hit = findWord(query, occurrence);
     return hit ? hit.start : fallback;
   };
-
   Object.defineProperties(M, {
     findWord: { value: findWord, enumerable: false, configurable: true },
     wordMs: { value: wordMs, enumerable: false, configurable: true },
@@ -897,6 +917,12 @@ MOTION_WORDS_HELPER_JS = """
   });
 })();
 """
+
+
+def build_words_helper_js(words: list[dict[str, Any]] | None = None) -> str:
+    """构造注入页面的 JS 查词助手脚本（内联段内最小单字繁→简映射，精确查找与 Python `fuzzy=False` 同口径）。"""
+    zh_map = build_segment_zh_map(words)
+    return MOTION_WORDS_HELPER_JS.replace("/*__ZH_T2S__*/{}", json.dumps(zh_map, ensure_ascii=False), 1)
 
 
 # ---------------------------------------------------------------------------
@@ -977,9 +1003,16 @@ def load_cached_word_timings(
     if not fingerprint_matches(data.get("wav_fingerprint"), cur_fp):
         return None, "wav_changed"
 
-    if script_text is not None and script_text.strip():
-        if data.get("script_sha256") != script_fingerprint(script_text):
+    cached_sha = data.get("script_sha256")
+    has_cached_sha = isinstance(cached_sha, str) and bool(cached_sha.strip())
+    cur_script = (script_text or "").strip()
+    if has_cached_sha:
+        if not cur_script:
+            return None, "script_missing"
+        if cached_sha != script_fingerprint(cur_script):
             return None, "script_changed"
+    elif cur_script or (cached_sha is not None and cached_sha != ""):
+        return None, "script_changed"
 
     raw_words = data.get("words")
     if not isinstance(raw_words, list) or not raw_words:
@@ -998,6 +1031,7 @@ def save_word_timings_cache(
     wav_path: Path,
     script_text: str,
     words: list[dict[str, Any]],
+    wav_fp: dict[str, Any] | None = None,
     stats: dict[str, Any] | None = None,
     duration: float | None = None,
     backend: str = "mlx_whisper_local",
@@ -1006,13 +1040,20 @@ def save_word_timings_cache(
 ) -> Path:
     """原子落盘单段词级时间轴缓存 JSON（附 WAV 指纹、原文指纹与实测偏置注记）。"""
     normalized = normalize_payload_words(words)
+    if wav_fp is not None:
+        if not wav_path.is_file() or not fingerprint_matches(wav_fp, wav_fingerprint(wav_path)):
+            raise RuntimeError(f"音频 {wav_path.name} 在对齐期间发生变化，已拒绝写入过期词级时间轴缓存")
+        fp = dict(wav_fp)
+    else:
+        fp = wav_fingerprint(wav_path)
+    clean_script = script_text.strip()
     payload: dict[str, Any] = {
         "schema_version": CACHE_SCHEMA_VERSION,
         "seg": seg,
         "wav_file": wav_path.name,
-        "wav_fingerprint": wav_fingerprint(wav_path),
-        "script_sha256": script_fingerprint(script_text),
-        "script_text": script_text.strip(),
+        "wav_fingerprint": fp,
+        "script_sha256": script_fingerprint(clean_script) if clean_script else "",
+        "script_text": clean_script,
         "duration": duration,
         "backend": backend,
         "repo": repo,
@@ -1119,6 +1160,7 @@ def resolve_episode_word_timings(
 
     from pipeline import asr
 
+    pre_fp = wav_fingerprint(wav_path)
     raw_words = asr.transcribe_words(wav_path, language=language, max_duration=eff_dur)
     aligned, stats = align_script_words_with_stats(eff_script, raw_words, duration=eff_dur)
     if not aligned:
@@ -1130,6 +1172,7 @@ def resolve_episode_word_timings(
         wav_path=wav_path,
         script_text=eff_script,
         words=aligned,
+        wav_fp=pre_fp,
         stats=stats,
         duration=eff_dur,
         repo=asr.REPO,

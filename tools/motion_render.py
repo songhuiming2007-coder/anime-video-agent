@@ -1399,7 +1399,7 @@ def scene_init_scripts(motion: dict[str, Any]) -> list[str]:
     """返回 `open_scene` 在页面脚本之前注入的初始化脚本序列（纯函数：禁令 + 词级查词助手）。"""
     return [
         GUARD_JS.replace("__MOTION__", json.dumps(motion, ensure_ascii=False)),
-        motion_words.MOTION_WORDS_HELPER_JS,
+        motion_words.build_words_helper_js(motion.get("words")),
     ]
 
 

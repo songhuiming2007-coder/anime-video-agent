@@ -27,7 +27,7 @@ description: 为某一段配音写一张程序化动效场景页（HTML，支持
 ## 三、场景页运行时与接口速查
 - 定义全局 `renderFrame(t)`（纯函数，渲染器拦截 `Math.random`/`Date`/`performance.now`/`rAF`/CSS 动画与联网；随机用 `motion.rng(seed)`）。
 - 字体自 `data/fonts/` 加载：`MotionSans`（必需）、`MotionSerif`/`MotionSansRegular`/`MotionMono`（按盘加载）；依赖字体的 `measureText`/离屏贴图须写在 `initScene()` 或 `renderFrame(t)` 首帧，勿写顶层。
-- **`window.MOTION.words`（可选词级时间轴）**：未生成缓存时为空数组 `[]`（既有 `MOTION.sentences` 场景页零破坏）；就绪后提供 `MOTION.findWord(query, occurrence=0)`、`MOTION.wordMs(query, occurrence=0, fallback=null)`、`MOTION.wordSec(query, occurrence=0, fallback=null)`，按 `02-script.md` 原文子串（忽略标点空白与英文大小写）取第 `occurrence` 次出现起点，优先把关键视觉落点卡在关键词出口毫秒点而非机械卡句首（实测 `mlx-whisper` 原始时间戳相对真值约偏早 ~0.34s，以连切 `splice-segN.mp4` 听感为准）。
+- **`window.MOTION.words`（可选词级时间轴）**：未生成缓存时为空数组 `[]`（既有 `MOTION.sentences` 场景页零破坏）；就绪后提供 `MOTION.findWord(query, occurrence=0)`、`MOTION.wordMs(query, occurrence=0, fallback=null)`、`MOTION.wordSec(query, occurrence=0, fallback=null)`，按 `02-script.md` 原文做精确子串匹配（忽略标点空白与英文大小写，并经段内单字繁简映射与 Python `fuzzy=False` 同口径；不做拼音模糊查找，拼音回退仅限 Python 侧 API）取第 `occurrence` 次出现起点，优先把关键视觉落点卡在关键词出口毫秒点而非机械卡句首（实测 `mlx-whisper` 原始时间戳相对真值约偏早 ~0.34s，以连切 `splice-segN.mp4` 听感为准）。
 - **可选动效音效位（`motion/sfx.json`）**：`*-motion.mp4` 保持无声纯视频合约不变；需叠加克制过渡音效时在当期 `motion/sfx.json` 按段声明事件（引用 `config/sfx.local.json` 已登记 `sfx_id`，模板见 `config/sfx.example.json`），`--splice` 连切预览与 06 成片混音会自动做段边界硬校验并压在人声之下混入。
 - **`window.motion`**（`tools/motion/runtime.js`）：`clamp`/`lerp`/`remap`、缓动族、`prog`/`stagger`/`spring`/`impulse`/`rng`/`camera2d`/`makeGrainPattern`。
 - **`window.motionGL`**（`tools/motion/gl.js`）：`createContext`/`compileShader`/`createProgram`/`createFullscreenQuad`/`mat4`（自动补 `preserveDrawingBuffer` 与 `gl.finish()`）。
