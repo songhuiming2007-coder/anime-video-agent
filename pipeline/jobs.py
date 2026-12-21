@@ -577,7 +577,12 @@ class _ScrubbingEcho:
 
     def __init__(self, stream: Any, secrets: list[str]) -> None:
         self._stream = stream
-        self._secrets = secrets
+        if secrets:
+            from pipeline.agent.secret_scrub import build_secret_scrubber
+
+            self._scrubber: Any = build_secret_scrubber(secrets)
+        else:
+            self._scrubber = None
         self._pending = ""
 
     def _out(self, text: str) -> None:
@@ -590,20 +595,14 @@ class _ScrubbingEcho:
             pass
 
     def _held_suffix(self, text: str) -> int:
-        """text 末尾有多长是某个密钥的真前缀（后半截可能还在下一块里）。"""
-        longest = 0
-        for v in self._secrets:
-            for n in range(min(len(v) - 1, len(text)), longest, -1):
-                if text.endswith(v[:n]):
-                    longest = n
-                    break
-        return longest
+        """text 末尾有多长是某个密钥或其编码变体（含混合大小写 Hex/%xx）的真前缀。"""
+        return self._scrubber.held_suffix(text) if self._scrubber is not None else 0
 
     def write(self, text: str) -> None:
-        if not self._secrets:
+        if self._scrubber is None:
             self._out(text)
             return
-        buf = _scrub_text(self._pending + text, self._secrets)
+        buf = self._scrubber.scrub(self._pending + text)
         held = self._held_suffix(buf)
         self._out(buf[: len(buf) - held])
         self._pending = buf[len(buf) - held :]
@@ -614,9 +613,11 @@ class _ScrubbingEcho:
 
 
 def _scrub_text(text: str, secrets: list[str]) -> str:
-    for v in secrets:
-        text = text.replace(v, "[已脱敏]")
-    return text
+    if not text or not secrets:
+        return text
+    from pipeline.agent.secret_scrub import scrub_text_with_secrets
+
+    return scrub_text_with_secrets(text, secrets)
 
 
 def _job_secret_values() -> list[str]:
