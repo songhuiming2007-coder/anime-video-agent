@@ -896,6 +896,7 @@ ENGINEERING_DOCS_FOR_PATH_CHECK = (
     "docs/INDEX.md",
     "docs/dev/DEPENDENCY-SOP.md",
     "docs/dev/STANDARD.md",
+    "docs/dev/STITCH-CONTEXT.md",
 )
 
 

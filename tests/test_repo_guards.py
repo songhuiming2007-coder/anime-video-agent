@@ -500,6 +500,7 @@ def test_active_docs_relative_markdown_links_valid() -> None:
         "docs/WORKFLOW.md",
         "docs/dev/STANDARD.md",
         "docs/dev/DEPENDENCY-SOP.md",
+        "docs/dev/STITCH-CONTEXT.md",
         "docs/dev/postmortems/workflow-history.md",
         "docs/dev/plans/README.md",
         "docs/dev/issues/README.md",

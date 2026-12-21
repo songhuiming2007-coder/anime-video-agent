@@ -1,0 +1,181 @@
+# 定向变异点检工作流（独立于 pr-governance.yml，防止 pull_request_review / labeled 取消正在跑的变异任务）：
+# 仅在代码变更事件（opened / synchronize / reopened / ready_for_review）触发，
+# 按 diff 改动行邻近度（被修改/改坏锚点优先 dist=0）抽检受影响的已登记变异条目。
+
+name: mutation-spot-check
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+concurrency:
+  group: mutation-spot-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  select:
+    name: mutation-spot-check / select
+    runs-on: ubuntu-latest
+    outputs:
+      desktop_vitest_ids: ${{ steps.pick.outputs.desktop_vitest_ids }}
+      python_ids: ${{ steps.pick.outputs.python_ids }}
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/pull/${{ github.event.pull_request.number }}/head
+          fetch-depth: 0
+
+      - name: 反查受影响变异条目（按 diff 邻近度排序）
+        id: pick
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          set -euo pipefail
+          git fetch origin "$BASE_REF"
+          git -c core.quotepath=false diff --no-renames --name-only "origin/$BASE_REF...HEAD" > /tmp/changed_files.txt
+          git -c core.quotepath=false diff "origin/$BASE_REF...HEAD" > /tmp/pr.diff
+          python3 scripts/pr_governance.py select-mutations \
+            --files-from=/tmp/changed_files.txt \
+            --diff=/tmp/pr.diff \
+            --repo-root=. > /tmp/selected_muts.json
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          muts = json.loads(Path("/tmp/selected_muts.json").read_text(encoding="utf-8"))
+          desk_v = muts["desktop_vitest"][:6]
+          py_ids = muts["python"][:3]
+          e2e_skip = muts["desktop_e2e_skipped"]
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"desktop_vitest_ids={' '.join(desk_v)}\n")
+              out.write(f"python_ids={' '.join(py_ids)}\n")
+
+          lines = ["### 定向变异点检选择摘要"]
+          if muts["python"]:
+              lines.append(
+                  f"- Python 变异条目（按邻近度排序，共 {len(muts['python'])} 条，CI 抽检前 {len(py_ids)} 条）：`{', '.join(muts['python'])}`"
+              )
+          if muts["desktop_vitest"]:
+              lines.append(
+                  f"- Desktop 纯 Vitest 变异条目（按邻近度排序，共 {len(muts['desktop_vitest'])} 条，CI 抽检前 {len(desk_v)} 条）：`{', '.join(muts['desktop_vitest'])}`"
+              )
+          if e2e_skip:
+              lines.append(
+                  f"- ⚠️ Desktop Playwright E2E/混合变异条目（CI 不替代真机，合前须本地补跑）：`{', '.join(e2e_skip)}`"
+              )
+          if not (muts["python"] or muts["desktop_vitest"] or e2e_skip):
+              lines.append("- 本 PR 未触及已登记变异矩阵的源码文件，无需跑定向变异抽检。")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as s:
+              s.write("\n".join(lines) + "\n")
+          PY
+
+  desktop:
+    name: mutation-spot-check / desktop
+    needs: select
+    if: needs.select.outputs.desktop_vitest_ids != ''
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/pull/${{ github.event.pull_request.number }}/head
+
+      - name: 装 uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: true
+
+      - name: 装轻量 Python 3.12 环境（供 desktop host 契约测试 spawn）
+        run: |
+          SKIP_ARGS=()
+          while IFS= read -r pkg; do
+            [ -n "$pkg" ] && SKIP_ARGS+=(--no-install-package "$pkg")
+          done < <(uv run --no-project --python 3.12 python -c '
+          import tomllib
+          from pathlib import Path
+          lock = tomllib.loads(Path("uv.lock").read_text(encoding="utf-8"))
+          for p in sorted({
+              p["name"] for p in lock["package"]
+              if p["name"] == "torch" or p["name"].startswith(("nvidia-", "cuda-", "triton"))
+          }):
+              print(p)
+          ')
+          uv sync --frozen --python 3.12 "${SKIP_ARGS[@]}"
+
+      - name: 装 Node.js 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: 装 desktop 依赖
+        working-directory: desktop
+        run: npm ci
+
+      - name: 执行 Desktop Vitest 定向变异点检并严格验真
+        env:
+          MUT_IDS: ${{ needs.select.outputs.desktop_vitest_ids }}
+        run: |
+          read -r -a IDS <<< "$MUT_IDS"
+          (cd desktop && node scripts/verify-mutations.mjs --only "${IDS[@]}" --out /tmp/desktop_mut.json)
+          python3 scripts/pr_governance.py verify-mut-results \
+            --kind desktop \
+            --report /tmp/desktop_mut.json \
+            --expect "${IDS[@]}"
+
+  python:
+    name: mutation-spot-check / python
+    needs: select
+    if: needs.select.outputs.python_ids != ''
+    runs-on: macos-latest
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/pull/${{ github.event.pull_request.number }}/head
+
+      - name: 装 ffmpeg（含 libass）
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          has_libass() {
+            command -v ffmpeg >/dev/null 2>&1 || return 1
+            local probe
+            probe=$(ffmpeg -hide_banner -h filter=ass 2>/dev/null || true)
+            grep -Eq '^[[:space:]]*Filter ass([[:space:]]|$)' <<< "$probe"
+          }
+          if ! has_libass; then
+            brew install ffmpeg-full
+            FFMPEG_BIN="$(brew --prefix ffmpeg-full)/bin"
+            echo "$FFMPEG_BIN" >> "$GITHUB_PATH"
+            export PATH="$FFMPEG_BIN:$PATH"
+          fi
+          has_libass || { echo "FAIL: ffmpeg 缺少 ass 滤镜（libass）" >&2; exit 1; }
+
+      - name: 装 uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: true
+
+      - name: 装 Python 3.12 dev 依赖
+        run: uv sync --frozen --extra dev --python 3.12
+
+      - name: 执行 Python 定向变异点检并严格验真
+        env:
+          MUT_IDS: ${{ needs.select.outputs.python_ids }}
+        run: |
+          read -r -a IDS <<< "$MUT_IDS"
+          uv run --frozen --extra dev --python 3.12 python scripts/verify_mutations.py \
+            --only "${IDS[@]}" --out /tmp/py_mut.json
+          uv run --frozen --extra dev --python 3.12 python scripts/pr_governance.py verify-mut-results \
+            --kind python \
+            --report /tmp/py_mut.json \
+            --expect "${IDS[@]}"

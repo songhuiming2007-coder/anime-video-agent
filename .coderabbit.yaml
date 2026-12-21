@@ -1,0 +1,41 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: "zh-CN"
+
+reviews:
+  # 使用 chill 抑制风格/命名/注释类噪音，防止与云端代理陷入无意义多轮拉锯
+  profile: "chill"
+  # 发现真缺陷时提交正式 Request Changes 阻塞合入；须配合 main Ruleset（单人仓库需维护者进 Bypass list）防止 Bot 替代人工放行
+  request_changes_workflow: true
+  high_level_summary: true
+  collapse_walkthrough: true
+  auto_review:
+    enabled: true
+    drafts: false
+    auto_incremental_review: true
+  path_instructions:
+    - path: "**/*"
+      instructions: |
+        采用对抗性红队审查视角：假设改动代码与测试存在隐蔽缺陷，仅报告会导致运行时故障、契约破坏或假测试的真问题（P0/P1）。
+        严禁报告代码风格、命名偏好、注释增补、文档措辞等主观 nitpick。
+        必须逐项核查四条攻击链：
+        1. 意图与兄弟调用方：修改函数签名或共享逻辑时，核查全仓所有 caller 是否同步更新或明确不受影响；逐个检查边界运算符与 off-by-one。
+        2. 未接线逻辑与死链：新增参数、配置键、协议字段必须追到真实消费点并排除提前 return/默认值饿死路径；删除或改名的标识符不得残留死引用。
+        3. 测试造假：对新增或改动的测试做变异推演（翻转关键 if 或改坏边界值），指认无测试变红的假测试与缺失的红路径用例；禁止 mock ffmpeg/ffprobe 或 ML 模型库。
+        4. 静默吞错：拦截裸 except/catch、吞错返回默认值且调用方无法分辨降级产物的代码。
+        尊重 docs/dev/issues/README.md §三（暂缓与设计边界）及既有静态守卫，不得要求改动刻意保留机制（如 N4 固定 CPUExecutionProvider、numpy<2.5、TG-1 依赖白名单）。
+    - path: "pipeline/**"
+      instructions: |
+        额外核查：导入 HF/ML 库前必须先导入 pipeline.paths；禁止硬编码 /Volumes/ 或 /Users/；禁止绕过 pipeline.ffmpeg_env 直接调用裸 ffmpeg/ffprobe；subprocess(text=True) 须显式声明 encoding="utf-8", errors="replace"；不可破坏五大深模块子包严格分层 DAG 与文件行数棘轮。
+    - path: "desktop/src/**"
+      instructions: |
+        额外核查：严禁引入 desktop/package.json 白名单外依赖（TG-1）；fs 写操作仅限 host/settings.ts（TG-2）；renderer 禁直导 electron/host（TG-3）；审批/发送按钮须维持原生交互与点击闭环（TG-4'/TG-10/VS-8/VS-12）；禁在 button 上使用 aria-selected（VS-13）；颜色走 tokens.css（VS-3）。
+    - path: "{tests/**,desktop/tests/**}"
+      instructions: |
+        严禁删除、跳过或放宽任何既有静态/架构/仓库守卫（含 test_static/test_arch_guards/test_repo_guards/test_docs_invariants/test_desktop_core_isolation/test_tickets_static/test_agent_session_static/test_pr_governance/desktop static guards）；新增守卫必须自带正反例自测。
+
+knowledge_base:
+  code_guidelines:
+    enabled: true
+    filePatterns:
+      - "AGENTS.md"
+      - "docs/dev/STITCH-CONTEXT.md"

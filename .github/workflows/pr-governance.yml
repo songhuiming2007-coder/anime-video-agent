@@ -1,0 +1,346 @@
+# PR 分层治理门禁（轻量快检，仅跑 ubuntu-latest）：
+#   Required Status Check 精确显示名：`pr-governance / policy-and-evidence`
+#   - 风险定级 T0~T3（含中文路径与重命名防穿透）、守卫只紧不松（AST + diff 双校验）、
+#     fail-closed 云端红线（T3 硬拦截、T2 需 stitch-approved、≤8 文件 / ≤350 总增删行、禁跨端混改）、
+#     有效返修/打回超 3 轮熔断（human-takeover 可人工解锁）、Draft PR 证据包豁免；
+#   - 失败时回写/更新固定 PR 评论（<!-- ava-pr-governance -->），并严格校验标签同步退出码；
+#   - 耗时变异点检已拆入独立的 `.github/workflows/mutation-spot-check.yml`，
+#     避免 pull_request_review / labeled 事件取消运行中的 macOS/Ubuntu 变异点检。
+
+name: pr-governance
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, labeled, unlabeled, ready_for_review, converted_to_draft]
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+
+concurrency:
+  group: pr-governance-policy-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+jobs:
+  policy-and-evidence:
+    name: pr-governance / policy-and-evidence
+    runs-on: ubuntu-latest
+
+    steps:
+      # 显式检出 PR head ref：pull_request_review 默认检出 main，不指定 ref 会导致 diff 为空！
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/pull/${{ github.event.pull_request.number }}/head
+          fetch-depth: 0
+
+      - name: 生成 PR 变更列表、精确增删行数、统一 diff 与治理脚本选择
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: |
+          set -euo pipefail
+          git fetch origin "$BASE_REF"
+          git -c core.quotepath=false diff --no-renames --name-only "origin/$BASE_REF...HEAD" > /tmp/changed_files.txt
+          git -c core.quotepath=false diff "origin/$BASE_REF...HEAD" > /tmp/pr.diff
+
+          # 始终从 git diff --numstat 精确计算增删行（pull_request_review 载荷不含 additions/deletions）
+          git -c core.quotepath=false diff --numstat "origin/$BASE_REF...HEAD" | python3 -c '
+          import sys
+          from pathlib import Path
+          add = dele = 0
+          for line in sys.stdin:
+              parts = line.rstrip("\n").split("\t")
+              if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+                  add += int(parts[0])
+                  dele += int(parts[1])
+          Path("/tmp/pr_additions.txt").write_text(str(add), encoding="utf-8")
+          Path("/tmp/pr_deletions.txt").write_text(str(dele), encoding="utf-8")
+          print(f"Computed from numstat: additions={add}, deletions={dele}")
+          '
+
+          # 仅当非 local/* 维护者 PR 触及 scripts/pr_governance.py 时强制跑基准版（防云端自篡改），
+          # 未触及脚本或维护者在 local/* 升级治理脚本时直接跑 HEAD，避免 CLI 演进自卡死。
+          TOUCHES_GOV=$(grep -qx 'scripts/pr_governance.py' /tmp/changed_files.txt && echo "yes" || echo "no")
+          IS_LOCAL_MAINT="no"
+          if [ "${PR_AUTHOR,,}" = "songhuiming2007-coder" ] && [[ "${PR_HEAD_REF,,}" == local/* ]]; then
+            IS_LOCAL_MAINT="yes"
+          fi
+          if [ "$TOUCHES_GOV" = "yes" ] && [ "$IS_LOCAL_MAINT" = "no" ] && git cat-file -e "origin/$BASE_REF:scripts/pr_governance.py" 2>/dev/null; then
+            git show "origin/$BASE_REF:scripts/pr_governance.py" > /tmp/gov_script.py
+            echo "Non-local PR touched scripts/pr_governance.py -> enforcing base-branch script from origin/$BASE_REF"
+          else
+            cp scripts/pr_governance.py /tmp/gov_script.py
+            echo "Using HEAD scripts/pr_governance.py (touches_gov=$TOUCHES_GOV, is_local_maint=$IS_LOCAL_MAINT)"
+          fi
+
+      - name: 统计有效返修/打回轮次并运行治理校验
+        id: gov
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_CREATED_AT: ${{ github.event.pull_request.created_at }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_LABELS_JSON: ${{ toJson(github.event.pull_request.labels.*.name) }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          from datetime import datetime
+          from pathlib import Path
+
+          Path("/tmp/pr_body.md").write_text(os.environ.get("PR_BODY", ""), encoding="utf-8")
+          labels = json.loads(os.environ.get("PR_LABELS_JSON", "[]") or "[]")
+          Path("/tmp/pr_labels.txt").write_text(",".join(labels), encoding="utf-8")
+
+          repo = os.environ["REPO"]
+          pr = os.environ["PR_NUMBER"]
+          created_raw = os.environ.get("PR_CREATED_AT", "")
+
+          def gh_json(endpoint: str) -> tuple[list, bool]:
+              p = subprocess.run(
+                  ["gh", "api", endpoint, "--paginate", "--slurp"],
+                  capture_output=True,
+                  text=True,
+                  encoding="utf-8",
+                  errors="replace",
+              )
+              if p.returncode != 0:
+                  print(f"ERROR: gh api {endpoint} failed ({p.returncode}): {p.stderr.strip()}", file=sys.stderr)
+                  return [], False
+              pages = json.loads(p.stdout or "[]")
+              flat = []
+              for page in pages:
+                  if isinstance(page, list):
+                      flat.extend(page)
+              return flat, True
+
+          reviews, ok_rev = gh_json(f"repos/{repo}/pulls/{pr}/reviews")
+          timeline, ok_tl = gh_json(f"repos/{repo}/issues/{pr}/timeline")
+          if not (ok_rev and ok_tl):
+              raise SystemExit("FATAL: GitHub API 查询 reviews/timeline 失败，拒绝静默归零熔断轮次")
+
+          cr_count = sum(1 for r in reviews if isinstance(r, dict) and r.get("state") == "CHANGES_REQUESTED")
+
+          # 取 PR 最近一次 ready_for_review 时间（从未为 Draft 则回退 created_at），
+          # 且仅统计在首次阻断反馈（CHANGES_REQUESTED / 治理红灯评论）之后的独立推送批次
+          # （同一 60 秒窗口内的连续 commit / rebase 视为 1 轮，避免 Draft WIP 或单次 rebase 误熔断）。
+          def parse_ts(raw: str) -> datetime | None:
+              if not raw:
+                  return None
+              return datetime.fromisoformat(raw.replace("Z", "+00:00"))
+
+          baseline = parse_ts(created_raw)
+          first_feedback_ts: datetime | None = None
+          commit_times: list[datetime] = []
+
+          for ev in timeline:
+              if not isinstance(ev, dict):
+                  continue
+              etype = ev.get("event")
+              if etype == "ready_for_review":
+                  t = parse_ts(str(ev.get("created_at", "")))
+                  if t and (baseline is None or t > baseline):
+                      baseline = t
+              elif etype == "reviewed" and ev.get("state") == "changes_requested":
+                  t = parse_ts(str(ev.get("submitted_at") or ev.get("created_at") or ""))
+                  if t and (first_feedback_ts is None or t < first_feedback_ts):
+                      first_feedback_ts = t
+              elif etype == "commented" and "<!-- ava-pr-governance -->" in str(ev.get("body", "")):
+                  t = parse_ts(str(ev.get("created_at", "")))
+                  if t and (first_feedback_ts is None or t < first_feedback_ts):
+                      first_feedback_ts = t
+              elif etype == "committed":
+                  cdate = str(((ev.get("committer") or {}).get("date") or (ev.get("author") or {}).get("date") or ""))
+                  t = parse_ts(cdate)
+                  if t:
+                      commit_times.append(t)
+
+          post_feedback_batches = 0
+          if first_feedback_ts is not None:
+              cutoff = max(first_feedback_ts, baseline) if baseline else first_feedback_ts
+              after = sorted(t for t in commit_times if t > cutoff)
+              last_batch: datetime | None = None
+              for t in after:
+                  if last_batch is None or (t - last_batch).total_seconds() > 60:
+                      post_feedback_batches += 1
+                      last_batch = t
+
+          rounds = max(cr_count, post_feedback_batches)
+          Path("/tmp/review_rounds.txt").write_text(str(rounds), encoding="utf-8")
+          print(
+              f"Effective revision rounds: max(CHANGES_REQUESTED={cr_count}, "
+              f"post_feedback_push_batches={post_feedback_batches}) = {rounds}"
+          )
+          PY
+
+          REVIEW_ROUNDS="$(cat /tmp/review_rounds.txt)"
+          PR_LABELS="$(cat /tmp/pr_labels.txt)"
+          PR_ADDITIONS="$(cat /tmp/pr_additions.txt)"
+          PR_DELETIONS="$(cat /tmp/pr_deletions.txt)"
+          MERGE_BASE="$(git merge-base "origin/$PR_BASE_REF" HEAD)"
+          DRAFT_FLAG=()
+          if [ "$PR_DRAFT" = "true" ]; then
+            DRAFT_FLAG=(--is-draft)
+          fi
+
+          set +e
+          python3 /tmp/gov_script.py check \
+            --files-from=/tmp/changed_files.txt \
+            --diff=/tmp/pr.diff \
+            --pr-body=/tmp/pr_body.md \
+            --author="$PR_AUTHOR" \
+            --head-ref="$PR_HEAD_REF" \
+            --labels="$PR_LABELS" \
+            --additions="$PR_ADDITIONS" \
+            --deletions="$PR_DELETIONS" \
+            --review-rounds="$REVIEW_ROUNDS" \
+            --base-ref="$MERGE_BASE" \
+            --repo-root=. \
+            --out=/tmp/gov_result.json \
+            "${DRAFT_FLAG[@]}"
+          GOV_RC=$?
+          set -e
+          echo "exit_code=${GOV_RC}" >> "$GITHUB_OUTPUT"
+
+      - name: 同步风险标签并回写固定 PR 反馈评论（同仓 PR 生效，fork PR 安全降级）
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          IS_FORK: ${{ github.event.pull_request.head.repo.fork }}
+        run: |
+          if [ "$IS_FORK" = "true" ]; then
+            echo "Fork PR: skip label & comment write (read-only token)."
+            exit 0
+          fi
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          res_path = Path("/tmp/gov_result.json")
+          if not res_path.is_file():
+              print("WARN: /tmp/gov_result.json missing; skip label/comment sync.", file=sys.stderr)
+              raise SystemExit(0)
+
+          res = json.loads(res_path.read_text(encoding="utf-8"))
+          repo = os.environ["REPO"]
+          pr = os.environ["PR_NUMBER"]
+          target_label = res["effective_label"]
+          marker = "<!-- ava-pr-governance -->"
+
+          colors = {
+              "risk:T0": "0e8a16",
+              "risk:T1": "fbca04",
+              "risk:T2": "d93f0b",
+              "risk:T3": "b60205",
+              "stitch:escalate-local": "5319e7",
+          }
+
+          def run_gh(args: list[str]) -> subprocess.CompletedProcess[str]:
+              p = subprocess.run(
+                  ["gh", *args],
+                  capture_output=True,
+                  text=True,
+                  encoding="utf-8",
+                  errors="replace",
+              )
+              if p.returncode != 0:
+                  print(f"ERROR: gh {' '.join(args)} exited {p.returncode}: {p.stderr.strip()}", file=sys.stderr)
+                  raise SystemExit(p.returncode)
+              return p
+
+          def ensure_label(name: str) -> None:
+              run_gh(["label", "create", name, "--repo", repo, "--color", colors.get(name, "ededed"), "--force"])
+
+          ensure_label(target_label)
+          cur_labels_proc = run_gh(["pr", "view", pr, "--repo", repo, "--json", "labels", "--jq", "[.labels[].name]"])
+          cur_labels = set(json.loads(cur_labels_proc.stdout or "[]"))
+          for stale in ("risk:T0", "risk:T1", "risk:T2", "risk:T3"):
+              if stale != target_label and stale in cur_labels:
+                  run_gh(["pr", "edit", pr, "--repo", repo, "--remove-label", stale])
+          if target_label not in cur_labels:
+              run_gh(["pr", "edit", pr, "--repo", repo, "--add-label", target_label])
+
+          if res.get("escalate_local") and "stitch:escalate-local" not in cur_labels:
+              ensure_label("stitch:escalate-local")
+              run_gh(["pr", "edit", pr, "--repo", repo, "--add-label", "stitch:escalate-local"])
+
+          comments_proc = run_gh(["api", f"repos/{repo}/issues/{pr}/comments", "--paginate", "--slurp"])
+          existing_id = None
+          for page in json.loads(comments_proc.stdout or "[]"):
+              if not isinstance(page, list):
+                  continue
+              for c in page:
+                  if isinstance(c, dict) and marker in str(c.get("body", "")):
+                      existing_id = c.get("id")
+
+          if not res["ok"]:
+              lines = [
+                  marker,
+                  f"### ❌ PR 治理门禁未通过（`{target_label}` | cloud=`{res['is_cloud']}`）",
+                  "",
+                  "**阻断项**：",
+                  *(f"- {e}" for e in res["errors"]),
+                  "",
+                  "若缺失五段证据包，请按 `.github/pull_request_template.md` 或 `docs/dev/STITCH-CONTEXT.md` 补全 PR 正文后重新触发校验。",
+              ]
+              body = "\n".join(lines)
+              if existing_id:
+                  run_gh(["api", "-X", "PATCH", f"repos/{repo}/issues/comments/{existing_id}", "-f", f"body={body}"])
+              else:
+                  run_gh(["api", "-X", "POST", f"repos/{repo}/issues/{pr}/comments", "-f", f"body={body}"])
+          elif existing_id:
+              body = f"{marker}\n### ✅ PR 治理门禁已通过（`{target_label}`）"
+              run_gh(["api", "-X", "PATCH", f"repos/{repo}/issues/comments/{existing_id}", "-f", f"body={body}"])
+          PY
+
+      - name: 写入治理门禁 Job Summary
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          gov_path = Path("/tmp/gov_result.json")
+          gov = (
+              json.loads(gov_path.read_text(encoding="utf-8"))
+              if gov_path.is_file()
+              else {"is_cloud": True, "is_draft": False, "effective_label": "risk:T3", "ok": False, "errors": ["治理脚本未生成结果文件"], "warnings": []}
+          )
+          lines = [
+              "### PR 治理门禁摘要",
+              f"- 云端红线模式：`{gov['is_cloud']}` | Draft：`{gov.get('is_draft', False)}` | 有效风险分级：**`{gov['effective_label']}`** | 通过：`{gov['ok']}`",
+          ]
+          if gov["errors"]:
+              lines.append("- **阻断项**：")
+              lines.extend(f"  - {e}" for e in gov["errors"])
+          if gov["warnings"]:
+              lines.append("- **提醒项**：")
+              lines.extend(f"  - {w}" for w in gov["warnings"])
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as s:
+              s.write("\n".join(lines) + "\n")
+          PY
+
+      - name: 结算门禁退出码
+        run: |
+          if [ "${{ steps.gov.outputs.exit_code }}" != "0" ]; then
+            echo "PR governance check failed. See JSON output, PR comment, and Job Summary." >&2
+            exit 1
+          fi

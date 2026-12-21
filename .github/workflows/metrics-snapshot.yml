@@ -1,0 +1,80 @@
+# 仓库离线工程健康快照（周度与 main 合后巡检面板）：
+# 产出 metrics.json Artifact 与 Job Summary，供人工每周挑题并转为 `stitch-ready` Issue。
+# 注意：在未接入外部 MCP / 公开 JSON 消费桥前，本工作流不构成 Stitch Loop 自动 Reflect 消费端。
+
+name: metrics-snapshot
+
+on:
+  push:
+    branches: ["main"]
+  schedule:
+    # 每周一 02:00 UTC（北京时间 10:00）
+    - cron: "0 2 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  snapshot:
+    name: repo-metrics / snapshot
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 装 uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: true
+
+      - name: 使用 uv.lock 钉死版本运行 ruff 并生成离线工程健康指标快照
+        run: |
+          set -euo pipefail
+          RUFF_VER=$(python3 -c '
+          import tomllib
+          from pathlib import Path
+          lock = tomllib.loads(Path("uv.lock").read_text(encoding="utf-8"))
+          vers = [p["version"] for p in lock["package"] if p["name"] == "ruff"]
+          assert len(vers) == 1, f"uv.lock ruff version unexpected: {vers}"
+          print(vers[0])
+          ')
+          echo "Using locked ruff==${RUFF_VER}"
+          uv run --no-project --with "ruff==${RUFF_VER}" python scripts/repo_metrics.py --out metrics.json
+          cat metrics.json
+
+      - name: 输出关键指标到 Job Summary
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          m = json.loads(Path("metrics.json").read_text(encoding="utf-8"))
+          u = m["subprocess_utf8_gaps"]
+          r = m["ruff_backlog"]
+          py_r = m["python_line_ratchet"]
+          ts_r = m["desktop_line_ratchet"]
+          lines = [
+              "### AVA 离线工程健康快照（人工挑题面板）",
+              f"- 生成时间：`{m['generated_at_utc']}`",
+              f"- `subprocess(text=True)` 缺 UTF-8/replace：全仓 **{u['total']}** 处 | 云端安全（T0/T1）**{u['cloud_safe_total']}** 处",
+              f"- Ruff 缺陷积压（F401/B904/B007）：available=`{r.get('available')}` | total=**{r.get('total')}**（`{r.get('by_rule')}`）",
+              f"- Python 行数棘轮：**{py_r['over_limit_files']}** 文件超限（累计 **{py_r['total_excess_lines']}** 行），云端安全候选 `{len(py_r['cloud_safe_nearest'])}` 个",
+              f"- Desktop 行数棘轮：**{ts_r['over_limit_files']}** 文件超限（累计 **{ts_r['total_excess_lines']}** 行），云端安全候选 `{len(ts_r['cloud_safe_nearest'])}` 个",
+              f"- Desktop 未覆纯函数模块（T0/T1 含运行时导出）：**{len(m['untested_desktop_pure_modules'])}** 个",
+              f"- `AGENTS.md` 行数预算：**{m['agents_md_budget']['lines']} / {m['agents_md_budget']['max_lines']}**",
+              f"- 公开 Issues：`{m['public_issues_summary']}`",
+          ]
+          summary_path = Path(os.environ["GITHUB_STEP_SUMMARY"])
+          summary_path.parent.mkdir(parents=True, exist_ok=True)
+          with summary_path.open("a", encoding="utf-8") as f:
+              f.write("\n".join(lines) + "\n")
+          PY
+
+      - name: 上传 metrics.json Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ava-repo-metrics
+          path: metrics.json
+          retention-days: 90
