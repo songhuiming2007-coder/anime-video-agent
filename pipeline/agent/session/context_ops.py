@@ -637,7 +637,7 @@ class SessionContextOps:
                 root=root,
                 timeout=cp.COMPACT_TIMEOUT_S,
                 scope=effective_scope,
-                purpose=purpose,
+                purpose="light",
             )
         except KeyboardInterrupt:
             if not manual:

@@ -1934,6 +1934,10 @@ def _run_command(
         writer.send({"t": "command_result", "name": "scope", "ok": True,
                      "text": "已切回自动推导" if value is None else f"已切换到 {value} scope",
                      **({"rid": rid} if rid else {})})
+        target_ep = ep_dir if ep_dir is not None else host.ep_dir
+        if target_ep is not None and host.session_kind != "project":
+            from pipeline.status import inspect_episode
+            _send_model_config(writer, host, target_ep, inspect_episode(target_ep))
         return
     session = host.session(persist=False, scope_mode="creative")
     try:
@@ -1980,6 +1984,8 @@ def _session_scope(host, ep_dir, status) -> str:
         return "idea"
     if host.session_kind == "project":
         return "project"
+    if getattr(host, "scope_override", None):
+        return str(host.scope_override)
     return _scope_of(status) if status is not None else "creative"
 
 

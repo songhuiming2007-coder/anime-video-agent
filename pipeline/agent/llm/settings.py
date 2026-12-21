@@ -157,13 +157,18 @@ WRAPUP_INSTRUCTION = (
     "不要假装已完成未完成的步骤。"
 )
 
-# 模型按用途分层（Spec 7 §2.7）：档位由调用所在的 scope 查表决定，**不看内容**。
-PURPOSES = ("reasoning", "light")
+# 模型按用途分层（ADR-0023 + M3 认知模态分工）：档位由调用所在的 scope / 调用点查表写死，**不看内容**。
+PURPOSES = ("reasoning", "writing", "visual_motion", "light")
+
+# 认知模态专档（writing / visual_motion）未单配时先回落到通用强档 reasoning，再回落到单一 model；
+# light（及未登记用途名）直接回落到单一 model，保证仅配 reasoning 的旧配置不会把轻量请求静默升级成强模型。
+_REASONING_FALLBACK_PURPOSES: frozenset[str] = frozenset({"writing", "visual_motion"})
 
 SCOPE_PURPOSE: dict[str, str] = {
-    "idea": "reasoning",
-    "creative": "reasoning",
-    "asset": "reasoning",
+    "idea": "writing",
+    "creative": "writing",
+    "asset": "visual_motion",
+    "project": "reasoning",
     "pipeline": "light",
 }
 
@@ -380,28 +385,40 @@ class LLMConfig:
         return self.endpoint_for(None)
 
     def model_for(self, purpose: str | None) -> str:
-        """purpose=None 或该档未配置 → 回落到单一 model。"""
+        """用途 → 模型名（向后兼容旧两档/单模型配置）。
+
+        - `purpose=None` → 单一 `model`；
+        - `writing` / `visual_motion` → `models[purpose]` → `models["reasoning"]` → `model`；
+        - `reasoning` / `light` / 其余未登记用途 → `models[purpose]` → `model`。
+        """
         if purpose is None:
             return self.model
-        return self.models.get(purpose) or self.model
+        direct = (self.models.get(purpose) or "").strip()
+        if direct:
+            return direct
+        if purpose in _REASONING_FALLBACK_PURPOSES:
+            reasoning = (self.models.get("reasoning") or "").strip()
+            if reasoning:
+                return reasoning
+        return self.model
 
     @property
     def tiering_active(self) -> bool:
-        """只有两档真的配成不同模型时才算分档生效。"""
-        return self.model_for("reasoning") != self.model_for("light")
+        """任两档解析出的实际模型不同即算分档生效（不再局限于 reasoning != light）。"""
+        return len({self.model_for(p) for p in PURPOSES}) > 1
 
 def _parse_models(data: dict[str, Any], cfg_file: Path) -> dict[str, str]:
-    """解析 models 段（Spec 7 §2.7 回落表）：非法即**整段作废**，不半信半疑。"""
+    """解析 models 段（ADR-0023 / Spec 7 §2.7 回落表）：非法即**整段作废**，不半信半疑。"""
     raw = data.get("models")
     if raw is None:
         return {}
     if not isinstance(raw, dict):
-        _warn_once(cfg_file, "models-shape", "models 段不是对象，整段作废，两档都回落到 model")
+        _warn_once(cfg_file, "models-shape", "models 段不是对象，整段作废，全部用途都回落到 model")
         return {}
     if set(raw) - set(PURPOSES) or any(not isinstance(v, str) for v in raw.values()):
         _warn_once(
             cfg_file, "models-keys",
-            f"models 段含未知键或非字符串值，整段作废，两档都回落到 model（合法键: {list(PURPOSES)}）",
+            f"models 段含未知键或非字符串值，整段作废，全部用途都回落到 model（合法键: {list(PURPOSES)}）",
         )
         return {}
     parsed: dict[str, str] = {}

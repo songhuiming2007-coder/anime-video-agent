@@ -38,6 +38,13 @@ EFFORT_LABELS = {
     "high": "高", "xhigh": "超高", "auto": "自动", "max": "最大",
 }
 RESET_WORD = "default"
+RESET_WORDS = frozenset({RESET_WORD, "reset"})
+PURPOSE_LABELS: dict[str, str] = {
+    "reasoning": "通用推理",
+    "writing": "文案叙事",
+    "visual_motion": "视觉动效",
+    "light": "轻量任务",
+}
 MODELS_TIMEOUT_S = 10
 PROBE_MODELS_TIMEOUT_S = 6.5
 
@@ -62,8 +69,8 @@ class Override:
 def effective_config(cfg: LLMConfig | None, override: Override, *, root: Path | None = None) -> LLMConfig | None:
     """默认配置 + 本会话设置 → 实际使用的配置。
 
-    换模型时把分档表清空：推理档与轻量档都用这个模型（会话里说「用 kimi-k3」就是全用它，
-    不让起标题、压缩之类的轻量请求悄悄留在旧模型上）。
+    换模型时把分档表清空：全部用途都用这个模型（会话里说「用 kimi-k3」就是全用它，
+    不让起标题、压缩、动效、文案等请求悄悄回退或留在旧模型上）。
     D170：有效模型带已登录 `<provider>/` 前缀时，经统一路由守卫切至对应服务商，不劫持 env 直连与多厂商网关。
     """
     from pipeline.agent import auth
@@ -113,6 +120,39 @@ def effective_config(cfg: LLMConfig | None, override: Override, *, root: Path | 
             root=root,
         )
     return out
+
+
+def purpose_label(purpose: str | None) -> str | None:
+    """用途键 → 可读中文标签（如 `writing（文案叙事）`）；未传用途返回 None。"""
+    if not purpose:
+        return None
+    zh = PURPOSE_LABELS.get(purpose)
+    return f"{purpose}（{zh}）" if zh else purpose
+
+
+def describe_tier_status(
+    cfg: LLMConfig | None,
+    override: Override,
+    purpose: str | None,
+) -> str | None:
+    """格式化当前用途档位与多模态分档状态（供 `/model` 回显，不改变 `describe` 协议帧四键）。"""
+    from pipeline.agent.llm import PURPOSES
+
+    plabel = purpose_label(purpose)
+    has_tiering = cfg is not None and cfg.tiering_active
+    if override.model is not None:
+        if has_tiering:
+            prefix = f"当前用途：{plabel} · " if plabel else ""
+            return f"{prefix}多用途分档已暂停（本会话钉死单一模型，/model {RESET_WORD} 可恢复分档）"
+        return f"当前用途：{plabel} · 本会话钉死单一模型" if plabel else None
+    if has_tiering:
+        assert cfg is not None
+        tier_summary = " / ".join(f"{p}={cfg.model_for(p)}" for p in PURPOSES)
+        prefix = f"当前用途：{plabel} · " if plabel else ""
+        return f"{prefix}多用途分档生效（{tier_summary}）"
+    if plabel and cfg is not None:
+        return f"当前用途：{plabel} · 未启用分档（全用途共用 {cfg.model_for(purpose)}）"
+    return None
 
 
 def describe(cfg: LLMConfig | None, override: Override, purpose: str | None) -> dict[str, Any]:
@@ -415,11 +455,11 @@ def _window_entry(model: str | None, root: Path | None = None):
 
 
 def validate_effort(value: str | None) -> str | None:
-    """D168：规范化推理强度：None / "" / "default" → None；"off" → "none"；非法名抛 ModelSwitchError。"""
+    """D168：规范化推理强度：None / "" / "default" / "reset" → None；"off" → "none"；非法名抛 ModelSwitchError。"""
     if value is None:
         return None
     v = value.strip().lower()
-    if not v or v == RESET_WORD:
+    if not v or v in RESET_WORDS:
         return None
     if v == "off":
         v = "none"
@@ -906,7 +946,11 @@ def run_command(
                 cur_line = "当前模型：未设置（默认配置不可用）"
             filtered = [m for m in available if not query or query in m.lower()] if query else available
             header = f"匹配「{arg[1:].strip()}」的模型（{len(filtered)} / {len(available)}）：" if query else "可用模型："
-            lines = [cur_line, header]
+            lines = [cur_line]
+            tier_line = describe_tier_status(cfg if cfg is not None else eff_cfg, override, purpose)
+            if tier_line:
+                lines.append(tier_line)
+            lines.append(header)
             grouped: dict[str, tuple[str, list[str]]] = {}
             for m in filtered:
                 meta = sources.get(m, {})
@@ -923,13 +967,17 @@ def run_command(
                     n_eff = len(supported_efforts(m))
                     eff_tag = f"（{n_eff}档推理）" if n_eff else ""
                     lines.append(f"    {'●' if m == info['model'] else '○'} {m}{eff_tag}")
-            lines.append("切换：/model <名>；搜索：/model ?<关键词>；恢复默认：/model default（只影响本会话）")
+            lines.append(f"切换：/model <名>；搜索：/model ?<关键词>；恢复默认/分档：/model {RESET_WORD}（或 /model reset，只影响本会话）")
             return override, "\n".join(lines)
-        if arg == RESET_WORD:
+        if arg.lower() in RESET_WORDS:
             new = replace(override, model=None)
             default_model = describe(cfg, new, purpose)["model"]
             if default_model is None:
                 return new, "已恢复默认模型（当前默认配置不可用）"
+            if cfg is not None and cfg.tiering_active:
+                plabel = purpose_label(purpose)
+                purpose_note = f"，当前用途 {plabel}" if plabel else ""
+                return new, f"已恢复默认模型：{default_model}（本会话，已恢复多用途分档{purpose_note}）"
             return new, f"已恢复默认模型：{default_model}（本会话）"
         if cfg is None:
             from pipeline.agent import auth
@@ -952,7 +1000,10 @@ def run_command(
         else:
             name = check_model(arg, models_fetcher(cfg))
         new = replace(override, model=name)
-        text = f"本会话已切换到 {name}（下一轮起生效；新会话仍用默认模型）"
+        if cfg is not None and cfg.tiering_active:
+            text = f"本会话已切换到 {name}（已暂停多用途分档，全部用途均用该模型；下一轮起生效；/model {RESET_WORD} 可恢复分档）"
+        else:
+            text = f"本会话已切换到 {name}（下一轮起生效；新会话仍用默认模型）"
         if last_warn:
             text += f"\n{last_warn}"
         if override.reasoning_effort and override.reasoning_effort not in supported_efforts(name):
@@ -972,7 +1023,7 @@ def run_command(
                 f"当前推理强度：{_effort_text(cur_eff, info['effort_source'])}\n"
                 f"可选：{levels}\n切换：/thinking <档|off>；恢复默认：/thinking default（只影响本会话）"
             )
-        if arg == RESET_WORD:
+        if arg.lower() in RESET_WORDS:
             new = replace(override, reasoning_effort=None)
             after = describe(eff_cfg, new, purpose)
             return new, f"已恢复默认推理强度：{_effort_text(after['reasoning_effort'], after['effort_source'])}"

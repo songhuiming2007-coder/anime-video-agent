@@ -84,7 +84,7 @@ def _fake_llm(monkeypatch, content: str) -> list[list[dict]]:
 
     def fake_chat(messages, tools=None, **kwargs):
         sent.append(messages)
-        assert kwargs.get("purpose") == "adversarial" and kwargs.get("timeout") == fr.LLM_TIMEOUT_S
+        assert kwargs.get("purpose") == "reasoning" and kwargs.get("timeout") == fr.LLM_TIMEOUT_S
         return {"role": "assistant", "content": content}
 
     monkeypatch.setattr(llm_mod, "chat_complete", fake_chat)
