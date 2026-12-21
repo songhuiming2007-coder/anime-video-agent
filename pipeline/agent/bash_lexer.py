@@ -628,9 +628,15 @@ def extract_substitutions_with_kind(command: str) -> list[tuple[str, bool]]:
         if ch == "$" and i + 1 < n and command[i + 1] == "(":
             if i + 2 < n and command[i + 2] == "(":
                 sl, nxt_i, unclosed = _consume_balanced(command, i, "(", ")")
-                arith_inner = sl[3:] if unclosed else sl[3:-2]
-                if arith_inner.strip():
-                    out.extend(extract_substitutions_with_kind(arith_inner))
+                _, arith_end, arith_unclosed = _consume_balanced(command, i + 1, "(", ")")
+                if not unclosed and not arith_unclosed and arith_end == nxt_i - 1:
+                    arith_inner = sl[3:-2]
+                    if arith_inner.strip():
+                        out.extend(extract_substitutions_with_kind(arith_inner))
+                else:
+                    inner = sl[2:] if unclosed else sl[2:-1]
+                    if inner.strip():
+                        out.append((inner, False))
                 i = nxt_i
                 continue
             sl, nxt_i, unclosed = _consume_balanced(command, i, "(", ")")
@@ -852,36 +858,46 @@ def echo_pipe_payload(base: str, rest_toks: list[ShellToken]) -> str | None:
     return text
 
 
+_SUBSHELL_VALUE_FLAGS = frozenset({"-o", "+o", "-O", "+O", "--rcfile", "--init-file"})
+_NODE_INLINE_FLAGS = frozenset({"-e", "--eval", "-p", "--print", "-pe", "-ep"})
 _NODE_VALUE_FLAGS = frozenset({"-r", "--require", "--import", "--loader", "--conditions", "-C", "--env-file"})
 _RUBY_VALUE_FLAGS = frozenset({"-I", "-r", "-C", "-F", "-K", "-E"})
 
 
 def subshell_c_script(rest: list[str]) -> str | None:
-    """提取 `sh/bash [-lc] <script>` 或粘连 `sh -c\"<script>\"` 的嵌套脚本。"""
+    """提取 `sh/bash [-ce/-cl/-O opt/+e/--rcfile f] -c <script>` 或粘连 `sh -c\"<script>\"` 的嵌套脚本。"""
+    saw_c = False
+    attached_fallback: str | None = None
     j = 0
-    while j < len(rest):
+    n = len(rest)
+    while j < n:
         a = rest[j]
         if a == "--":
-            return None
-        if a in ("-o", "+o"):
+            j += 1
+            break
+        if a in _SUBSHELL_VALUE_FLAGS:
             j += 2
             continue
         if a.startswith("--"):
             j += 1
             continue
-        if a.startswith("-"):
+        if a.startswith("+") and len(a) > 1:
+            j += 2 if a[-1] in ("o", "O") else 1
+            continue
+        if a.startswith("-") and len(a) > 1:
             c_pos = a.find("c", 1)
             if c_pos != -1:
                 attached = a[c_pos + 1 :]
-                if attached:
+                if attached and not attached.isalpha():
                     return attached
-                idx = j + 1
-                if idx < len(rest) and rest[idx] == "--":
-                    idx += 1
-                return rest[idx] if idx < len(rest) else None
-            j += 1
+                saw_c = True
+                if attached:
+                    attached_fallback = attached
+            j += 2 if a[-1] in ("o", "O") else 1
             continue
         break
+    if saw_c:
+        return rest[j] if j < n else attached_fallback
     return None
 
 
@@ -920,7 +936,7 @@ def node_inline_codes(args: list[str]) -> list[str]:
         a = args[i]
         if a == "--":
             break
-        if a in ("-e", "--eval", "-p", "--print") and i + 1 < len(args):
+        if a in _NODE_INLINE_FLAGS and i + 1 < len(args):
             codes.append(args[i + 1])
             i += 2
             continue
@@ -931,7 +947,7 @@ def node_inline_codes(args: list[str]) -> list[str]:
 
 
 def node_runs_stdin(args: list[str]) -> bool:
-    """判断 `node [opts]` 是否从 stdin 执行代码（排除 `-e`/`--eval`/`-p`/`--print`/脚本文件，保留 `node` 与 `node -`）。"""
+    """判断 `node [opts]` 是否从 stdin 执行代码（排除 `-e`/`--eval`/`-p`/`--print`/`-pe`/`-ep`/脚本文件）。"""
     i = 0
     n = len(args)
     while i < n:
@@ -940,7 +956,7 @@ def node_runs_stdin(args: list[str]) -> bool:
             return True
         if a == "--":
             return i + 1 >= n
-        if a in ("-e", "--eval", "-p", "--print") or a.startswith(("--eval=", "--print=")):
+        if a in _NODE_INLINE_FLAGS or a.startswith(("--eval=", "--print=")):
             return False
         if a in _NODE_VALUE_FLAGS:
             i += 2
