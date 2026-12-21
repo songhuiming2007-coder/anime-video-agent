@@ -1328,6 +1328,73 @@ def test_bgm_directory_and_parent_symlink_escape_rejected(
     assert not out4["ok"] and "越界" in out4["error"], out4
 
 
+def test_bgm_external_drive_data_symlink_supported_while_blocking_escapes(
+    tmp_path: Path,
+    sample_media_templates: dict[str, Path],
+) -> None:
+    """官方外置盘布局 `<repo>/data -> /Volumes/.../anime-video-data` 下 BGM 必须全链路可用，且仍阻断子目录软链逃逸与自指循环。"""
+    ext_data = tmp_path / "ext_volume_data"
+    track_path = _copy_tpl(sample_media_templates["wav_3s"], ext_data / "library" / "bgm" / "track.wav")
+    _copy_tpl(sample_media_templates["wav_3s"], ext_data / "voice" / "secret_voice.wav")
+
+    repo_ext = make_agent_root(tmp_path / "repo_ext_data", "https://generativelanguage.googleapis.com/v1beta")
+    (repo_ext / "data").symlink_to(ext_data)
+
+    # 1) 外置盘 data/library/bgm/track.wav 经 inspect_media 与 attach_media 均须成功
+    out_ok = _inspect(repo_ext, None, {"path": "track.wav", "area": "bgm"})
+    assert out_ok["ok"], out_ok
+    assert out_ok["result"]["path"] == "data/library/bgm/track.wav"
+    tmsg = llm_mod._tool_message({"id": "ext_bgm_1"}, out_ok)
+    projected = media.attach_media([{"role": "user", "content": "听外置盘 BGM"}, _call_media("ext_bgm_1"), tmsg])
+    parts = _media_parts(projected[-1])
+    assert len(parts) == 1 and base64.b64decode(parts[0]["data"]) == track_path.read_bytes()
+
+    # 2) 外置盘内 library/bgm -> 仓外目录：拒绝
+    outside_dir = tmp_path / "outside_ext_bgm"
+    _copy_tpl(sample_media_templates["wav_3s"], outside_dir / "leak.wav")
+    ext_esc1 = tmp_path / "ext_data_esc1"
+    (ext_esc1 / "library").mkdir(parents=True, exist_ok=True)
+    (ext_esc1 / "library" / "bgm").symlink_to(outside_dir)
+    repo_e1 = make_agent_root(tmp_path / "repo_ext_e1", "https://generativelanguage.googleapis.com/v1beta")
+    (repo_e1 / "data").symlink_to(ext_esc1)
+    out_e1 = _inspect(repo_e1, None, {"path": "leak.wav", "area": "bgm"})
+    assert not out_e1["ok"] and "越界" in out_e1["error"], out_e1
+
+    # 3) 外置盘内 library/bgm -> ext_data/voice（横向越界出 library/）：拒绝
+    ext_esc2 = tmp_path / "ext_data_esc2"
+    _copy_tpl(sample_media_templates["wav_3s"], ext_esc2 / "voice" / "actor.wav")
+    (ext_esc2 / "library").mkdir(parents=True, exist_ok=True)
+    (ext_esc2 / "library" / "bgm").symlink_to(ext_esc2 / "voice")
+    repo_e2 = make_agent_root(tmp_path / "repo_ext_e2", "https://generativelanguage.googleapis.com/v1beta")
+    (repo_e2 / "data").symlink_to(ext_esc2)
+    out_e2 = _inspect(repo_e2, None, {"path": "actor.wav", "area": "bgm"})
+    assert not out_e2["ok"] and "越界" in out_e2["error"], out_e2
+
+    # 4) 外置盘内 library -> 仓外目录：拒绝
+    outside_lib = tmp_path / "outside_ext_lib"
+    _copy_tpl(sample_media_templates["wav_3s"], outside_lib / "bgm" / "leak.wav")
+    ext_esc3 = tmp_path / "ext_data_esc3"
+    ext_esc3.mkdir(parents=True, exist_ok=True)
+    (ext_esc3 / "library").symlink_to(outside_lib)
+    repo_e3 = make_agent_root(tmp_path / "repo_ext_e3", "https://generativelanguage.googleapis.com/v1beta")
+    (repo_e3 / "data").symlink_to(ext_esc3)
+    out_e3 = _inspect(repo_e3, None, {"path": "leak.wav", "area": "bgm"})
+    assert not out_e3["ok"] and "越界" in out_e3["error"], out_e3
+
+    # 5) 自指循环 `<repo>/data -> <repo>`：拒绝
+    repo_loop = make_agent_root(tmp_path / "repo_data_self", "https://generativelanguage.googleapis.com/v1beta")
+    _copy_tpl(sample_media_templates["wav_3s"], repo_loop / "library" / "bgm" / "loop.wav")
+    (repo_loop / "data").symlink_to(repo_loop)
+    out_loop = _inspect(repo_loop, None, {"path": "loop.wav", "area": "bgm"})
+    assert not out_loop["ok"] and "越界" in out_loop["error"], out_loop
+
+    # 6) 外置盘未挂载（悬空 `<repo>/data` 软链）：报不存在而非崩溃
+    repo_dangling = make_agent_root(tmp_path / "repo_dangling", "https://generativelanguage.googleapis.com/v1beta")
+    (repo_dangling / "data").symlink_to(tmp_path / "unmounted_volume_missing")
+    out_dangling = _inspect(repo_dangling, None, {"path": "track.wav", "area": "bgm"})
+    assert not out_dangling["ok"] and "不存在" in out_dangling["error"], out_dangling
+
+
 def test_toctou_mutation_during_inspect_and_symlink_swap_before_attach(
     ep_repo: tuple[Path, Path],
     sample_media_templates: dict[str, Path],

@@ -390,33 +390,65 @@ def plan_media_window(
     return MediaWindow(start_s=start_r, duration_s=dur_r, end_s=end_r, is_subwindow=is_subwindow)
 
 
-def _validate_bgm_root(repo_root: Path, raw: str) -> tuple[Path, Path]:
-    """校验 `data/library/bgm` 及其各级父目录无逃逸出仓库根的软链，返回 `(bgm_resolved, repo_resolved)`。"""
+def _validate_bgm_root(repo_root: Path, raw: str) -> tuple[Path, Path, Path]:
+    """校验曲库根 `data/library/bgm`：允许单一外置盘挂载软链 `data/`，严禁 `library/` 或 `bgm/` 软链逃逸。
+
+    返回 `(bgm_resolved, data_resolved, repo_resolved)`。
+    """
     try:
         repo_resolved = repo_root.resolve()
     except (OSError, RuntimeError) as exc:
         raise ValueError(f"仓库根目录解析失败: {exc}") from exc
 
-    cur = repo_root
-    for part in ("data", "library", "bgm"):
-        cur = cur / part
-        if cur.is_symlink():
-            try:
-                link_resolved = cur.resolve()
-            except (OSError, RuntimeError) as exc:
-                raise ValueError(f"曲库路径解析失败（可能存在循环软链）: {raw}（{exc}）") from exc
-            if link_resolved == repo_resolved or not link_resolved.is_relative_to(repo_resolved):
-                raise PermissionError(f"越界被拒（曲库目录软链逃逸仓库根）: {raw}")
-
-    if not cur.is_dir():
-        raise FileNotFoundError("曲库目录不存在: data/library/bgm/")
+    # 允许操作者将唯一存储根 `<repo>/data` 软链到外置盘（匹配 paths.require_data_at），仅拦截自指循环与悬空/缺失
+    data_dir = repo_root / "data"
     try:
-        bgm_resolved = cur.resolve()
+        data_resolved = data_dir.resolve()
     except (OSError, RuntimeError) as exc:
         raise ValueError(f"曲库路径解析失败（可能存在循环软链）: {raw}（{exc}）") from exc
-    if bgm_resolved == repo_resolved or not bgm_resolved.is_relative_to(repo_resolved):
-        raise PermissionError(f"越界被拒（曲库目录 resolve 后不在仓库根内）: {raw}")
-    return bgm_resolved, repo_resolved
+    if data_resolved == repo_resolved:
+        raise PermissionError(f"越界被拒（data 目录指向仓库根目录自身）: {raw}")
+    if not data_dir.is_dir():
+        raise FileNotFoundError("曲库目录不存在: data/library/bgm/")
+
+    library_path = data_resolved / "library"
+    if library_path.is_symlink():
+        try:
+            lib_link = library_path.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise ValueError(f"曲库路径解析失败（可能存在循环软链）: {raw}（{exc}）") from exc
+        if lib_link == data_resolved or not lib_link.is_relative_to(data_resolved):
+            raise PermissionError(f"越界被拒（曲库父目录 library 软链逃逸 data 根）: {raw}")
+    if not library_path.is_dir():
+        raise FileNotFoundError("曲库目录不存在: data/library/bgm/")
+    try:
+        library_resolved = library_path.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"曲库路径解析失败（可能存在循环软链）: {raw}（{exc}）") from exc
+    if library_resolved == data_resolved or not library_resolved.is_relative_to(data_resolved):
+        raise PermissionError(f"越界被拒（曲库父目录 library resolve 后不在 data 根内）: {raw}")
+
+    bgm_path = library_resolved / "bgm"
+    if bgm_path.is_symlink():
+        try:
+            bgm_link = bgm_path.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise ValueError(f"曲库路径解析失败（可能存在循环软链）: {raw}（{exc}）") from exc
+        if bgm_link == library_resolved or not bgm_link.is_relative_to(library_resolved):
+            raise PermissionError(f"越界被拒（曲库目录 bgm 软链逃逸 data/library/）: {raw}")
+    if not bgm_path.is_dir():
+        raise FileNotFoundError("曲库目录不存在: data/library/bgm/")
+    try:
+        bgm_resolved = bgm_path.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"曲库路径解析失败（可能存在循环软链）: {raw}（{exc}）") from exc
+    if (
+        bgm_resolved == library_resolved
+        or not bgm_resolved.is_relative_to(library_resolved)
+        or not bgm_resolved.is_relative_to(data_resolved)
+    ):
+        raise PermissionError(f"越界被拒（曲库目录 resolve 后不在 data/library/ 内）: {raw}")
+    return bgm_resolved, data_resolved, repo_resolved
 
 
 def _resolve_media_path(raw: str, area: str, ctx: Any) -> _ResolvedMedia:
@@ -456,12 +488,12 @@ def _resolve_media_path(raw: str, area: str, ctx: Any) -> _ResolvedMedia:
         allowed_suffixes = ALLOWED_MEDIA_SUFFIXES
         display_path = rel.as_posix()
     else:
-        root, repo_resolved = _validate_bgm_root(Path(ctx.base), raw)
+        root, data_resolved, repo_resolved = _validate_bgm_root(Path(ctx.base), raw)
         try:
             target = (root / rel).resolve()
         except (OSError, RuntimeError) as exc:
             raise ValueError(f"曲库路径解析失败（可能存在循环软链）: {raw}（{exc}）") from exc
-        if target == root or not target.is_relative_to(root) or not target.is_relative_to(repo_resolved):
+        if target == root or not target.is_relative_to(root) or not target.is_relative_to(data_resolved):
             raise PermissionError(f"越界被拒（resolve 后不在 data/library/bgm/ 内）: {raw}")
         allowed_suffixes = ALLOWED_AUDIO_SUFFIXES
         display_path = f"data/library/bgm/{rel.as_posix()}"
@@ -747,7 +779,9 @@ def _resolve_verified_ref_path(ref: dict[str, Any]) -> Path | None:
             repo_root_s = str(ref.get("repo_root") or "")
             if not repo_root_s:
                 return None
-            bgm_root, _repo_resolved = _validate_bgm_root(Path(repo_root_s), str(ref.get("path") or abs_path))
+            bgm_root, _data_resolved, _repo_resolved = _validate_bgm_root(
+                Path(repo_root_s), str(ref.get("path") or abs_path)
+            )
             if bgm_root != allowed_root:
                 return None
         src_path = Path(abs_path)
