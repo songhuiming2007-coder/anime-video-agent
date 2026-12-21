@@ -13,7 +13,7 @@ import urllib.request
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
-from pipeline.agent import model_switch
+from pipeline.agent import media_caps, model_switch
 from pipeline.agent.compact import (
     CompactConfigError,
     load_compact_config,
@@ -499,6 +499,20 @@ def google_request(
                         if url.startswith("data:") and ";base64," in url:
                             head, b64 = url.split(";base64,", 1)
                             u_parts.append({"inlineData": {"mimeType": head[5:] or "image/png", "data": b64}})
+                    elif isinstance(part, dict) and part.get("type") == media_caps.MEDIA_PART_TYPE:
+                        kind = str(part.get("kind") or "")
+                        mime = str(part.get("mime_type") or "")
+                        b64 = str(part.get("data") or "")
+                        media_caps.assert_media_capability(
+                            cfg, purpose, kind, mime_type=mime, error_cls=settings.LLMError
+                        )
+                        if not b64:
+                            raise settings.LLMError(
+                                f"媒体载荷为空，无法发往 {model_id}（kind={kind}, mime={mime}）",
+                                retryable=False,
+                                error_kind="other",
+                            )
+                        u_parts.append({"inlineData": {"mimeType": mime, "data": b64}})
                     elif isinstance(part, dict) and part.get("text"):
                         u_parts.append({"text": str(part["text"])})
             else:

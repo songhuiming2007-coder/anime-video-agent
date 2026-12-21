@@ -454,6 +454,7 @@ SPEC_TOOLS = [
     "write_note",
     "bash",
     "view_image",
+    "inspect_media",
     "fact_add",
     "create_episode",
 ]

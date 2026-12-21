@@ -25,6 +25,21 @@ IMAGE_KEY = "_ava_image"
 # 用户图片区域批注内部键（只存路径/坐标/批注元数据，绝不存 base64；llm._INTERNAL_KEYS 收录，请求时由 attach_images 投影）
 ANNOTATIONS_KEY = "_ava_annotations"
 
+VIEW_IMAGE_SCHEMA: dict[str, Any] = {
+    "name": "view_image",
+    "side_effect": False,
+    "adr": "ADR-0031",
+    "description": "查看期目录内图片（.png/.jpg/.jpeg/.webp，只读免卡，硬排除 03-audio/ 与 04-patch/）。图片仅附于本回合。",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "description": "期目录相对路径，如 07-cover/edit-1.png"},
+        },
+        "required": ["path"],
+        "additionalProperties": False,
+    },
+}
+
 ALLOWED_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp"})
 ALLOWED_ANNOTATION_ROOTS = frozenset({"episodes", "shots"})
 MAX_FILE_BYTES = 30 * 1024 * 1024

@@ -14,6 +14,7 @@ import urllib.request
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
+from pipeline.agent import media_caps
 from . import settings
 
 
@@ -272,6 +273,19 @@ def bedrock_request(
                             if fmt not in ("png", "jpeg", "gif", "webp"):
                                 fmt = "jpeg"
                             u_blocks.append({"image": {"format": fmt, "source": {"bytes": b64}}})
+                    elif isinstance(part, dict) and part.get("type") == media_caps.MEDIA_PART_TYPE:
+                        media_caps.assert_media_capability(
+                            cfg,
+                            purpose,
+                            str(part.get("kind") or ""),
+                            mime_type=str(part.get("mime_type") or ""),
+                            error_cls=settings.LLMError,
+                        )
+                        raise settings.LLMError(
+                            f"Amazon Bedrock Converse 协议（模型 {model_name}）不支持视频/音频内联输入，请切换至原生多模态模型",
+                            retryable=False,
+                            error_kind="other",
+                        )
                     elif isinstance(part, dict) and part.get("text"):
                         u_blocks.append({"text": str(part["text"])})
             else:
