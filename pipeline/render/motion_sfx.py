@@ -1,8 +1,10 @@
 """动效音效位（M2b）：侧车事件轨加载校验、安全电平约束与立体声/连切预览滤镜构造。
 
 设计原则：
-1. 机制进代码，内容进配置：本地音效库放 `config/sfx.json`（或 `config/sfx.local.json`，模板见
-   `config/sfx.example.json`），所有全局可调参数经 `paths.conf(...)` 读取并带安全默认值；
+1. 机制进代码，内容进配置：本地音效库默认放 `config/sfx.local.json`（已由 `.gitignore` 的
+   `config/*.local.json` 忽略，模板见 `config/sfx.example.json`），所有全局可调参数经
+   `paths.conf(...)` 读取并带安全默认值，且 `config/project.json` 显式配置优先于 `sfx.local.json`
+   的 `defaults`；
 2. 零破坏无声视频合约：`patch_assets/*-motion.mp4` 始终保持纯无声视频流，音效仅在渲染混音与
    `--splice` 预览阶段通过期目录侧车 `motion/sfx.json` 确定性叠入；
 3. 严拒静默吞错：无 `motion/sfx.json`（或事件表为空）时静默关闭、零回归；一旦声明了事件，
@@ -27,8 +29,8 @@ from .. import ffmpeg_env, paths
 
 
 SFX_SIDECAR_REL = Path("motion") / "sfx.json"
-DEFAULT_SFX_CONFIG = "config/sfx.json"
-DEFAULT_SFX_LOCAL_CONFIG = "config/sfx.local.json"
+DEFAULT_SFX_CONFIG = "config/sfx.local.json"
+_UNSET = object()
 
 DEFAULT_VOICE_LUFS = -16.0
 DEFAULT_SFX_TARGET_LUFS = -24.0
@@ -102,6 +104,7 @@ class SfxLibrary:
     policy: SfxPolicy
     source: Path | None = None
     expected_path: Path | None = None
+    disabled: bool = False
 
 
 @dataclass(frozen=True)
@@ -134,6 +137,30 @@ def _strict_int(raw: object, label: str) -> int:
     if isinstance(raw, bool) or not isinstance(raw, int):
         raise SystemExit(f"FAIL {label} 必须是整数，收到 {raw!r}")
     return int(raw)
+
+
+def _require_nonneg_int(raw: object, label: str) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        raise ValueError(f"{label} 必须为非负整数，收到 {raw!r}")
+    return int(raw)
+
+
+def _require_nonneg_finite(raw: object, label: str) -> float:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError(f"{label} 必须为非负有限数，收到 {raw!r}")
+    val = float(raw)
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError(f"{label} 必须为非负有限数，收到 {raw!r}")
+    return val
+
+
+def _require_pos_finite(raw: object, label: str) -> float:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError(f"{label} 必须为正有限数，收到 {raw!r}")
+    val = float(raw)
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"{label} 必须为正有限数，收到 {raw!r}")
+    return val
 
 
 def _validate_peak_ceiling_db(val: float, label: str) -> float:
@@ -170,71 +197,82 @@ def _build_policy(
     )
 
 
+def _project_policy_overrides() -> tuple[float, dict[str, float]]:
+    """读取 `config/project.json` 中显式配置的 `audio.lufs` 与 `motion_sfx.*` 覆写项。
+
+    使用 `_UNSET` 哨兵区分「未配置」与「显式配置」：显式 `project.json` 键高于
+    `sfx.local.json["defaults"]`，后者再高于代码硬编码默认值。
+    """
+    voice_lufs = _finite_number(paths.conf("audio.lufs", DEFAULT_VOICE_LUFS), "audio.lufs")
+    overrides: dict[str, float] = {}
+    for key in ("target_lufs", "max_target_lufs", "min_headroom_below_voice_db", "peak_ceiling_db"):
+        raw = paths.conf(f"motion_sfx.{key}", _UNSET)
+        if raw is _UNSET or raw is None:
+            continue
+        overrides[key] = _finite_number(raw, f"motion_sfx.{key}")
+    return voice_lufs, overrides
+
+
 def default_sfx_policy() -> SfxPolicy:
     """从 `paths.conf(...)` 读取动效音效电平策略，全项带安全默认值。"""
-    voice_lufs = _finite_number(paths.conf("audio.lufs", DEFAULT_VOICE_LUFS), "audio.lufs")
-    min_headroom = _finite_number(
-        paths.conf("motion_sfx.min_headroom_below_voice_db", DEFAULT_SFX_MIN_HEADROOM_DB),
-        "motion_sfx.min_headroom_below_voice_db",
-    )
-    target_lufs = _finite_number(
-        paths.conf("motion_sfx.target_lufs", DEFAULT_SFX_TARGET_LUFS),
-        "motion_sfx.target_lufs",
-    )
-    max_target_lufs = _finite_number(
-        paths.conf("motion_sfx.max_target_lufs", DEFAULT_SFX_MAX_TARGET_LUFS),
-        "motion_sfx.max_target_lufs",
-    )
-    peak_ceiling_db = _finite_number(
-        paths.conf("motion_sfx.peak_ceiling_db", DEFAULT_SFX_PEAK_CEILING_DB),
-        "motion_sfx.peak_ceiling_db",
-    )
+    voice_lufs, overrides = _project_policy_overrides()
     return _build_policy(
         voice_lufs=voice_lufs,
-        target_lufs=target_lufs,
-        max_target_lufs=max_target_lufs,
-        min_headroom_db=min_headroom,
-        peak_ceiling_db=peak_ceiling_db,
+        target_lufs=overrides.get("target_lufs", DEFAULT_SFX_TARGET_LUFS),
+        max_target_lufs=overrides.get("max_target_lufs", DEFAULT_SFX_MAX_TARGET_LUFS),
+        min_headroom_db=overrides.get("min_headroom_below_voice_db", DEFAULT_SFX_MIN_HEADROOM_DB),
+        peak_ceiling_db=overrides.get("peak_ceiling_db", DEFAULT_SFX_PEAK_CEILING_DB),
     )
 
 
-def resolve_sfx_config_path(config_path: Path | None = None) -> tuple[Path | None, Path | None]:
-    """解析音效库配置文件路径，返回 `(实际存在路径或None, 期望路径提示)`。
+def resolve_sfx_config_path(config_path: Path | None = None) -> tuple[Path | None, Path | None, bool]:
+    """解析音效库配置文件路径，返回 `(实际存在路径或None, 期望路径提示, 是否显式禁用)`。
 
-    默认优先读 `config/sfx.local.json`（已被 `.gitignore` 忽略），其次 `config/sfx.json`；
-    均缺失时返回 `(None, expected_path)`，绝不自动回退 `sfx.example.json`。
+    默认读 `config/sfx.local.json`（已由 `.gitignore` 忽略），绝不自动回退 `sfx.example.json`。
+    `motion_sfx.config` 显式设为 `false`/`""`/`null` 时标记 `disabled=True`。
     """
     if config_path is not None:
         p = Path(config_path)
-        return (p if p.is_file() else None), p
+        return (p if p.is_file() else None), p, False
 
     raw = paths.conf("motion_sfx.config", DEFAULT_SFX_CONFIG)
     if raw is None or raw is False or (isinstance(raw, str) and not raw.strip()):
-        return None, None
+        return None, None, True
     if not isinstance(raw, str):
         raise SystemExit(f"FAIL motion_sfx.config 必须是路径字符串，收到 {raw!r}")
     norm = raw.strip()
     if norm == DEFAULT_SFX_CONFIG:
         local_cfg = paths.CONFIG / "sfx.local.json"
-        if local_cfg.is_file():
-            return local_cfg, local_cfg
-        std_cfg = paths.CONFIG / "sfx.json"
-        return (std_cfg if std_cfg.is_file() else None), std_cfg
-    if norm == DEFAULT_SFX_LOCAL_CONFIG:
-        local_cfg = paths.CONFIG / "sfx.local.json"
-        return (local_cfg if local_cfg.is_file() else None), local_cfg
+        return (local_cfg if local_cfg.is_file() else None), local_cfg, False
 
     custom = Path(norm)
     resolved = custom if custom.is_absolute() else (paths.ROOT / custom)
-    return (resolved if resolved.is_file() else None), resolved
+    return (resolved if resolved.is_file() else None), resolved, False
 
 
 def load_sfx_library(config_path: Path | None = None) -> SfxLibrary:
-    """加载并校验本地音效库配置；配置文件缺失时返回空库与安全默认策略。"""
-    base_policy = default_sfx_policy()
-    found, expected = resolve_sfx_config_path(config_path)
+    """加载并校验本地音效库配置；配置文件缺失或显式禁用时返回空库与安全默认策略。
+
+    电平策略优先级：`config/project.json` 显式 `motion_sfx.*` > 音效库 `defaults` > 代码默认值；
+    且 `sfx.local.json` 的 `defaults.min_headroom_below_voice_db` 绝不可削弱人声下限保护。
+    """
+    voice_lufs, proj_overrides = _project_policy_overrides()
+    base_policy = _build_policy(
+        voice_lufs=voice_lufs,
+        target_lufs=proj_overrides.get("target_lufs", DEFAULT_SFX_TARGET_LUFS),
+        max_target_lufs=proj_overrides.get("max_target_lufs", DEFAULT_SFX_MAX_TARGET_LUFS),
+        min_headroom_db=proj_overrides.get("min_headroom_below_voice_db", DEFAULT_SFX_MIN_HEADROOM_DB),
+        peak_ceiling_db=proj_overrides.get("peak_ceiling_db", DEFAULT_SFX_PEAK_CEILING_DB),
+    )
+    found, expected, disabled = resolve_sfx_config_path(config_path)
     if found is None:
-        return SfxLibrary(entries={}, policy=base_policy, source=None, expected_path=expected)
+        return SfxLibrary(
+            entries={},
+            policy=base_policy,
+            source=None,
+            expected_path=expected,
+            disabled=disabled,
+        )
 
     try:
         raw = json.loads(found.read_text(encoding="utf-8"))
@@ -255,31 +293,34 @@ def load_sfx_library(config_path: Path | None = None) -> SfxLibrary:
         def_unknown = {k for k in raw_defaults if not k.startswith("_") and k not in _ALLOWED_DEFAULTS_KEYS}
         if def_unknown:
             raise SystemExit(f"FAIL {found} 的 defaults 包含未知字段：{sorted(def_unknown)}")
-        target_lufs = (
-            _finite_number(raw_defaults["target_lufs"], f"{found.name}.defaults.target_lufs")
-            if "target_lufs" in raw_defaults
-            else base_policy.target_lufs
+        # 即使 project.json 覆写了某键，仍校验 defaults 中的显式值，防止静默吞掉损坏配置
+        file_defaults: dict[str, float] = {}
+        for key in ("target_lufs", "max_target_lufs", "min_headroom_below_voice_db", "peak_ceiling_db"):
+            if key in raw_defaults:
+                val = _finite_number(raw_defaults[key], f"{found.name}.defaults.{key}")
+                if key == "peak_ceiling_db":
+                    _validate_peak_ceiling_db(val, f"{found.name}.defaults.peak_ceiling_db")
+                elif key == "min_headroom_below_voice_db" and val < 1.0:
+                    raise SystemExit(
+                        f"FAIL {found.name}.defaults.min_headroom_below_voice_db 至少须 >= 1.0 dB，收到 {val!r}"
+                    )
+                file_defaults[key] = val
+
+        target_lufs = proj_overrides.get("target_lufs", file_defaults.get("target_lufs", DEFAULT_SFX_TARGET_LUFS))
+        max_target_lufs = proj_overrides.get(
+            "max_target_lufs", file_defaults.get("max_target_lufs", DEFAULT_SFX_MAX_TARGET_LUFS)
         )
-        max_target_lufs = (
-            _finite_number(raw_defaults["max_target_lufs"], f"{found.name}.defaults.max_target_lufs")
-            if "max_target_lufs" in raw_defaults
-            else base_policy.max_target_lufs
+        peak_ceiling_db = proj_overrides.get(
+            "peak_ceiling_db", file_defaults.get("peak_ceiling_db", DEFAULT_SFX_PEAK_CEILING_DB)
         )
-        min_headroom = (
-            _finite_number(
-                raw_defaults["min_headroom_below_voice_db"],
-                f"{found.name}.defaults.min_headroom_below_voice_db",
-            )
-            if "min_headroom_below_voice_db" in raw_defaults
-            else base_policy.min_headroom_db
-        )
-        peak_ceiling_db = (
-            _finite_number(raw_defaults["peak_ceiling_db"], f"{found.name}.defaults.peak_ceiling_db")
-            if "peak_ceiling_db" in raw_defaults
-            else base_policy.peak_ceiling_db
-        )
+        if "min_headroom_below_voice_db" in proj_overrides:
+            # project.json 显式下限优先，音效库文件不可削弱安全余量
+            min_headroom = proj_overrides["min_headroom_below_voice_db"]
+        else:
+            min_headroom = file_defaults.get("min_headroom_below_voice_db", DEFAULT_SFX_MIN_HEADROOM_DB)
+
         policy = _build_policy(
-            voice_lufs=base_policy.voice_lufs,
+            voice_lufs=voice_lufs,
             target_lufs=target_lufs,
             max_target_lufs=max_target_lufs,
             min_headroom_db=min_headroom,
@@ -471,11 +512,17 @@ def resolve_sfx_events(
             raise SystemExit(f"FAIL {loc}.sfx_id 必须是非空字符串，收到 {sfx_id!r}")
         entry = library.entries.get(sfx_id)
         if entry is None:
+            if library.disabled:
+                raise SystemExit(
+                    f"FAIL {loc} 声明了动效音效 {sfx_id!r}，但 motion_sfx.config 已显式禁用动效音效。\n"
+                    f"     若需混入动效音效，请恢复 config/project.json 的 motion_sfx.config 并配置 {DEFAULT_SFX_CONFIG}；"
+                    f"若无需音效，请清空或移除 {source_label}"
+                )
             if not library.entries and library.source is None:
                 hint = str(library.expected_path or DEFAULT_SFX_CONFIG)
                 raise SystemExit(
                     f"FAIL {loc} 引用了动效音效 {sfx_id!r}，但未找到音效库配置（{hint}）。\n"
-                    f"     请从 config/sfx.example.json 复制创建 {DEFAULT_SFX_CONFIG} 或 {DEFAULT_SFX_LOCAL_CONFIG}"
+                    f"     请从 config/sfx.example.json 复制创建 {DEFAULT_SFX_CONFIG}"
                 )
             raise SystemExit(
                 f"FAIL {loc} 未知 sfx_id={sfx_id!r}（当前音效库已登记：{sorted(library.entries)}）"
@@ -624,8 +671,7 @@ def build_sfx_bus_filter(
     """
     if not events:
         raise ValueError("build_sfx_bus_filter 至少需要一条动效音效事件")
-    if first_input_idx < 0:
-        raise ValueError(f"first_input_idx 不能为负：{first_input_idx}")
+    base_idx = _require_nonneg_int(first_input_idx, "first_input_idx")
 
     ceiling_db = (
         _validate_peak_ceiling_db(
@@ -640,7 +686,7 @@ def build_sfx_bus_filter(
     fg: list[str] = []
     labels: list[str] = []
     for i, ev in enumerate(events):
-        inp = first_input_idx + i
+        inp = base_idx + i
         delay_ms = int(round(ev.abs_start_s * 1000.0))
         fade_d = min(SFX_TAIL_FADE_S, ev.duration_s * 0.2)
         fade_st = max(0.0, ev.duration_s - fade_d)
@@ -745,47 +791,43 @@ def build_splice_sfx_mix_args(
     """
     if not events:
         return None
-    if voice_input_idx < 0:
-        raise ValueError(f"voice_input_idx 不能为负：{voice_input_idx}")
-    if bgm_input_idx is not None and (bgm_input_idx < 0 or bgm_input_idx == voice_input_idx):
-        raise ValueError(f"bgm_input_idx 非法：{bgm_input_idx}")
-    if motion_start_s < 0.0 or not math.isfinite(motion_start_s):
-        raise ValueError(f"motion_start_s 必须为非负有限数：{motion_start_s}")
-    if motion_audio_offset_s < 0.0 or not math.isfinite(motion_audio_offset_s):
-        raise ValueError(f"motion_audio_offset_s 必须为非负有限数：{motion_audio_offset_s}")
-    if motion_play_dur_s is not None and (motion_play_dur_s <= 0.0 or not math.isfinite(motion_play_dur_s)):
-        raise ValueError(f"motion_play_dur_s 必须为正有限数：{motion_play_dur_s}")
-    if total_dur_s is not None and (total_dur_s <= 0.0 or not math.isfinite(total_dur_s)):
-        raise ValueError(f"total_dur_s 必须为正有限数：{total_dur_s}")
+    voice_idx = _require_nonneg_int(voice_input_idx, "voice_input_idx")
+    bgm_idx = _require_nonneg_int(bgm_input_idx, "bgm_input_idx") if bgm_input_idx is not None else None
+    if bgm_idx is not None and bgm_idx == voice_idx:
+        raise ValueError(f"bgm_input_idx 不能与 voice_input_idx 相同：{bgm_idx}")
+    start_s = _require_nonneg_finite(motion_start_s, "motion_start_s")
+    audio_off_s = _require_nonneg_finite(motion_audio_offset_s, "motion_audio_offset_s")
+    play_dur_s = _require_pos_finite(motion_play_dur_s, "motion_play_dur_s") if motion_play_dur_s is not None else None
+    total_s = _require_pos_finite(total_dur_s, "total_dur_s") if total_dur_s is not None else None
 
+    used = {voice_idx} | ({bgm_idx} if bgm_idx is not None else set())
     if first_sfx_input_idx is None:
-        sfx_start_idx = (max(voice_input_idx, bgm_input_idx) + 1) if bgm_input_idx is not None else (voice_input_idx + 1)
+        sfx_start_idx = max(used) + 1
     else:
-        sfx_start_idx = first_sfx_input_idx
-        used = {voice_input_idx} | ({bgm_input_idx} if bgm_input_idx is not None else set())
-        if sfx_start_idx < 0 or sfx_start_idx in used:
+        sfx_start_idx = _require_nonneg_int(first_sfx_input_idx, "first_sfx_input_idx")
+        if sfx_start_idx in used:
             raise ValueError(f"first_sfx_input_idx 与既有音频输入冲突：{sfx_start_idx}")
 
     shifted: list[ResolvedSfxEvent] = []
     for ev in events:
-        rel_in_motion = ev.offset_s - motion_audio_offset_s
+        rel_in_motion = ev.offset_s - audio_off_s
         if rel_in_motion < -BOUND_TOL_S:
             continue
-        if motion_play_dur_s is not None and rel_in_motion >= motion_play_dur_s - BOUND_TOL_S:
+        if play_dur_s is not None and rel_in_motion >= play_dur_s - BOUND_TOL_S:
             continue
         rel_clamped = max(0.0, rel_in_motion)
         clipped_dur = (
-            min(ev.duration_s, motion_play_dur_s - rel_clamped)
-            if motion_play_dur_s is not None
+            min(ev.duration_s, play_dur_s - rel_clamped)
+            if play_dur_s is not None
             else ev.duration_s
         )
         if clipped_dur <= BOUND_TOL_S:
             continue
-        splice_at = motion_start_s + rel_clamped
-        if total_dur_s is not None:
-            if splice_at >= total_dur_s - BOUND_TOL_S:
+        splice_at = start_s + rel_clamped
+        if total_s is not None:
+            if splice_at >= total_s - BOUND_TOL_S:
                 continue
-            clipped_dur = min(clipped_dur, total_dur_s - splice_at)
+            clipped_dur = min(clipped_dur, total_s - splice_at)
             if clipped_dur <= BOUND_TOL_S:
                 continue
         shifted.append(
@@ -807,28 +849,36 @@ def build_splice_sfx_mix_args(
     if not shifted:
         return None
 
+    sfx_range = range(sfx_start_idx, sfx_start_idx + len(shifted))
+    overlap = [idx for idx in sfx_range if idx in used]
+    if overlap:
+        raise ValueError(
+            f"SFX 输入索引区间 [{sfx_start_idx}, {sfx_start_idx + len(shifted)}) "
+            f"与既有音频输入 {sorted(used)} 冲突（重叠：{overlap}）"
+        )
+
     sfx_inputs: list[str] = []
     for ev in shifted:
         sfx_inputs += ["-i", str(ev.path)]
 
     sfx_bus = build_sfx_bus_filter(
         shifted,
-        total_duration=total_dur_s,
+        total_duration=total_s,
         first_input_idx=sfx_start_idx,
         peak_ceiling_db=peak_ceiling_db,
         out_label="sfxbus",
     )
-    if bgm_input_idx is not None:
+    if bgm_idx is not None:
         mix = (
             f"{sfx_bus};"
-            f"[{voice_input_idx}:a]aresample=48000,aformat=channel_layouts=stereo[sp_vo];"
-            f"[{bgm_input_idx}:a]aresample=48000,aformat=channel_layouts=stereo[sp_bgm];"
+            f"[{voice_idx}:a]aresample=48000,aformat=channel_layouts=stereo[sp_vo];"
+            f"[{bgm_idx}:a]aresample=48000,aformat=channel_layouts=stereo[sp_bgm];"
             f"[sp_vo][sp_bgm][sfxbus]amix=inputs=3:duration=first:normalize=0[{out_label}]"
         )
     else:
         mix = (
             f"{sfx_bus};"
-            f"[{voice_input_idx}:a]aresample=48000,aformat=channel_layouts=stereo[sp_vo];"
+            f"[{voice_idx}:a]aresample=48000,aformat=channel_layouts=stereo[sp_vo];"
             f"[sp_vo][sfxbus]amix=inputs=2:duration=first:normalize=0[{out_label}]"
         )
     return sfx_inputs, mix

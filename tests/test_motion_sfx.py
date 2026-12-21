@@ -111,6 +111,19 @@ class TestConfigAndDefaults:
             assert entry.duration_s > 0.0
             assert -70.0 <= entry.lufs <= 0.0
 
+    def test_默认本地sfx配置受gitignore隔离且模板不被忽略(self):
+        ig_local = subprocess.run(
+            ["git", "-C", str(paths.ROOT), "check-ignore", "-q", motion_sfx.DEFAULT_SFX_CONFIG],
+            check=False,
+        )
+        assert ig_local.returncode == 0, f"{motion_sfx.DEFAULT_SFX_CONFIG} 必须被 .gitignore 忽略"
+
+        ig_example = subprocess.run(
+            ["git", "-C", str(paths.ROOT), "check-ignore", "-q", "config/sfx.example.json"],
+            check=False,
+        )
+        assert ig_example.returncode != 0, "config/sfx.example.json 不得被 .gitignore 忽略"
+
     def test_缺sfx配置且无侧车时静默关闭零回归(self, isolated_conf, tmp_path: Path):
         ep = tmp_path / "ep"
         ep.mkdir()
@@ -130,15 +143,21 @@ class TestConfigAndDefaults:
         (ep / "motion" / "sfx.json").write_text('{"_note": "空事件表", "events": []}', encoding="utf-8")
         assert motion_sfx.resolve_episode_sfx(ep, mf) == ()
 
-    def test_paths_conf_覆写与人声下限强制约束(self, isolated_conf, tmp_path: Path):
+    def test_paths_conf_覆写优先于sfx_defaults且不削弱人声下限(self, isolated_conf, tmp_path: Path):
         cfg_dir, write_project = isolated_conf
         custom_sfx = tmp_path / "custom_sfx.json"
         _write_sfx_config(
             custom_sfx,
             {"tick": {"path": str(tmp_path / "t.wav"), "lufs": -20.0, "duration_s": 0.1}},
-            # 试图把 max_target_lufs 抬到高于人声 (-10 > -16 - 4 = -20)，必须仍被钳回 -20
-            defaults={"target_lufs": -12.0, "max_target_lufs": -10.0, "peak_ceiling_db": -5.0},
+            # 试图把 max_target_lufs 抬到高于人声 (-10 > -16 - 4 = -20)，且把 min_headroom 降到 1.0
+            defaults={
+                "target_lufs": -12.0,
+                "max_target_lufs": -10.0,
+                "peak_ceiling_db": -5.0,
+                "min_headroom_below_voice_db": 1.0,
+            },
         )
+        # 1. project.json 仅设 config 与 min_headroom=4.0 → 其余未设键由 sfx["defaults"] 生效，且仍受人声下限钳制
         write_project({
             "audio": {"lufs": -16.0},
             "motion_sfx": {
@@ -149,23 +168,75 @@ class TestConfigAndDefaults:
         lib = motion_sfx.load_sfx_library()
         assert lib.source == custom_sfx
         assert "tick" in lib.entries
+        assert lib.policy.min_headroom_db == pytest.approx(4.0)
         assert lib.policy.max_target_lufs == pytest.approx(-20.0)
         assert lib.policy.target_lufs == pytest.approx(-20.0)
         assert lib.policy.peak_ceiling_db == pytest.approx(-5.0)
 
-        # local 优先于标准 sfx.json
+        # 2. project.json 显式配置全部四项 → 必须压过 sfx["defaults"]，且 sfx 不可把 min_headroom 削弱到 1.0
+        write_project({
+            "audio": {"lufs": -16.0},
+            "motion_sfx": {
+                "config": str(custom_sfx),
+                "target_lufs": -28.0,
+                "max_target_lufs": -22.0,
+                "peak_ceiling_db": -10.0,
+                "min_headroom_below_voice_db": 8.0,
+            },
+        })
+        lib_override = motion_sfx.load_sfx_library()
+        assert lib_override.policy.target_lufs == pytest.approx(-28.0)
+        assert lib_override.policy.peak_ceiling_db == pytest.approx(-10.0)
+        assert lib_override.policy.min_headroom_db == pytest.approx(8.0)
+        # voice(-16) - headroom(8) = -24 < max_target_lufs(-22) → 有效上限 -24.0
+        assert lib_override.policy.max_target_lufs == pytest.approx(-24.0)
+
+        # 3. project.json 未设 motion_sfx.* → 默认读 config/sfx.local.json，sfx["defaults"] 正常生效
         write_project({})
-        _write_sfx_config(
-            cfg_dir / "sfx.json",
-            {"std_only": {"path": str(tmp_path / "a.wav"), "lufs": -20.0, "duration_s": 0.1}},
-        )
         _write_sfx_config(
             cfg_dir / "sfx.local.json",
             {"local_only": {"path": str(tmp_path / "b.wav"), "lufs": -20.0, "duration_s": 0.1}},
+            defaults={"target_lufs": -25.0, "max_target_lufs": -21.0, "peak_ceiling_db": -7.5},
         )
         lib_local = motion_sfx.load_sfx_library()
         assert lib_local.source == cfg_dir / "sfx.local.json"
         assert set(lib_local.entries) == {"local_only"}
+        assert lib_local.policy.target_lufs == pytest.approx(-25.0)
+        assert lib_local.policy.max_target_lufs == pytest.approx(-21.0)
+        assert lib_local.policy.peak_ceiling_db == pytest.approx(-7.5)
+
+    def test_显式禁用motion_sfx_config时报错语义诚实区分缺配置(self, isolated_conf, tmp_path: Path):
+        cfg_dir, write_project = isolated_conf
+        sfx_wav = tmp_path / "tick.wav"
+        sfx_wav.write_bytes(b"x")
+        # 即使盘上存在合法 sfx.local.json，显式禁用 motion_sfx.config 后也不得静默加载或谎报「缺文件」
+        _write_sfx_config(
+            cfg_dir / "sfx.local.json",
+            {"data_tick": {"path": str(sfx_wav), "lufs": -21.0, "duration_s": 0.12}},
+        )
+        ep = tmp_path / "ep_disabled"
+        (ep / "motion").mkdir(parents=True)
+        mf = {"segments": [{"index": 1, "duration": 2.0}]}
+
+        for disabled_val in (False, "", "   "):
+            write_project({"motion_sfx": {"config": disabled_val}})
+            lib = motion_sfx.load_sfx_library()
+            assert lib.disabled is True and lib.source is None and lib.entries == {}
+
+            # 无事件时干净关闭
+            (ep / "motion" / "sfx.json").write_text("[]", encoding="utf-8")
+            assert motion_sfx.resolve_episode_sfx(ep, mf) == ()
+
+            # 声明了事件时诚实报「已显式禁用」，绝不误报「未找到音效库配置」
+            (ep / "motion" / "sfx.json").write_text(
+                json.dumps([{"seg": 1, "offset_s": 0.2, "sfx_id": "data_tick"}]),
+                encoding="utf-8",
+            )
+            with pytest.raises(SystemExit) as exc_info:
+                motion_sfx.resolve_episode_sfx(ep, mf)
+            msg = str(exc_info.value)
+            assert "已显式禁用动效音效" in msg
+            assert "未找到音效库配置" not in msg
 
     def test_畸形sfx库配置硬报错(self, tmp_path: Path):
         bad_json = tmp_path / "bad.json"
@@ -448,12 +519,29 @@ class TestFilterGraphBuilders:
         assert len(sub_in) == 2 and sub_in[1] == str(events[1].path)
         assert "adelay=3800:all=1" in sub_fc
 
+        # 4. 多事件输入索引区间冲突与 bool 索引必须硬拒绝（防止 [2:a] 被重复绑定）
+        with pytest.raises(ValueError, match="冲突"):
+            motion_sfx.build_splice_sfx_mix_args(
+                events,
+                voice_input_idx=2,
+                bgm_input_idx=3,
+                first_sfx_input_idx=1,
+            )
+        with pytest.raises(ValueError, match="非负整数"):
+            motion_sfx.build_splice_sfx_mix_args(events, voice_input_idx=True)
+        with pytest.raises(ValueError, match="非负整数"):
+            motion_sfx.build_splice_sfx_mix_args(events, voice_input_idx=1, bgm_input_idx=False)
+        with pytest.raises(ValueError, match="非负整数"):
+            motion_sfx.build_splice_sfx_mix_args(events, voice_input_idx=1, first_sfx_input_idx=True)
+        with pytest.raises(ValueError, match="非负整数"):
+            motion_sfx.build_sfx_bus_filter(events, first_input_idx=True)
+
     def test_resolve_segment_sfx按段筛选并严格验界(self, isolated_conf, tmp_path: Path):
         cfg_dir, _ = isolated_conf
         sfx_wav = tmp_path / "tick.wav"
         sfx_wav.write_bytes(b"x")
         _write_sfx_config(
-            cfg_dir / "sfx.json",
+            cfg_dir / "sfx.local.json",
             {"data_tick": {"path": str(sfx_wav), "lufs": -21.0, "duration_s": 0.12}},
         )
         ep = tmp_path / "ep"
@@ -634,7 +722,7 @@ class TestRealFfmpegMotionSfxAndQc:
         # 动效音效：0.40s 的 3000Hz 频段特征音（便于带通测量精准定位）
         sfx_wav = _gen_sine_wav(tmp_path / "impact_soft.wav", 3000, 0.40, vol_db=0.0, channels=1)
         _write_sfx_config(
-            cfg_dir / "sfx.json",
+            cfg_dir / "sfx.local.json",
             {
                 "impact_soft": {
                     "path": str(sfx_wav),
