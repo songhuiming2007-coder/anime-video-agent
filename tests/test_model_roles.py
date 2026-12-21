@@ -49,13 +49,9 @@ def _write_cfg_root(dirpath: Path, *, model: str = "base-model", models=None) ->
     if models is not None:
         data["models"] = models
     (dirpath / "config" / "agent.json").write_text(json.dumps(data), encoding="utf-8")
+    repo_tools = Path(__file__).resolve().parents[1] / "config" / "agent" / "tools.json"
     (cfg_dir / "tools.json").write_text(
-        json.dumps({"tools": [
-            "read_artifact", "write_episode_file", "list_episodes", "read_status",
-            "run_pipeline", "search_notes", "web_search", "web_fetch", "acquire_propose",
-            "crawl", "browser", "chrome", "write_memory", "cover_edit", "write_note",
-            "bash", "view_image", "fact_add", "create_episode",
-        ]}),
+        repo_tools.read_text(encoding="utf-8"),
         encoding="utf-8",
     )
     return dirpath
