@@ -15,6 +15,28 @@ from .. import paths
 from . import config
 
 
+SESSION_NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.-]{0,79}\Z")
+
+
+def validate_session_name(raw: str) -> str:
+    """校验并归一化远端 tmux 会话名、Drive job_id 或任务标识（纯函数，防命令注入与路径穿越）。
+
+    允许可选 `.log` 后缀（统一剥离），仅接受 `[A-Za-z0-9][A-Za-z0-9_.-]{0,79}` 且禁止 `..`。
+    """
+    if not isinstance(raw, str) or any(ord(c) < 32 for c in raw):
+        raise ValueError(f"非法会话名/任务标识: {raw!r}（不得包含控制字符）")
+    s = raw.strip()
+    if ".." in s:
+        raise ValueError(f"非法会话名/任务标识: {raw!r}（禁止包含 '..' 路径穿越片段）")
+    if s.endswith(".log"):
+        s = s[:-4]
+    if not s or not SESSION_NAME_RE.fullmatch(s):
+        raise ValueError(
+            f"非法会话名/任务标识: {raw!r}（仅允许字母、数字、点、下划线与连字符，长度 1–80，且以字母或数字开头）"
+        )
+    return s
+
+
 def build_exec_tmux_command(
     cmd: str,
     session_name: str,
@@ -27,13 +49,16 @@ def build_exec_tmux_command(
     远端长任务必须用 tmux 包裹并在后台执行（断开 SSH 不收 SIGHUP），
     首尾主动 touch 心跳文件，同时使用 tee 将 stdout/stderr 实时落地至数据盘日志。
     """
-    log_path = f"{log_dir.rstrip('/')}/{session_name}.log"
-    safe_cmd = cmd.replace("'", "'\\''")
-    wrapped_inner = f"touch {heartbeat_path} && ({safe_cmd}); touch {heartbeat_path}"
+    clean_session = validate_session_name(session_name)
+    log_path = remote_task_log_path(clean_session, log_dir)
+    hb_q = shlex.quote(heartbeat_path)
+    log_q = shlex.quote(log_path)
+    inner_cmd = f"(touch {hb_q} && ({cmd}); touch {hb_q}) 2>&1 | tee {log_q}"
+    safe_inner = inner_cmd.replace("'", "'\\''")
     tmux_cmd = (
-        f"mkdir -p {log_dir} && "
-        f"tmux new-session -d -s {session_name} "
-        f"'({wrapped_inner}) 2>&1 | tee {log_path}'"
+        f"mkdir -p {shlex.quote(log_dir)} && "
+        f"tmux new-session -d -s {shlex.quote(clean_session)} "
+        f"'{safe_inner}'"
     )
     return tmux_cmd, log_path
 
@@ -175,12 +200,12 @@ def validate_task_whitelist(task: str) -> str:
 
 def remote_task_log_path(session_name: str, log_dir: str = config.REMOTE_LOG_DIR) -> str:
     """统一远端任务日志路径（写与读唯一真源，纯函数）。"""
-    clean_name = session_name[:-4] if session_name.endswith(".log") else session_name
+    clean_name = validate_session_name(session_name)
     return f"{log_dir.rstrip('/')}/{clean_name}.log"
 
 def remote_task_exit_path(session_name: str, log_dir: str = config.REMOTE_LOG_DIR) -> str:
     """统一远端任务真实退出码落盘路径（纯函数）。"""
-    clean_name = session_name[:-4] if session_name.endswith(".log") else session_name
+    clean_name = validate_session_name(session_name)
     return f"{log_dir.rstrip('/')}/{clean_name}.exit"
 
 def build_remote_skeleton_command(
@@ -250,13 +275,14 @@ def build_remote_task_probe_cmd(
     lines: int = 80,
 ) -> str:
     """构建单次 SSH 探针命令：同时读 tmux 存活、`.exit` 真实退出码与日志尾部（兼容旧日志路径）。"""
-    log_path = remote_task_log_path(session_name, log_dir)
-    legacy_log = f"{remote_root.rstrip('/')}/.ava_task_{session_name}.log"
-    exit_path = remote_task_exit_path(session_name, log_dir)
+    clean_name = validate_session_name(session_name)
+    log_path = remote_task_log_path(clean_name, log_dir)
+    legacy_log = f"{remote_root.rstrip('/')}/.ava_task_{clean_name}.log"
+    exit_path = remote_task_exit_path(clean_name, log_dir)
     n = max(1, int(lines))
     return (
         f"printf '%s\\n' {_PROBE_ALIVE_MARK}; "
-        f"tmux has-session -t {shlex.quote(session_name)} 2>/dev/null && echo 1 || echo 0; "
+        f"tmux has-session -t {shlex.quote(clean_name)} 2>/dev/null && echo 1 || echo 0; "
         f"printf '%s\\n' {_PROBE_EXIT_MARK}; "
         f"cat {shlex.quote(exit_path)} 2>/dev/null || true; "
         f"printf '%s\\n' {_PROBE_LOG_MARK}; "
@@ -350,9 +376,14 @@ def build_tmux_launch_command(
     base64 保证任意引号与变量原样落盘，再由 `bash -o pipefail` + `tee` 写到与 `cmd_logs` / `cmd_wait`
     完全同一份日志路径 `{log_dir}/{session_name}.log`，并把真实退出码落入 `{log_dir}/{session_name}.exit`。
     """
-    if not session_name or not config.TMUX_SESSION_NAME_RE.fullmatch(session_name):
+    if (
+        not session_name
+        or ".." in session_name
+        or len(session_name) > 80
+        or not config.TMUX_SESSION_NAME_RE.fullmatch(session_name)
+    ):
         raise ValueError(
-            f"tmux 会话名必须符合 ava-[A-Za-z0-9_.-]+（watchdog 靠 ava- 前缀判活跃，且拒绝特殊字符）: {session_name!r}"
+            f"tmux 会话名必须符合 ava-[A-Za-z0-9_.-]+（watchdog 靠 ava- 前缀判活跃，且拒绝特殊字符与路径穿越）: {session_name!r}"
         )
     target_root = remote_root.rstrip("/") or "/"
     target_log_dir = (log_dir or config.REMOTE_LOG_DIR).rstrip("/") or "/"
@@ -548,7 +579,7 @@ def validate_extra_args(extra_args: str | list[str]) -> str:
         else:
             raise ValueError(f"不支持或未授权的远端参数旗标: {flag}")
 
-    return " ".join(validated)
+    return " ".join(shlex.quote(tok) for tok in validated)
 
 def build_remote_run_command(
     task: str,
@@ -575,17 +606,23 @@ def build_remote_run_command(
         env_parts.append(f"AVA_REMOTE_MODELS={shlex.quote(models_root)}")
     env_prefix = (" ".join(env_parts) + " ") if env_parts else ""
 
+    hb_q = shlex.quote(hb)
+    root_q = shlex.quote(remote_root)
+    py_q = shlex.quote(python)
+
     if task == "probe":
         # probe 探针任务：轻量级验证 GPU/Torch/环境，不拖入未移植的 TTS 模块
+        audio_dir_q = shlex.quote(f"{ep_rel_path}/03-audio")
+        probe_log_q = shlex.quote(f"{ep_rel_path}/03-audio/probe.log")
         cmd = (
-            f"cd {remote_root} && "
-            f"touch {hb} && "
-            f"mkdir -p {ep_rel_path}/03-audio && "
-            f"{env_prefix}{python} -c '"
+            f"cd {root_q} && "
+            f"touch {hb_q} && "
+            f"mkdir -p {audio_dir_q} && "
+            f"{env_prefix}{py_q} -c '"
             f"import torch; "
             f"print(f\"GPU Probe: torch={{torch.__version__}}, cuda={{torch.cuda.is_available()}}\")"
-            f"' | tee {ep_rel_path}/03-audio/probe.log && "
-            f"touch {hb}"
+            f"' | tee {probe_log_q} && "
+            f"touch {hb_q}"
         )
     elif task == "captions":
         # captions 专用分支（Spec §4.6 R1-r15）：
@@ -651,15 +688,15 @@ def build_remote_run_command(
             keys = ["SP01"]
 
         key_str = " ".join(shlex.quote(k) for k in keys)
-        flags_str = (" " + " ".join(extra_flags)) if extra_flags else ""
+        flags_str = (" " + " ".join(shlex.quote(f) for f in extra_flags)) if extra_flags else ""
         cmd = (
-            f"cd {remote_root} && "
-            f"touch {hb} && "
-            f"{env_prefix}{python} -m pipeline.vindex captions {shlex.quote(pool)} {key_str} "
+            f"cd {root_q} && "
+            f"touch {hb_q} && "
+            f"{env_prefix}{py_q} -m pipeline.vindex captions {shlex.quote(pool)} {key_str} "
             f"--shots-dir {shlex.quote(shots_dir)} "
             f"--frames-dir {shlex.quote(frames_dir)} "
             f"--out-dir {shlex.quote(out_dir)}{flags_str} && "
-            f"touch {hb}"
+            f"touch {hb_q}"
         )
     else:
         # tts 必须走云端覆盖层：本地 Mac 只有 mlx（qwen3_tts），云端只有 CUDA（indextts2），
@@ -681,10 +718,10 @@ def build_remote_run_command(
                             )
                 extra += f" {validated}"
         cmd = (
-            f"cd {remote_root} && "
-            f"touch {hb} && "
-            f"{env_prefix}{python} -m pipeline.{task} {ep_rel_path}{extra} && "
-            f"touch {hb}"
+            f"cd {root_q} && "
+            f"touch {hb_q} && "
+            f"{env_prefix}{py_q} -m pipeline.{task} {shlex.quote(ep_rel_path)}{extra} && "
+            f"touch {hb_q}"
         )
     return cmd
 
@@ -962,15 +999,31 @@ def build_lib_captions_command(
         flags += f" --limit {int(limit)}"
     if confirm_cost:
         flags += " --confirm-cost"
+    hb_q = shlex.quote(hb)
     return (
         f"cd {shlex.quote(remote_root)} && "
-        f"touch {hb} && "
-        f"{env_prefix}{python} -m pipeline.vindex captions {shlex.quote(pool)} {' '.join(keys)}{flags} && "
-        f"touch {hb}"
+        f"touch {hb_q} && "
+        f"{env_prefix}{shlex.quote(python)} -m pipeline.vindex captions {shlex.quote(pool)} "
+        f"{' '.join(shlex.quote(k) for k in keys)}{flags} && "
+        f"touch {hb_q}"
     )
 
 def lib_target(args: argparse.Namespace) -> list[str]:
     try:
         return validate_lib_target(args.pool, list(args.keys))
+    except ValueError as exc:
+        raise SystemExit(f"FAIL {exc}") from exc
+
+def session_target(args: argparse.Namespace, *attrs: str, default: str = "ava-tts") -> str:
+    raw: Any = None
+    for attr in attrs:
+        val = getattr(args, attr, None)
+        if val is not None:
+            raw = val
+            break
+    if raw is None:
+        raw = default
+    try:
+        return validate_session_name(raw)
     except ValueError as exc:
         raise SystemExit(f"FAIL {exc}") from exc

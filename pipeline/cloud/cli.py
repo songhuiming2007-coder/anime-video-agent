@@ -248,11 +248,29 @@ def validate_cloud_cli_args(
             if timeout_val is not None and timeout_val < 0:
                 return False, f"--timeout 不能为负数: {timeout_val}"
 
+        elif ns.cmd == "logs":
+            task_plan.validate_session_name(ns.session)
+            if ns.session_opt is not None:
+                task_plan.validate_session_name(ns.session_opt)
+
         elif ns.cmd == "wait":
+            task_plan.validate_session_name(ns.session)
+            if ns.session_opt is not None:
+                task_plan.validate_session_name(ns.session_opt)
             if ns.interval <= 0:
                 return False, f"--interval 必须大于 0: {ns.interval}"
             if ns.timeout < 0:
                 return False, f"--timeout 不能为负数: {ns.timeout}"
+
+        elif ns.cmd == "attach":
+            if ns.session_pos is not None:
+                task_plan.validate_session_name(ns.session_pos)
+            if ns.session is not None:
+                task_plan.validate_session_name(ns.session)
+
+        elif ns.cmd == "status":
+            if ns.task is not None:
+                task_plan.validate_session_name(ns.task)
 
         elif ns.cmd in ("push", "pull", "run"):
             slots_val = getattr(ns, "slots", None)

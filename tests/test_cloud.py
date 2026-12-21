@@ -4596,6 +4596,170 @@ class TestMultiSlotShardedTtsD178:
         assert set(seen_only[0]) == {"manifest.shard-1-of-2.json", "seg-01.wav", "probe.log"}
 
 
+class TestCloudSessionValidationAndQuoting:
+    """安全回归：会话名白名单校验、路径穿越拦截与远端命令参数全量 shlex.quote。"""
+
+    def test_validate_session_name_边界与注入路径穿越全拦截(self):
+        max80 = "a" * 80
+        for raw, want in (
+            ("ava-tts", "ava-tts"), ("ava-tts.log", "ava-tts"), ("  ava-probe  ", "ava-probe"),
+            ("tts", "tts"), ("ep_tts_20261221_120000_s1of2_d1", "ep_tts_20261221_120000_s1of2_d1"),
+            ("ava-v1.2", "ava-v1.2"), (max80, max80), (f"{max80}.log", max80),
+        ):
+            assert cloud.validate_session_name(raw) == want
+
+        bad_inputs = (
+            "", "   ", ".log", "..", "../secret", "ava-../foo", "ava..tts", "ava..log",
+            "ava/tts", "ava\\tts", "-f", "-ava-tts", ".hidden", "_leading",
+            "ava-tts' ; id #", "ava-tts;rm -rf /", "ava-tts$(id)", "ava-tts`id`",
+            "ava tts", "ava-tts\nid", "ava-tts\n", "ava-tts\x00", "a" * 81, "中文会话", None,
+        )
+        for bad in bad_inputs:
+            with pytest.raises(ValueError, match="非法会话名"):
+                cloud.validate_session_name(bad)  # type: ignore[arg-type]
+
+    def test_log_exit_probe_exec_tmux_launch_均拒绝非法会话名(self):
+        for bad in ("../etc/passwd", "ava-tts' ; id #", "-f", "ava..tts", "ava/tts"):
+            for fn in (
+                lambda b=bad: cloud.remote_task_log_path(b),
+                lambda b=bad: cloud.remote_task_exit_path(b),
+                lambda b=bad: cloud.build_remote_task_probe_cmd(b, "/r/logs", "/r"),
+                lambda b=bad: cloud.build_exec_tmux_command("echo hi", b),
+            ):
+                with pytest.raises(ValueError):
+                    fn()
+        for bad_launch in ("ava-..", "ava-foo..bar", "ava-" + "a" * 77):
+            with pytest.raises(ValueError):
+                cloud.build_tmux_launch_command(bad_launch, "echo hi")
+
+        # 合法 .log 后缀在探针命令中统一剥离，避免拼出 .log.log
+        probe = cloud.build_remote_task_probe_cmd("ava-tts.log", "/r/logs", "/r")
+        assert "tmux has-session -t ava-tts " in probe and ".log.log" not in probe
+        assert "/r/logs/ava-tts.log" in probe and "/r/.ava_task_ava-tts.log" in probe and "/r/logs/ava-tts.exit" in probe
+
+    def test_validate_cloud_cli_args_拦截恶意会话名与任务名(self, tmp_path):
+        for argv in (
+            ["logs"], ["logs", "ava-tts", "-f"], ["logs", "ava-tts.log"],
+            ["logs", "--session", "ep_tts_20261221_120000_s1of2"], ["wait", "ava-tts"],
+            ["wait", "--session", "ep_tts_01"], ["attach", "ava-tts"],
+            ["attach", "--session", "ava-probe"], ["status", "--task", "tts"], ["status", "--task", "ava-captions"],
+        ):
+            ok, msg = cloud.validate_cloud_cli_args(argv, root=tmp_path)
+            assert ok, f"{argv} 应放行，实际失败: {msg}"
+
+        for argv in (
+            ["logs", "ava-tts' ; touch /tmp/pwn #", "-f"], ["logs", "--session", "ava-tts' ; id #", "-f"],
+            ["logs", "../secret"], ["logs", "ava/tts"], ["logs", "ava..tts"],
+            ["logs", "--", "-evil"], ["logs", "--session=-evil"], ["logs", ""], ["logs", "--session", ""],
+            ["wait", "ava-tts;rm -rf /"], ["wait", "--session", "../etc/passwd"], ["wait", "--", "-f"],
+            ["attach", "ava-tts; id"], ["attach", "--session", "ava-tts && id"], ["attach", "../secret"],
+            ["status", "--task", "../secret"], ["status", "--task", "tts' ; id #"],
+            ["status", "--task=-evil"], ["status", "--task", ""],
+        ):
+            ok, msg = cloud.validate_cloud_cli_args(argv, root=tmp_path)
+            assert not ok and msg, f"{argv} 必须被预检拦截"
+
+    def test_cmd_logs_wait_attach_status_非法输入在SSH前硬失败(self, monkeypatch, tmp_path):
+        from pipeline import cloud_drive
+
+        _no_config(monkeypatch)
+        called: list[str] = []
+        monkeypatch.setattr(cloud, "_ssh", lambda *a, **k: called.append("ssh"))
+        monkeypatch.setattr(cloud.subprocess, "call", lambda *a, **k: called.append("call") or 0)
+
+        for bad in ("ava-tts' ; touch /tmp/pwn #", "../secret", "ava-tts;id", "-f", ""):
+            for fn in (
+                lambda b=bad: cloud.cmd_logs(argparse.Namespace(session=b, session_opt=None, follow=True, lines=10, raw=False)),
+                lambda b=bad: cloud.cmd_logs(argparse.Namespace(session="ava-tts", session_opt=b, follow=False, lines=10, raw=False)),
+                lambda b=bad: cloud.cmd_wait(argparse.Namespace(session=b, session_opt=None, interval=1.0, timeout=0.0, raw=False)),
+                lambda b=bad: cloud.cmd_attach(argparse.Namespace(session_pos=b, session="ava-tts")),
+                lambda b=bad: cloud.cmd_attach(argparse.Namespace(session_pos=None, session=b)),
+                lambda b=bad: cloud.cmd_status(argparse.Namespace(provider=None, slot=None, task=b)),
+            ):
+                with pytest.raises(SystemExit, match="FAIL"):
+                    fn()
+
+        assert called == [], f"非法会话名不得触发任何远端调用，实际调用: {called}"
+
+        # 直接调用 _status_ssh / _status_colab_drive 时亦做兜底校验（含补 ava- 前缀后超 80 字符）
+        monkeypatch.setattr(cloud, "is_ssh_reachable", lambda host: True)
+        monkeypatch.setattr(cloud, "remote_active_tasks", lambda host="autodl": [])
+        monkeypatch.setattr(cloud, "_ssh", lambda cmd, **k: _sp.CompletedProcess(cmd, 0, "", ""))
+        with pytest.raises(SystemExit, match="FAIL"):
+            cloud.status_ops._status_ssh(
+                argparse.Namespace(task="a" * 80), {"profile": {}}, cfg_global={},
+                provider="autodl", host="autodl", rpaths=cloud.provider_remote_paths({}, "autodl"), sdata_primary={},
+            )
+        monkeypatch.setattr(cloud_drive, "is_drive_reachable", lambda d: True)
+        monkeypatch.setattr(cloud_drive, "parse_worker_heartbeat", lambda d: None)
+        with pytest.raises(SystemExit, match="FAIL"):
+            cloud.status_ops._status_colab_drive(argparse.Namespace(task="../secret"), {"drive_root": tmp_path}, {})
+
+    def test_cmd_logs_follow_与_cmd_attach_纵深引号防御(self, monkeypatch):
+        import shlex
+
+        _no_config(monkeypatch)
+        tricky_log_dir, tricky_root = "/tmp/log' ; touch /tmp/pwned #", "/tmp/root' ; echo hijacked #"
+        monkeypatch.setattr(cloud, "load_cloud_config", lambda *a, **k: ({"remote_root": tricky_root, "remote_log_dir": tricky_log_dir}, {}))
+        captured: list[list[str]] = []
+        monkeypatch.setattr(cloud.subprocess, "call", lambda argv, **k: captured.append(list(argv)) or 0)
+
+        assert cloud.cmd_logs(argparse.Namespace(session="ava-tts", session_opt=None, follow=True, lines=20, raw=False)) == 0
+        remote_cmd = captured[0][-1]
+        assert "printf '%s\\n'" in remote_cmd and _sp.run(["bash", "-n", "-c", remote_cmd], capture_output=True).returncode == 0
+        toks = list(shlex.shlex(remote_cmd, posix=True, punctuation_chars=True))
+        assert "touch" not in toks and "/tmp/pwned" not in toks
+        assert f"No such file or directory: {tricky_log_dir}/ava-tts.log" in toks
+
+        # 纵深校验 cmd_attach：即便未来放宽校验器，cmd_attach 自身仍对 session_name 做 shlex.quote
+        captured.clear()
+        monkeypatch.setattr(cloud.task_plan, "session_target", lambda *a, **k: "ava-tts; touch /tmp/pwned")
+        assert cloud.cmd_attach(argparse.Namespace(session_pos=None, session="ava-tts")) == 0
+        attach_cmd = captured[0][-1]
+        assert _sp.run(["bash", "-n", "-c", attach_cmd], capture_output=True).returncode == 0
+        assert list(shlex.shlex(attach_cmd, posix=True, punctuation_chars=True)) == ["tmux", "attach-session", "-t", "ava-tts; touch /tmp/pwned"]
+
+    def test_build_remote_run_exec_tmux_lib_captions_含特殊字符路径安全转义(self):
+        import shlex
+
+        tricky_ep = "data/episodes/ep' ; touch /tmp/pwn $(id)"
+        tricky_root, tricky_py, tricky_hb = "/tmp/root' ; echo rootpwn", "/tmp/py' ; echo pypwn/python", "/tmp/hb' ; rm -rf /"
+        for task_name, extra in (("tts", "--redo '1, 2'"), ("probe", ""), ("captions", "Pool SP01 --batch 2")):
+            cmd = cloud.build_remote_run_command(
+                task=task_name, ep_rel_path=tricky_ep, remote_root=tricky_root,
+                python=tricky_py, extra_args=extra, heartbeat_path=tricky_hb,
+            )
+            assert _sp.run(["bash", "-n", "-c", cmd], capture_output=True).returncode == 0
+            toks = list(shlex.shlex(cmd, posix=True, punctuation_chars=True))
+            assert not any(f in toks for f in ("/tmp/pwn", "rootpwn", "pypwn", "rm", "-rf")), f"{task_name}: {toks}"
+            assert tricky_root in toks and tricky_hb in toks and tricky_py in toks
+            if task_name == "tts":
+                assert tricky_ep in toks and "1, 2" in toks
+            elif task_name == "probe":
+                assert f"{tricky_ep}/03-audio" in toks and f"{tricky_ep}/03-audio/probe.log" in toks
+            else:
+                assert f"{tricky_ep}/04-patch/shots" in toks
+
+        # build_exec_tmux_command：外层与 tmux 内层命令均防注入且通过 bash -n
+        tricky_log_dir = "/tmp/log' ; touch /tmp/pwn #"
+        tmux_cmd, log_path = cloud.build_exec_tmux_command("echo 'hello world'", "ava-safe", log_dir=tricky_log_dir, heartbeat_path=tricky_hb)
+        assert log_path == f"{tricky_log_dir}/ava-safe.log" and _sp.run(["bash", "-n", "-c", tmux_cmd], capture_output=True).returncode == 0
+        outer_toks = list(shlex.shlex(tmux_cmd, posix=True, punctuation_chars=True))
+        assert "/tmp/pwn" not in outer_toks and "rm" not in outer_toks and tricky_log_dir in outer_toks
+        inner_arg = outer_toks[-1]
+        assert _sp.run(["bash", "-n", "-c", inner_arg], capture_output=True).returncode == 0
+        inner_toks = list(shlex.shlex(inner_arg, posix=True, punctuation_chars=True))
+        assert "/tmp/pwn" not in inner_toks and "rm" not in inner_toks and tricky_hb in inner_toks and log_path in inner_toks
+
+        # build_lib_captions_command：同样对 python 与 heartbeat_path 做安全转义
+        lib_cmd = cloud.build_lib_captions_command("番池' ; rm -rf /", ["SP01"], tricky_root, python=tricky_py, heartbeat_path=tricky_hb)
+        assert _sp.run(["bash", "-n", "-c", lib_cmd], capture_output=True).returncode == 0
+        lib_toks = list(shlex.shlex(lib_cmd, posix=True, punctuation_chars=True))
+        assert not any(f in lib_toks for f in ("rm", "pypwn", "rootpwn"))
+        assert tricky_root in lib_toks and tricky_py in lib_toks and tricky_hb in lib_toks
+
+
+
 
 
 

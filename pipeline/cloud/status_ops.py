@@ -211,8 +211,8 @@ def _status_colab_drive(
     else:
         probe_cache = (online, None, (), None)
     task_opt = getattr(args, "task", None)
-    if task_opt and reachable_fs and drive_root:
-        q_str = str(task_opt).strip()
+    if task_opt is not None and reachable_fs and drive_root:
+        q_str = task_plan.session_target(args, "task")
         jobs = cloud_drive.list_drive_jobs(drive_root)
         match = next((j for j in jobs if j["job_id"] == q_str), None)
         if match is None:
@@ -288,10 +288,13 @@ def _status_ssh(
     print(f"活跃后台任务 : {active_str}")
 
     task_opt = getattr(args, "task", None)
-    if task_opt:
-        task_sess = str(task_opt).strip()
+    if task_opt is not None:
+        task_sess = task_plan.session_target(args, "task")
         if not task_sess.startswith("ava-"):
-            task_sess = f"ava-{task_sess}"
+            try:
+                task_sess = task_plan.validate_session_name(f"ava-{task_sess}")
+            except ValueError as exc:
+                raise SystemExit(f"FAIL {exc}") from exc
         probe_res = transport.ssh(
             task_plan.build_remote_task_probe_cmd(
                 task_sess, rpaths["remote_log_dir"], rpaths["remote_root"], lines=40
@@ -344,6 +347,8 @@ def _status_ssh(
 
 def cmd_status(args: argparse.Namespace) -> int:
     """工况与账簿查询命令（支持 AutoDL / Colab SSH / Colab Drive、多槽位汇总、双单位账簿与 --task 任务快照）。"""
+    if getattr(args, "task", None) is not None:
+        task_plan.session_target(args, "task")
     ctx = transport.cloud_context(args)
     cfg_global, provider, slot, slot_explicit, host, rpaths, unit = (
         ctx["cfg_global"],
