@@ -39,8 +39,8 @@ from pipeline.agent.bash_lexer import (
     ShellToken,
     echo_pipe_payload,
     eval_has_indirection,
-    extract_command_substitutions,
     extract_heredocs,
+    extract_substitutions_with_kind,
     has_dynamic_command_indirection,
     is_obfuscated_command_word,
     split_segments,
@@ -989,6 +989,7 @@ def _scan_command(
     init_rel_cwd: str = "",
     init_repo_cwd: str | None = "",
     init_cwd_state: str = "repo",
+    init_from_pipe: bool = False,
 ) -> set[str]:
     """递归扫描命令及其子 shell / heredoc / herestring / 管道喂解释器，返回命中的所有硬危险标签集合。"""
     tags: set[str] = set()
@@ -1026,8 +1027,9 @@ def _scan_command(
         tags.add(SHELL_OBFUSCATION_TAG)
 
     for raw_seg, prev_sep, next_sep in segments:
-        from_pipe = prev_sep == "|"
-        incoming_payload = pipe_payload if from_pipe else None
+        is_pipe_sep = prev_sep == "|"
+        from_pipe = is_pipe_sep or init_from_pipe
+        incoming_payload = pipe_payload if is_pipe_sep else None
         pipe_payload = None
 
         if len(raw_seg) == 1 and raw_seg[0].kind == "sep" and raw_seg[0].val == "(":
@@ -1052,7 +1054,7 @@ def _scan_command(
         # 按当前段实时虚拟目录扫描所有 `$(...)`、`<(...)`、`>(...)` 与反引号命令替换体
         for tok in raw_seg:
             if "$(" in tok.raw or "`" in tok.raw or "<(" in tok.raw or ">(" in tok.raw:
-                for sub_cmd in extract_command_substitutions(tok.raw):
+                for sub_cmd, is_out_proc in extract_substitutions_with_kind(tok.raw):
                     tags.update(
                         _scan_command(
                             sub_cmd,
@@ -1060,6 +1062,7 @@ def _scan_command(
                             init_rel_cwd=eff_rel,
                             init_repo_cwd=eff_repo,
                             init_cwd_state=eff_state,
+                            init_from_pipe=is_out_proc,
                         )
                     )
 

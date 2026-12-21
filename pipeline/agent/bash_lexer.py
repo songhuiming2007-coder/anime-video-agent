@@ -576,9 +576,13 @@ def strip_redirections(
     return out, in_redirs, out_redirs, has_stdin_redir, herestrings
 
 
-def extract_command_substitutions(command: str) -> list[str]:
-    """提取未在单引号内的 `$(...)`（跳过 `$((...))` 算术展开）与反引号命令替换体。"""
-    out: list[str] = []
+def extract_substitutions_with_kind(command: str) -> list[tuple[str, bool]]:
+    """提取命令/进程替换体，返回 `(inner_cmd, is_output_proc_subst)` 列表。
+
+    - 跳过单引号内内容与 `$((...))` 算术展开；
+    - `is_output_proc_subst` 仅对未引的 `>(...)` 为 True（其 stdin 来自外层命令输出，等价管道输入）。
+    """
+    out: list[tuple[str, bool]] = []
     in_single = False
     in_double = False
     i = 0
@@ -618,7 +622,7 @@ def extract_command_substitutions(command: str) -> list[str]:
             sl, nxt_i, unclosed = _consume_balanced(command, i, "(", ")")
             inner = sl[2:] if unclosed else sl[2:-1]
             if inner.strip():
-                out.append(inner)
+                out.append((inner, ch == ">"))
             i = nxt_i
             continue
         if ch == "$" and i + 1 < n and command[i + 1] == "(":
@@ -628,7 +632,7 @@ def extract_command_substitutions(command: str) -> list[str]:
             sl, nxt_i, unclosed = _consume_balanced(command, i, "(", ")")
             inner = sl[2:] if unclosed else sl[2:-1]
             if inner.strip():
-                out.append(inner)
+                out.append((inner, False))
             i = nxt_i
             continue
         if ch == "`":
@@ -651,11 +655,16 @@ def extract_command_substitutions(command: str) -> list[str]:
                 j += 1
             inner = "".join(chars)
             if inner.strip():
-                out.append(inner)
+                out.append((inner, False))
             i = j
             continue
         i += 1
     return out
+
+
+def extract_command_substitutions(command: str) -> list[str]:
+    """提取未在单引号内的 `$(...)`（跳过 `$((...))` 算术展开）、`<(...)`/`>(...)` 与反引号命令替换体。"""
+    return [inner for inner, _ in extract_substitutions_with_kind(command)]
 
 
 def _is_single_balanced_quote(raw: str) -> bool:
@@ -771,8 +780,9 @@ _OPAQUE_ESCAPE_RE = re.compile(r"\\(?:x[0-9A-Fa-f]|u[0-9A-Fa-f]|U[0-9A-Fa-f]|[0-
 
 
 def raw_has_shell_expansion(raw_tok: str) -> bool:
-    """检查原始词元在单引号之外是否含 `$` 或反引号展开。"""
+    """检查原始词元在单引号之外是否含 `$` 或反引号展开（双引号内的 `'` 不切入单引号状态）。"""
     in_single = False
+    in_double = False
     i = 0
     n = len(raw_tok)
     while i < n:
@@ -782,11 +792,27 @@ def raw_has_shell_expansion(raw_tok: str) -> bool:
                 in_single = False
             i += 1
             continue
+        if in_double:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+                i += 1
+                continue
+            if ch in ("$", "`"):
+                return True
+            i += 1
+            continue
         if ch == "\\" and i + 1 < n:
             i += 2
             continue
         if ch == "'":
             in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
             i += 1
             continue
         if ch in ("$", "`"):

