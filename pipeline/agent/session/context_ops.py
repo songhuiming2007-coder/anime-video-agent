@@ -27,6 +27,33 @@ def build_session_status_card(host: Any, scope: str, status: Any) -> str:
     )
 
 
+def _select_summary_purpose(
+    cfg: Any,
+    ccfg: Any,
+    scope_purpose: str,
+    scope_model: str,
+    scope_win: Any,
+    request_tokens: int,
+) -> str:
+    """摘要器默认走 `light` 档；若 `light` 窗口小于主会话模型且请求超出其安全输入预算，回落至主会话 `scope_purpose`。"""
+    from pipeline.agent import compact as cp
+
+    light_model = cfg.model_for("light")
+    if light_model == scope_model:
+        return "light"
+    light_win = ccfg.window_for(light_model)
+    if (
+        light_win is not None
+        and light_win.reliable is not None
+        and scope_win is not None
+        and scope_win.reliable is not None
+        and light_win.reliable < scope_win.reliable
+        and request_tokens > int(light_win.reliable * cp.DEFAULT_WORKING_SOFT_RATIO)
+    ):
+        return scope_purpose
+    return "light"
+
+
 class SessionContextPort(Protocol):
     """`SessionContextOps` 访问 `AgentSession` 的唯一显式端口（禁止跨类触碰私有字段）。"""
 
@@ -618,6 +645,9 @@ class SessionContextOps:
             raw_region=unaged_region,
             facts_anchor=facts_anchor,
         )
+        summary_purpose = _select_summary_purpose(
+            cfg, ccfg, purpose, model, win, cp.estimate_tokens(request)
+        )
         if port.channel is not None:
             port.channel.show(
                 "activity",
@@ -637,7 +667,7 @@ class SessionContextOps:
                 root=root,
                 timeout=cp.COMPACT_TIMEOUT_S,
                 scope=effective_scope,
-                purpose="light",
+                purpose=summary_purpose,
             )
         except KeyboardInterrupt:
             if not manual:

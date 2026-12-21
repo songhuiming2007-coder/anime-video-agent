@@ -797,3 +797,202 @@ def test_protocol_context_window_respects_scope_override_and_project_kind(
     host_proj = SessionHost(proj_dir, root=root, channel=FakeChannel())
     assert host_proj.session_kind == "project"
     assert proto._context_window(host_proj, proj_dir, None) == 300_000
+
+
+def test_compaction_does_not_overflow_smaller_light_model_window(
+    root: Path, episode: Path, monkeypatch: pytest.MonkeyPatch,  # noqa: F811
+) -> None:
+    """writing 200k / light 32k 场景：小请求走 light，超 light 窗口的压缩请求回落 writing，不超窗也不禁自动压缩。"""
+    from pipeline.agent import compact as cp
+
+    (root / "config" / "agent" / "compact.json").write_text(
+        json.dumps({
+            "auto_trigger": True,
+            "trigger_ratio": 0.6,
+            "tail_ratio": 0.15,
+            "tail_max_messages": 4,
+            "models": {
+                "m-write": {"window": 200_000, "reliable_ratio": 1.0},
+                "m-light": {"window": 32_000, "reliable_ratio": 1.0},
+            },
+        }),
+        encoding="utf-8",
+    )
+    agent_cfg = json.loads((root / "config" / "agent.json").read_text(encoding="utf-8"))
+    agent_cfg["models"] = {
+        "reasoning": "m-write",
+        "writing": "m-write",
+        "visual_motion": "m-write",
+        "light": "m-light",
+    }
+    (root / "config" / "agent.json").write_text(json.dumps(agent_cfg), encoding="utf-8")
+
+    window_limits = {"m-write": 200_000, "m-light": 32_000}
+
+    class _BoundedScript(Script):
+        def __call__(self, messages, tools=None, **kw):
+            if messages and messages[0].get("content") == cp.SUMMARIZER_INSTRUCTION:
+                cfg_used = kw["config"]
+                chosen_model = cfg_used.model_for(kw.get("purpose"))
+                est_tokens = cp.estimate_tokens(messages)
+                limit = window_limits[chosen_model]
+                if est_tokens > limit:
+                    raise llm_mod.LLMError(
+                        f"context_length_exceeded: {est_tokens} > {limit} for {chosen_model}"
+                    )
+            return super().__call__(messages, tools=tools, **kw)
+
+    # ① 小历史手动 /compact（待压缩文本远小于 32k）：仍走廉价 light 档
+    script = _BoundedScript(
+        replies=[_say("短答" * 60) for _ in range(4)] + [_say("长稿" * 12_000) for _ in range(7)],
+        summaries=[_say("短历史摘要"), _say("长历史自动压缩摘要")],
+    )
+    _host, session, messages, tracker = _main(root, episode, monkeypatch, script)
+    _turns(session, messages, tracker, root, 4)
+
+    small_res = session.compact(messages, tracker=tracker, root=root, scope="creative")
+    assert small_res["ok"], small_res
+    assert script.summarizer[-1]["purpose"] == "light"
+    assert script.summarizer[-1]["config"].model_for("light") == "m-light"
+    assert cp.estimate_tokens(script.summarizer[-1]["messages"]) <= window_limits["m-light"]
+
+    # ② 长历史越过 writing 120k 自动压缩线（待压缩区远超 light 32k 窗口）：自动压缩须成功且绝不超窗
+    _turns(session, messages, tracker, root, 7)
+    assert not session.auto_compact_disabled
+    assert len(script.summarizer) >= 2
+    large_call = script.summarizer[-1]
+    assert cp.estimate_tokens(large_call["messages"]) > window_limits["m-light"]
+    assert large_call["purpose"] == "writing"
+    assert large_call["config"].model_for(large_call["purpose"]) == "m-write"
+    assert cp.estimate_tokens(large_call["messages"]) <= window_limits["m-write"]
+    assert messages[1][cp.COMPACT_KEY] == cp.MARK_SUMMARY
+    assert "长历史自动压缩摘要" in messages[1]["content"]
+
+
+def test_protocol_scope_change_emits_model_config_when_inspect_episode_fails(
+    root: Path, episode: Path, monkeypatch: pytest.MonkeyPatch,  # noqa: F811
+) -> None:
+    """command{scope} 后即使 inspect_episode 抛异常，也不中断协议进程且仍推送刷新后的 model_config。"""
+    from pipeline import paths as paths_mod
+    from pipeline import status as status_mod
+    from pipeline.agent import protocol as proto
+
+    (root / "config" / "agent.json").write_text(
+        json.dumps({
+            "base_url": "http://127.0.0.1:9/v1",
+            "model": "base-model",
+            "api_key_env": "AVA_TEST_KEY",
+            "models": {
+                "reasoning": "m-reason",
+                "writing": "m-write",
+                "visual_motion": "m-vis",
+                "light": "m-light",
+            },
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(paths_mod, "ROOT", root)
+
+    class _Writer:
+        def __init__(self) -> None:
+            self.frames: list[dict] = []
+
+        def send(self, frame: dict) -> None:
+            self.frames.append(frame)
+
+    host = SessionHost(episode, root=root, channel=FakeChannel())
+    writer = _Writer()
+    slots: dict = {"scope_override": None}
+
+    def _boom_os(_ep):
+        raise OSError("simulated disk read failure")
+
+    monkeypatch.setattr(status_mod, "inspect_episode", _boom_os)
+    proto._run_command(host, writer, slots, {"name": "scope", "arg": "asset"}, "r-err-1", ep_dir=episode)
+    cmd_frames = [f for f in writer.frames if f.get("t") == "command_result" and f.get("rid") == "r-err-1"]
+    cfg_frames = [f for f in writer.frames if f.get("t") == "model_config"]
+    assert cmd_frames and cmd_frames[-1]["ok"] is True
+    assert len(cfg_frames) == 1 and cfg_frames[-1]["model"] == "m-vis"
+
+    def _boom_val(_ep):
+        raise ValueError("corrupted episode metadata")
+
+    monkeypatch.setattr(status_mod, "inspect_episode", _boom_val)
+    proto._run_command(host, writer, slots, {"name": "scope", "arg": "auto"}, "r-err-2", ep_dir=episode)
+    cmd_frames_2 = [f for f in writer.frames if f.get("t") == "command_result" and f.get("rid") == "r-err-2"]
+    cfg_frames = [f for f in writer.frames if f.get("t") == "model_config"]
+    assert cmd_frames_2 and cmd_frames_2[-1]["ok"] is True
+    assert len(cfg_frames) == 2 and cfg_frames[-1]["model"] == "m-write"
+
+
+def test_protocol_models_command_reports_tier_status_and_preserves_describe_keys(
+    root: Path, episode: Path, monkeypatch: pytest.MonkeyPatch,  # noqa: F811
+) -> None:
+    """桌面端 command{models} 回执须带当前用途标签与分档生效/暂停态，同时保持 describe/_model_info 四键冻结。"""
+    from pipeline import paths as paths_mod
+    from pipeline import status as status_mod
+    from pipeline.agent import protocol as proto
+
+    (root / "config" / "agent.json").write_text(
+        json.dumps({
+            "base_url": "http://127.0.0.1:9/v1",
+            "model": "base-model",
+            "api_key_env": "AVA_TEST_KEY",
+            "models": {
+                "reasoning": "m-reason",
+                "writing": "m-write",
+                "visual_motion": "m-vis",
+                "light": "m-light",
+            },
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(paths_mod, "ROOT", root)
+    monkeypatch.setattr(ms, "list_models", _fetch_all)
+
+    class _Writer:
+        def __init__(self) -> None:
+            self.frames: list[dict] = []
+
+        def send(self, frame: dict) -> None:
+            self.frames.append(frame)
+
+    host = SessionHost(episode, root=root, channel=FakeChannel())
+    writer = _Writer()
+    slots: dict = {"scope_override": None}
+
+    # describe / _model_info 严格维持冻结四键契约
+    assert set(proto._model_info(host, episode, None)) == {
+        "model", "reasoning_effort", "model_source", "effort_source",
+    }
+
+    # ① 分档生效态（creative → writing）
+    proto._run_command(host, writer, slots, {"name": "models", "arg": None}, "rm-active", ep_dir=episode)
+    res_active = [f for f in writer.frames if f.get("t") == "command_result" and f.get("rid") == "rm-active"][-1]
+    assert res_active["ok"] is True
+    assert res_active["model"] == "m-write" and res_active["model_source"] == "default"
+    assert res_active["purpose"] == "writing"
+    assert res_active["purpose_label"] == "writing（文案叙事）"
+    assert res_active["tiering_active"] is True and res_active["tiering_paused"] is False
+    assert "writing（文案叙事）" in res_active["tier_status"] and "多用途分档生效" in res_active["tier_status"]
+    assert res_active["tier_status"] in res_active["text"]
+
+    # ② 切 asset + 本会话钉死模型 → 分档暂停态（visual_motion）
+    host.set_scope_override("asset")
+    host.set_model_override(ms.Override(model="kimi-k3"))
+    proto._run_command(host, writer, slots, {"name": "models", "arg": None}, "rm-paused", ep_dir=episode)
+    res_paused = [f for f in writer.frames if f.get("t") == "command_result" and f.get("rid") == "rm-paused"][-1]
+    assert res_paused["ok"] is True
+    assert res_paused["model"] == "kimi-k3" and res_paused["model_source"] == "session"
+    assert res_paused["purpose"] == "visual_motion"
+    assert res_paused["purpose_label"] == "visual_motion（视觉动效）"
+    assert res_paused["tiering_active"] is False and res_paused["tiering_paused"] is True
+    assert "visual_motion（视觉动效）" in res_paused["tier_status"]
+    assert "多用途分档已暂停" in res_paused["tier_status"] and "/model default" in res_paused["tier_status"]
+    assert res_paused["tier_status"] in res_paused["text"]
+
+    # ③ inspect_episode 异常时 command{models} 仍正常回执（不崩）
+    monkeypatch.setattr(status_mod, "inspect_episode", lambda _ep: (_ for _ in ()).throw(OSError("io fail")))
+    proto._run_command(host, writer, slots, {"name": "models", "arg": None}, "rm-err-ep", ep_dir=episode)
+    res_fallback = [f for f in writer.frames if f.get("t") == "command_result" and f.get("rid") == "rm-err-ep"][-1]
+    assert res_fallback["ok"] is True and res_fallback["purpose"] == "visual_motion"

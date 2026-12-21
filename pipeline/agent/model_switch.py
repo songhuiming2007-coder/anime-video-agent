@@ -684,6 +684,61 @@ def probe_models_and_efforts_payload(root: Path | None = None) -> dict[str, Any]
     }
 
 
+def build_models_command_result(
+    cfg: LLMConfig | None,
+    override: Override,
+    purpose: str | None,
+    *,
+    info: dict[str, Any] | None = None,
+    root: Path | None = None,
+) -> dict[str, Any]:
+    """构建协议 `command{models}` 回执载荷：含可用列表、来源、推理档及与 REPL 同口径的分档状态。
+
+    不改动 `describe()` 的冻结四键契约（`model`/`reasoning_effort`/`model_source`/`effort_source`）。
+    """
+    from pipeline.agent import auth
+
+    if cfg is None:
+        model_sources = auth.list_authenticated_model_sources(root, refresh=True)
+        items = list(model_sources.keys())
+        if not items:
+            raise ModelSwitchError("LLM 不可用（缺配置或密钥）")
+    elif list_models is _ORIGINAL_LIST_MODELS:
+        items, model_sources = list_models_with_sources(cfg, root=root)
+    else:
+        items = list_models(cfg)
+        model_sources = model_sources_for_items(items, base_url=cfg.base_url, root=root)
+    resolved_info = describe(cfg, override, purpose) if info is None else info
+    cur_model = resolved_info.get("model")
+    active_source = (
+        model_sources.get(cur_model)
+        if isinstance(cur_model, str)
+        else None
+    ) or describe_model_source(
+        cur_model if isinstance(cur_model, str) else None,
+        base_url=cfg.base_url if cfg is not None else None,
+        root=root,
+    )
+    tier_status = describe_tier_status(cfg, override, purpose)
+    plabel = purpose_label(purpose)
+    has_tiering = cfg is not None and cfg.tiering_active
+    text = f"{len(items)} 个模型；{tier_status}" if tier_status else f"{len(items)} 个模型"
+    return {
+        "text": text,
+        "items": items,
+        "efforts": list(efforts_for_model(cur_model if isinstance(cur_model, str) else None, root)),
+        "model_efforts": efforts_map_for_models(items, root),
+        "model_sources": model_sources,
+        **({"active_model_source": active_source} if active_source else {}),
+        **({"purpose": purpose} if purpose else {}),
+        **({"purpose_label": plabel} if plabel else {}),
+        **({"tier_status": tier_status} if tier_status else {}),
+        "tiering_active": bool(has_tiering and override.model is None),
+        "tiering_paused": bool(has_tiering and override.model is not None),
+        **resolved_info,
+    }
+
+
 def effort_request(model: str | None, level: str, root: Path | None = None) -> tuple[str, Any] | None:
     """D155：该模型这档实际发什么参数 → (参数名, 值)；None = 不发任何 effort 参数
     （对应模型 thinkingLevelMap 里值为 null 的档）。表没记 → 默认 reasoning_effort=level。"""
