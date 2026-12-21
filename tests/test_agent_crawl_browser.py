@@ -973,19 +973,23 @@ class _FakePW:
 
 
 class _FakePWContext:
-    """假 persistent context：与 playwright 同构的探活与路由面（on/route/pages/close）。"""
+    """假 persistent context：与 playwright 同构的探活与路由面（on/route/route_web_socket/pages/close）。"""
 
     def __init__(self) -> None:
         self.pages: list[Any] = []
         self.closed = False
         self._listeners: dict[str, list[Any]] = {}
         self.routes: list[tuple[str, Any]] = []
+        self.ws_routes: list[tuple[str, Any]] = []
 
     def on(self, event: str, callback: Any) -> None:
         self._listeners.setdefault(event, []).append(callback)
 
     def route(self, pattern: str, handler: Any) -> None:
         self.routes.append((pattern, handler))
+
+    def route_web_socket(self, pattern: str, handler: Any) -> None:
+        self.ws_routes.append((pattern, handler))
 
     def close(self) -> None:
         """关窗：触发已注册的 "close" 监听（playwright 的真实行为）。"""
@@ -1009,6 +1013,7 @@ def test_adapter_probe_marks_dead_on_context_close() -> None:
     adapter = _PlaywrightSessionAdapter(pw=pw, context=ctx)
 
     assert [pat for pat, _ in ctx.routes] == ["**/*"]
+    assert [pat for pat, _ in ctx.ws_routes] == ["**/*"]
     assert adapter.probe() is True
     ctx.close()  # 模拟浏览器窗口被关闭
     assert adapter.probe() is False
@@ -1296,6 +1301,7 @@ def _fake_camoufox(monkeypatch: pytest.MonkeyPatch, *, missing: Exception | None
         return types.SimpleNamespace(
             on=lambda *a: seen.setdefault("on", a[0]),
             route=lambda pat, fn: seen.setdefault("routes", []).append((pat, fn)),
+            route_web_socket=lambda pat, fn: seen.setdefault("ws_routes", []).append((pat, fn)),
             pages=[],
         )
 
@@ -1324,7 +1330,8 @@ def test_启动器用Camoufox持久配置(monkeypatch: pytest.MonkeyPatch, tmp_p
     assert kwargs == {"persistent_context": True, "user_data_dir": str(tmp_path / "prof"),
                       "headless": not headed, "os": "macos"}
     assert seen["on"] == "close"                                # 死会话探活回调照旧挂上
-    assert [pat for pat, _ in seen["routes"]] == ["**/*"]       # 前置 SSRF 路由守卫同步挂上
+    assert [pat for pat, _ in seen["routes"]] == ["**/*"]       # HTTP 前置 SSRF 路由守卫同步挂上
+    assert [pat for pat, _ in seen["ws_routes"]] == ["**/*"]    # WebSocket 前置 SSRF 路由守卫同步挂上
     assert sess.probe() is True
 
 
@@ -1485,6 +1492,38 @@ class _FakeAsyncRoute:
         self.continued += 1
 
 
+class _FakeSyncWSRoute:
+    """与 Playwright sync WebSocketRoute 同构：url 属性、同步 connect_to_server() 与同步 close()。"""
+
+    def __init__(self, url: str) -> None:
+        self.url = url
+        self.connected: int = 0
+        self.closed: list[tuple[int | None, str | None]] = []
+
+    def connect_to_server(self) -> "_FakeSyncWSRoute":
+        self.connected += 1
+        return self
+
+    def close(self, *, code: int | None = None, reason: str | None = None) -> None:
+        self.closed.append((code, reason))
+
+
+class _FakeAsyncWSRoute:
+    """与 Playwright async WebSocketRoute 同构：connect_to_server() 同步、close() 异步。"""
+
+    def __init__(self, url: str) -> None:
+        self.url = url
+        self.connected: int = 0
+        self.closed: list[tuple[int | None, str | None]] = []
+
+    def connect_to_server(self) -> "_FakeAsyncWSRoute":
+        self.connected += 1
+        return self
+
+    async def close(self, *, code: int | None = None, reason: str | None = None) -> None:
+        self.closed.append((code, reason))
+
+
 def test_guard_browser_request_url_schemes_and_private_ips(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1573,7 +1612,7 @@ def test_guard_browser_request_url_schemes_and_private_ips(
 def test_browser_adapter_route_guard_aborts_ssrf_and_allows_safe_requests(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """_PlaywrightSessionAdapter 同步注册 context.route('**/*')：拦截私网/file/ws-loopback，放行安全请求。"""
+    """_PlaywrightSessionAdapter 同步注册 HTTP context.route 与 WS context.route_web_socket 双守卫。"""
     def dns_map(host: str, port: Any, *a: Any, **kw: Any) -> list[Any]:
         if host == "example.com":
             return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 80))]
@@ -1587,9 +1626,13 @@ def test_browser_adapter_route_guard_aborts_ssrf_and_allows_safe_requests(
     ctx = _FakePWContext()
     adapter = _PlaywrightSessionAdapter(pw=_FakePW(), context=ctx)
     assert len(ctx.routes) == 1
+    assert len(ctx.ws_routes) == 1
     pattern, handler = ctx.routes[0]
+    ws_pattern, ws_handler = ctx.ws_routes[0]
     assert pattern == "**/*"
+    assert ws_pattern == "**/*"
 
+    # 1. HTTP/子资源路由守卫（context.route）
     for blocked_url in (
         "http://127.0.0.1:8080/admin",
         "http://169.254.169.254/latest/meta-data/",
@@ -1597,7 +1640,6 @@ def test_browser_adapter_route_guard_aborts_ssrf_and_allows_safe_requests(
         "file:///etc/passwd",
         "ftp://example.com/a",
         "about:config",
-        "ws://127.0.0.1:9222/ws",
         "https://rebind.internal/xhr",
         "https://nxdomain.invalid/subresource.js",
         "https://fakeip.example.com/untrusted-yet",
@@ -1612,18 +1654,48 @@ def test_browser_adapter_route_guard_aborts_ssrf_and_allows_safe_requests(
         "data:image/png;base64,iVBORw0KGgo=",
         "blob:https://example.com/abc-123",
         "https://example.com/app.js",
-        "wss://example.com/socket",
     ):
         route = _FakeSyncRoute(allowed_url)
         handler(route)
         assert route.continued == 1, f"应放行 {allowed_url}"
         assert route.aborted == []
 
-    # 动态更新 trusted_ranges（复用会话配置热更新）
+    # 2. WebSocket 路由守卫（context.route_web_socket）
+    for blocked_ws in (
+        "ws://127.0.0.1:9222/devtools/browser",
+        "wss://169.254.169.254/socket",
+        "ws://[::1]:8080/ws",
+        "ws://rebind.internal/ws",
+        "wss://nxdomain.invalid/ws",
+        "wss://fakeip.example.com/untrusted-yet",
+    ):
+        ws_route = _FakeSyncWSRoute(blocked_ws)
+        ws_handler(ws_route)
+        assert ws_route.closed == [(1008, "blockedbyclient")], f"应拒绝 WS {blocked_ws}"
+        assert ws_route.connected == 0
+
+    for allowed_ws in (
+        "ws://example.com/live",
+        "wss://example.com/socket",
+    ):
+        ws_route = _FakeSyncWSRoute(allowed_ws)
+        ws_handler(ws_route)
+        assert ws_route.connected == 1, f"应放行 WS {allowed_ws}"
+        assert ws_route.closed == []
+
+    # 3. 动态更新 trusted_ranges（复用会话配置热更新，对 HTTP 与 WS 同时生效）
     adapter.set_trusted_ranges((ipaddress.ip_network("198.18.0.0/15"),))
     r_fakeip = _FakeSyncRoute("https://fakeip.example.com/after-trust")
     handler(r_fakeip)
     assert r_fakeip.continued == 1 and r_fakeip.aborted == []
+    ws_fakeip = _FakeSyncWSRoute("wss://fakeip.example.com/after-trust")
+    ws_handler(ws_fakeip)
+    assert ws_fakeip.connected == 1 and ws_fakeip.closed == []
+
+    # 4. fail-closed：缺少 route_web_socket 的上下文拒绝初始化
+    ctx_no_ws = types.SimpleNamespace(on=lambda *a: None, route=lambda *a: None, pages=[])
+    with pytest.raises(AttributeError):
+        _PlaywrightSessionAdapter(pw=_FakePW(), context=ctx_no_ws)
 
 
 def test_browser_start_and_screenshot_wire_route_guard_with_trusted_ranges(
@@ -1645,12 +1717,15 @@ def test_browser_start_and_screenshot_wire_route_guard_with_trusted_ranges(
 
     contexts_created: list[Any] = []
     next_final_url = {"value": "https://fakeip.example.com/page"}
-    subresources = [
+    http_subresources = [
         "http://169.254.169.254/latest/meta-data/",
         "file:///etc/passwd",
-        "ws://127.0.0.1:9222/devtools",
         "about:blank",
         "https://fakeip.example.com/bundle.js",
+    ]
+    ws_probes = [
+        "ws://127.0.0.1:9222/devtools",
+        "wss://fakeip.example.com/live",
     ]
 
     class _RoutedFakePage:
@@ -1660,11 +1735,16 @@ def test_browser_start_and_screenshot_wire_route_guard_with_trusted_ranges(
 
         def goto(self, url: str, **_kw: Any) -> None:
             self.url = next_final_url["value"]
-            for sub in subresources:
+            for sub in http_subresources:
                 r = _FakeSyncRoute(sub)
                 for _pat, h in self._ctx.routes:
                     h(r)
                 self._ctx.route_log.append((sub, r.aborted, r.continued))
+            for ws_url in ws_probes:
+                ws = _FakeSyncWSRoute(ws_url)
+                for _pat, h in self._ctx.ws_routes:
+                    h(ws)
+                self._ctx.ws_log.append((ws_url, ws.closed, ws.connected))
 
         def title(self) -> str:
             return "Fake Title"
@@ -1676,6 +1756,7 @@ def test_browser_start_and_screenshot_wire_route_guard_with_trusted_ranges(
         def __init__(self) -> None:
             super().__init__()
             self.route_log: list[tuple[str, list[str | None], int]] = []
+            self.ws_log: list[tuple[str, list[tuple[int | None, str | None]], int]] = []
 
         def new_page(self) -> _RoutedFakePage:
             p = _RoutedFakePage(self)
@@ -1700,15 +1781,19 @@ def test_browser_start_and_screenshot_wire_route_guard_with_trusted_ranges(
     assert out["final_url"] == "https://fakeip.example.com/page"
     assert len(contexts_created) == 1
     assert [p for p, _ in contexts_created[0].routes] == ["**/*"]
+    assert [p for p, _ in contexts_created[0].ws_routes] == ["**/*"]
     assert contexts_created[0].route_log == [
         ("http://169.254.169.254/latest/meta-data/", ["blockedbyclient"], 0),
         ("file:///etc/passwd", ["blockedbyclient"], 0),
-        ("ws://127.0.0.1:9222/devtools", ["blockedbyclient"], 0),
         ("about:blank", [], 1),
         ("https://fakeip.example.com/bundle.js", [], 1),
     ]
+    assert contexts_created[0].ws_log == [
+        ("ws://127.0.0.1:9222/devtools", [(1008, "blockedbyclient")], 0),
+        ("wss://fakeip.example.com/live", [], 1),
+    ]
 
-    # 2. screenshot -> _screenshot_action（临时会话同样挂路由守卫 + 传入 trusted_ranges）
+    # 2. screenshot -> _screenshot_action（临时会话同样挂 HTTP + WS 双路由守卫 + 传入 trusted_ranges）
     with pytest.raises(ValueError, match="找不到包含"):
         browser_action(
             "screenshot",
@@ -1720,7 +1805,9 @@ def test_browser_start_and_screenshot_wire_route_guard_with_trusted_ranges(
         )
     assert len(contexts_created) == 2
     assert [p for p, _ in contexts_created[1].routes] == ["**/*"]
+    assert [p for p, _ in contexts_created[1].ws_routes] == ["**/*"]
     assert contexts_created[1].route_log == contexts_created[0].route_log
+    assert contexts_created[1].ws_log == contexts_created[0].ws_log
     assert contexts_created[1].closed is True
 
     # 3. 二层防线：服务端 3xx 重定向导致 final_url 落到元数据 IP 时，post-navigation guard_url 仍拒
@@ -1753,9 +1840,13 @@ def test_crawl_route_guard_hook_and_cache_key_isolation(
     class _FakeAsyncContext:
         def __init__(self) -> None:
             self.routes: list[tuple[str, Any]] = []
+            self.ws_routes: list[tuple[str, Any]] = []
 
         async def route(self, pattern: str, handler: Any) -> None:
             self.routes.append((pattern, handler))
+
+        async def route_web_socket(self, pattern: str, handler: Any) -> None:
+            self.ws_routes.append((pattern, handler))
 
     class _FakeStrategy:
         def __init__(self) -> None:
@@ -1780,6 +1871,7 @@ def test_crawl_route_guard_hook_and_cache_key_isolation(
             self.config = config
             self.crawler_strategy = _FakeStrategy()
             self.route_logs: list[list[tuple[str, list[str | None], int]]] = []
+            self.ws_logs: list[list[tuple[str, list[tuple[int | None, str | None]], int]]] = []
             self.context = _FakeAsyncContext()
             created_crawlers.append(self)
 
@@ -1797,7 +1889,9 @@ def test_crawl_route_guard_hook_and_cache_key_isolation(
             # 严格复现 crawl4ai 0.9.4 调用签名：hook(page, context=context, config=config)
             await hook(page, context=ctx, config=config)
             assert [p for p, _ in ctx.routes] == ["**/*"]
+            assert [p for p, _ in ctx.ws_routes] == ["**/*"]
             _, route_handler = ctx.routes[0]
+            _, ws_handler = ctx.ws_routes[0]
             log: list[tuple[str, list[str | None], int]] = []
             for probe_url in (
                 "http://127.0.0.1:8080/admin",
@@ -1805,18 +1899,28 @@ def test_crawl_route_guard_hook_and_cache_key_isolation(
                 "file:///etc/passwd",
                 "ftp://example.com/a",
                 "about:config",
-                "ws://127.0.0.1:9222/ws",
                 "about:blank",
                 "data:text/css,body{}",
                 "blob:https://example.com/uuid",
                 "https://example.com/main.js",
-                "wss://example.com/feed",
                 "https://fakeip.example.com/api",
             ):
                 r = _FakeAsyncRoute(probe_url)
                 await route_handler(r)
                 log.append((probe_url, r.aborted, r.continued))
             self.route_logs.append(log)
+
+            ws_log: list[tuple[str, list[tuple[int | None, str | None]], int]] = []
+            for probe_ws in (
+                "ws://127.0.0.1:9222/ws",
+                "wss://169.254.169.254/socket",
+                "wss://example.com/feed",
+                "wss://fakeip.example.com/ws",
+            ):
+                ws = _FakeAsyncWSRoute(probe_ws)
+                await ws_handler(ws)
+                ws_log.append((probe_ws, ws.closed, ws.connected))
+            self.ws_logs.append(ws_log)
             return _FakeRes(url)
 
     class _Cfg:
@@ -1825,7 +1929,7 @@ def test_crawl_route_guard_hook_and_cache_key_isolation(
 
     fake_ranges = (ipaddress.ip_network("198.18.0.0/15"),)
     try:
-        # 1. 空 trusted_ranges 连续跑两次：复用同一 crawler，且同 context 只挂一次 route
+        # 1. 空 trusted_ranges 连续跑两次：复用同一 crawler，且同 context 只挂一次 HTTP + WS route
         runtime.run_crawl(
             "https://example.com/1",
             target_base_dir=str(tmp_path / "c4"),
@@ -1850,23 +1954,28 @@ def test_crawl_route_guard_hook_and_cache_key_isolation(
         )
         assert len(created_crawlers) == 1
         c_plain = created_crawlers[0]
-        assert len(c_plain.context.routes) == 1  # 同 context 复用不重复注册 route
+        assert len(c_plain.context.routes) == 1     # 同 context 复用不重复注册 HTTP route
+        assert len(c_plain.context.ws_routes) == 1  # 同 context 复用不重复注册 WS route
         assert c_plain.route_logs[0] == [
             ("http://127.0.0.1:8080/admin", ["blockedbyclient"], 0),
             ("http://169.254.169.254/latest/meta-data/", ["blockedbyclient"], 0),
             ("file:///etc/passwd", ["blockedbyclient"], 0),
             ("ftp://example.com/a", ["blockedbyclient"], 0),
             ("about:config", ["blockedbyclient"], 0),
-            ("ws://127.0.0.1:9222/ws", ["blockedbyclient"], 0),
             ("about:blank", [], 1),
             ("data:text/css,body{}", [], 1),
             ("blob:https://example.com/uuid", [], 1),
             ("https://example.com/main.js", [], 1),
-            ("wss://example.com/feed", [], 1),
             ("https://fakeip.example.com/api", ["blockedbyclient"], 0),
         ]
+        assert c_plain.ws_logs[0] == [
+            ("ws://127.0.0.1:9222/ws", [(1008, "blockedbyclient")], 0),
+            ("wss://169.254.169.254/socket", [(1008, "blockedbyclient")], 0),
+            ("wss://example.com/feed", [], 1),
+            ("wss://fakeip.example.com/ws", [(1008, "blockedbyclient")], 0),
+        ]
 
-        # 2. 新 context 到来时能正常重新挂 route
+        # 2. 新 context 到来时能正常重新挂 HTTP + WS route
         fresh_ctx = _FakeAsyncContext()
         shared_ctx_holder["override_ctx"] = fresh_ctx
         runtime.run_crawl(
@@ -1881,9 +1990,10 @@ def test_crawl_route_guard_hook_and_cache_key_isolation(
             require_route_guard=True,
         )
         assert len(fresh_ctx.routes) == 1
+        assert len(fresh_ctx.ws_routes) == 1
         shared_ctx_holder.clear()
 
-        # 3. trusted_ranges 变更 → 命中不同缓存键，新建 crawler 实例且放行 fakeip 域名
+        # 3. trusted_ranges 变更 → 命中不同缓存键，新建 crawler 实例且 HTTP + WS 均放行 fakeip 域名
         runtime.run_crawl(
             "https://fakeip.example.com/page",
             target_base_dir=str(tmp_path / "c4"),
@@ -1899,8 +2009,30 @@ def test_crawl_route_guard_hook_and_cache_key_isolation(
         c_trusted = created_crawlers[1]
         assert c_trusted.route_logs[0][-1] == ("https://fakeip.example.com/api", [], 1)
         assert c_trusted.route_logs[0][0] == ("http://127.0.0.1:8080/admin", ["blockedbyclient"], 0)
+        assert c_trusted.ws_logs[0][-1] == ("wss://fakeip.example.com/ws", [], 1)
+        assert c_trusted.ws_logs[0][0] == ("ws://127.0.0.1:9222/ws", [(1008, "blockedbyclient")], 0)
 
-        # 4. fail-closed：缺少 crawler_strategy.set_hook 时拒绝启动
+        # 4a. fail-closed：缺少 route_web_socket 的 context 拒绝导航
+        class _CtxMissingWS:
+            async def route(self, pattern: str, handler: Any) -> None:
+                pass
+
+        shared_ctx_holder["override_ctx"] = _CtxMissingWS()
+        with pytest.raises(RuntimeError, match="route_web_socket"):
+            runtime.run_crawl(
+                "https://example.com/no-ws-route",
+                target_base_dir=str(tmp_path / "c4"),
+                stealth=False,
+                timeout_s=10,
+                crawler_cls=_FakeCrawler,
+                browser_cfg_cls=_Cfg,
+                run_cfg_cls=_Cfg,
+                trusted_ranges=(),
+                require_route_guard=True,
+            )
+        shared_ctx_holder.clear()
+
+        # 4b. fail-closed：缺少 crawler_strategy.set_hook 时拒绝启动
         class _UnguardedCrawler:
             def __init__(self, config: Any = None) -> None:
                 pass

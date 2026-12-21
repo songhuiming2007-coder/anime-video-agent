@@ -197,6 +197,20 @@ async def _finish_async_route(route: Any, *, allow: bool) -> None:
         raise
 
 
+async def _finish_async_ws_route(ws: Any, *, allow: bool) -> None:
+    """Playwright async WebSocketRoute 契约：`connect_to_server()` 同步，`close()` 异步。"""
+    try:
+        if allow:
+            ws.connect_to_server()
+        else:
+            await ws.close(code=1008, reason="blockedbyclient")
+    except Exception as exc:
+        pw_errs = _async_pw_error_types()
+        if pw_errs and isinstance(exc, pw_errs):
+            return
+        raise
+
+
 def _install_crawler_route_guard(
     crawler: Any,
     *,
@@ -207,7 +221,8 @@ def _install_crawler_route_guard(
 
     实测 crawl4ai 0.9.4 调用签名为 `hook(page, context=context, config=config)`，且同配置多次 `arun`
     会复用同一个 `BrowserContext`；故以协程锁与上下文标记保证每个 `context` 仅安装一次
-    `context.route("**/*", ...)`，且并发任务不会在路由挂载完成前开始导航。
+    `context.route("**/*", ...)` 与 `context.route_web_socket("**/*", ...)`，
+    且并发任务不会在路由挂载完成前开始导航。
     """
     strategy = getattr(crawler, "crawler_strategy", None)
     if strategy is None or not hasattr(strategy, "set_hook"):
@@ -230,14 +245,26 @@ def _install_crawler_route_guard(
             return
         await _finish_async_route(route, allow=True)
 
+    async def _handle_ws_route(ws: Any) -> None:
+        ws_url = str(getattr(ws, "url", "") or "")
+        try:
+            await asyncio.to_thread(guard_browser_request_url, ws_url, trusted_ranges=ranges)
+        except Exception:
+            await _finish_async_ws_route(ws, allow=False)
+            return
+        await _finish_async_ws_route(ws, allow=True)
+
     async def _on_page_context_created(page: Any, context: Any = None, **_kwargs: Any) -> Any:
         target = context if context is not None else getattr(page, "context", None)
-        if target is None or not hasattr(target, "route"):
-            raise RuntimeError("crawl4ai 页面上下文缺少 route 方法，拒绝无 SSRF 路由守卫导航")
+        if target is None or not hasattr(target, "route") or not hasattr(target, "route_web_socket"):
+            raise RuntimeError(
+                "crawl4ai 页面上下文缺少 route/route_web_socket 方法，拒绝无 SSRF 路由守卫导航"
+            )
         async with hook_lock:
             if _is_context_guarded(target, guarded):
                 return page
             await target.route("**/*", _handle_route)
+            await target.route_web_socket("**/*", _handle_ws_route)
             _mark_context_guarded(target, guarded)
         return page
 

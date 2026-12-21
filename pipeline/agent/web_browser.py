@@ -226,7 +226,8 @@ class _PlaywrightSessionAdapter:
     不发 RPC，context 关闭后访问仍不抛异常）。因此初始化时订阅 context.on("close", ...)，
     关闭回调触发时置 _dead = True；probe() 返回 not self._dead。
     严禁使用 context.cookies() 探活（违反 spec 不触碰 cookie 本体纪律）。
-    同时在初始化时注册 `context.route("**/*", ...)` 前置拦截子资源/iframe/XHR/JS 跳转 SSRF。
+    同时在初始化时注册 `context.route("**/*", ...)` 与 `context.route_web_socket("**/*", ...)`
+    前置拦截子资源/iframe/XHR/WebSocket/JS 跳转 SSRF。
     """
 
     def __init__(
@@ -244,6 +245,7 @@ class _PlaywrightSessionAdapter:
         if hasattr(context, "on"):
             context.on("close", self._mark_dead)
         context.route("**/*", self._handle_route)
+        context.route_web_socket("**/*", self._handle_ws_route)
 
     def set_trusted_ranges(
         self, trusted_ranges: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]
@@ -270,6 +272,27 @@ class _PlaywrightSessionAdapter:
             self._finish_route(route, allow=False)
             return
         self._finish_route(route, allow=True)
+
+    def _finish_ws_route(self, ws: Any, *, allow: bool) -> None:
+        try:
+            if allow:
+                ws.connect_to_server()
+            else:
+                ws.close(code=1008, reason="blockedbyclient")
+        except Exception as exc:
+            pw_errs = _pw_error_types()
+            if pw_errs and isinstance(exc, pw_errs):
+                return
+            raise
+
+    def _handle_ws_route(self, ws: Any) -> None:
+        url = str(getattr(ws, "url", "") or "")
+        try:
+            guard_browser_request_url(url, trusted_ranges=self._trusted_ranges)
+        except Exception:
+            self._finish_ws_route(ws, allow=False)
+            return
+        self._finish_ws_route(ws, allow=True)
 
     def _mark_dead(self, *_args: Any) -> None:
         self._dead = True
