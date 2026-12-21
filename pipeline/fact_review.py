@@ -226,7 +226,7 @@ def review(target: Path, *, now: dt.datetime | None = None, root: Path | None = 
         raise ValueError("缺少 LLM 配置（config/agent.json 与密钥环境变量）")
     messages = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user}]
     try:
-        reply = chat_complete(messages, config=cfg, root=root, purpose="adversarial", timeout=LLM_TIMEOUT_S)
+        reply = chat_complete(messages, config=cfg, root=root, purpose="reasoning", timeout=LLM_TIMEOUT_S)
     except PermissionError as exc:
         raise ValueError(f"出网断言拦下了这次核对：{exc}") from None
     except LLMError as exc:
@@ -241,7 +241,7 @@ def review(target: Path, *, now: dt.datetime | None = None, root: Path | None = 
         raise
     judged, missing = verify(rows, items)
     demoted = apply(Path(target), judged, now)
-    text = render_report(items, judged, missing, gaps, demoted, cfg.model_for("adversarial"), now)
+    text = render_report(items, judged, missing, gaps, demoted, cfg.model_for("reasoning"), now)
     return text, {"judged": judged, "missing": missing, "demoted": demoted}
 
 
