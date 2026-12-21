@@ -47,6 +47,7 @@ GUARD_FILES: tuple[str, ...] = (
     "tests/test_idea_graduate_guards.py",
     "tests/test_verify_mutations.py",
     "tests/test_pr_governance.py",
+    "tests/test_l2_watchdog.py",
     "desktop/tests/static/**",
     "desktop/tests/harness/verifyMutations.test.ts",
 )
@@ -67,6 +68,9 @@ T3_HARD_BLOCK_PATTERNS: tuple[str, ...] = (
     # 凭据、外发、危险执行与安全渲染边界
     "pipeline/agent/auth.py",
     "pipeline/agent/bash_guards.py",
+    "pipeline/agent/bash_lexer.py",
+    "pipeline/agent/bash_danger_tokens.py",
+    "pipeline/agent/secret_scrub.py",
     "pipeline/agent/tools.py",
     "desktop/src/host/secrets.ts",
     "desktop/src/shared/secretsRules.ts",
@@ -87,6 +91,7 @@ T3_HARD_BLOCK_PATTERNS: tuple[str, ...] = (
     "desktop/package-lock.json",
     "desktop/electron-builder.yml",
     "scripts/pr_governance.py",
+    "scripts/l2_watchdog.py",
     "scripts/repo_metrics.py",
     "scripts/verify_mutations.py",
     "desktop/scripts/verify-mutations.mjs",

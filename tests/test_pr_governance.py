@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from pathlib import Path
+
+import yaml
 
 from scripts import pr_governance as gov
 
@@ -59,6 +62,9 @@ def test_classify_path_risk_tiers_and_chinese_quotepath() -> None:
         "pipeline/qc.py",
         "pipeline/agent/auth.py",
         "pipeline/agent/bash_guards.py",
+        "pipeline/agent/bash_lexer.py",
+        "pipeline/agent/bash_danger_tokens.py",
+        "pipeline/agent/secret_scrub.py",
         "pipeline/agent/tools.py",
         "desktop/src/host/gateCheck.ts",
         "desktop/src/host/stopPointOps.ts",
@@ -80,12 +86,14 @@ def test_classify_path_risk_tiers_and_chinese_quotepath() -> None:
         ".gitignore",
         "pyproject.toml",
         "scripts/pr_governance.py",
+        "scripts/l2_watchdog.py",
         "scripts/repo_metrics.py",
         "tests/test_repo_guards.py",
         "tests/test_tickets_static.py",
         "tests/test_agent_session_static.py",
         "tests/test_verify_mutations.py",
         "tests/test_pr_governance.py",
+        "tests/test_l2_watchdog.py",
         "desktop/tests/static/guards.test.ts",
         "desktop/tests/harness/verifyMutations.test.ts",
     ):
@@ -553,3 +561,101 @@ def test_check_mutation_report_rejects_survived_aborted_and_missing() -> None:
     assert gov.check_mutation_report("python", [{"id": "M1", "failed": 0, "interrupted": False, "error": None}], ["M1"])
     assert gov.check_mutation_report("python", [{"id": "M1", "failed": 2, "interrupted": True, "error": None}], ["M1"])
     assert gov.check_mutation_report("python", [{"id": "M1", "error": "ANCHOR"}], ["M1"])
+
+
+def test_github_workflows_governance_and_cost_invariants() -> None:
+    """回归守卫：锁定工作流触发过滤、必需检查名、Node 24 Action 版本与 pr-governance 安全条件。"""
+    wf_dir = REPO_ROOT / ".github" / "workflows"
+    wf_files = sorted(wf_dir.glob("*.yml"))
+    assert {p.name for p in wf_files} >= {
+        "test.yml",
+        "pr-governance.yml",
+        "mutation-spot-check.yml",
+        "metrics-snapshot.yml",
+        "l2-review-watchdog.yml",
+    }
+
+    parsed: dict[str, dict] = {}
+    for path in wf_files:
+        raw = path.read_text(encoding="utf-8")
+        doc = yaml.safe_load(raw)
+        assert isinstance(doc, dict), f"{path.name} 解析结果必须为 YAML 映射"
+        parsed[path.name] = doc
+        # 禁止退回 Node 20 已弃用版本的 actions/upload-artifact@v1~v4
+        assert not re.search(r"actions/upload-artifact@v[1-4]\b", raw), (
+            f"{path.name} 不得使用已弃用 Node 20 的 actions/upload-artifact@v1~v4"
+        )
+
+    # 1. test.yml：push 必须限定 main 分支，禁止裸 on.push 导致 PR 双跑浪费 2x macOS 分钟数
+    test_doc = parsed["test.yml"]
+    test_on = test_doc.get("on", test_doc.get(True))
+    assert isinstance(test_on, dict)
+    assert isinstance(test_on.get("push"), dict), "test.yml on.push 必须配置 branches 过滤，禁止裸 push"
+    assert test_on["push"].get("branches") == ["main"]
+    assert "pull_request" in test_on
+    assert "workflow_dispatch" in test_on
+    assert test_doc.get("permissions") == {"contents": "read"}
+    test_job_names = {job.get("name") for job in (test_doc.get("jobs") or {}).values()}
+    assert {
+        "macos-latest / py3.12",
+        "ubuntu-latest / py3.14 forward-compat",
+        "desktop / typecheck, vitest & build",
+    } <= test_job_names
+
+    # 2. pr-governance.yml：保留必需检查名、用 head.repo.full_name 判 fork、禁在 cancelled 时写标签/评论
+    gov_raw = (wf_dir / "pr-governance.yml").read_text(encoding="utf-8")
+    gov_doc = parsed["pr-governance.yml"]
+    gov_job = (gov_doc.get("jobs") or {})["policy-and-evidence"]
+    assert gov_job.get("name") == "pr-governance / policy-and-evidence"
+    assert "head.repo.full_name" in gov_raw and "head.repo.fork" not in gov_raw
+    steps = gov_job.get("steps") or []
+    for step in steps:
+        cond = str(step.get("if", "")).strip()
+        assert "always()" not in cond, (
+            f"pr-governance 步骤 {step.get('name')!r} 不得使用 always()（会在并发取消时覆写新轮评论/标签）"
+        )
+    non_cancel_steps = [
+        s for s in steps
+        if "同步风险标签" in str(s.get("name", "")) or "Job Summary" in str(s.get("name", ""))
+    ]
+    assert len(non_cancel_steps) == 2
+    for step in non_cancel_steps:
+        cond = str(step.get("if", "")).strip()
+        has_both_sf = "success()" in cond and "failure()" in cond
+        has_not_cancelled = "!cancelled()" in cond
+        assert has_both_sf or has_not_cancelled, (
+            f"pr-governance 步骤 {step.get('name')!r} 须在 success()/failure() 或 !cancelled() 下执行，当前 if={cond!r}"
+        )
+
+    # 3. l2-review-watchdog.yml：监听 check_run.completed、作业级过滤受信任 L2 App、不检出 PR 代码、按 PR 串行并发与最小权限
+    wd_raw = (wf_dir / "l2-review-watchdog.yml").read_text(encoding="utf-8")
+    wd_doc = parsed["l2-review-watchdog.yml"]
+    wd_on = wd_doc.get("on", wd_doc.get(True))
+    assert isinstance(wd_on, dict) and isinstance(wd_on.get("check_run"), dict)
+    assert wd_on["check_run"].get("types") == ["completed"]
+    assert wd_doc.get("permissions") == {
+        "contents": "read",
+        "pull-requests": "write",
+        "issues": "write",
+        "checks": "read",
+    }
+    wd_conc = wd_doc.get("concurrency") or {}
+    assert wd_conc.get("cancel-in-progress") is False
+    wd_group = str(wd_conc.get("group") or "")
+    assert "github.event.check_run.pull_requests[0].number" in wd_group
+    assert "github.event.check_run.head_sha" in wd_group
+    wd_job = (wd_doc.get("jobs") or {})["watchdog"]
+    wd_if = str(wd_job.get("if", ""))
+    for slug in ("sourcery-ai", "cubic-dev-ai", "coderabbitai"):
+        assert slug in wd_if, f"l2-review-watchdog 作业级 if 缺少受信任 L2 App: {slug}"
+    checkout_steps = [
+        s for s in (wd_job.get("steps") or [])
+        if str(s.get("uses", "")).startswith("actions/checkout@")
+    ]
+    assert len(checkout_steps) == 1, "l2-review-watchdog 必须且仅有一个 actions/checkout 步骤"
+    for cs in checkout_steps:
+        with_cfg = cs.get("with") if isinstance(cs.get("with"), dict) else {}
+        assert "ref" not in with_cfg, (
+            f"check_run 看门狗自带写权限 token，actions/checkout 严禁指定 with.ref（实得 {with_cfg.get('ref')!r}）"
+        )
+    assert "refs/pull/" not in wd_raw, "check_run 看门狗自带写权限 token，严禁检出 PR head 代码"

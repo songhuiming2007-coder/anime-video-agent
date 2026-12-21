@@ -221,15 +221,15 @@ jobs:
           echo "exit_code=${GOV_RC}" >> "$GITHUB_OUTPUT"
 
       - name: 同步风险标签并回写固定 PR 反馈评论（同仓 PR 生效，fork PR 安全降级）
-        if: always()
+        if: ${{ success() || failure() }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-          IS_FORK: ${{ github.event.pull_request.head.repo.fork }}
         run: |
-          if [ "$IS_FORK" = "true" ]; then
-            echo "Fork PR: skip label & comment write (read-only token)."
+          if [ "$HEAD_REPO" != "$REPO" ]; then
+            echo "Fork PR ($HEAD_REPO != $REPO): skip label & comment write (read-only token)."
             exit 0
           fi
           python3 - <<'PY'
@@ -317,7 +317,7 @@ jobs:
           PY
 
       - name: 写入治理门禁 Job Summary
-        if: always()
+        if: ${{ success() || failure() }}
         run: |
           python3 - <<'PY'
           import json
