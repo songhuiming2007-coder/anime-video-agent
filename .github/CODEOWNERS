@@ -21,6 +21,9 @@
 # --- T3 禁区：凭据、外发、危险执行与安全渲染边界 ---
 /pipeline/agent/auth.py @songhuiming2007-coder
 /pipeline/agent/bash_guards.py @songhuiming2007-coder
+/pipeline/agent/bash_lexer.py @songhuiming2007-coder
+/pipeline/agent/bash_danger_tokens.py @songhuiming2007-coder
+/pipeline/agent/secret_scrub.py @songhuiming2007-coder
 /pipeline/agent/tools.py @songhuiming2007-coder
 /desktop/src/host/secrets.ts @songhuiming2007-coder
 /desktop/src/shared/secretsRules.ts @songhuiming2007-coder

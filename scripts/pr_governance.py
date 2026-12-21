@@ -68,6 +68,9 @@ T3_HARD_BLOCK_PATTERNS: tuple[str, ...] = (
     # 凭据、外发、危险执行与安全渲染边界
     "pipeline/agent/auth.py",
     "pipeline/agent/bash_guards.py",
+    "pipeline/agent/bash_lexer.py",
+    "pipeline/agent/bash_danger_tokens.py",
+    "pipeline/agent/secret_scrub.py",
     "pipeline/agent/tools.py",
     "desktop/src/host/secrets.ts",
     "desktop/src/shared/secretsRules.ts",
