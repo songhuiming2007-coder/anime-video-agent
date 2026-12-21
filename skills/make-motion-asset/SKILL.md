@@ -17,7 +17,7 @@ description: 为某一段配音写一张程序化动效场景页（HTML，支持
 - **明度基调**（暗/中/亮调一致，避免暗镜间突插刺眼白底）；
 - **提纯三档色板**（取色温方向，拉开底色 / 结构墨色 / 1–2 个强调色明度差，不照搬发灰实拍色）；
 - **材质语汇与视觉母题**（与本期素材同源，不套无关皮肤）；
-- **节奏与句轴**（据 `context-segN.json` 的配乐/情绪与 `MOTION.sentences` 规划每句节拍）。
+- **节奏与句轴**（据 `context-segN.json` 的配乐/情绪与 `MOTION.sentences` 规划每句节拍；涉及关键词卡点——大字落位、数值跳变、对比切换、光学冲击——在 `--context` 或渲染命令加 `--word-timings`，仅对本段按需跑本地 `mlx-whisper` 原文对齐并缓存到 `motion/_scratch/words-segN.json`，按 `segN.wav` 与原文指纹自动校验失效，后续 `--stills`/`--out` 自动读取有效缓存）。
 
 ## 二、视觉构成与输出合约
 - **构成六条**：单一核心隐喻（不堆仪表盘装饰）；三层景深（氛围微光+颗粒 `makeGrainPattern` / 中景参考结构 / 前景高对比主体）；非对称主次版式与防抖等宽读数（画面只放 2–8 字视觉锚点/数值，不放完整口播字幕）；句内「预备→主显→持续呼吸」（`camera2d` 1.00→1.03 慢推等，避免弹完死停，切换错开退/入场不叠影）；数值与几何按公式/实测算准（无出处不上屏）；留空上下安全区（底留 `MOTION.safeBottom`，`MOTION.hasChapters` 时顶留 `y ≥ 80px`，`--debug` 可叠安全带）。
@@ -27,6 +27,8 @@ description: 为某一段配音写一张程序化动效场景页（HTML，支持
 ## 三、场景页运行时与接口速查
 - 定义全局 `renderFrame(t)`（纯函数，渲染器拦截 `Math.random`/`Date`/`performance.now`/`rAF`/CSS 动画与联网；随机用 `motion.rng(seed)`）。
 - 字体自 `data/fonts/` 加载：`MotionSans`（必需）、`MotionSerif`/`MotionSansRegular`/`MotionMono`（按盘加载）；依赖字体的 `measureText`/离屏贴图须写在 `initScene()` 或 `renderFrame(t)` 首帧，勿写顶层。
+- **`window.MOTION.words`（可选词级时间轴）**：未生成缓存时为空数组 `[]`（既有 `MOTION.sentences` 场景页零破坏）；就绪后提供 `MOTION.findWord(query, occurrence=0)`、`MOTION.wordMs(query, occurrence=0, fallback=null)`、`MOTION.wordSec(query, occurrence=0, fallback=null)`，按 `02-script.md` 原文子串（忽略标点空白与英文大小写）取第 `occurrence` 次出现起点，优先把关键视觉落点卡在关键词出口毫秒点而非机械卡句首（实测 `mlx-whisper` 原始时间戳相对真值约偏早 ~0.34s，以连切 `splice-segN.mp4` 听感为准）。
+- **可选动效音效位（`motion/sfx.json`）**：`*-motion.mp4` 保持无声纯视频合约不变；需叠加克制过渡音效时在当期 `motion/sfx.json` 按段声明事件（引用 `config/sfx.local.json` 已登记 `sfx_id`，模板见 `config/sfx.example.json`），`--splice` 连切预览与 06 成片混音会自动做段边界硬校验并压在人声之下混入。
 - **`window.motion`**（`tools/motion/runtime.js`）：`clamp`/`lerp`/`remap`、缓动族、`prog`/`stagger`/`spring`/`impulse`/`rng`/`camera2d`/`makeGrainPattern`。
 - **`window.motionGL`**（`tools/motion/gl.js`）：`createContext`/`compileShader`/`createProgram`/`createFullscreenQuad`/`mat4`（自动补 `preserveDrawingBuffer` 与 `gl.finish()`）。
 - **`window.cine`**（`tools/motion/cine.js`，零侵入，不用零 FBO 开销）：
@@ -38,9 +40,9 @@ description: 为某一段配音写一张程序化动效场景页（HTML，支持
 - **目录与多锚点时长**：场景页放 `motion/`，中间图与连切放 `motion/_scratch/`（禁入 `patch_assets/`）；变体用 `--param k=v`。短转场用 `--duration` 定长（如 2.5–3.5s）；整段多锚点按 `04-clips.json` 实分 `dur` 收紧动作覆盖重渲（保总帧数不变）。
 
 ## 四、五步执行流（AVA `bash` cwd=当期目录，CLI 改 `uv run python tools/motion_render.py --episode data/episodes/<期>`）
-1. **抽上下文并写 5 行简报**（`view_image` 看 `context-segN.png`）：
+1. **抽上下文并写 5 行简报**（`view_image` 看 `context-segN.png`；需关键词卡点时附 `--word-timings`）：
 ```bash
-python "$AVA_ROOT/tools/motion_render.py" --episode . --seg N --context motion/_scratch
+python "$AVA_ROOT/tools/motion_render.py" --episode . --seg N --context motion/_scratch [--word-timings]
 ```
 2. **写场景页 + 两轮关键帧自查**（第 1 轮 Layout 审安全区/重心/节拍；第 2 轮 Lookdev 审明暗反差/可读性/边缘与前后色温衔接，至少精修一轮再交人）：
 ```bash

@@ -882,3 +882,74 @@ def build_splice_sfx_mix_args(
             f"[sp_vo][sfxbus]amix=inputs=2:duration=first:normalize=0[{out_label}]"
         )
     return sfx_inputs, mix
+
+
+def build_splice_mux_cmd(
+    *,
+    v_list: Path,
+    a_list: Path,
+    out_mp4: Path,
+    vo_full: Path,
+    bgm_file: Path | None = None,
+    sfx_events: Sequence[ResolvedSfxEvent] = (),
+    motion_start_s: float = 0.0,
+    motion_audio_offset_s: float = 0.0,
+    motion_play_dur_s: float | None = None,
+    total_dur_s: float | None = None,
+    peak_ceiling_db: float | None = None,
+) -> tuple[list[str], bool, int]:
+    """为 `tools/motion_render.py --splice` 构造最终连切封装 ffmpeg 命令（纯函数）。
+
+    返回 `(cmd, needs_vo_concat, mixed_sfx_count)`：
+    - 无 BGM 且无命中本窗口的 SFX 时，直接 concat `v_list` + `a_list`（100% 保持原样，`needs_vo_concat=False`）；
+    - 有 BGM 或有命中 SFX 时，`needs_vo_concat=True`（由调用方先将 `a_list` 合并为 `vo_full`），
+      再把人声、可选 BGM 与可选动效 SFX 总线按 `duration=first:normalize=0` 立体声混音封装。
+    """
+    sfx_mix = (
+        build_splice_sfx_mix_args(
+            sfx_events,
+            voice_input_idx=1,
+            bgm_input_idx=2 if bgm_file is not None else None,
+            motion_start_s=motion_start_s,
+            motion_audio_offset_s=motion_audio_offset_s,
+            motion_play_dur_s=motion_play_dur_s,
+            total_dur_s=total_dur_s,
+            peak_ceiling_db=peak_ceiling_db,
+            out_label="aout",
+        )
+        if sfx_events
+        else None
+    )
+    ff = ffmpeg_env.ffmpeg_cmd_name()
+    if sfx_mix is not None:
+        sfx_inputs, filter_complex = sfx_mix
+        bgm_inputs = ["-i", str(bgm_file)] if bgm_file is not None else []
+        cmd = [
+            ff, "-v", "error", "-y",
+            "-f", "concat", "-safe", "0", "-i", str(v_list),
+            "-i", str(vo_full), *bgm_inputs, *sfx_inputs,
+            "-filter_complex", filter_complex,
+            "-map", "0:v", "-map", "[aout]",
+            "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+            "-movflags", "+faststart", str(out_mp4),
+        ]
+        return cmd, True, len(sfx_inputs) // 2
+    if bgm_file is not None:
+        cmd = [
+            ff, "-v", "error", "-y",
+            "-f", "concat", "-safe", "0", "-i", str(v_list),
+            "-i", str(vo_full), "-i", str(bgm_file),
+            "-filter_complex", "[1:a][2:a]amix=inputs=2:duration=first:normalize=0[aout]",
+            "-map", "0:v", "-map", "[aout]",
+            "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+            "-movflags", "+faststart", str(out_mp4),
+        ]
+        return cmd, True, 0
+    cmd = [
+        ff, "-v", "error", "-y",
+        "-f", "concat", "-safe", "0", "-i", str(v_list),
+        "-f", "concat", "-safe", "0", "-i", str(a_list),
+        "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+        "-movflags", "+faststart", str(out_mp4),
+    ]
+    return cmd, False, 0

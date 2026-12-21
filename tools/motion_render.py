@@ -1249,6 +1249,11 @@ def run_splice_preview(
     manifest_data = _load_episode_manifest(episode)
     targets = neighbor_clip_targets(clips_data, seg, pad=pad, motion_name=motion_mp4.name)
     motion_dur = _media_duration(motion_mp4)
+    from pipeline.render import motion_sfx
+
+    manifest_seg_dur, _ = motion_words.extract_segment_timing(manifest_data, seg)
+    sfx_seg_dur = manifest_seg_dur if (manifest_seg_dur is not None and manifest_seg_dur > 0) else motion_dur
+    sfx_events = motion_sfx.resolve_segment_sfx(episode, seg, sfx_seg_dur)
     motion_clip = targets.get("motion_clip")
     motion_audio_offset = float(motion_clip["audio_offset"]) if motion_clip else 0.0
     if motion_clip and targets["next"] and targets["next"].get("same_seg"):
@@ -1348,8 +1353,20 @@ def run_splice_preview(
             else:
                 print("[WARN] --splice-bgm 未找到本段对应的可用 BGM，回退纯人声")
 
-        if use_bgm_file is not None:
-            vo_full = tmp / "vo_full.wav"
+        vo_full = tmp / "vo_full.wav"
+        cmd, needs_vo_concat, sfx_mixed_n = motion_sfx.build_splice_mux_cmd(
+            v_list=v_list,
+            a_list=a_list,
+            out_mp4=out_mp4,
+            vo_full=vo_full,
+            bgm_file=use_bgm_file,
+            sfx_events=sfx_events,
+            motion_start_s=prev_dur,
+            motion_audio_offset_s=motion_audio_offset,
+            motion_play_dur_s=motion_play_dur,
+            total_dur_s=cursor,
+        )
+        if needs_vo_concat:
             r_vo = subprocess.run(
                 [ffmpeg_env.ffmpeg_cmd_name(), "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", str(a_list),
                  "-c:a", "pcm_s16le", str(vo_full)],
@@ -1357,23 +1374,6 @@ def run_splice_preview(
             )
             if r_vo.returncode != 0:
                 fail(f"连切人声合并失败: {r_vo.stderr.strip()}")
-            cmd = [
-                ffmpeg_env.ffmpeg_cmd_name(), "-v", "error", "-y",
-                "-f", "concat", "-safe", "0", "-i", str(v_list),
-                "-i", str(vo_full), "-i", str(use_bgm_file),
-                "-filter_complex", "[1:a][2:a]amix=inputs=2:duration=first:normalize=0[aout]",
-                "-map", "0:v", "-map", "[aout]",
-                "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
-                "-movflags", "+faststart", str(out_mp4),
-            ]
-        else:
-            cmd = [
-                ffmpeg_env.ffmpeg_cmd_name(), "-v", "error", "-y",
-                "-f", "concat", "-safe", "0", "-i", str(v_list),
-                "-f", "concat", "-safe", "0", "-i", str(a_list),
-                "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
-                "-movflags", "+faststart", str(out_mp4),
-            ]
         r = subprocess.run(cmd, capture_output=True, text=True)
         if r.returncode != 0:
             fail(f"连切预览合成失败: {r.stderr.strip()}")
@@ -1382,7 +1382,8 @@ def run_splice_preview(
             render_contact_sheet(seam_items, seams_png)
             print(f"[OK] 接缝抽帧 {seams_png}  ({len(seam_items)} 帧)")
 
-    print(f"[OK] 连切预览 {out_mp4}  (" + " | ".join(timeline) + f"){bgm_note}")
+    sfx_note = f"  [SFX: {sfx_mixed_n} 条]" if sfx_mixed_n else ""
+    print(f"[OK] 连切预览 {out_mp4}  (" + " | ".join(timeline) + f"){bgm_note}{sfx_note}")
     return 0
 
 
