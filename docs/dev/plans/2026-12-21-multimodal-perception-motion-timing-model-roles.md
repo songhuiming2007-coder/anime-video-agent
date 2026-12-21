@@ -1,6 +1,6 @@
 # 原生多模态看听闭环、动效词级卡点与模型认知模态分工计划
 
-> 状态：**已规划·待排期（Backlog，有空再做；未施工）**
+> 状态：**已实现·文档已人审（待真片验收）**（2026-12-21 分拆为 M1 / M2 / M3 三个独立 PR 推进；本 PR 落地 M1 原生多模态看视频与听音频 `inspect_media`、`google-generative-ai` 真网合成媒体探针、桌面端工具类别同步与人审通过的 `ADR-0034`，M2 与 M3 由同批独立 PR 落地）
 
 ## 1. 目标与相关 ADR / 背景
 
@@ -60,16 +60,16 @@ M3  模型分层按认知模态分工（writing / visual_motion）← 独立，�
 - 05 审片疑难镜头复核：单段争议片段的动作节奏与情绪匹配检查；
 - 03.5 辅助定位：仅在人要求排查某段异常时辅助听辨明显截断/杂音（不替代人耳审字与同音错读裁决）。
 
-| 文件 | 改动锚点与设计要点 |
+| 文件 | 改动锚点与设计要点（M1 已落地实现） |
 |---|---|
-| `docs/dev/adr/`（新建 ADR） | 满足 `ADR-0032`：论证是新增独立工具（如 `view_video` / `listen_audio` 或统一 `inspect_media`）还是扩展 `view_image`，明确读域、时长/体积上限、token 预算、出网策略与推翻条件。 |
-| `pipeline/agent/vision.py`（或同级媒体投影模块） | 复刻 `view_image` 与 `attach_images` 的**请求时纯投影**纪律：<br>1. `session.jsonl` 与对话历史仅记路径、起止区间、`sha256` 与元信息，媒体二进制/base64 绝不落盘进日志；<br>2. 只附**本回合**媒体，严控上限（如单片段时长 ≤15–30s、文件体积/码率上限、单回合最多 1–2 段；超长文件强制要求传 `start`/`duration` 裁剪窗口，借助 `ffmpeg` 临时抽短片再送入）；<br>3. 读域校验沿用 `view_image` 双端 `resolve()` 白名单，防止软链逃逸；对音频（`.wav/.mp3/.m4a/.flac`）与视频（`.mp4/.mov/.webm`）做格式与时长硬门槛。 |
-| `pipeline/agent/llm/wire_google.py` | 扩展 `google_request`（锚点：`if isinstance(part, dict) and part.get("type") == "image_url":`）：支持将受控音频/视频投影为 Gemini 原生 `inlineData`（带真实 `mimeType` 如 `video/mp4`、`audio/wav`、`audio/mpeg`）；若后续涉及较大短片，再评估是否需要 Gemini Files API 与生命周期清理。 |
-| `pipeline/agent/llm/wire_openai.py`、`pipeline/agent/llm/wire_anthropic.py`、`pipeline/agent/llm/wire_bedrock.py` | 明确各协议对视频/音频的能力边界：支持 `input_audio` 的协议按规范编码；**不支持视频/音频的协议或模型必须在发请求前显式报错拒收**（告知当前模型不支持该模态，建议切至多模态模型），绝不静默丢弃附件或退化为伪造描述。 |
-| `pipeline/agent/auth.py`、`pipeline/agent/llm/settings.py` | 在模型能力元信息中补齐 `supports_video` / `supports_audio`（缺省保守为 `False`，仅对实证通过的模型/协议开启），作为发包前硬守卫。 |
-| `config/agent/tools.json`、`pipeline/agent/tools.py` | 注册只读免卡工具（或扩展入参），在工具描述中写明“先选明确时间窗、不可对整集/整期长片直接送入、结果仅作自查辅助不替代人工终审与机器门禁”。 |
-| `skills/make-motion-asset/SKILL.md` | 第 4 步连切复核补充：若当前模型具备原生看视频能力，先用短片工具看一遍 `motion/_scratch/splice-segN.mp4` 自查节奏、呼吸感与音画卡点，修完再交人确认；不具备能力时平滑回落到现有 `splice-segN-seams.png` 看图流程。 |
-| `tests/` | 纯函数单测：读域/软链逃逸拦截、超长/超体积拒收、无能力模型诚实拒发、请求时投影不污染会话历史、`wire_google` 请求体序列化校验。 |
+| `docs/dev/adr/0034-multimodal-media-perception.md` | 满足 `ADR-0032`：论证独立只读工具 `inspect_media`（不复用 `view_image`/`bash`/`read_artifact`），记录 2026-12-21 `google-generative-ai` 3s 合成 MP4/WAV 真网实测、读域/时长/体积/token 预算、出网边界与推翻条件（已人审通过）。 |
+| `pipeline/agent/media.py`、`pipeline/agent/media_caps.py`、`pipeline/agent/vision.py` | 复刻 `view_image` 与 `attach_images` 的**请求时纯投影**纪律：<br>1. `session.jsonl` 与对话历史仅存 `_ava_media` 轻量引用（路径、窗口、`sha256` 与元信息），媒体二进制/base64 永不落盘；<br>2. 仅投影本回合媒体，硬上限 `MAX_CLIP_DURATION_S=30.0`、`MAX_FILE_BYTES=200MB`、`MAX_INLINE_BYTES=12MB`、`MAX_MEDIA_PER_TURN=2`；超长文件强制 `start`/`duration` 裁剪窗，真实 `ffmpeg`（`-map 0:V:0`）在临时目录裁剪并确定性清理；`vision._turn_boundary` 兼容同回合图文与音视频混用；<br>3. 双端 `resolve()` 白名单隔离 `area="episode"`（沿用 `READ_DENY_PARTS`/`READ_DENY_BASENAMES`）与纯音频 `area="bgm"`（`data/library/bgm/`）。 |
+| `pipeline/agent/llm/wire_google.py` | 扩展 `google_request`：核验能力后将 `media_inline` 投影为 Gemini 原生 `inlineData`（携带真实 `mimeType`）。 |
+| `pipeline/agent/llm/wire_openai.py`、`pipeline/agent/llm/wire_anthropic.py`、`pipeline/agent/llm/wire_bedrock.py`、`pipeline/agent/llm/transport.py` | `completions_request` 仅在官方 OpenAI 音频模型上序列化 `input_audio`（`wav`/`mp3`）；不支持视频/音频的协议与代理均在 `loop_chat` 预检及各线协议层显式抛出非重试 `LLMError`（`NON_WRAPUP_MEDIA_ERROR_KINDS` 走 `wrapup="skipped"` 不留悬挂收尾消息），绝不静默丢弃；`transport.chat_complete` 做发包前纵深兜底。 |
+| `pipeline/agent/media_caps.py`、`pipeline/agent/llm/settings.py`、`pipeline/agent/llm/loop.py`、`pipeline/agent/llm/loop_chat.py`、`pipeline/agent/llm/loop_types.py` | `media_caps.resolve_capabilities` / `supports_video` / `supports_audio` 保守 fail-closed（`base_url` 优先防反代伪造）；`settings._INTERNAL_KEYS` 注册 `MEDIA_KEY`；`loop_chat.estimate_projected_tokens` 与 `loop._maybe_compact_before_request` 同步计入本回合媒体 token 增量。 |
+| `config/agent/tools.json`、`pipeline/agent/tools.py`、`pipeline/agent/session/presentation.py`、`desktop/src/shared/toolView.ts` | 注册只读免卡工具 `inspect_media`（`INSPECT_MEDIA_SCHEMA` 标注 `"adr": "ADR-0034"`）及桌面端工具摘要/类别词（`TOOL_CATEGORY` 与 `tools.json` 1:1 对齐）。 |
+| `skills/make-motion-asset/SKILL.md` | 第 4 步连切复核补充：模型支持原生视频时先用 `inspect_media` 自查 `motion/_scratch/splice-segN.mp4`，不支持时平滑回落静态接缝图，不替代人工终审。 |
+| `tests/test_media_perception.py`、`desktop/tests/shared/toolView.test.ts` | 纯函数与真实 `ffmpeg`/`ffprobe` 单测：读域/软链逃逸、超长超体积、无能力模型发包前拒收、请求时投影历史洁净、`wire_google`/`wire_openai`/`wire_anthropic`/`wire_bedrock` 校验、媒体 token 预算与桌面端类别词 1:1 校验。 |
 
 ---
 

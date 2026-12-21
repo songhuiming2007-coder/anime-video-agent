@@ -1,13 +1,13 @@
 ---
 related-issues: D90, D185
 related-plans: 2026-12-21-multimodal-perception-motion-timing-model-roles
-status: proposed
+status: accepted
 ---
 
 # ADR-0034：新增只读多模态工具 `inspect_media`——受控看短片与听音频
 
 日期：2026-12-21
-状态：**待人审**（模型按 [2026-12-21 演进计划](../plans/2026-12-21-multimodal-perception-motion-timing-model-roles.md) §4 M1 起草，提交前交人审阅）
+状态：**已通过**（2026-12-21 人审通过）
 前置：[ADR-0031 `view_image`](0031-view-image-tool.md)（请求时投影、`session.jsonl` 不落盘媒体体、读域双端 `resolve()` 隔离）、[ADR-0032 工具表软约束](0032-tool-table-soft-constraint.md)（新工具须书面论证为何不复用现有工具）、[ADR-0026 出网边界断言](0026-egress-assert-trusted-repo-docs.md)、[ADR-0001 确定性 ffmpeg 渲染](0001-ffmpeg-instead-of-jianying.md)
 
 ## 背景
@@ -31,21 +31,27 @@ status: proposed
 ## 协议与能力实证记录（Plan §3 前置条件 2）
 
 - **探测日期**：2026-12-21
-- **探测环境**：独立 worktree 沙箱（`load_llm_config()` 返回 `None`；工作区仅含模板 `config/agent.json`，未配置 `config/agent.local.json`、`config/auth.local.json` 或任何服务商 API Key 环境变量）。
-- **本机媒体链实证（`ffmpeg` / `ffprobe`，已通过）**：
-  - 合成 3.0s 测试 MP4（1s 红 / 1s 绿 / 1s 蓝跳变色块 `320×180@24fps` `h264` + `440Hz` `aac` `16kHz`）：`25,475 B`（Base64 `33,968 chars`），`ffprobe` 精确检出 `video(h264)` + `audio(aac)` 与 `duration=3.000000`。
-  - 合成 3.0s 测试 WAV（`440Hz` 正弦波 `16kHz mono pcm_s16le`）：`96,078 B`（Base64 `128,104 chars`），`ffprobe` 精确检出 `audio(pcm_s16le)` 与 `duration=3.000000`。
-- **在线 LLM 协议真请求探测（未可达，诚实留档）**：
-  - `wire_google`（`google-generative-ai` / `google-vertex`）：**未执行真网请求**（当前隔离环境无可用凭据，未做虚假通过宣告）。
-  - `wire_openai`（`openai-completions` / 兼容代理）：**未执行真网请求**（无可用凭据）。
-  - **保守策略落盘**：正因尚未在本机真代理/真端点完成全部中转通道的实测，能力矩阵（`pipeline/agent/media_caps.py`）默认采用**严格保守 `False`**：
-    1. 任何未验证协议、任意 OpenAI 兼容反代/中转（即使模型名为 `gemini-*`）默认 `supports_video=False, supports_audio=False`，绝不假定反代支持视频或音频而放任静默丢弃或幻觉编造；
-    2. 仅对协议契约明确支持原生内联多模态的官方原生协议家族开启：
-       - Google 原生 `google-generative-ai` / `google-vertex` 上的 Gemini 2.x/3.x/4.x+（排除 `embedding` / `imagen` / `veo` / `aqa` / `tts` / `-image` 等非视听模型）：`supports_video=True, supports_audio=True`，走官方 `inlineData`；
-       - OpenAI `openai-completions` 仅在官方端点（`provider == "openai"` 或 `api.openai.com`）搭配 `gpt-4o-audio-preview*` / `gpt-4o-mini-audio-preview*` / `gpt-audio*` 时开启 `supports_audio=True`（仅 `wav`/`mp3`，走官方 `input_audio`），`supports_video` 恒为 `False`；
-       - `anthropic-messages`、`bedrock-converse-stream`、`openai-responses`、`openai-codex-responses`、`azure-openai-responses`、`mistral-conversations` 一律 `supports_video=False, supports_audio=False`；
-    3. 允许经 `extra_config` 的 `media_supports_video` / `media_supports_audio`（`"true"`/`"false"`）显式覆写，但**覆写仍受协议线格式硬约束**（协议本身无视频线格式时即使显式覆写也不放行视频）。
-  - **待补真网验真项**：在有真实凭据的本机环境下，用上述 3 秒红/绿/蓝 + 440Hz 合成 MP4 与 WAV 对实配端点各发一次真请求，核对模型能准确说出三色跳变顺序与纯音特征后再将对应实测结果追加至本节。
+- **探测环境**：主仓库本机实测（`load_llm_config()` 解析至 `google` / `google-generative-ai` 官方端点 `https://generativelanguage.googleapis.com`；本机未配置 `openai-completions` 独立凭据；全程未输出或记录任何密钥/凭据）。
+- **合成探测载荷（真实 `ffmpeg` / `ffprobe` 生成于临时目录并即时清理）**：
+  - 3.0s 合成 MP4（非 RGB 跳变色序防先验猜测：`0–1s` 黄 `#ffe600` + `440Hz` 纯音 / `1–2s` 蓝 `#0044ff` + 静音 / `2–3s` 红 `#ff1111` + `880Hz` 高八度纯音，`320×180@24fps` `h264` + `aac 64k 16kHz`）：`18,563 B`；
+  - 3.0s 合成 WAV（`0–0.8s` `330Hz` 低音 / `0.8–1.8s` 静音 / `1.8–2.6s` `880Hz` 高音 / `2.6–3.0s` 静音，`16kHz mono pcm_s16le`）：`96,078 B`。
+- **在线 LLM 协议真请求实测结果（走生产 `transport.chat_complete` + `wire_google.google_request` `inlineData`）**：
+  1. **`google-generative-ai` + `gemini-4-hydrogen`（`purpose="visual_motion"`）**：
+     - **MP4（视频 + 伴音）**：**通过**（`2.14s`）——准确报出 `Yellow (0–1s), blue (1–2s), red (2–3s)` 三色顺序与时刻，并准确识别出「第 1 秒稳态哔声 → 第 2 秒静音 → 第 3 秒更高音调哔声」；
+     - **WAV（纯音频）**：**通过**（`2.77s`）——准确识别出 2 段独立音调、约 1 秒静音间隔，以及第二声高于第一声。
+  2. **`google-generative-ai` + `gemini-3.8-flash`（`purpose="light"`）**：
+     - **MP4（视频 + 伴音）**：**视频通过 / 音频结构通过、音高方向反转**（`26.49s`）——准确报出 `Yellow → Blue → Red` 及 `0–1s` 有声 / `1–2s` 完全静音 / `2–3s` 有声，但将 `440Hz → 880Hz` 误判为「音调降低」；
+     - **WAV（纯音频）**：**结构通过、音高方向反转**（`4.95s`）——准确识别 2 段音调与静音间隔，但同样将 `330Hz → 880Hz` 误判为「第二声更低」。
+     - **工程含义**：实证验证 `wire_google` 的 `inlineData` 端到端真实送达视频帧与音轨（零静默丢包），同时也印证了两项架构决策：① 动效与视听自查须经 M3 路由到高能力 `visual_motion` 档位而非 `light` 档；② 轻量档对细粒度音高方向仍可能误判，`inspect_media` 只能做前置自查辅助，绝不替代确定性门禁与人工顺听。
+  3. **`wire_openai`（`openai-completions` / 兼容代理）**：**未实测（本机未配置 OpenAI 兼容凭据，诚实留档）**。
+- **保守能力矩阵（`pipeline/agent/media_caps.py`）**：
+  1. 任何未验证协议、任意 OpenAI 兼容反代/中转（即使模型名为 `gemini-*` 或 `provider="openai"` 配非官方 `base_url`）默认 `supports_video=False, supports_audio=False`，绝不假定反代支持视频或音频而放任静默丢弃或幻觉编造；
+  2. 仅对协议契约明确支持原生内联多模态的官方原生协议家族开启：
+     - Google 原生 `google-generative-ai` / `google-vertex` 上的 Gemini 2.x/3.x/4.x+（排除 `embedding` / `imagen` / `veo` / `aqa` / `tts` / `-image` 等非视听模型）：`supports_video=True, supports_audio=True`，走官方 `inlineData`；
+     - OpenAI `openai-completions` 仅在官方 HTTPS 端点（`https://api.openai.com`，或未配 `base_url` 且 `provider == "openai"`）搭配 `gpt-4o-audio-preview*` / `gpt-4o-mini-audio-preview*` / `gpt-audio*` 时开启 `supports_audio=True`（仅 `wav`/`mp3`，走官方 `input_audio`），`supports_video` 恒为 `False`；
+     - `anthropic-messages`、`bedrock-converse-stream`、`openai-responses`、`openai-codex-responses`、`azure-openai-responses`、`mistral-conversations` 一律 `supports_video=False, supports_audio=False`；
+  3. 允许经 `extra_config` 的 `media_supports_video` / `media_supports_audio`（`"true"`/`"false"`）显式覆写，但**覆写仍受协议线格式硬约束**（协议本身无视频线格式时即使显式覆写也不放行视频）。
+- **待补真网验真项**：若后续接入官方 OpenAI 音频模型（`gpt-4o-audio-preview` / `gpt-audio`）或自建代理并计划开启覆写，须先用同款 3 秒 WAV 合成探针实测通过后再追加记录。
 
 ## 决策
 

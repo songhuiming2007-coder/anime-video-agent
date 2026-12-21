@@ -55,5 +55,5 @@ python "$AVA_ROOT/tools/motion_render.py" motion/<名>.html --episode . --seg N 
     --out patch_assets/<名>-motion.mp4 --verify-repro \
     --splice motion/_scratch/splice-segN.mp4 --splice-bgm
 ```
-4. **连切复核**：先 `view_image` 看 `motion/_scratch/splice-segN-seams.png` 核对切入/切出两刀，再由人播放 `splice-segN.mp4` 确认。
+4. **连切复核**：先 `view_image` 看 `motion/_scratch/splice-segN-seams.png` 核对切入/切出两刀；若当前模型支持原生视频输入（如 Google 原生 Gemini 2.5/3.x/4.x），再调用 `inspect_media` 查看 `motion/_scratch/splice-segN.mp4`（超 30 秒须传 `start`/`duration` 裁剪窗）自查运动流畅度、呼吸感与声画卡点，修完再交人播放确认（不支持原生视频时平滑回落到静态接缝图流程，不替代人工终审）。
 5. **入池重排**：无论普通期或企划卷，动效均按单段实测时长落当期 `patch_assets/<名>-motion.mp4`，经 `run_pipeline ingest_patch --anchor-only` 入本期补丁池 → 从输出读真实池名与 `SPxx` 写入 `02-script.md` → `run_pipeline clips`。同帧数覆盖重渲直接重跑 `clips`；改帧数仅在池内无已打标检索素材时才用 `--reset`（否则换新文件名增量入池）。
