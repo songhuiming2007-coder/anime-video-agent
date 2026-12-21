@@ -68,13 +68,7 @@ def cmd_exec(args: argparse.Namespace) -> int:
 def cmd_logs(args: argparse.Namespace) -> int:
     """查看或追踪远端 tmux 任务日志（默认过滤第三方 ML 噪音，加 --raw 看全量；支持位置参数与 --session）。"""
     ctx = transport.cloud_context(args)
-    session_name = (
-        getattr(args, "session_opt", None)
-        or getattr(args, "session", None)
-        or "ava-tts"
-    ).strip()
-    if session_name.endswith(".log"):
-        session_name = session_name[:-4]
+    session_name = task_plan.session_target(args, "session_opt", "session", strip_log_suffix=ctx["provider"] != "colab-drive")
     raw_mode = bool(getattr(args, "raw", False))
     lines_n = max(1, int(getattr(args, "lines", 30) or 30))
 
@@ -133,7 +127,7 @@ def cmd_logs(args: argparse.Namespace) -> int:
         cmd = (
             f"if [ -f {shlex.quote(log_path)} ]; then tail -n {lines_n} -f {shlex.quote(log_path)}; "
             f"elif [ -f {shlex.quote(legacy_path)} ]; then tail -n {lines_n} -f {shlex.quote(legacy_path)}; "
-            f"else echo 'No such file or directory: {log_path}' >&2; exit 1; fi"
+            f"else printf '%s\\n' {shlex.quote(f'No such file or directory: {log_path}')} >&2; exit 1; fi"
         )
         return subprocess.call([*transport.ssh_base(), host, cmd])
 
@@ -163,13 +157,7 @@ def cmd_logs(args: argparse.Namespace) -> int:
 def cmd_wait(args: argparse.Namespace) -> int:
     """免卡阻塞等待远端任务结束，返回结构化状态、进度与失败根因尾部（取代 bash sleep && ssh 轮询）。"""
     ctx = transport.cloud_context(args)
-    session_name = (
-        getattr(args, "session_opt", None)
-        or getattr(args, "session", None)
-        or "ava-tts"
-    ).strip()
-    if session_name.endswith(".log"):
-        session_name = session_name[:-4]
+    session_name = task_plan.session_target(args, "session_opt", "session", strip_log_suffix=ctx["provider"] != "colab-drive")
     interval = max(1.0, float(getattr(args, "interval", 15) or 15))
     timeout_s = max(0.0, float(getattr(args, "timeout", 1800) if getattr(args, "timeout", None) is not None else 1800))
     raw_mode = bool(getattr(args, "raw", False))
@@ -1170,8 +1158,8 @@ def cmd_pull(args: argparse.Namespace) -> int:
 
 def cmd_attach(args: argparse.Namespace) -> int:
     """本地接入远端 tmux 会话（colab-drive 自动回退为实时跟踪 Drive 任务日志）。"""
+    session_name = task_plan.session_target(args, "session_pos", "session")
     ctx = transport.cloud_context(args)
-    session_name = (getattr(args, "session_pos", None) or args.session or "ava-tts").strip()
     if ctx["provider"] == "colab-drive":
         return cmd_logs(argparse.Namespace(
             provider="colab-drive",
@@ -1183,4 +1171,4 @@ def cmd_attach(args: argparse.Namespace) -> int:
     transport.require_local_cloudflared(ctx["profile"])
     host = ctx["host"]
     print(f"[*] 接入 tmux 会话 {session_name} ({host})...")
-    return subprocess.call([*transport.ssh_base(), "-t", host, f"tmux attach-session -t {session_name}"])
+    return subprocess.call([*transport.ssh_base(), "-t", host, f"tmux attach-session -t {shlex.quote(session_name)}"])

@@ -181,6 +181,13 @@ def _probe_slot_summary(
 def _status_colab_drive(
     args: argparse.Namespace, ctx: dict[str, Any], cfg_global: dict
 ) -> tuple[bool, str | None, Sequence[str], tuple[int, int, int] | None]:
+    task_opt = getattr(args, "task", None)
+    q_str: str | None = None
+    if task_opt is not None:
+        try:
+            q_str = task_plan.validate_status_task_name(str(task_opt), provider="colab-drive")
+        except ValueError as exc:
+            raise SystemExit(f"FAIL {exc}") from exc
     drive_root = ctx.get("drive_root")
     reachable_fs = cloud_drive.is_drive_reachable(drive_root)
     hb = cloud_drive.parse_worker_heartbeat(drive_root) if reachable_fs and drive_root else None
@@ -210,9 +217,7 @@ def _status_colab_drive(
         )
     else:
         probe_cache = (online, None, (), None)
-    task_opt = getattr(args, "task", None)
-    if task_opt and reachable_fs and drive_root:
-        q_str = str(task_opt).strip()
+    if q_str is not None and reachable_fs and drive_root:
         jobs = cloud_drive.list_drive_jobs(drive_root)
         match = next((j for j in jobs if j["job_id"] == q_str), None)
         if match is None:
@@ -248,6 +253,13 @@ def _status_ssh(
     rpaths: dict[str, Any],
     sdata_primary: dict,
 ) -> tuple[bool, str | None, Sequence[str], tuple[int, int, int] | None]:
+    task_opt = getattr(args, "task", None)
+    task_sess: str | None = None
+    if task_opt is not None:
+        try:
+            task_sess = task_plan.validate_status_task_name(str(task_opt), provider=provider)
+        except ValueError as exc:
+            raise SystemExit(f"FAIL {exc}") from exc
     transport.require_local_cloudflared(ctx["profile"])
     reachable = transport.is_ssh_reachable(host)
     ssh_txt = config.ansi("92", "● 运行中 (SSH在线)") if reachable else config.ansi("90", "○ 未开机 / 离线")
@@ -287,11 +299,7 @@ def _status_ssh(
     active_str = f"[{', '.join(active)}]" if active else "无"
     print(f"活跃后台任务 : {active_str}")
 
-    task_opt = getattr(args, "task", None)
-    if task_opt:
-        task_sess = str(task_opt).strip()
-        if not task_sess.startswith("ava-"):
-            task_sess = f"ava-{task_sess}"
+    if task_sess is not None:
         probe_res = transport.ssh(
             task_plan.build_remote_task_probe_cmd(
                 task_sess, rpaths["remote_log_dir"], rpaths["remote_root"], lines=40
@@ -345,6 +353,11 @@ def _status_ssh(
 def cmd_status(args: argparse.Namespace) -> int:
     """工况与账簿查询命令（支持 AutoDL / Colab SSH / Colab Drive、多槽位汇总、双单位账簿与 --task 任务快照）。"""
     ctx = transport.cloud_context(args)
+    if getattr(args, "task", None) is not None:
+        try:
+            task_plan.validate_status_task_name(str(args.task), provider=ctx["provider"])
+        except ValueError as exc:
+            raise SystemExit(f"FAIL {exc}") from exc
     cfg_global, provider, slot, slot_explicit, host, rpaths, unit = (
         ctx["cfg_global"],
         ctx["provider"],

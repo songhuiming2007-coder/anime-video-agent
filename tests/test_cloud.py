@@ -4596,6 +4596,248 @@ class TestMultiSlotShardedTtsD178:
         assert set(seen_only[0]) == {"manifest.shard-1-of-2.json", "seg-01.wav", "probe.log"}
 
 
+class TestCloudSessionValidationAndQuoting:
+    """安全回归：会话名白名单校验、路径穿越拦截、.log 显式剥离、Drive 口径对齐与远端命令全量 shlex.quote。"""
+
+    def test_validate_session_name_边界与注入路径穿越全拦截(self):
+        from pipeline import cloud_drive
+
+        max80 = "a" * 80
+        # 默认不剥离 .log 后缀（保护名为 foo.log 的 tmux 会话与 Drive job_id）
+        for raw, want in (
+            ("ava-tts", "ava-tts"), ("ava-tts.log", "ava-tts.log"), ("  ava-probe  ", "ava-probe"),
+            ("tts", "tts"), ("ep_tts_20261221_120000_s1of2_d1", "ep_tts_20261221_120000_s1of2_d1"),
+            ("ava-v1.2", "ava-v1.2"), ("foo.log", "foo.log"), (max80, max80),
+        ):
+            assert cloud.validate_session_name(raw) == want
+
+        # strip_log_suffix=True 仅剥离一次 .log（避免 foo.log.log 双重剥离）
+        assert cloud.validate_session_name("ava-tts.log", strip_log_suffix=True) == "ava-tts"
+        assert cloud.validate_session_name("foo.log.log", strip_log_suffix=True) == "foo.log"
+        assert cloud.validate_session_name(f"{max80}.log", strip_log_suffix=True) == max80
+        with pytest.raises(ValueError, match="非法会话名"):
+            cloud.validate_session_name(f"{max80}.log")  # 默认不剥离时 84 > 80 必拒
+
+        # cloud_drive._JOB_ID_RE 与 SESSION_NAME_RE 口径严格对齐且拦截 .. 路径穿越
+        assert cloud_drive._JOB_ID_RE.pattern == cloud.SESSION_NAME_RE.pattern
+        assert cloud_drive.validate_job_id("job1.log") == "job1.log"
+        assert cloud_drive.validate_job_id(max80) == max80
+
+        bad_inputs = (
+            "", "   ", ".log", "..", "../secret", "ava-../foo", "ava..tts", "ava..log",
+            "ava/tts", "ava\\tts", "-f", "-ava-tts", ".hidden", "_leading",
+            "ava-tts' ; id #", "ava-tts;rm -rf /", "ava-tts$(id)", "ava-tts`id`",
+            "ava tts", "ava-tts\nid", "ava-tts\n", "ava-tts\x00", "a" * 81, "中文会话", None,
+        )
+        for bad in bad_inputs:
+            with pytest.raises(ValueError, match="非法会话名"):
+                cloud.validate_session_name(bad)  # type: ignore[arg-type]
+            with pytest.raises(ValueError, match="非法会话名"):
+                cloud.validate_session_name(bad, strip_log_suffix=True)  # type: ignore[arg-type]
+            with pytest.raises(ValueError, match="非法 job_id"):
+                cloud_drive.validate_job_id(bad)  # type: ignore[arg-type]
+
+    def test_log_exit_probe_exec_tmux_launch_均拒绝非法会话名(self, tmp_path):
+        from pipeline import cloud_drive
+
+        for bad in ("../etc/passwd", "ava-tts' ; id #", "-f", "ava..tts", "ava/tts"):
+            for fn in (
+                lambda b=bad: cloud.remote_task_log_path(b),
+                lambda b=bad: cloud.remote_task_exit_path(b),
+                lambda b=bad: cloud.build_remote_task_probe_cmd(b, "/r/logs", "/r"),
+                lambda b=bad: cloud.build_exec_tmux_command("echo hi", b),
+            ):
+                with pytest.raises(ValueError):
+                    fn()
+        for bad_launch in ("ava-..", "ava-foo..bar", "ava-" + "a" * 77):
+            with pytest.raises(ValueError):
+                cloud.build_tmux_launch_command(bad_launch, "echo hi")
+
+        # Drive submit / read_logs 必须阻断 .. / . / 前导横线等路径穿越与非法首字符
+        for bad_jid in ("..", ".", "foo..bar", "../escape", "-evil", "_lead", ".hidden", "a" * 81):
+            with pytest.raises(ValueError, match="非法 job_id"):
+                cloud_drive.submit_drive_job(tmp_path, job_id=bad_jid, task="tts", ep_rel_path="data/episodes/ep1")
+            with pytest.raises(ValueError, match="非法 job_id"):
+                cloud_drive.read_drive_job_logs(tmp_path, bad_jid)
+
+        # 底层路径函数不再二次剥离 .log，确保名为 foo.log 的会话读写 foo.log.log / foo.log.exit
+        assert cloud.remote_task_log_path("foo.log", "/r/logs") == "/r/logs/foo.log.log"
+        assert cloud.remote_task_exit_path("foo.log", "/r/logs") == "/r/logs/foo.log.exit"
+        probe = cloud.build_remote_task_probe_cmd("foo.log", "/r/logs", "/r")
+        assert "tmux has-session -t foo.log " in probe
+        assert "/r/logs/foo.log.log" in probe and "/r/.ava_task_foo.log.log" in probe and "/r/logs/foo.log.exit" in probe
+
+    def test_validate_cloud_cli_args_拦截恶意会话名与任务名(self, tmp_path):
+        for argv in (
+            ["logs"], ["logs", "ava-tts", "-f"], ["logs", "ava-tts.log"], ["logs", "foo.log.log"],
+            ["logs", "--session", "ep_tts_20261221_120000_s1of2"],
+            ["logs", "--provider", "colab-drive", "job1.log"],
+            ["wait", "ava-tts"], ["wait", "foo.log.log"], ["wait", "--session", "ep_tts_01"],
+            ["attach", "ava-tts"], ["attach", "foo.log"], ["attach", "--session", "ava-probe"],
+            ["status", "--task", "tts"], ["status", "--task", "ava-captions"],
+            ["status", "--task", "a" * 76], ["status", "--task", "ava-" + "a" * 76],
+            ["status", "--provider", "colab-drive", "--task", "a" * 80],
+        ):
+            ok, msg = cloud.validate_cloud_cli_args(argv, root=tmp_path)
+            assert ok, f"{argv} 应放行，实际失败: {msg}"
+
+        for argv in (
+            ["logs", "ava-tts' ; touch /tmp/pwn #", "-f"], ["logs", "--session", "ava-tts' ; id #", "-f"],
+            ["logs", "../secret"], ["logs", "ava/tts"], ["logs", "ava..tts"],
+            ["logs", "--", "-evil"], ["logs", "--session=-evil"], ["logs", ""], ["logs", "--session", ""],
+            ["logs", "--provider", "colab-drive", "a" * 80 + ".log"],
+            ["wait", "ava-tts;rm -rf /"], ["wait", "--session", "../etc/passwd"], ["wait", "--", "-f"],
+            ["attach", "ava-tts; id"], ["attach", "--session", "ava-tts && id"], ["attach", "../secret"],
+            ["attach", "a" * 80 + ".log"],
+            ["status", "--task", "../secret"], ["status", "--task", "tts' ; id #"],
+            ["status", "--task=-evil"], ["status", "--task", ""],
+            ["status", "--task", "a" * 77], ["status", "--provider", "autodl", "--task", "a" * 77],
+            ["status", "--provider", "colab", "--task", "a" * 80],
+            ["status", "--task", "ava-" + "a" * 77],
+            ["status", "--provider", "colab-drive", "--task", "a" * 81],
+        ):
+            ok, msg = cloud.validate_cloud_cli_args(argv, root=tmp_path)
+            assert not ok and msg, f"{argv} 必须被预检拦截"
+
+    def test_cmd_logs_wait_attach_status_非法输入在SSH前硬失败与log后缀语义(self, monkeypatch, tmp_path, capsys):
+        from pipeline import cloud_drive
+
+        _no_config(monkeypatch)
+        called: list[str] = []
+        monkeypatch.setattr(cloud, "_ssh", lambda *a, **k: called.append("ssh"))
+        monkeypatch.setattr(cloud, "is_ssh_reachable", lambda host: called.append("reach") or True)
+        monkeypatch.setattr(cloud.subprocess, "call", lambda *a, **k: called.append("call") or 0)
+
+        for bad in ("ava-tts' ; touch /tmp/pwn #", "../secret", "ava-tts;id", "-f", ""):
+            for fn in (
+                lambda b=bad: cloud.cmd_logs(argparse.Namespace(session=b, session_opt=None, follow=True, lines=10, raw=False)),
+                lambda b=bad: cloud.cmd_logs(argparse.Namespace(session="ava-tts", session_opt=b, follow=False, lines=10, raw=False)),
+                lambda b=bad: cloud.cmd_wait(argparse.Namespace(session=b, session_opt=None, interval=1.0, timeout=0.0, raw=False)),
+                lambda b=bad: cloud.cmd_attach(argparse.Namespace(session_pos=b, session="ava-tts")),
+                lambda b=bad: cloud.cmd_attach(argparse.Namespace(session_pos=None, session=b)),
+                lambda b=bad: cloud.cmd_status(argparse.Namespace(provider=None, slot=None, task=b)),
+            ):
+                with pytest.raises(SystemExit, match="FAIL"):
+                    fn()
+
+        # 非 ava- 任务名 77–80 字符在 SSH 下补 ava- 后超 80，必须在任何输出/SSH 探测前硬失败
+        capsys.readouterr()
+        with pytest.raises(SystemExit, match="FAIL"):
+            cloud.cmd_status(argparse.Namespace(provider="autodl", slot=None, task="a" * 77))
+        assert capsys.readouterr().out == ""
+        with pytest.raises(SystemExit, match="FAIL"):
+            cloud.status_ops._status_ssh(
+                argparse.Namespace(task="a" * 77), {"profile": {}}, cfg_global={},
+                provider="autodl", host="autodl", rpaths=cloud.provider_remote_paths({}, "autodl"), sdata_primary={},
+            )
+        with pytest.raises(SystemExit, match="FAIL"):
+            cloud.status_ops._status_colab_drive(argparse.Namespace(task="../secret"), {"drive_root": tmp_path}, {})
+
+        assert called == [], f"非法或超长会话名不得触发任何远端探测/调用，实际调用: {called}"
+
+        # 验证 .log 剥离精确行为：attach 不剥离；logs/wait 仅剥离一次（foo.log.log -> foo.log）；colab-drive 保留 job1.log
+        att_argv: list[list[str]] = []
+        monkeypatch.setattr(cloud.subprocess, "call", lambda argv, **k: att_argv.append(list(argv)) or 0)
+        assert cloud.cmd_attach(argparse.Namespace(session_pos="foo.log", session="ava-tts")) == 0
+        assert att_argv[-1][-1] == "tmux attach-session -t foo.log"
+
+        seen_ssh: list[str] = []
+        monkeypatch.setattr(cloud, "_ssh", lambda cmd, **k: seen_ssh.append(cmd) or _sp.CompletedProcess(cmd, 0, "ok\n", ""))
+        assert cloud.cmd_logs(argparse.Namespace(session="foo.log.log", session_opt=None, follow=False, lines=10, raw=True)) == 0
+        assert "/foo.log.log" in seen_ssh[-1] and "foo.log " not in seen_ssh[-1]
+
+        done_probe = f"{cloud._PROBE_ALIVE_MARK}\n0\n{cloud._PROBE_EXIT_MARK}\n0\n{cloud._PROBE_LOG_MARK}\nOK\n"
+        monkeypatch.setattr(cloud, "_ssh", lambda cmd, **k: seen_ssh.append(cmd) or _sp.CompletedProcess(cmd, 0, done_probe, ""))
+        assert cloud.cmd_wait(argparse.Namespace(session="foo.log.log", session_opt=None, interval=1.0, timeout=0.0, raw=False)) == 0
+        assert "tmux has-session -t foo.log " in seen_ssh[-1] and "/foo.log.log" in seen_ssh[-1] and "/foo.log.exit" in seen_ssh[-1]
+
+        drive_dir = tmp_path / "drive_q"
+        jdir = cloud_drive.submit_drive_job(drive_dir, job_id="job1.log", task="tts", ep_rel_path="data/episodes/ep1")
+        (jdir / "worker.log").write_text("TARGET_JOB1_LOG\n", encoding="utf-8")
+        (jdir / "status.json").write_text(json.dumps({"job_id": "job1.log", "state": "succeeded"}), encoding="utf-8")
+        jdir2 = cloud_drive.submit_drive_job(drive_dir, job_id="job2_newer", task="tts", ep_rel_path="data/episodes/ep1")
+        (jdir2 / "worker.log").write_text("WRONG_FALLBACK\n", encoding="utf-8")
+        (jdir2 / "status.json").write_text(json.dumps({"job_id": "job2_newer", "state": "succeeded"}), encoding="utf-8")
+        # 令 job2_newer 的 created_epoch 严格更新，若误剥离 job1.log 则会回落命中 job2_newer
+        req2 = json.loads((jdir2 / "request.json").read_text(encoding="utf-8"))
+        req2["created_epoch"] = float(req2.get("created_epoch", 0)) + 10.0
+        (jdir2 / "request.json").write_text(json.dumps(req2), encoding="utf-8")
+        monkeypatch.setattr(
+            cloud,
+            "load_cloud_config",
+            lambda *a, **k: ({}, {"active_provider": "colab-drive", "profiles": {"colab-drive": {"drive_root": str(drive_dir)}}}),
+        )
+        capsys.readouterr()
+        assert cloud.cmd_logs(argparse.Namespace(provider="colab-drive", session="job1.log", session_opt=None, follow=False, lines=10, raw=True)) == 0
+        assert "TARGET_JOB1_LOG" in capsys.readouterr().out
+        assert cloud.cmd_attach(argparse.Namespace(provider="colab-drive", session_pos="job1.log", session="ava-tts")) == 0
+        assert "TARGET_JOB1_LOG" in capsys.readouterr().out
+
+    def test_cmd_logs_follow_与_cmd_attach_纵深引号防御(self, monkeypatch):
+        import shlex
+
+        _no_config(monkeypatch)
+        tricky_log_dir, tricky_root = "/tmp/log' ; touch /tmp/pwned #", "/tmp/root' ; echo hijacked #"
+        monkeypatch.setattr(cloud, "load_cloud_config", lambda *a, **k: ({"remote_root": tricky_root, "remote_log_dir": tricky_log_dir}, {}))
+        captured: list[list[str]] = []
+        monkeypatch.setattr(cloud.subprocess, "call", lambda argv, **k: captured.append(list(argv)) or 0)
+
+        assert cloud.cmd_logs(argparse.Namespace(session="ava-tts", session_opt=None, follow=True, lines=20, raw=False)) == 0
+        remote_cmd = captured[0][-1]
+        assert "printf '%s\\n'" in remote_cmd and _sp.run(["bash", "-n", "-c", remote_cmd], capture_output=True).returncode == 0
+        toks = list(shlex.shlex(remote_cmd, posix=True, punctuation_chars=True))
+        assert "touch" not in toks and "/tmp/pwned" not in toks
+        assert f"No such file or directory: {tricky_log_dir}/ava-tts.log" in toks
+
+        # 纵深校验 cmd_attach：即便未来放宽校验器，cmd_attach 自身仍对 session_name 做 shlex.quote
+        captured.clear()
+        monkeypatch.setattr(cloud.task_plan, "session_target", lambda *a, **k: "ava-tts; touch /tmp/pwned")
+        assert cloud.cmd_attach(argparse.Namespace(session_pos=None, session="ava-tts")) == 0
+        attach_cmd = captured[0][-1]
+        assert _sp.run(["bash", "-n", "-c", attach_cmd], capture_output=True).returncode == 0
+        assert list(shlex.shlex(attach_cmd, posix=True, punctuation_chars=True)) == ["tmux", "attach-session", "-t", "ava-tts; touch /tmp/pwned"]
+
+    def test_build_remote_run_exec_tmux_lib_captions_含特殊字符路径安全转义(self):
+        import shlex
+
+        tricky_ep = "data/episodes/ep' ; touch /tmp/pwn $(id)"
+        tricky_root, tricky_py, tricky_hb = "/tmp/root' ; echo rootpwn", "/tmp/py' ; echo pypwn/python", "/tmp/hb' ; rm -rf /"
+        for task_name, extra in (("tts", "--redo '1, 2'"), ("probe", ""), ("captions", "Pool SP01 --batch 2")):
+            cmd = cloud.build_remote_run_command(
+                task=task_name, ep_rel_path=tricky_ep, remote_root=tricky_root,
+                python=tricky_py, extra_args=extra, heartbeat_path=tricky_hb,
+            )
+            assert _sp.run(["bash", "-n", "-c", cmd], capture_output=True).returncode == 0
+            toks = list(shlex.shlex(cmd, posix=True, punctuation_chars=True))
+            assert not any(f in toks for f in ("/tmp/pwn", "rootpwn", "pypwn", "rm", "-rf")), f"{task_name}: {toks}"
+            assert tricky_root in toks and tricky_hb in toks and tricky_py in toks
+            if task_name == "tts":
+                assert tricky_ep in toks and "1, 2" in toks
+            elif task_name == "probe":
+                assert f"{tricky_ep}/03-audio" in toks and f"{tricky_ep}/03-audio/probe.log" in toks
+            else:
+                assert f"{tricky_ep}/04-patch/shots" in toks
+
+        # build_exec_tmux_command：外层与 tmux 内层命令均防注入且通过 bash -n
+        tricky_log_dir = "/tmp/log' ; touch /tmp/pwn #"
+        tmux_cmd, log_path = cloud.build_exec_tmux_command("echo 'hello world'", "ava-safe", log_dir=tricky_log_dir, heartbeat_path=tricky_hb)
+        assert log_path == f"{tricky_log_dir}/ava-safe.log" and _sp.run(["bash", "-n", "-c", tmux_cmd], capture_output=True).returncode == 0
+        outer_toks = list(shlex.shlex(tmux_cmd, posix=True, punctuation_chars=True))
+        assert "/tmp/pwn" not in outer_toks and "rm" not in outer_toks and tricky_log_dir in outer_toks
+        inner_arg = outer_toks[-1]
+        assert _sp.run(["bash", "-n", "-c", inner_arg], capture_output=True).returncode == 0
+        inner_toks = list(shlex.shlex(inner_arg, posix=True, punctuation_chars=True))
+        assert "/tmp/pwn" not in inner_toks and "rm" not in inner_toks and tricky_hb in inner_toks and log_path in inner_toks
+
+        # build_lib_captions_command：同样对 python 与 heartbeat_path 做安全转义
+        lib_cmd = cloud.build_lib_captions_command("番池' ; rm -rf /", ["SP01"], tricky_root, python=tricky_py, heartbeat_path=tricky_hb)
+        assert _sp.run(["bash", "-n", "-c", lib_cmd], capture_output=True).returncode == 0
+        lib_toks = list(shlex.shlex(lib_cmd, posix=True, punctuation_chars=True))
+        assert not any(f in lib_toks for f in ("rm", "pypwn", "rootpwn"))
+        assert tricky_root in lib_toks and tricky_py in lib_toks and tricky_hb in lib_toks
+
+
+
 
 
 

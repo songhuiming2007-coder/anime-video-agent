@@ -37,7 +37,14 @@ CODE_MANIFEST_REL = Path("code") / "code_manifest.json"
 #: 2 分钟未刷新心跳即视为 Worker 离线/已断开（吸收 Drive 客户端同步延迟）
 HEARTBEAT_STALE_SECONDS = 120
 
-_JOB_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,80}$")
+_JOB_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.-]{0,79}\Z")
+
+
+def validate_job_id(job_id: str) -> str:
+    """校验 Drive 队列 job_id（与 `pipeline.cloud.task_plan.validate_session_name` 同口径，阻断 `..` 路径穿越与非法首字符）。"""
+    if not isinstance(job_id, str) or any(ord(c) < 32 for c in job_id) or ".." in job_id or not _JOB_ID_RE.fullmatch(job_id):
+        raise ValueError(f"非法 job_id: {job_id!r}")
+    return job_id
 
 _SYNC_EXCLUDE_NAMES = {".git", "__pycache__", ".DS_Store", "attic"}
 
@@ -297,8 +304,7 @@ def submit_drive_job(
     code_sha: str = "",
 ) -> Path:
     """写入任务请求 `jobs/<job_id>/request.json` 与初始 `status.json`。"""
-    if not _JOB_ID_RE.fullmatch(job_id):
-        raise ValueError(f"非法 job_id: {job_id!r}")
+    validate_job_id(job_id)
     ensure_drive_layout(drive_root)
     job_dir = drive_root / "jobs" / job_id
     if (job_dir / "request.json").exists():
@@ -403,8 +409,7 @@ def latest_job_for(
 
 def read_drive_job_logs(drive_root: Path, job_id: str, lines: int = 30) -> str | None:
     """读取指定任务的末尾日志行。"""
-    if not _JOB_ID_RE.fullmatch(job_id):
-        raise ValueError(f"非法 job_id: {job_id!r}")
+    validate_job_id(job_id)
     log_file = drive_root / "jobs" / job_id / "worker.log"
     if not log_file.is_file():
         return None
