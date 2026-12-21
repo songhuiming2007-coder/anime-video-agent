@@ -52,9 +52,11 @@
 /tests/test_idea_graduate_guards.py @songhuiming2007-coder
 /tests/test_verify_mutations.py @songhuiming2007-coder
 /tests/test_pr_governance.py @songhuiming2007-coder
+/tests/test_l2_watchdog.py @songhuiming2007-coder
 /desktop/tests/static/ @songhuiming2007-coder
 /desktop/tests/harness/verifyMutations.test.ts @songhuiming2007-coder
 /scripts/pr_governance.py @songhuiming2007-coder
+/scripts/l2_watchdog.py @songhuiming2007-coder
 /scripts/repo_metrics.py @songhuiming2007-coder
 /scripts/verify_mutations.py @songhuiming2007-coder
 /desktop/scripts/verify-mutations.mjs @songhuiming2007-coder

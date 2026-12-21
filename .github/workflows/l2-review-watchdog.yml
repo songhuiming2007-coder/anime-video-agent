@@ -1,0 +1,59 @@
+# L2 AI 代码审查静默跳过看门狗（零 API Key / 零 LLM 消耗）：
+# 监听受信任 L2 审查 App（Sourcery / Cubic / CodeRabbit）的 check_run.completed 事件；
+# 若同一 head_sha 上没有任何 L2 App 完成有效审查（success / failure），且均非运行态并出现
+# skipped / neutral / cancelled / timed_out / action_required / stale，则自动贴 `needs-l2-review`
+# 标签并回写单条固定提醒评论（<!-- ava-l2-watchdog -->），确保云端/Bot PR 绝不静默逃逸 L2 审查。
+# 任一受信任 L2 App 后续完成审查后，自动移除标签并将提醒评论更新为已完成。
+
+name: l2-review-watchdog
+
+on:
+  check_run:
+    types: [completed]
+
+concurrency:
+  group: l2-review-watchdog-${{ github.event.check_run.head_sha }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+  checks: read
+
+jobs:
+  watchdog:
+    name: l2-review-watchdog / check-skip
+    if: >-
+      github.event.check_run.app.slug == 'sourcery-ai' ||
+      github.event.check_run.app.slug == 'cubic-dev-ai' ||
+      github.event.check_run.app.slug == 'coderabbitai'
+    runs-on: ubuntu-latest
+
+    steps:
+      # 安全边界：check_run 触发自带默认分支写权限 token，只检出默认分支受信任脚本，绝不检出 PR head 代码。
+      - uses: actions/checkout@v7
+
+      - name: 核验 L2 审查完成状态并同步 needs-l2-review 标签与提醒评论
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.check_run.head_sha }}
+          EVENT_PRS_JSON: ${{ toJson(github.event.check_run.pull_requests) }}
+        run: |
+          set -euo pipefail
+          PR_ARGS=()
+          while IFS= read -r pr_num; do
+            [ -n "$pr_num" ] && PR_ARGS+=(--pr "$pr_num")
+          done < <(python3 -c '
+          import json, os
+          prs = json.loads(os.environ.get("EVENT_PRS_JSON", "[]") or "[]")
+          if isinstance(prs, list):
+              for p in prs:
+                  if isinstance(p, dict) and isinstance(p.get("number"), int) and not isinstance(p.get("number"), bool):
+                      print(p["number"])
+          ')
+          python3 scripts/l2_watchdog.py sync \
+            --repo "$REPO" \
+            --head-sha "$HEAD_SHA" \
+            "${PR_ARGS[@]}"

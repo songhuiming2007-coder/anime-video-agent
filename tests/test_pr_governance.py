@@ -83,12 +83,14 @@ def test_classify_path_risk_tiers_and_chinese_quotepath() -> None:
         ".gitignore",
         "pyproject.toml",
         "scripts/pr_governance.py",
+        "scripts/l2_watchdog.py",
         "scripts/repo_metrics.py",
         "tests/test_repo_guards.py",
         "tests/test_tickets_static.py",
         "tests/test_agent_session_static.py",
         "tests/test_verify_mutations.py",
         "tests/test_pr_governance.py",
+        "tests/test_l2_watchdog.py",
         "desktop/tests/static/guards.test.ts",
         "desktop/tests/harness/verifyMutations.test.ts",
     ):
@@ -567,6 +569,7 @@ def test_github_workflows_governance_and_cost_invariants() -> None:
         "pr-governance.yml",
         "mutation-spot-check.yml",
         "metrics-snapshot.yml",
+        "l2-review-watchdog.yml",
     }
 
     parsed: dict[str, dict] = {}
@@ -604,8 +607,9 @@ def test_github_workflows_governance_and_cost_invariants() -> None:
     assert "head.repo.full_name" in gov_raw and "head.repo.fork" not in gov_raw
     steps = gov_job.get("steps") or []
     for step in steps:
-        assert str(step.get("if", "")).strip() != "always()", (
-            f"pr-governance 步骤 {step.get('name')!r} 不得用 always()（会在并发取消时覆写新轮评论/标签）"
+        cond = str(step.get("if", "")).strip()
+        assert "always()" not in cond, (
+            f"pr-governance 步骤 {step.get('name')!r} 不得使用 always()（会在并发取消时覆写新轮评论/标签）"
         )
     non_cancel_steps = [
         s for s in steps
@@ -614,6 +618,27 @@ def test_github_workflows_governance_and_cost_invariants() -> None:
     assert len(non_cancel_steps) == 2
     for step in non_cancel_steps:
         cond = str(step.get("if", "")).strip()
-        assert "failure()" in cond or "!cancelled()" in cond, (
-            f"pr-governance 步骤 {step.get('name')!r} 须在失败时仍执行且取消时跳过，当前 if={cond!r}"
+        has_both_sf = "success()" in cond and "failure()" in cond
+        has_not_cancelled = "!cancelled()" in cond
+        assert has_both_sf or has_not_cancelled, (
+            f"pr-governance 步骤 {step.get('name')!r} 须在 success()/failure() 或 !cancelled() 下执行，当前 if={cond!r}"
         )
+
+    # 3. l2-review-watchdog.yml：监听 check_run.completed、作业级过滤受信任 L2 App、不检出 PR 代码、串行并发与最小权限
+    wd_raw = (wf_dir / "l2-review-watchdog.yml").read_text(encoding="utf-8")
+    wd_doc = parsed["l2-review-watchdog.yml"]
+    wd_on = wd_doc.get("on", wd_doc.get(True))
+    assert isinstance(wd_on, dict) and isinstance(wd_on.get("check_run"), dict)
+    assert wd_on["check_run"].get("types") == ["completed"]
+    assert wd_doc.get("permissions") == {
+        "contents": "read",
+        "pull-requests": "write",
+        "issues": "write",
+        "checks": "read",
+    }
+    assert (wd_doc.get("concurrency") or {}).get("cancel-in-progress") is False
+    wd_job = (wd_doc.get("jobs") or {})["watchdog"]
+    wd_if = str(wd_job.get("if", ""))
+    for slug in ("sourcery-ai", "cubic-dev-ai", "coderabbitai"):
+        assert slug in wd_if, f"l2-review-watchdog 作业级 if 缺少受信任 L2 App: {slug}"
+    assert "refs/pull/" not in wd_raw, "check_run 看门狗自带写权限 token，严禁检出 PR head 代码"
