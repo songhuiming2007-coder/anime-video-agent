@@ -81,7 +81,7 @@ Hermes 给出现成范式：MEMORY.md / USER.md 平面文件记忆（条目制�
 
    pipeline scope 仍不单独注入：自动 REPL 在整期中共用一份历史，01/02 阶段注入的记忆在之后的回合里仍然可见。上位需求文档（direction §2 Spec 7）写的「asset/creative」以本补记为准。
 
-## 补记二（2026-12-21，M3 模型认知模态分工扩展；待人审）
+## 补记二（2026-12-21，M3 模型认知模态分工扩展，人审通过）
 
 依据：`docs/dev/plans/2026-12-21-multimodal-perception-motion-timing-model-roles.md`（§4 M3）。不推翻 §3「调用点写死用途、不做 LLM 自动路由、老配置零改动兼容」原则，将 `config/agent*.json` 的 `models` 合法键从两档（`reasoning` / `light`）扩充为四档认知模态分工：
 
