@@ -627,7 +627,11 @@ def extract_substitutions_with_kind(command: str) -> list[tuple[str, bool]]:
             continue
         if ch == "$" and i + 1 < n and command[i + 1] == "(":
             if i + 2 < n and command[i + 2] == "(":
-                _, i, _ = _consume_balanced(command, i, "(", ")")
+                sl, nxt_i, unclosed = _consume_balanced(command, i, "(", ")")
+                arith_inner = sl[3:] if unclosed else sl[3:-2]
+                if arith_inner.strip():
+                    out.extend(extract_substitutions_with_kind(arith_inner))
+                i = nxt_i
                 continue
             sl, nxt_i, unclosed = _consume_balanced(command, i, "(", ")")
             inner = sl[2:] if unclosed else sl[2:-1]
@@ -846,3 +850,158 @@ def echo_pipe_payload(base: str, rest_toks: list[ShellToken]) -> str | None:
             return None
         return text.replace("\\n", "\n").replace("\\t", "\t")
     return text
+
+
+_NODE_VALUE_FLAGS = frozenset({"-r", "--require", "--import", "--loader", "--conditions", "-C", "--env-file"})
+_RUBY_VALUE_FLAGS = frozenset({"-I", "-r", "-C", "-F", "-K", "-E"})
+
+
+def subshell_c_script(rest: list[str]) -> str | None:
+    """提取 `sh/bash [-lc] <script>` 或粘连 `sh -c\"<script>\"` 的嵌套脚本。"""
+    j = 0
+    while j < len(rest):
+        a = rest[j]
+        if a == "--":
+            return None
+        if a in ("-o", "+o"):
+            j += 2
+            continue
+        if a.startswith("--"):
+            j += 1
+            continue
+        if a.startswith("-"):
+            c_pos = a.find("c", 1)
+            if c_pos != -1:
+                attached = a[c_pos + 1 :]
+                if attached:
+                    return attached
+                idx = j + 1
+                if idx < len(rest) and rest[idx] == "--":
+                    idx += 1
+                return rest[idx] if idx < len(rest) else None
+            j += 1
+            continue
+        break
+    return None
+
+
+def python_runs_stdin(args: list[str]) -> bool:
+    """判断 `python [opts]` 是否从 stdin 执行代码（排除 `-c`/`-m`/脚本文件，保留 `python3` 与 `python3 -`）。"""
+    i = 0
+    n = len(args)
+    while i < n:
+        a = args[i]
+        if a == "-":
+            return True
+        if a == "--":
+            return i + 1 >= n
+        if a.startswith("-") and not a.startswith("--") and len(a) > 1:
+            consumed_next = False
+            for idx_c, ch in enumerate(a[1:]):
+                if ch in ("m", "c"):
+                    return False
+                if ch in ("W", "X"):
+                    if idx_c == len(a) - 2:
+                        consumed_next = True
+                    break
+            i += 2 if consumed_next else 1
+            continue
+        if a.startswith("--"):
+            i += 1
+            continue
+        return False
+    return True
+
+
+def node_inline_codes(args: list[str]) -> list[str]:
+    codes: list[str] = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            break
+        if a in ("-e", "--eval", "-p", "--print") and i + 1 < len(args):
+            codes.append(args[i + 1])
+            i += 2
+            continue
+        if a.startswith(("--eval=", "--print=")):
+            codes.append(a.split("=", 1)[1])
+        i += 1
+    return codes
+
+
+def node_runs_stdin(args: list[str]) -> bool:
+    """判断 `node [opts]` 是否从 stdin 执行代码（排除 `-e`/`--eval`/`-p`/`--print`/脚本文件，保留 `node` 与 `node -`）。"""
+    i = 0
+    n = len(args)
+    while i < n:
+        a = args[i]
+        if a == "-":
+            return True
+        if a == "--":
+            return i + 1 >= n
+        if a in ("-e", "--eval", "-p", "--print") or a.startswith(("--eval=", "--print=")):
+            return False
+        if a in _NODE_VALUE_FLAGS:
+            i += 2
+            continue
+        if a.startswith("-"):
+            i += 1
+            continue
+        return False
+    return True
+
+
+def ruby_inline_codes(args: list[str]) -> tuple[list[str], list[str]]:
+    """提取 `ruby` 的 `-e` 内联代码与 `-r` 预加载库列表。"""
+    codes: list[str] = []
+    requires: list[str] = []
+    i = 0
+    n = len(args)
+    while i < n:
+        a = args[i]
+        if a == "--":
+            break
+        if a == "-e" and i + 1 < n:
+            codes.append(args[i + 1])
+            i += 2
+            continue
+        if a.startswith("-e") and len(a) > 2:
+            codes.append(a[2:])
+            i += 1
+            continue
+        if a == "-r" and i + 1 < n:
+            requires.append(args[i + 1])
+            i += 2
+            continue
+        if a.startswith("-r") and len(a) > 2:
+            requires.append(a[2:])
+            i += 1
+            continue
+        if a in _RUBY_VALUE_FLAGS:
+            i += 2
+            continue
+        i += 1
+    return codes, requires
+
+
+def ruby_runs_stdin(args: list[str]) -> bool:
+    """判断 `ruby [opts]` 是否从 stdin 执行代码（排除 `-e`/脚本文件，保留 `ruby` 与 `ruby -`）。"""
+    i = 0
+    n = len(args)
+    while i < n:
+        a = args[i]
+        if a == "-":
+            return True
+        if a == "--":
+            return i + 1 >= n
+        if a == "-e" or a.startswith("-e"):
+            return False
+        if a in _RUBY_VALUE_FLAGS:
+            i += 2
+            continue
+        if a.startswith("-"):
+            i += 1
+            continue
+        return False
+    return True

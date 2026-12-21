@@ -31,6 +31,7 @@ from pipeline.agent.bash_danger_tokens import (
     evaluate_python_danger_tags,
     evaluate_python_module_tags,
     evaluate_redirection_tags,
+    evaluate_ruby_danger_tags,
     evaluate_segment_danger_tags,
     init_virtual_cwd,
     resolve_candidate_paths,
@@ -43,8 +44,14 @@ from pipeline.agent.bash_lexer import (
     extract_substitutions_with_kind,
     has_dynamic_command_indirection,
     is_obfuscated_command_word,
+    node_inline_codes,
+    node_runs_stdin,
+    python_runs_stdin,
+    ruby_inline_codes,
+    ruby_runs_stdin,
     split_segments,
     strip_redirections,
+    subshell_c_script,
 )
 
 # 建期 CLI 防绕过：在会话内经 bash 跑 `ava new` 会绕过人审卡、宿主侧栏刷新与对话迁移
@@ -113,6 +120,8 @@ _UV_VALUE_FLAGS = frozenset({
 _XARGS_VALUE_FLAGS = frozenset({"-n", "-L", "-P", "-I", "-J", "-E", "-d", "-s", "-a"})
 _ENV_VALUE_FLAGS = frozenset({"-u", "--unset", "-C", "--chdir", "-P"})
 _SUDO_VALUE_FLAGS = frozenset({"-u", "-g", "-C", "-p", "-h", "-r", "-t", "-U", "-D", "-R", "-T"})
+_DOAS_VALUE_FLAGS = frozenset({"-u", "-C"})
+_SU_VALUE_FLAGS = frozenset({"-s", "--shell", "-g", "--group", "-G", "--supp-group", "-w", "--whitelist-environment"})
 _GREP_CMDS = frozenset({"grep", "egrep", "fgrep", "rg", "ag"})
 _GREP_LONG_VALUE_FLAGS = frozenset({
     "--regexp", "--file", "--max-count", "--after-context", "--before-context",
@@ -183,23 +192,67 @@ def _unwrap_prefix(
                 if is_end:
                     break
             continue
-        if base == "sudo":
+        if base in ("sudo", "doas"):
             if is_obfuscated_command_word(tok.raw):
                 saw_obfuscated = True
             saw_privesc = True
+            val_flags = _SUDO_VALUE_FLAGS if base == "sudo" else _DOAS_VALUE_FLAGS
             i += 1
             while i < n:
                 a = tokens[i].val
                 if a == "--":
                     i += 1
                     break
-                if a in _SUDO_VALUE_FLAGS:
+                if a in val_flags:
                     i += 2
                     continue
-                if a.startswith("-") or _ASSIGN_RE.match(a):
+                if a.startswith("-") or (base == "sudo" and _ASSIGN_RE.match(a)):
                     i += 1
                     continue
                 break
+            continue
+        if base == "su":
+            if is_obfuscated_command_word(tok.raw):
+                saw_obfuscated = True
+            saw_privesc = True
+            k = i + 1
+            saw_user = False
+            while k < n:
+                a = tokens[k].val
+                if a == "--":
+                    k += 1
+                    break
+                if a in ("-c", "--command") and k + 1 < n:
+                    extra_scripts.append(tokens[k + 1].val)
+                    k += 2
+                    continue
+                if a.startswith("--command="):
+                    extra_scripts.append(a.split("=", 1)[1])
+                    k += 1
+                    continue
+                if a.startswith("-") and not a.startswith("--") and "c" in a[1:]:
+                    c_pos = a.find("c", 1)
+                    if c_pos < len(a) - 1:
+                        extra_scripts.append(a[c_pos + 1 :])
+                        k += 1
+                    elif k + 1 < n:
+                        extra_scripts.append(tokens[k + 1].val)
+                        k += 2
+                    else:
+                        k += 1
+                    continue
+                if a in _SU_VALUE_FLAGS:
+                    k += 2
+                    continue
+                if a == "-" or a.startswith("-"):
+                    k += 1
+                    continue
+                if not saw_user:
+                    saw_user = True
+                    k += 1
+                    continue
+                break
+            i = k
             continue
         if base == "command":
             if is_obfuscated_command_word(tok.raw):
@@ -647,116 +700,57 @@ def _python_segment_tags(args: list[str], *, rel_cwd: str, repo_cwd: str | None)
     return tags
 
 
-def _node_inline_codes(args: list[str]) -> list[str]:
-    codes: list[str] = []
-    i = 0
-    while i < len(args):
-        a = args[i]
-        if a == "--":
-            break
-        if a in ("-e", "--eval", "-p", "--print") and i + 1 < len(args):
-            codes.append(args[i + 1])
-            i += 2
-            continue
-        if a.startswith(("--eval=", "--print=")):
-            codes.append(a.split("=", 1)[1])
-        i += 1
-    return codes
-
-
-def _subshell_c_script(rest: list[str]) -> str | None:
-    j = 0
-    while j < len(rest):
-        a = rest[j]
-        if a == "--":
-            return None
-        if a in ("-o", "+o"):
-            j += 2
-            continue
-        if a.startswith("--"):
-            j += 1
-            continue
-        if a.startswith("-"):
-            c_pos = a.find("c", 1)
-            if c_pos != -1:
-                attached = a[c_pos + 1 :]
-                if attached:
-                    return attached
-                idx = j + 1
-                if idx < len(rest) and rest[idx] == "--":
-                    idx += 1
-                return rest[idx] if idx < len(rest) else None
-            j += 1
-            continue
-        break
-    return None
-
-
-_NODE_VALUE_FLAGS = frozenset({"-r", "--require", "--import", "--loader", "--conditions", "-C", "--env-file"})
-
-
-def _python_runs_stdin(args: list[str]) -> bool:
-    """判断 `python [opts]` 是否从 stdin 执行代码（排除 `-c`/`-m`/脚本文件，保留 `python3` 与 `python3 -`）。"""
-    i = 0
-    n = len(args)
-    while i < n:
-        a = args[i]
-        if a == "-":
-            return True
-        if a == "--":
-            return i + 1 >= n
-        if a.startswith("-") and not a.startswith("--") and len(a) > 1:
-            consumed_next = False
-            for idx_c, ch in enumerate(a[1:]):
-                if ch in ("m", "c"):
-                    return False
-                if ch in ("W", "X"):
-                    if idx_c == len(a) - 2:
-                        consumed_next = True
-                    break
-            i += 2 if consumed_next else 1
-            continue
-        if a.startswith("--"):
-            i += 1
-            continue
-        return False
-    return True
-
-
-def _node_runs_stdin(args: list[str]) -> bool:
-    """判断 `node [opts]` 是否从 stdin 执行代码（排除 `-e`/`--eval`/`-p`/`--print`/脚本文件，保留 `node` 与 `node -`）。"""
-    i = 0
-    n = len(args)
-    while i < n:
-        a = args[i]
-        if a == "-":
-            return True
-        if a == "--":
-            return i + 1 >= n
-        if a in ("-e", "--eval", "-p", "--print") or a.startswith(("--eval=", "--print=")):
-            return False
-        if a in _NODE_VALUE_FLAGS:
-            i += 2
-            continue
-        if a.startswith("-"):
-            i += 1
-            continue
-        return False
-    return True
-
-
 def _has_proc_subst_input(toks: list[ShellToken], in_redirs: list[str]) -> bool:
     return any(t.raw.startswith("<(") for t in toks) or any(r.startswith("<(") for r in in_redirs)
 
 
+def _step_cwd_cmd(
+    base: str,
+    target: str | None,
+    *,
+    rel_cwd: str,
+    repo_cwd: str | None,
+    cwd_state: str,
+    prev_cwd: tuple[str, str | None, str] | None,
+    cwd_stack: list[tuple[str, str | None, str]],
+    init_cwd: tuple[str, str | None, str],
+) -> tuple[str, str | None, str, tuple[str, str | None, str] | None]:
+    """统一执行 `cd`（含 `cd -`）、`pushd`（含无参交换栈顶两项）与 `popd` 状态迁移。"""
+    cur = (rel_cwd, repo_cwd, cwd_state)
+    if base == "popd":
+        nxt = cwd_stack.pop() if cwd_stack else init_cwd
+        return nxt[0], nxt[1], nxt[2], prev_cwd
+    if base == "cd":
+        if target == "-":
+            if prev_cwd is not None:
+                return prev_cwd[0], prev_cwd[1], prev_cwd[2], cur
+            return rel_cwd, repo_cwd, cwd_state, prev_cwd
+        nr, np, ns = advance_virtual_cwd(rel_cwd, repo_cwd, target)
+        return nr, np, ns, cur
+    # pushd：无参交换当前目录与栈顶；有参压栈并切换
+    if target is None:
+        if cwd_stack:
+            top = cwd_stack.pop()
+            cwd_stack.append(cur)
+            return top[0], top[1], top[2], prev_cwd
+        return rel_cwd, repo_cwd, cwd_state, prev_cwd
+    cwd_stack.append(cur)
+    nr, np, ns = advance_virtual_cwd(rel_cwd, repo_cwd, target)
+    return nr, np, ns, prev_cwd
+
+
 def _header_interpreters(
     header_line: str, rel_cwd: str, repo_cwd: str | None, cwd_state: str
-) -> tuple[bool, bool, bool, str, str | None, str]:
-    """判断 heredoc 所在命令行是否接入 shell / python / node 解释器，并跟踪行内前置 `cd`。"""
+) -> tuple[bool, bool, bool, bool, str, str | None, str]:
+    """判断 heredoc 所在命令行是否接入 shell / python / node / ruby 解释器，并跟踪行内前置 `cd`/`pushd`。"""
     has_shell = False
     has_python = False
     has_node = False
+    has_ruby = False
     cur_rel, cur_repo, cur_state = rel_cwd, repo_cwd, cwd_state
+    prev_cwd: tuple[str, str | None, str] | None = None
+    cwd_stack: list[tuple[str, str | None, str]] = []
+    init_cwd = (rel_cwd, repo_cwd, cwd_state)
     segments, _, _ = split_segments(header_line)
     for raw_seg, _, _ in segments:
         seg, _, _, _, _ = strip_redirections(raw_seg)
@@ -764,8 +758,17 @@ def _header_interpreters(
         if not core:
             continue
         base = posixpath.basename(core[0].val)
-        if base in ("cd", "pushd"):
-            cur_rel, cur_repo, cur_state = advance_virtual_cwd(cur_rel, cur_repo, _cd_target([t.val for t in core[1:]]))
+        if base in ("cd", "pushd", "popd"):
+            cur_rel, cur_repo, cur_state, prev_cwd = _step_cwd_cmd(
+                base,
+                _cd_target([t.val for t in core[1:]]) if base != "popd" else None,
+                rel_cwd=cur_rel,
+                repo_cwd=cur_repo,
+                cwd_state=cur_state,
+                prev_cwd=prev_cwd,
+                cwd_stack=cwd_stack,
+                init_cwd=init_cwd,
+            )
             continue
         eff_rel, eff_repo, eff_state = (
             advance_virtual_cwd(cur_rel, cur_repo, temp_chdir) if temp_chdir else (cur_rel, cur_repo, cur_state)
@@ -779,7 +782,10 @@ def _header_interpreters(
         elif base == "node":
             has_node = True
             cur_rel, cur_repo, cur_state = eff_rel, eff_repo, eff_state
-    return has_shell, has_python, has_node, cur_rel, cur_repo, cur_state
+        elif base == "ruby":
+            has_ruby = True
+            cur_rel, cur_repo, cur_state = eff_rel, eff_repo, eff_state
+    return has_shell, has_python, has_node, has_ruby, cur_rel, cur_repo, cur_state
 
 
 def _scan_core_segment(
@@ -837,7 +843,7 @@ def _scan_core_segment(
         return
 
     if base in _SUBSHELL_CMDS:
-        sub_script = _subshell_c_script(rest)
+        sub_script = subshell_c_script(rest)
         for nested in [*([] if sub_script is None else [sub_script]), *herestrings, *([] if not incoming_payload else [incoming_payload])]:
             tags.update(
                 _scan_command(
@@ -874,16 +880,16 @@ def _scan_core_segment(
         for code in [*herestrings, *([] if not incoming_payload else [incoming_payload])]:
             tags.update(_check_python_code(code, rel_cwd=rel_cwd, repo_cwd=repo_cwd))
         if (
-            from_pipe and incoming_payload is None and not herestrings and _python_runs_stdin(rest)
+            from_pipe and incoming_payload is None and not herestrings and python_runs_stdin(rest)
         ) or _has_proc_subst_input(rest_toks, in_redirs):
             tags.add(SHELL_OBFUSCATION_TAG)
         return
 
     if base == "node":
-        for code in [*_node_inline_codes(rest), *herestrings, *([] if not incoming_payload else [incoming_payload])]:
+        for code in [*node_inline_codes(rest), *herestrings, *([] if not incoming_payload else [incoming_payload])]:
             tags.update(evaluate_node_danger_tags(code, rel_cwd=rel_cwd, repo_cwd=repo_cwd))
         if (
-            from_pipe and incoming_payload is None and not herestrings and _node_runs_stdin(rest)
+            from_pipe and incoming_payload is None and not herestrings and node_runs_stdin(rest)
         ) or _has_proc_subst_input(rest_toks, in_redirs):
             tags.add(SHELL_OBFUSCATION_TAG)
         tags.update(
@@ -891,6 +897,22 @@ def _scan_core_segment(
                 "cat", rest, rel_cwd=rel_cwd, repo_cwd=repo_cwd, from_pipe=from_pipe, has_stdin_redir=has_stdin_redir
             )
             & {SECRET_ACCESS_TAG}
+        )
+        return
+
+    if base == "ruby":
+        rb_codes, rb_reqs = ruby_inline_codes(rest)
+        tags.update(evaluate_ruby_danger_tags("", rel_cwd=rel_cwd, repo_cwd=repo_cwd, requires=rb_reqs))
+        for code in [*rb_codes, *herestrings, *([] if not incoming_payload else [incoming_payload])]:
+            tags.update(evaluate_ruby_danger_tags(code, rel_cwd=rel_cwd, repo_cwd=repo_cwd))
+        if (
+            from_pipe and incoming_payload is None and not herestrings and ruby_runs_stdin(rest)
+        ) or _has_proc_subst_input(rest_toks, in_redirs):
+            tags.add(SHELL_OBFUSCATION_TAG)
+        tags.update(
+            evaluate_segment_danger_tags(
+                "ruby", rest, rel_cwd=rel_cwd, repo_cwd=repo_cwd, from_pipe=from_pipe, has_stdin_redir=has_stdin_redir
+            )
         )
         return
 
@@ -1001,7 +1023,7 @@ def _scan_command(
 
     stripped_cmd, heredocs = extract_heredocs(command)
     for header_line, body in heredocs:
-        has_shell, has_python, has_node, h_rel, h_repo, h_state = _header_interpreters(
+        has_shell, has_python, has_node, has_ruby, h_rel, h_repo, h_state = _header_interpreters(
             header_line, init_rel_cwd, init_repo_cwd, init_cwd_state
         )
         if has_shell:
@@ -1014,12 +1036,16 @@ def _scan_command(
             tags.update(_check_python_code(body, rel_cwd=h_rel, repo_cwd=h_repo))
         if has_node:
             tags.update(evaluate_node_danger_tags(body, rel_cwd=h_rel, repo_cwd=h_repo))
+        if has_ruby:
+            tags.update(evaluate_ruby_danger_tags(body, rel_cwd=h_rel, repo_cwd=h_repo))
 
     rel_cwd = init_rel_cwd
     repo_cwd = init_repo_cwd
     cwd_state = init_cwd_state
+    prev_cwd: tuple[str, str | None, str] | None = None
+    init_cwd = (init_rel_cwd, init_repo_cwd, init_cwd_state)
     cwd_stack: list[tuple[str, str | None, str]] = []
-    subshell_stack: list[tuple[str, str | None, str]] = []
+    subshell_stack: list[tuple[str, str | None, str, tuple[str, str | None, str] | None]] = []
     pipe_payload: str | None = None
 
     segments, parse_error, has_ansi_c = split_segments(stripped_cmd)
@@ -1033,11 +1059,11 @@ def _scan_command(
         pipe_payload = None
 
         if len(raw_seg) == 1 and raw_seg[0].kind == "sep" and raw_seg[0].val == "(":
-            subshell_stack.append((rel_cwd, repo_cwd, cwd_state))
+            subshell_stack.append((rel_cwd, repo_cwd, cwd_state, prev_cwd))
             continue
         if len(raw_seg) == 1 and raw_seg[0].kind == "sep" and raw_seg[0].val == ")":
             if subshell_stack:
-                rel_cwd, repo_cwd, cwd_state = subshell_stack.pop()
+                rel_cwd, repo_cwd, cwd_state, prev_cwd = subshell_stack.pop()
             continue
 
         seg, in_redirs, out_redirs, has_stdin_redir, herestrings = strip_redirections(raw_seg)
@@ -1086,23 +1112,25 @@ def _scan_command(
         if base in ("echo", "printf") and next_sep == "|":
             pipe_payload = echo_pipe_payload(base, core[1:])
 
-        if base in ("cd", "pushd"):
-            if is_obfuscated_command_word(core[0].raw) or has_dynamic_command_indirection(head):
+        if base in ("cd", "pushd", "popd"):
+            if is_obfuscated_command_word(core[0].raw) or (base != "popd" and has_dynamic_command_indirection(head)):
                 tags.add(SHELL_OBFUSCATION_TAG)
-            target = _cd_target(rest)
-            if base == "pushd":
-                cwd_stack.append((rel_cwd, repo_cwd, cwd_state))
-            rel_cwd, repo_cwd, cwd_state = advance_virtual_cwd(rel_cwd, repo_cwd, target)
+            target = _cd_target(rest) if base != "popd" else None
+            rel_cwd, repo_cwd, cwd_state, prev_cwd = _step_cwd_cmd(
+                base,
+                target,
+                rel_cwd=rel_cwd,
+                repo_cwd=repo_cwd,
+                cwd_state=cwd_state,
+                prev_cwd=prev_cwd,
+                cwd_stack=cwd_stack,
+                init_cwd=init_cwd,
+            )
             if cwd_state == "pipeline" or (
-                target and _is_pipeline_path_token(target, allow_bare=True, rel_cwd=rel_cwd, repo_cwd=repo_cwd)
+                target and target != "-" and _is_pipeline_path_token(target, allow_bare=True, rel_cwd=rel_cwd, repo_cwd=repo_cwd)
             ):
                 cwd_state = "pipeline"
                 tags.add(SOURCE_READ_TAG)
-            continue
-        if base == "popd":
-            if is_obfuscated_command_word(core[0].raw):
-                tags.add(SHELL_OBFUSCATION_TAG)
-            rel_cwd, repo_cwd, cwd_state = cwd_stack.pop() if cwd_stack else (init_rel_cwd, init_repo_cwd, init_cwd_state)
             continue
 
         _scan_core_segment(

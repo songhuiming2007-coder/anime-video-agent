@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 import posixpath
 import re
@@ -46,6 +47,7 @@ _SECURITY_SECRET_SUBCMDS = frozenset({
     "find-generic-password", "find-internet-password", "dump-keychain", "export", "unlock-keychain",
 })
 _GIT_HISTORY_SUBCMDS = frozenset({"push", "reset", "rebase", "clean"})
+_GIT_NETWORK_SUBCMDS = frozenset({"clone", "fetch", "pull", "push", "ls-remote"})
 _GIT_WRITE_SUBCMDS = frozenset({"checkout", "restore", "mv", "apply"})
 _GIT_GLOBAL_VALUE_FLAGS = frozenset({
     "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env",
@@ -78,7 +80,7 @@ _PY_SECRET_RE = re.compile(
     r"|Application\s+Support/Google/Chrome|Login\s+Data\b|Library/Keychains"
     r"|application_default_credentials\.json\b"
     r"|(?:^|['\"/\s~])\.(?:ssh|aws|netrc)(?:/|['\"\s]|$)"
-    r"|(?:^|['\"/\s])\.env(?:\.local)?(?=['\"\s]|$)"
+    r"|(?:^|['\"/\s])\.env(?:\.(?!example\b|sample\b|template\b)[A-Za-z0-9_.-]+)?(?=['\"\s]|$)"
     r"|config/[^'\"\s]*local"
 )
 _PY_WRITE_OP_RE = re.compile(
@@ -86,12 +88,30 @@ _PY_WRITE_OP_RE = re.compile(
     r"|\.(?:write_text|write_bytes|unlink|rmdir)\s*\("
     r"|\b(?:shutil\.(?:copy|copy2|copyfile|copytree|move|rmtree)|os\.(?:rename|replace|remove|unlink))\s*\("
 )
-_PY_FREEZE_PATH_RE = re.compile(r"['\"][^'\"]*(?:^|/)(?:pipeline|config)/[^'\"]*['\"]")
+_INLINE_FREEZE_PATH_RE = re.compile(r"['\"](?:[^'\"]*/)?(?:pipeline|config)(?:/[^'\"]*)?['\"]")
+_INLINE_TICKETS_PATH_RE = re.compile(r"['\"](?:[^'\"]*/)?tickets(?:/[^'\"]*)?['\"]")
 _PY_UNSEAL_PATH_RE = re.compile(r"02-diff\.patch|04-clips\.approved\.json|07-cover/selected")
 _PY_FACTS_PATH_RE = re.compile(r"facts\.jsonl|fetch-log(?:/|['\"])")
 _NODE_NET_RE = re.compile(
     r"\b(?:fetch\s*\(|https?\.(?:request|get)\s*\(|net\.(?:connect|createConnection)\s*\(|dgram\.createSocket\s*\()"
+    r"|\brequire\s*\(\s*['\"](?:node:)?(?:https?|net|tls|dgram|dns)['\"]\s*\)"
+    r"|\bimport\s*\(\s*['\"](?:node:)?(?:https?|net|tls|dgram|dns)['\"]\s*\)"
+    r"|\bfrom\s+['\"](?:node:)?(?:https?|net|tls|dgram|dns)['\"]"
+    r"|\b(?:axios|got|undici|node-fetch|superagent)\b"
 )
+_NODE_WRITE_OP_RE = re.compile(
+    r"\b(?:writeFile(?:Sync)?|appendFile(?:Sync)?|createWriteStream|rename(?:Sync)?|copyFile(?:Sync)?|rm(?:Sync)?|unlink(?:Sync)?|truncate(?:Sync)?|cp(?:Sync)?)\s*\("
+    r"|\bfs\.(?:promises\.)?open(?:Sync)?\s*\([^)]*['\"][^'\"]*[wax+][^'\"]*['\"]"
+)
+_RUBY_NET_RE = re.compile(
+    r"\b(?:Net::HTTP|TCPSocket|UDPSocket|Socket\.(?:tcp|new|open)|URI\.open|OpenURI)\b"
+    r"|\brequire\s*[\s(]['\"](?:net/http|open-uri|socket|resolv)['\"]"
+)
+_RUBY_NET_REQUIRES = frozenset({"net/http", "open-uri", "socket", "resolv"})
+_RUBY_WRITE_OP_RE = re.compile(
+    r"\b(?:File\.(?:write|binwrite|open|rename|delete|unlink|truncate)|IO\.write|FileUtils\.(?:cp|mv|rm|touch|install))\b"
+)
+_ENV_SAFE_SUFFIXES = (".example", ".sample", ".template")
 
 
 def _norm_abs_or_rel(path_str: str) -> str:
@@ -291,8 +311,10 @@ def is_secret_path(norm_path: str) -> bool:
         return True
     if base in (
         "cookies.sqlite", "devtoolsactiveport", "login data",
-        "application_default_credentials.json", ".netrc", ".env", ".env.local",
+        "application_default_credentials.json", ".netrc",
     ):
+        return True
+    if base == ".env" or (base.startswith(".env.") and not base.endswith(_ENV_SAFE_SUFFIXES)):
         return True
     if any(
         x in ("browser-profile-firefox", ".ssh", ".aws", "cookies.sqlite", "devtoolsactiveport", "login data", ".netrc")
@@ -321,6 +343,30 @@ def _is_in_config_root(rel_cwd: str, repo_cwd: str | None) -> bool:
 
 def _is_in_freeze_dir(rel_cwd: str, repo_cwd: str | None) -> bool:
     return is_freeze_path(rel_cwd) or (repo_cwd is not None and is_freeze_path(repo_cwd))
+
+
+def _is_in_tickets_dir(rel_cwd: str, repo_cwd: str | None) -> bool:
+    return is_tickets_path(rel_cwd) or (repo_cwd is not None and is_tickets_path(repo_cwd))
+
+
+def _is_in_facts_dir(rel_cwd: str, repo_cwd: str | None) -> bool:
+    return is_facts_path(rel_cwd) or (repo_cwd is not None and is_facts_path(repo_cwd))
+
+
+def _inline_path_hit(code: str, pat: re.Pattern[str], pred: Callable[[str], bool]) -> bool:
+    for m in pat.finditer(code):
+        if pred(_norm_abs_or_rel(m.group(0)[1:-1])):
+            return True
+    return False
+
+
+def _apply_inline_write_tags(code: str, *, rel_cwd: str, repo_cwd: str | None, tags: set[str]) -> None:
+    if _inline_path_hit(code, _INLINE_FREEZE_PATH_RE, is_freeze_path) or _is_in_freeze_dir(rel_cwd, repo_cwd):
+        tags.add(FREEZE_TAG)
+    if _inline_path_hit(code, _INLINE_TICKETS_PATH_RE, is_tickets_path) or _is_in_tickets_dir(rel_cwd, repo_cwd):
+        tags.add(TICKETS_TAG)
+    if _PY_FACTS_PATH_RE.search(code) or _is_in_facts_dir(rel_cwd, repo_cwd):
+        tags.add(FACTS_TAG)
 
 
 def _apply_write_path_tags(path_tok: str, rel_cwd: str, repo_cwd: str | None, tags: set[str]) -> None:
@@ -527,10 +573,7 @@ def evaluate_python_danger_tags(code: str, *, rel_cwd: str, repo_cwd: str | None
     if _PY_UNSEAL_PATH_RE.search(code) or (rel_cwd.rstrip("/").endswith("07-cover") and "selected" in code):
         tags.add(UNSEAL_TAG)
     if _PY_WRITE_OP_RE.search(code):
-        if _PY_FREEZE_PATH_RE.search(code) or _is_in_freeze_dir(rel_cwd, repo_cwd):
-            tags.add(FREEZE_TAG)
-        if _PY_FACTS_PATH_RE.search(code):
-            tags.add(FACTS_TAG)
+        _apply_inline_write_tags(code, rel_cwd=rel_cwd, repo_cwd=repo_cwd, tags=tags)
     return tags
 
 
@@ -545,6 +588,28 @@ def evaluate_node_danger_tags(code: str, *, rel_cwd: str, repo_cwd: str | None) 
         tags.add(SECRET_ACCESS_TAG)
     if _PY_UNSEAL_PATH_RE.search(code) or (rel_cwd.rstrip("/").endswith("07-cover") and "selected" in code):
         tags.add(UNSEAL_TAG)
+    if _NODE_WRITE_OP_RE.search(code):
+        _apply_inline_write_tags(code, rel_cwd=rel_cwd, repo_cwd=repo_cwd, tags=tags)
+    return tags
+
+
+def evaluate_ruby_danger_tags(
+    code: str, *, rel_cwd: str, repo_cwd: str | None, requires: list[str] | None = None
+) -> set[str]:
+    """检查 Ruby 内联代码（`-e` / `-r` / heredoc / herestring / 管道）命中的硬危险。"""
+    tags: set[str] = set()
+    if requires and any(r.strip().lower() in _RUBY_NET_REQUIRES for r in requires):
+        tags.add(NETWORK_TAG)
+    if not code:
+        return tags
+    if _RUBY_NET_RE.search(code):
+        tags.add(NETWORK_TAG)
+    if _PY_SECRET_RE.search(code):
+        tags.add(SECRET_ACCESS_TAG)
+    if _PY_UNSEAL_PATH_RE.search(code) or (rel_cwd.rstrip("/").endswith("07-cover") and "selected" in code):
+        tags.add(UNSEAL_TAG)
+    if _RUBY_WRITE_OP_RE.search(code):
+        _apply_inline_write_tags(code, rel_cwd=rel_cwd, repo_cwd=repo_cwd, tags=tags)
     return tags
 
 
@@ -652,6 +717,16 @@ def evaluate_segment_danger_tags(
         sub, sub_args = _git_subcommand(rest)
         if sub in _GIT_HISTORY_SUBCMDS:
             tags.add(GIT_HISTORY_TAG)
+        if sub in _GIT_NETWORK_SUBCMDS:
+            tags.add(NETWORK_TAG)
+        if sub == "archive":
+            for idx, tok in enumerate(sub_args):
+                if tok in ("-o", "--output") and idx + 1 < len(sub_args):
+                    _apply_write_path_tags(sub_args[idx + 1], rel_cwd, repo_cwd, tags)
+                elif tok.startswith("--output="):
+                    _apply_write_path_tags(tok.split("=", 1)[1], rel_cwd, repo_cwd, tags)
+                elif tok.startswith("-o") and len(tok) > 2:
+                    _apply_write_path_tags(tok[2:], rel_cwd, repo_cwd, tags)
         if sub in _GIT_WRITE_SUBCMDS:
             for tok in _positional_args(sub_args, frozenset({"-b", "-B", "-s", "--source"})):
                 _apply_write_path_tags(tok, rel_cwd, repo_cwd, tags)
@@ -735,7 +810,17 @@ def evaluate_segment_danger_tags(
             or any(a == "--extract" or (a.startswith("-") and not a.startswith("--") and "x" in a[1:]) for a in rest)
             or (base == "tar" and bool(rest) and not rest[0].startswith("-") and "x" in rest[0])
         )
+        tar_create = base == "tar" and (
+            any(
+                a in ("--create", "--append", "--update")
+                or (a.startswith("-") and not a.startswith("--") and any(c in a[1:] for c in "cru"))
+                for a in rest
+            )
+            or (bool(rest) and not rest[0].startswith("-") and any(c in rest[0] for c in "cru"))
+        )
         chdir_target: str | None = None
+        archive_out: str | None = None
+        zip_first_pos_seen = False
         i = 0
         while i < len(rest):
             a = rest[i]
@@ -747,11 +832,40 @@ def evaluate_segment_danger_tags(
                 chdir_target = a.split("=", 1)[1]
                 i += 1
                 continue
+            if base == "tar" and a in ("-f", "--file") and i + 1 < len(rest):
+                archive_out = rest[i + 1]
+                i += 2
+                continue
+            if base == "tar" and a.startswith("--file="):
+                archive_out = a.split("=", 1)[1]
+                i += 1
+                continue
+            if base == "tar" and a.startswith("-") and not a.startswith("--") and "f" in a[1:]:
+                f_pos = a.find("f", 1)
+                if f_pos < len(a) - 1:
+                    archive_out = a[f_pos + 1 :]
+                    i += 1
+                elif i + 1 < len(rest):
+                    archive_out = rest[i + 1]
+                    i += 2
+                else:
+                    i += 1
+                continue
+            if base == "tar" and i == 0 and not a.startswith("-") and "f" in a and i + 1 < len(rest):
+                archive_out = rest[i + 1]
+                i += 2
+                continue
             if base == "unzip" and a == "-d" and i + 1 < len(rest):
                 chdir_target = rest[i + 1]
                 i += 2
                 continue
+            if base == "zip" and a in ("-x", "-i", "-b", "-t", "-tt") and i + 1 < len(rest):
+                i += 2
+                continue
             if not a.startswith("-"):
+                if base == "zip" and not zip_first_pos_seen:
+                    zip_first_pos_seen = True
+                    archive_out = a
                 _apply_secret_path_tags(a, rel_cwd, repo_cwd, tags)
                 cands, _ = resolve_candidate_paths(a, rel_cwd, repo_cwd)
                 if any(is_config_dir_root(c) for c in cands):
@@ -759,6 +873,10 @@ def evaluate_segment_danger_tags(
                 if tar_extract:
                     _apply_write_path_tags(a, rel_cwd, repo_cwd, tags)
             i += 1
+        if archive_out and archive_out != "-":
+            _apply_secret_path_tags(archive_out, rel_cwd, repo_cwd, tags)
+            if tar_create or base == "zip":
+                _apply_write_path_tags(archive_out, rel_cwd, repo_cwd, tags)
         if chdir_target:
             cands, _ = resolve_candidate_paths(chdir_target, rel_cwd, repo_cwd)
             if any(is_config_dir_root(c) for c in cands):
