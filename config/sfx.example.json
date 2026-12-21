@@ -1,0 +1,39 @@
+{
+  "_note": "本机动效过渡音效库模板：使用前请复制为 config/sfx.json（或已由 .gitignore 忽略的 config/sfx.local.json），路径统一存相对仓库根的 `data/...`。缺配置文件时默认关闭动效音效，不影响未声明 motion/sfx.json 的任何期数。",
+  "defaults": {
+    "_note": "相对口播（默认 -16.0 LUFS）的克制目标响度与安全上限；无论怎么调，代码都会强制压在人声之下并经终轨统一 loudnorm。",
+    "target_lufs": -24.0,
+    "max_target_lufs": -20.0,
+    "peak_ceiling_db": -6.0
+  },
+  "sfx": {
+    "impact_soft": {
+      "path": "data/library/sfx/impact_soft.wav",
+      "lufs": -18.0,
+      "duration_s": 0.45,
+      "default_gain_db": -2.0,
+      "note": "轻冲击/大字落位点（柔和低频收束，不抢人声）"
+    },
+    "page_flip": {
+      "path": "data/library/sfx/page_flip.wav",
+      "lufs": -22.0,
+      "duration_s": 0.35,
+      "default_gain_db": 0.0,
+      "note": "纸张/卡片翻页切换"
+    },
+    "whoosh_low": {
+      "path": "data/library/sfx/whoosh_low.wav",
+      "lufs": -20.0,
+      "duration_s": 0.60,
+      "default_gain_db": -1.5,
+      "note": "低频平滑镜头过渡"
+    },
+    "data_tick": {
+      "path": "data/library/sfx/data_tick.wav",
+      "lufs": -21.0,
+      "duration_s": 0.12,
+      "default_gain_db": -3.0,
+      "note": "数值跳变/时间轴刻度轻滴答"
+    }
+  }
+}
