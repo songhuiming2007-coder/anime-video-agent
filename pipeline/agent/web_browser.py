@@ -18,6 +18,7 @@ import atexit
 import inspect
 import ipaddress
 import json
+import logging
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -42,6 +43,9 @@ from pipeline.agent.web_common import (
 )
 
 _ACTIONS = ("navigate", "extract_text", "screenshot")
+_LOG = logging.getLogger(__name__)
+# 禁用 Service Worker（与 Playwright service_workers="block" 双重防线），防止页面经 SW 绕过 context.route SSRF 守卫
+_BLOCK_SERVICE_WORKERS_PREFS: dict[str, Any] = {"dom.serviceWorkers.enabled": False}
 
 # D122 截图会话：Firefox 偏好把像素密度设成 2（2026-10-20 实测：无界面 Camoufox 默认 1，截出来就是 CSS 尺寸；
 # 透传 device_scale_factor 会被拒——Camoufox 伪装窗口尺寸时关掉了固定视口）。只在截图时临时起一个这样的
@@ -268,7 +272,16 @@ class _PlaywrightSessionAdapter:
         url = str(getattr(getattr(route, "request", None), "url", "") or "")
         try:
             guard_browser_request_url(url, trusted_ranges=self._trusted_ranges)
-        except Exception:
+        except PermissionError:
+            self._finish_route(route, allow=False)
+            return
+        except Exception as exc:
+            _LOG.warning(
+                "browser HTTP 路由守卫异常 fail-closed (%s: %s): %s",
+                type(exc).__name__,
+                scrub(str(exc)),
+                scrub(url),
+            )
             self._finish_route(route, allow=False)
             return
         self._finish_route(route, allow=True)
@@ -289,7 +302,16 @@ class _PlaywrightSessionAdapter:
         url = str(getattr(ws, "url", "") or "")
         try:
             guard_browser_request_url(url, trusted_ranges=self._trusted_ranges)
-        except Exception:
+        except PermissionError:
+            self._finish_ws_route(ws, allow=False)
+            return
+        except Exception as exc:
+            _LOG.warning(
+                "browser WebSocket 路由守卫异常 fail-closed (%s: %s): %s",
+                type(exc).__name__,
+                scrub(str(exc)),
+                scrub(url),
+            )
             self._finish_ws_route(ws, allow=False)
             return
         self._finish_ws_route(ws, allow=True)
@@ -464,6 +486,7 @@ def _default_launch_fn(
     ctx = None
     try:
         pw = sync_playwright().start()
+        user_prefs = {**(prefs or {}), **_BLOCK_SERVICE_WORKERS_PREFS}
         ctx = NewBrowser(
             pw,
             persistent_context=True,
@@ -471,7 +494,8 @@ def _default_launch_fn(
             headless=not bool(headed),
             os=CAMOUFOX_OS,
             env=browser_env(),
-            **({"firefox_user_prefs": prefs} if prefs else {}),
+            service_workers="block",
+            firefox_user_prefs=user_prefs,
         )
         return _PlaywrightSessionAdapter(pw, ctx, trusted_ranges=trusted_ranges)
     except Exception as exc:
