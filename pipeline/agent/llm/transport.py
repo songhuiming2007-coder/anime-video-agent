@@ -17,6 +17,7 @@ import urllib.request
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any, Literal
+from pipeline.agent import media_caps
 from pipeline.agent.tools import (
     assert_egress_boundary,
 )
@@ -350,6 +351,7 @@ def chat_complete(
     cfg = settings.resolve_config_for_purpose(cfg, purpose, root=eff_root)
 
     wired = settings.wire_messages(messages, purpose)
+    media_caps.validate_messages_media_capability(cfg, purpose, wired, error_cls=settings.LLMError)
     endpoint = cfg.endpoint_for(purpose)
     build_req, parse_stream, parse_json = _PROTOCOL_ADAPTERS.get(
         cfg.api_protocol,

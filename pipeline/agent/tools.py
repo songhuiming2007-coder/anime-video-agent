@@ -22,6 +22,8 @@ from typing import Any, Callable, Iterator, Sequence
 
 from pipeline import align, paths
 from pipeline.agent.idea_ops import CREATE_EPISODE_SCHEMA, tool_create_episode
+from pipeline.agent.media import INSPECT_MEDIA_SCHEMA, inspect_media as tool_inspect_media
+from pipeline.agent.vision import VIEW_IMAGE_SCHEMA, view_image as tool_view_image
 
 # 期文件写入白名单（§2.4）。D43 / Spec 17（ADR-0027）：所有模式开放全部工具，
 # 白名单不再按 scope 收窄——任何模式可写这三份。审卡：01-topic.md、07-titles.md 每次弹卡；
@@ -1578,20 +1580,8 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
             "additionalProperties": False,
         },
     },
-    "view_image": {
-        "name": "view_image",
-        "side_effect": False,
-        "adr": "ADR-0031",
-        "description": "查看期目录内图片（.png/.jpg/.jpeg/.webp，只读免卡，硬排除 03-audio/ 与 04-patch/）。图片仅附于本回合。",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "path": {"type": "string", "description": "期目录相对路径，如 07-cover/edit-1.png"},
-            },
-            "required": ["path"],
-            "additionalProperties": False,
-        },
-    },
+    "view_image": VIEW_IMAGE_SCHEMA,
+    "inspect_media": INSPECT_MEDIA_SCHEMA,
     "fact_add": {
         "name": "fact_add",
         "side_effect": True,
@@ -3167,13 +3157,6 @@ def _tool_cover_edit(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
         raise ValueError(str(exc)) from exc
 
 
-def _tool_view_image(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
-    """第 16 个工具（D90 / ADR-0031）：实现在 `agent/vision.py`（附图投影与工具同一处）。"""
-    from pipeline.agent import vision
-
-    return vision.view_image(args, ctx)
-
-
 # ---------------------------------------------------------------------------
 # bash（第 15 个工具，D77 / ADR-0029：人选方案 B，不加沙箱）
 # ---------------------------------------------------------------------------
@@ -3368,7 +3351,8 @@ _TOOL_IMPLS: dict[str, Callable[[dict[str, Any], ToolContext], Any]] = {
     "cover_edit": _tool_cover_edit,
     "write_note": _tool_write_note,
     "bash": _tool_bash,
-    "view_image": _tool_view_image,
+    "view_image": tool_view_image,
+    "inspect_media": tool_inspect_media,
     "fact_add": _tool_fact_add,
     "create_episode": tool_create_episode,
 }

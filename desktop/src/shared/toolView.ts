@@ -5,11 +5,12 @@ import { contextText, tokensText, type ContextReading, type ConvRow, type ToolRo
 import type { ActiveToolInfo, ConvActivity } from "./convFrames";
 import { stringifyLossless } from "./losslessJson";
 
-/** 工具名 → 中文类别词。19 个名字与 config/agent/tools.json 逐一核对；未登记的原样显示 */
+/** 工具名 → 中文类别词。20 个名字与 config/agent/tools.json 逐一核对；未登记的原样显示 */
 export const TOOL_CATEGORY: Readonly<Record<string, string>> = {
   bash: "终端",
   read_artifact: "读取",
   view_image: "读取",
+  inspect_media: "读取",
   read_status: "读取",
   list_episodes: "读取",
   write_episode_file: "写入",

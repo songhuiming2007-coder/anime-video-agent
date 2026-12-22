@@ -4,16 +4,36 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator
 from typing import Any
+from pipeline.agent import media_caps
 from . import settings
 
 
-def _anthropic_content_blocks(content: Any) -> list[dict[str, Any]]:
+def _anthropic_content_blocks(
+    content: Any,
+    *,
+    cfg: settings.LLMConfig | None = None,
+    purpose: str | None = None,
+) -> list[dict[str, Any]]:
     if isinstance(content, str):
         return [{"type": "text", "text": content}]
     if not isinstance(content, list):
         return [{"type": "text", "text": settings.content_text(content)}]
     blocks: list[dict[str, Any]] = []
     for item in content:
+        if isinstance(item, dict) and item.get("type") == media_caps.MEDIA_PART_TYPE:
+            if cfg is not None:
+                media_caps.assert_media_capability(
+                    cfg,
+                    purpose,
+                    str(item.get("kind") or ""),
+                    mime_type=str(item.get("mime_type") or ""),
+                    error_cls=settings.LLMError,
+                )
+            raise settings.LLMError(
+                "Anthropic Messages 协议不支持视频/音频内联输入，请切换至原生多模态模型或改用 view_image 查看关键帧",
+                retryable=False,
+                error_kind=media_caps.MEDIA_UNSUPPORTED_ERROR_KIND,  # type: ignore[arg-type]
+            )
         if isinstance(item, dict) and item.get("type") == "image_url":
             url = str(((item.get("image_url") or {}).get("url")) or "")
             if url.startswith("data:") and ";base64," in url:
@@ -104,7 +124,9 @@ def anthropic_request(
             }
             _append_anthropic_msg(anth_msgs, "user", [block])
         else:
-            _append_anthropic_msg(anth_msgs, "user", _anthropic_content_blocks(msg.get("content")))
+            _append_anthropic_msg(
+                anth_msgs, "user", _anthropic_content_blocks(msg.get("content"), cfg=cfg, purpose=purpose)
+            )
 
     payload: dict[str, Any] = {
         "model": model_name,

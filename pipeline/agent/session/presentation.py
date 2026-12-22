@@ -454,6 +454,21 @@ def tool_summary(
             if ep:
                 parts.append(f"episode={ep}")
             summary = " · ".join(p for p in parts if p)
+    elif name == "inspect_media":
+        parts = []
+        area = str(args.get("area") or "").strip()
+        if area and area != "episode":
+            parts.append(f"[{area}]")
+        p = str(args.get("path") or "").strip()
+        if p:
+            parts.append(p)
+        st = args.get("start")
+        dur = args.get("duration")
+        if st is not None or dur is not None:
+            st_s = f"{st}s" if st is not None else "0s"
+            dur_s = f"+{dur}s" if dur is not None else ""
+            parts.append(f"{st_s}{dur_s}")
+        summary = " · ".join(parts)
     elif name == "crawl":
         parts = [str(args.get("url", "")).strip()]
         if args.get("stealth"):
@@ -946,6 +961,20 @@ def tool_result_preview(
             meta = f"{w}×{h}"
         else:
             meta = "已载入图片"
+    elif name == "inspect_media":
+        kind_s = "视频" if res.get("kind") == "video" else ("音频" if res.get("kind") == "audio" else "媒体")
+        clip_dur = res.get("duration_s")
+        start_s = res.get("start_s")
+        meta_parts = [kind_s]
+        if isinstance(clip_dur, (int, float)) and not isinstance(clip_dur, bool):
+            if isinstance(start_s, (int, float)) and not isinstance(start_s, bool) and start_s > 0:
+                meta_parts.append(f"{start_s:.1f}–{start_s + clip_dur:.1f}s")
+            else:
+                meta_parts.append(f"{clip_dur:.1f}s")
+        w, h = res.get("width"), res.get("height")
+        if isinstance(w, int) and isinstance(h, int) and not isinstance(w, bool) and not isinstance(h, bool):
+            meta_parts.append(f"{w}×{h}")
+        meta = " · ".join(meta_parts)
     else:
         for key in ("summary", "message", "text"):
             val = res.get(key)

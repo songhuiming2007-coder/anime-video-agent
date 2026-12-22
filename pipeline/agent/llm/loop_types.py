@@ -7,7 +7,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
-from pipeline.agent import vision
+from pipeline.agent import media, vision
 from pipeline.agent.compact import (
     CompactConfig,
     CompactConfigError,
@@ -195,9 +195,10 @@ def tool_message(call: dict[str, Any], outcome: dict[str, Any]) -> dict[str, Any
     """工具结果进会话的唯一序列化点。受限字样先脱敏（D52）：作业输出常带
     `…/03-audio/manifest.json` 这类路径，不脱敏的话下一次请求整轮被出网断言拦下回滚。
     人看的工具帧走 `_trace`，是原始结果；assistant 的 tool_calls 参数不脱敏（双保险，ADR-0026）。
-    D90：view_image 结果里的私有图片键不进正文，挪到消息内部键上（附图在请求时投影）。
+    D90 / M1：view_image 与 inspect_media 结果里的私有附件键不进正文，挪到消息内部键上（请求时投影）。
     """
     outcome, image = vision.split_outcome(outcome)
+    outcome, media_ref = media.split_outcome(outcome)
     message: dict[str, Any] = {
         "role": "tool",
         "tool_call_id": str(call.get("id", "")),
@@ -205,6 +206,8 @@ def tool_message(call: dict[str, Any], outcome: dict[str, Any]) -> dict[str, Any
     }
     if image is not None:
         message[settings.IMAGE_KEY] = {**image, "path": str((outcome.get("result") or {}).get("path", ""))}
+    if media_ref is not None:
+        message[settings.MEDIA_KEY] = {**media_ref, "path": str((outcome.get("result") or {}).get("path", ""))}
     return message
 
 def reject_outcome(decision: Decision) -> dict[str, Any]:
@@ -266,7 +269,9 @@ def trace(
         frame["args"] = args
     else:
         frame["phase"] = "end"
-        frame["content"] = content
+        clean_content, _ = vision.split_outcome(content)
+        clean_content, _ = media.split_outcome(clean_content)
+        frame["content"] = clean_content
     control.on_trace(frame)
 
 def loop_result(

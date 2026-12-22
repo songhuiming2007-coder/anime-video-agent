@@ -8,7 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from pipeline.agent import vision
+from pipeline.agent import media, media_caps, vision
 from pipeline.agent.compact import estimate_tokens, message_chars
 from pipeline.agent.tools import (
     ToolContext,
@@ -32,10 +32,16 @@ def _maybe_compact_before_request(state: loop_state.LoopState) -> dict[str, Any]
         anchor_chars = sum(message_chars(m) for m in compact_base[: usage_anchor[1]])
         if anchor_chars == usage_anchor[2]:
             delta_imgs = max(0, vision.count_turn_images(compact_base) - usage_anchor[3])
+            delta_media = max(
+                0,
+                media.estimate_turn_media_tokens(compact_base)
+                - media.estimate_turn_media_tokens(compact_base[: usage_anchor[1]]),
+            )
             hint = (
                 usage_anchor[0]
                 + estimate_tokens(compact_base[usage_anchor[1] :])
                 + delta_imgs * settings.EST_TOKENS_PER_IMAGE
+                + delta_media
             )
     compacted = control.compact(state.convo, hint)
     if compacted is not None and compacted.get("ok"):
@@ -107,6 +113,7 @@ def _execute_serial_call(
     key: tuple[str, str] | None = None
     if not state.bare:
         key = loop_types.dedup_key(name, args)
+        state.maybe_release_stale_media_dedup(name, key)
         if key in state.dedup:
             state.duplicates_rejected += 1
             dup_out = loop_types.duplicate_outcome(name, aged_exhausted=key in state.aged_exhausted)
@@ -374,6 +381,8 @@ def run_tool_loop(
     except PermissionError as exc:
         return state.build_result(stopped="blocked", rollback=True, error=str(exc))
     except settings.LLMError as exc:
+        if exc.error_kind in media_caps.NON_WRAPUP_MEDIA_ERROR_KINDS:
+            return loop_chat.stop_turn(state, "error", error=str(exc), skip_wrapup=True)
         is_ovf = loop_types.is_context_overflow_error(exc)
         is_slim = is_ovf or exc.error_kind in (
             "ttfb_timeout",

@@ -5,7 +5,7 @@ import hashlib
 import json
 from collections.abc import Iterator
 from typing import Any
-from pipeline.agent import model_switch
+from pipeline.agent import media_caps, model_switch
 from . import settings
 
 
@@ -157,6 +157,19 @@ def codex_request(
                         url = str(((part.get("image_url") or {}).get("url")) or "")
                         if url:
                             content_parts.append({"type": "input_image", "image_url": url})
+                    elif isinstance(part, dict) and part.get("type") == media_caps.MEDIA_PART_TYPE:
+                        media_caps.assert_media_capability(
+                            cfg,
+                            purpose,
+                            str(part.get("kind") or ""),
+                            mime_type=str(part.get("mime_type") or ""),
+                            error_cls=settings.LLMError,
+                        )
+                        raise settings.LLMError(
+                            f"协议 {cfg.api_protocol}（模型 {model_name}）不支持内联音视频输入，请切换至原生多模态模型",
+                            retryable=False,
+                            error_kind=media_caps.MEDIA_UNSUPPORTED_ERROR_KIND,  # type: ignore[arg-type]
+                        )
                     elif isinstance(part, dict):
                         content_parts.append({"type": "input_text", "text": str(part.get("text") or "")})
             else:
@@ -454,6 +467,36 @@ def completions_request(
                 ]
             elif role == "tool" and clean.get("tool_call_id"):
                 clean["tool_call_id"] = _mistral_tool_call_id(str(clean["tool_call_id"]), id_cache)
+        raw_c = clean.get("content")
+        if isinstance(raw_c, list) and any(
+            isinstance(p, dict) and p.get("type") == media_caps.MEDIA_PART_TYPE for p in raw_c
+        ):
+            oai_parts: list[Any] = []
+            for part in raw_c:
+                if isinstance(part, dict) and part.get("type") == media_caps.MEDIA_PART_TYPE:
+                    kind = str(part.get("kind") or "")
+                    mime = str(part.get("mime_type") or "")
+                    b64 = str(part.get("data") or "")
+                    media_caps.assert_media_capability(
+                        cfg, purpose, kind, mime_type=mime, error_cls=settings.LLMError
+                    )
+                    if not b64:
+                        raise settings.LLMError(
+                            f"媒体载荷为空，无法发往 {cfg.wire_model_for(purpose)}（kind={kind}, mime={mime}）",
+                            retryable=False,
+                            error_kind=media_caps.MEDIA_ERROR_KIND,  # type: ignore[arg-type]
+                        )
+                    fmt = media_caps.openai_input_audio_format(mime)
+                    if kind != "audio" or fmt is None:
+                        raise settings.LLMError(
+                            f"OpenAI 协议不支持该媒体格式（kind={kind}, mime={mime}）；仅支持 wav/mp3 音频",
+                            retryable=False,
+                            error_kind=media_caps.MEDIA_UNSUPPORTED_ERROR_KIND,  # type: ignore[arg-type]
+                        )
+                    oai_parts.append({"type": "input_audio", "input_audio": {"data": b64, "format": fmt}})
+                else:
+                    oai_parts.append(part)
+            clean["content"] = oai_parts
         oai_msgs.append(clean)
 
     model_name = cfg.wire_model_for(purpose)

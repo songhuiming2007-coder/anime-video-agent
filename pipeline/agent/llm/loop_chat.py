@@ -6,7 +6,7 @@ import contextlib
 import math
 from typing import Any
 
-from pipeline.agent import model_switch, vision
+from pipeline.agent import media, media_caps, model_switch, vision
 from pipeline.agent.aging import age_current_turn_tool_results
 from pipeline.agent.compact import (
     CHARS_PER_TOKEN,
@@ -19,23 +19,46 @@ from . import loop_state, loop_types, settings, transport, wire_google
 
 def estimate_projected_tokens(state: loop_state.LoopState, aged: list[dict[str, Any]]) -> int:
     cur_images = vision.count_turn_images(aged)
+    cur_media_tokens = media.estimate_turn_media_tokens(aged)
     usage_anchor = state.usage_anchor
     if usage_anchor is not None and usage_anchor[1] <= len(aged):
         anchor_tokens, anchor_len, anchor_chars, anchor_images = usage_anchor
         prefix_chars = sum(message_chars(m) for m in aged[:anchor_len])
+        anchor_media_tokens = media.estimate_turn_media_tokens(aged[:anchor_len])
         delta_img_tokens = max(0, cur_images - anchor_images) * settings.EST_TOKENS_PER_IMAGE
+        delta_media_tokens = max(0, cur_media_tokens - anchor_media_tokens)
         if prefix_chars == anchor_chars:
-            return anchor_tokens + estimate_tokens(aged[anchor_len:]) + delta_img_tokens
-        anchor_img_est = min(anchor_tokens, min(cur_images, anchor_images) * settings.EST_TOKENS_PER_IMAGE)
-        anchor_text_est = anchor_tokens - anchor_img_est
+            return (
+                anchor_tokens
+                + estimate_tokens(aged[anchor_len:])
+                + delta_img_tokens
+                + delta_media_tokens
+            )
+        anchor_media_est = min(
+            anchor_tokens,
+            min(cur_images, anchor_images) * settings.EST_TOKENS_PER_IMAGE
+            + min(cur_media_tokens, anchor_media_tokens),
+        )
+        anchor_text_est = anchor_tokens - anchor_media_est
         non_text_overhead = max(0, anchor_text_est - math.ceil(anchor_chars / CHARS_PER_TOKEN))
-        full_est = estimate_tokens(aged) + anchor_img_est + non_text_overhead + delta_img_tokens
+        full_est = (
+            estimate_tokens(aged)
+            + anchor_media_est
+            + non_text_overhead
+            + delta_img_tokens
+            + delta_media_tokens
+        )
         if non_text_overhead == 0 and anchor_chars > 0 and prefix_chars < anchor_chars:
-            scaled_prefix = anchor_img_est + math.ceil(anchor_text_est * (prefix_chars / anchor_chars))
-            scaled_est = scaled_prefix + estimate_tokens(aged[anchor_len:]) + delta_img_tokens
+            scaled_prefix = anchor_media_est + math.ceil(anchor_text_est * (prefix_chars / anchor_chars))
+            scaled_est = (
+                scaled_prefix
+                + estimate_tokens(aged[anchor_len:])
+                + delta_img_tokens
+                + delta_media_tokens
+            )
             return min(full_est, scaled_est)
         return full_est
-    return estimate_tokens(aged) + cur_images * settings.EST_TOKENS_PER_IMAGE
+    return estimate_tokens(aged) + cur_images * settings.EST_TOKENS_PER_IMAGE + cur_media_tokens
 
 
 def project_messages(state: loop_state.LoopState, force_keep_batches: int | None = None) -> list[dict[str, Any]]:
@@ -285,8 +308,23 @@ def chat_once(
         }
         if eff_timeout is not None:
             call_kwargs["timeout"] = eff_timeout
+        if media.has_turn_media(aged):
+            eff_cfg = settings.resolve_config_for_purpose(cfg, state.purpose, root=state.effective_root)
+            media.preflight_check_turn_media(aged, eff_cfg, state.purpose, error_cls=settings.LLMError)
+        projected = vision.attach_images(aged)
+        omitted_media_cids: set[str] = set()
+        try:
+            projected = media.attach_media(projected, omitted_tool_call_ids=omitted_media_cids)
+        except (ValueError, OSError) as exc:
+            raise settings.LLMError(
+                f"媒体窗口裁剪或编码失败：{exc}",
+                retryable=False,
+                error_kind=media_caps.MEDIA_ERROR_KIND,  # type: ignore[arg-type]
+            ) from None
+        if omitted_media_cids:
+            state.release_media_dedup_for_call_ids(omitted_media_cids)
         reply = transport.chat_complete(
-            vision.attach_images(aged),
+            projected,
             **call_kwargs,
         )
     finally:
@@ -584,9 +622,10 @@ def stop_turn(
     error: str | None = None,
     overflow: bool = False,
     slim_wrapup: bool = False,
+    skip_wrapup: bool = False,
 ) -> dict[str, Any]:
-    """非正常停止的收尾闸：本轮一条回复都没拿到 → 回滚；否则收尾。"""
-    if getattr(state.control.interrupt, "skip_wrapup", False):
+    """非正常停止的收尾闸：本轮一条回复都没拿到 → 回滚；显式跳过收尾或 SIGTERM → 不污染对话；否则收尾。"""
+    if skip_wrapup or getattr(state.control.interrupt, "skip_wrapup", False):
         return state.build_result(stopped=reason, wrapup="skipped", error=error)
     if state.llm_calls == 0:
         return state.build_result(stopped=reason, rollback=True, error=error)

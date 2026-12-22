@@ -25,6 +25,21 @@ IMAGE_KEY = "_ava_image"
 # 用户图片区域批注内部键（只存路径/坐标/批注元数据，绝不存 base64；llm._INTERNAL_KEYS 收录，请求时由 attach_images 投影）
 ANNOTATIONS_KEY = "_ava_annotations"
 
+VIEW_IMAGE_SCHEMA: dict[str, Any] = {
+    "name": "view_image",
+    "side_effect": False,
+    "adr": "ADR-0031",
+    "description": "查看期目录内图片（.png/.jpg/.jpeg/.webp，只读免卡，硬排除 03-audio/ 与 04-patch/）。图片仅附于本回合。",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "description": "期目录相对路径，如 07-cover/edit-1.png"},
+        },
+        "required": ["path"],
+        "additionalProperties": False,
+    },
+}
+
 ALLOWED_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp"})
 ALLOWED_ANNOTATION_ROOTS = frozenset({"episodes", "shots"})
 MAX_FILE_BYTES = 30 * 1024 * 1024
@@ -174,8 +189,24 @@ def _encode(abs_path: str, sha: str) -> tuple[str, int, int] | None:
     return _CACHE[key]
 
 
+_HOST_IMAGE_PREFIX = "[宿主附图，不是人发的消息]"
+_HOST_MEDIA_PREFIX = "[宿主附媒体，不是人发的消息]"
+
+
+def _is_host_attachment_user_msg(msg: dict[str, Any]) -> bool:
+    """识别 `attach_images` 或 `media.attach_media` 注入的宿主 user 消息，避免任意组合顺序下误判回合起点。"""
+    content = msg.get("content")
+    if not isinstance(content, list) or not content:
+        return False
+    first = content[0]
+    if not isinstance(first, dict) or first.get("type") != "text":
+        return False
+    txt = str(first.get("text") or "")
+    return txt.startswith(_HOST_IMAGE_PREFIX) or txt.startswith(_HOST_MEDIA_PREFIX)
+
+
 def _turn_boundary(messages: list[Any]) -> int:
-    """本回合起点：最后一条真正的人类 user 消息（跳过收尾 / 排队 / 工作文件同步标记，与 aging 同一判据）。"""
+    """本回合起点：最后一条真正的人类 user 消息（跳过收尾 / 排队 / 工作文件同步 / 宿主附媒标记，与 aging 同一判据）。"""
     from pipeline.agent import compact, llm
 
     for i in range(len(messages) - 1, -1, -1):
@@ -187,6 +218,7 @@ def _turn_boundary(messages: list[Any]) -> int:
             and llm.STEER_KEY not in m
             and compact.FILE_SYNC_KEY not in m
             and compact.MODEL_HANDOFF_KEY not in m
+            and not _is_host_attachment_user_msg(m)
         ):
             return i
     return 0

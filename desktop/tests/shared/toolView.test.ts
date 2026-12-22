@@ -86,6 +86,7 @@ describe("R2 ② 类别词", () => {
     ) as { tools: string[] };
     expect(Object.keys(TOOL_CATEGORY).sort()).toEqual([...repoTools.tools].sort());
     expect(toolCategory("view_image")).toBe("读取");
+    expect(toolCategory("inspect_media")).toBe("读取");
     expect(toolCategory("bash")).toBe("终端");
     expect(toolCategory("read_status")).toBe("读取");
     expect(toolCategory("cover_edit")).toBe("写入");

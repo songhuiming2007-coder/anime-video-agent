@@ -15,7 +15,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 from pipeline import paths
-from pipeline.agent import vision
+from pipeline.agent import media, vision
 from pipeline.agent.compact import (
     COMPACT_KEY,
     FILE_SYNC_KEY,
@@ -189,10 +189,13 @@ IMAGE_KEY = vision.IMAGE_KEY
 # 图片区域批注元数据（只存路径/归一化坐标/评论，不落盘 base64；本回合请求时由 vision.attach_images 投影）
 ANNOTATIONS_KEY = vision.ANNOTATIONS_KEY
 
+# M1 / ADR-0034：inspect_media 结果消息上的媒体引用（路径 + 窗口 + sha），媒体体由 media.attach_media 在请求时投影
+MEDIA_KEY = media.MEDIA_KEY
+
 # 进请求体前一律删除的宿主内部字段：档位 + D62 压缩标记（摘要 / 一次性重注入卡）+ D65 收尾标记 + D79 排队标记
-# + D90 图片引用 + 图片区域批注元数据 + 状态卡身份键 + D172 工作文件同步标记
+# + D90 图片引用 + 图片区域批注元数据 + M1 媒体引用 + 状态卡身份键 + D172 工作文件同步标记
 _INTERNAL_KEYS = frozenset({
-    _TIER_KEY, COMPACT_KEY, WRAPUP_KEY, STEER_KEY, IMAGE_KEY, ANNOTATIONS_KEY,
+    _TIER_KEY, COMPACT_KEY, WRAPUP_KEY, STEER_KEY, IMAGE_KEY, ANNOTATIONS_KEY, MEDIA_KEY,
     STATUS_CARD_KEY, FILE_SYNC_KEY, MODEL_HANDOFF_KEY,
 })
 
