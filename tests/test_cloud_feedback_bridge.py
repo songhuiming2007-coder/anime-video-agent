@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import subprocess
+
 from scripts import cloud_feedback_bridge as bridge
 
 REPO = "songhuiming2007-coder/anime-video-agent"
@@ -293,3 +296,136 @@ def test_log_scrubbing_and_repair_message_builder() -> None:
     assert "缺少必填章节 `rollback`" in msg
     assert "add an empty-string edge test" in msg
     assert "Please add empty path test" in msg
+
+
+def test_find_auto_resolvable_outdated_bot_threads_strict_invariants() -> None:
+    old_sha = "1111111111111111111111111111111111111111"
+
+    def _th(
+        tid: str,
+        *,
+        resolved: bool = False,
+        outdated: bool = True,
+        authors: list[str] | None = None,
+        orig_sha: str = old_sha,
+        has_next: bool = False,
+    ) -> dict:
+        return {
+            "id": tid,
+            "isResolved": resolved,
+            "isOutdated": outdated,
+            "path": "desktop/tests/shared/repoRoot.test.ts",
+            "comments": {
+                "pageInfo": {"hasNextPage": has_next},
+                "nodes": [
+                    {
+                        "author": {"login": a},
+                        "path": "desktop/tests/shared/repoRoot.test.ts",
+                        "originalCommit": {"oid": orig_sha},
+                        "commit": {"oid": orig_sha},
+                    }
+                    for a in (authors if authors is not None else ["sourcery-ai"])
+                ],
+            },
+        }
+
+    # 1. 合法命中：旧提交遗留 + isOutdated=True + Sourcery 根评论（可含 github-actions 审计回复）+ 新 commit Sourcery 绿灯
+    hit = bridge.find_auto_resolvable_outdated_bot_threads(
+        [
+            _th("T-hit"),
+            _th("T-hit-with-gha-reply", authors=["sourcery-ai", "github-actions"]),
+            _th("T-gha-root", authors=["github-actions"]),
+            _th("T-not-outdated", outdated=False),
+            _th("T-resolved", resolved=True),
+            _th("T-human-only", authors=["songhuiming2007-coder"]),
+            _th("T-human-replied", authors=["sourcery-ai", "songhuiming2007-coder"]),
+            _th("T-same-commit", orig_sha=SHA),
+            _th("T-no-sha", orig_sha=""),
+            _th("T-truncated", has_next=True),
+        ],
+        head_sha=SHA,
+        check_runs=_all_green_runs(),
+    )
+    assert [x["id"] for x in hit] == ["T-hit", "T-hit-with-gha-reply"]
+
+    # 2. Sourcery 检查缺失、进行中或失败 -> 一律 fail-closed 返回空
+    assert bridge.find_auto_resolvable_outdated_bot_threads(
+        [_th("T-hit")],
+        head_sha=SHA,
+        check_runs=_all_green_runs(sourcery_status="in_progress", sourcery_concl=None),
+    ) == []
+    assert bridge.find_auto_resolvable_outdated_bot_threads(
+        [_th("T-hit")],
+        head_sha=SHA,
+        check_runs=_all_green_runs(sourcery_concl="failure"),
+    ) == []
+    assert bridge.find_auto_resolvable_outdated_bot_threads(
+        [_th("T-hit")],
+        head_sha=SHA,
+        check_runs=_all_green_runs()[:-1],
+    ) == []
+
+
+def test_sync_single_pr_resolves_outdated_sourcery_thread_and_dispatches_auto_merge(monkeypatch) -> None:
+    old_sha = "1111111111111111111111111111111111111111"
+    thread_state = {"resolved": False}
+    mutations: list[tuple[str, str | None]] = []
+    dispatched: list[tuple[list[str], str | None, str | None]] = []
+
+    def fake_fetch_gql(_repo: str, _pr: int) -> dict:
+        th = {
+            "id": "PRRT_outdated_1",
+            "isResolved": thread_state["resolved"],
+            "isOutdated": True,
+            "path": "desktop/tests/shared/repoRoot.test.ts",
+            "comments": {
+                "pageInfo": {"hasNextPage": False},
+                "nodes": [
+                    {
+                        "author": {"login": "sourcery-ai"},
+                        "path": "desktop/tests/shared/repoRoot.test.ts",
+                        "body": "old comment",
+                        "originalCommit": {"oid": old_sha},
+                        "commit": {"oid": old_sha},
+                    }
+                ],
+            },
+        }
+        return {
+            "headRefOid": SHA,
+            "mergeStateStatus": "CLEAN",
+            "commits": {"nodes": [{"commit": {"committedDate": "2026-12-21T13:00:00Z"}}]},
+            "reviewThreads": {"nodes": [th]},
+            "latestReviews": {"nodes": []},
+        }
+
+    def fake_run_gh(args: list[str], *, input_text: str | None = None, token_override: str | None = None):
+        joined = " ".join(args)
+        if "resolveReviewThread" in joined:
+            mutations.append(("resolve", token_override))
+            assert token_override == "tok-bot"
+            thread_state["resolved"] = True
+            return subprocess.CompletedProcess(
+                args, 0, stdout=json.dumps({"data": {"resolveReviewThread": {"thread": {"id": "PRRT_outdated_1", "isResolved": True}}}}), stderr=""
+            )
+        if "addPullRequestReviewThreadReply" in joined:
+            mutations.append(("reply", token_override))
+            return subprocess.CompletedProcess(args, 0, stdout='{"data":{"addPullRequestReviewThreadReply":{"comment":{"id":"c1"}}}}', stderr="")
+        if "check-runs" in joined:
+            return subprocess.CompletedProcess(args, 0, stdout=json.dumps([{"check_runs": _all_green_runs()}]), stderr="")
+        if "/issues/12/comments" in joined:
+            return subprocess.CompletedProcess(args, 0, stdout="[]", stderr="")
+        if "/pulls/12" in joined:
+            return subprocess.CompletedProcess(args, 0, stdout=json.dumps(_pr()), stderr="")
+        dispatched.append((args, input_text, token_override))
+        return subprocess.CompletedProcess(args, 0, stdout="{}", stderr="")
+
+    monkeypatch.setattr(bridge, "_fetch_pr_graphql", fake_fetch_gql)
+    monkeypatch.setattr(bridge, "_run_gh", fake_run_gh)
+
+    msg = bridge._sync_single_pr(REPO, _pr(), head_sha=SHA, dispatch_token="tok-bot")
+    assert "resolved_outdated_bot_threads (1) -> dispatched_auto_merge" in msg
+    assert mutations == [("resolve", "tok-bot"), ("reply", None)]
+    assert len(dispatched) == 1
+    assert bridge.AUTO_MERGE_WORKFLOW_FILE in " ".join(dispatched[0][0])
+    assert dispatched[0][2] == "tok-bot"

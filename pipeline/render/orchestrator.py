@@ -13,7 +13,7 @@ import threading
 from pathlib import Path
 from .. import bgm, ffmpeg_env, paths
 from ..align import has_clips_approved_diff, verify_alignment, verify_script_vo_hash   # 叶子模块，无环；不挂 clips（否则把检索的 ML 栈拖进渲染）
-from . import probe, video_ops, subtitles, audio
+from . import probe, motion_sfx, video_ops, subtitles, audio
 
 
 def _avsync_cues(episode: Path, plan: dict) -> list[tuple[float, float, str]]:
@@ -172,6 +172,8 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
         video_total = acc
     clip_frames = video_ops.segment_clip_frames(segments, seg_span)
     video_frames = sum(clip_frames) + sum(video_ops.span_frames(st, st + d) for st, d, _v in slots)
+    # 动效音效侧车前置校验（fail-fast）：未知 sfx_id、缺失文件、越界 offset_s 在切片前即拦下
+    sfx_plan = motion_sfx.resolve_episode_sfx(episode, manifest, music_plan)
 
     from .. import chapters as chapters_mod
     resolved_chaps = None
@@ -345,7 +347,7 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
             audio_pool = ThreadPoolExecutor(max_workers=1)
             audio_fut = audio_pool.submit(
                 audio.prepare_audio, episode, audio_dir, manifest, music_plan, bgm_plan, work,
-                cancel=audio_cancel,
+                cancel=audio_cancel, sfx_plan=sfx_plan,
             )
 
         part_cache_keys: dict[Path, str] = {}
@@ -466,7 +468,7 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
                 audio_pool = ThreadPoolExecutor(max_workers=1)
                 audio_fut = audio_pool.submit(
                     audio.prepare_audio, episode, audio_dir, manifest, music_plan, bgm_plan, work,
-                    cancel=audio_cancel,
+                    cancel=audio_cancel, sfx_plan=sfx_plan,
                 )
 
             all_hits = all_segment_hits
@@ -599,7 +601,9 @@ def run(episode: Path, keep: bool = False, force: bool = False) -> Path:
             finally:
                 audio_pool.shutdown(wait=True)
         else:
-            voice, loud = audio.prepare_audio(episode, audio_dir, manifest, music_plan, bgm_plan, work)
+            voice, loud = audio.prepare_audio(
+                episode, audio_dir, manifest, music_plan, bgm_plan, work, sfx_plan=sfx_plan,
+            )
 
         # 5. 字幕 + 合成 + 响度归一（有章节或音乐顶栏时经 split=2 单遍同时落盘 hud_clean_top.mp4，
         #    避免单独二次解码整条 1080p video.mp4）

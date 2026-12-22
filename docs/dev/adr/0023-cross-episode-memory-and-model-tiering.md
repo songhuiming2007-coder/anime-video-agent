@@ -80,3 +80,20 @@ Hermes 给出现成范式：MEMORY.md / USER.md 平面文件记忆（条目制�
    - 选题恰恰是最用得上驳回模式经验的环节（如「这类选题被驳回率高」）。
 
    pipeline scope 仍不单独注入：自动 REPL 在整期中共用一份历史，01/02 阶段注入的记忆在之后的回合里仍然可见。上位需求文档（direction §2 Spec 7）写的「asset/creative」以本补记为准。
+
+## 补记二（2026-12-21，M3 模型认知模态分工扩展，人审通过）
+
+依据：`docs/dev/plans/2026-12-21-multimodal-perception-motion-timing-model-roles.md`（§4 M3）。不推翻 §3「调用点写死用途、不做 LLM 自动路由、老配置零改动兼容」原则，将 `config/agent*.json` 的 `models` 合法键从两档（`reasoning` / `light`）扩充为四档认知模态分工：
+
+| 用途（`PURPOSES`） | 认知模态 | 对应 scope 与显式调用点 | 回落链（`LLMConfig.model_for`） |
+|---|---|---|---|
+| `writing` | 中文叙事与文案审查 | `creative`、`idea`、`pipeline/adversarial.py`（02.8 稿件对抗审查） | `models["writing"]` → `models["reasoning"]` → `model` |
+| `visual_motion` | 视觉 / 动效 / 素材 / 封面 | `asset`（素材调研、动效提案与 Lookdev/Layout 视觉精修） | `models["visual_motion"]` → `models["reasoning"]` → `model` |
+| `reasoning` | 通用强推理、统筹规划与事实/字幕核对 | `project`、`pipeline/fact_review.py`、`pipeline/notes_review.py` 及未知 scope 兜底 | `models["reasoning"]` → `model` |
+| `light` | 轻量低延迟后台与工序推进 | `pipeline`、`pipeline/agent/session_titles.py`、`pipeline/agent/session/context_ops.py`（上下文压缩摘要器） | `models["light"]` → `model` |
+
+兼容与会话覆盖契约：
+
+1. **老配置 100% 向后兼容**：未配 `models`、只配 `reasoning`/`light` 或只配 `reasoning` 的配置无需改动——`writing` 与 `visual_motion` 未单配时先回落 `models["reasoning"]` 再回落 `model`；`light` 仅回落 `model`（避免仅配 `reasoning` 时把轻量任务静默升级到强模型）；`purpose=None` 恒返回 `model`。
+2. **严格解析与分档生效判定**：`_parse_models` 维持未知键或非字符串值整段作废并仅告警一次；`LLMConfig.tiering_active` 改为检查四档解析结果是否包含多于一个模型（任一专档与其余档位不同即视为分档生效，跨档历史清洗照常触发）。
+3. **会话级 `/model` 语义**：显式 `/model <name>` 继续清空会话有效配置的 `models` 分档表（全部用途钉死在指定模型，无静默回退）；`/model default`（及别名 `/model reset`）清除会话模型覆盖并恢复多用途分档；`/model` 状态回显清晰标明当前用途档位与分档生效/暂停状态。

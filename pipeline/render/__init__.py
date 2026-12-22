@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from pipeline.pkg_facade import build_owner_map, install_facade
-from . import probe, video_ops, subtitles, audio, orchestrator
+from . import probe, motion_sfx, video_ops, subtitles, audio, orchestrator
 
-_SUBMODULES = (probe, video_ops, subtitles, audio, orchestrator)
+_SUBMODULES = (probe, motion_sfx, video_ops, subtitles, audio, orchestrator)
 _BROADCAST_IMPORTS = (
     "FOREGROUND_LUFS",
     "SOUNDBITE_LUFS",

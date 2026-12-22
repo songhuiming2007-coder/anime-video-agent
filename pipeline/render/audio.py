@@ -1,6 +1,7 @@
 """响度测量、BGM 铺轨与闪避、原声/音乐抽轨、多轨混音与音频准备。"""
 
 from __future__ import annotations
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 import json
 import math
@@ -11,7 +12,7 @@ import threading
 from pathlib import Path
 from .. import bgm, ffmpeg_env, paths
 from ..music import FOREGROUND_LUFS, SOUNDBITE_FADE_S, SOUNDBITE_LUFS  # 前景/同期声响度与淡入出，music.py 单源
-from . import probe
+from . import motion_sfx, probe
 
 
 # 响度目标，见 CLAUDE.md「质检门禁」
@@ -193,40 +194,53 @@ def build_stereo_mix_filter(
     *,
     has_bgm: bool,
     has_soundbite: bool,
+    has_sfx: bool = False,
 ) -> str:
-    """构造立体声混音 filtergraph（纯函数）：单声道 TTS 自动置中上混至立体声，BGM/原声保持立体声。
+    """构造立体声混音 filtergraph（纯函数）：单声道 TTS 自动置中上混至立体声，BGM/原声/动效音效保持立体声。
 
     单声道人声经 `aformat=channel_layouts=stereo` 恒功率上混后每声道幅度降 -3.01 dB（1/√2），
     `sidechaincompress` 默认 `link=average` 按 `(|L|+|R|)/2` 触发，需传 `level_sc=1.4142`
     补回 +3.01 dB 以对齐单声道标定的 `BGM_THRESHOLD=0.10` 闪避深度。
-    独立原声段（`sb_bed`）始终旁路侧链压缩，杜绝前一段尾音 200ms 释放期误压原声首字。
+    独立原声段（`sb_bed`）与动效音效总线（`sfx_bed`）始终旁路侧链压缩：原声段防前段尾音 200ms
+    释放期误压首字，动效音效落于口播拍点且已在总线层按相对人声目标响度归一并限幅压在人声之下。
     """
+    if not (has_bgm or has_soundbite or has_sfx):
+        raise ValueError("build_stereo_mix_filter 至少需要 BGM、原声段或动效音效之一")
+
     sc_filter = (
         f"sidechaincompress=threshold={BGM_THRESHOLD}:ratio={BGM_RATIO}:"
         f"attack={BGM_ATTACK}:release={BGM_RELEASE}:makeup=1:level_sc=1.4142"
     )
-    if has_bgm and has_soundbite:
-        return (
-            f"[0:a]aresample=48000,aformat=channel_layouts=stereo[bed];"
-            f"[1:a]aresample=48000,aformat=channel_layouts=stereo,apad=whole_dur={want:.3f},asplit=2[sc][vo];"
-            f"[bed][sc]{sc_filter}[duck];"
-            f"[2:a]aresample=48000,aformat=channel_layouts=stereo[sb];"
-            f"[duck][vo][sb]amix=inputs=3:duration=longest:normalize=0[out]"
-        )
+    parts: list[str] = []
+    mix_labels: list[str] = []
+    idx = 0
+
     if has_bgm:
-        return (
-            f"[0:a]aresample=48000,aformat=channel_layouts=stereo[bed];"
-            f"[1:a]aresample=48000,aformat=channel_layouts=stereo,apad=whole_dur={want:.3f},asplit=2[sc][vo];"
-            f"[bed][sc]{sc_filter}[duck];"
-            f"[duck][vo]amix=inputs=2:duration=longest:normalize=0[out]"
+        parts.append(f"[{idx}:a]aresample=48000,aformat=channel_layouts=stereo[bed];")
+        idx += 1
+        parts.append(
+            f"[{idx}:a]aresample=48000,aformat=channel_layouts=stereo,apad=whole_dur={want:.3f},asplit=2[sc][vo];"
         )
+        idx += 1
+        parts.append(f"[bed][sc]{sc_filter}[duck];")
+        mix_labels.extend(["[duck]", "[vo]"])
+    else:
+        parts.append(f"[{idx}:a]aresample=48000,aformat=channel_layouts=stereo,apad=whole_dur={want:.3f}[vo];")
+        idx += 1
+        mix_labels.append("[vo]")
+
     if has_soundbite:
-        return (
-            f"[0:a]aresample=48000,aformat=channel_layouts=stereo,apad=whole_dur={want:.3f}[vo];"
-            f"[1:a]aresample=48000,aformat=channel_layouts=stereo[sb];"
-            f"[vo][sb]amix=inputs=2:duration=longest:normalize=0[out]"
-        )
-    raise ValueError("build_stereo_mix_filter 至少需要 BGM 或原声段之一")
+        parts.append(f"[{idx}:a]aresample=48000,aformat=channel_layouts=stereo[sb];")
+        idx += 1
+        mix_labels.append("[sb]")
+
+    if has_sfx:
+        parts.append(f"[{idx}:a]aresample=48000,aformat=channel_layouts=stereo[sfx];")
+        idx += 1
+        mix_labels.append("[sfx]")
+
+    parts.append(f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:duration=longest:normalize=0[out]")
+    return "".join(parts)
 
 def _extract_loudnorm_json(stderr: str) -> dict:
     """从 `loudnorm=...:print_format=json` 的 stderr 提取测量 JSON。
@@ -758,8 +772,9 @@ def prepare_audio(
     work: Path,
     *,
     cancel: threading.Event | None = None,
+    sfx_plan: Sequence[motion_sfx.ResolvedSfxEvent] | None = None,
 ) -> tuple[Path, dict]:
-    """构建人声轨 + 音乐床/BGM 侧链混音 + 试听型时长不变量核查 + loudnorm 第一遍测量。
+    """构建人声轨 + 音乐床/BGM 侧链混音 + 可选动效音效侧车轨 + 时长不变量核查 + loudnorm 第一遍测量。
 
     试听型（`music_plan is not None`）与需切新片段 `>= AUDIO_PARALLEL_MIN_CUTS` 的普通期
     均由 run() 放到独立后台线程与视频切片/画面构建并行执行，并通过 `cancel` 事件在主线程
@@ -770,6 +785,11 @@ def prepare_audio(
             raise RuntimeError("audio preparation cancelled after video track error")
 
     _check_cancel()
+    resolved_sfx = (
+        motion_sfx.resolve_episode_sfx(episode, manifest, music_plan)
+        if sfx_plan is None
+        else tuple(sfx_plan)
+    )
     # 3. 拼人声轨。**每段首尾各加一小段淡入淡出再拼。**
     #
     # IndexTTS 的 mel 解码遇到停止符就收，尾音是被硬切掉的：2026-07-29 实测，
@@ -864,23 +884,34 @@ def prepare_audio(
         bed = _bgm_bed(bgm_plan, total, work)
     _check_cancel()
 
-    if bed or sb_bed:
+    want = float(music_plan["total_duration"]) if music_plan is not None else total
+    sfx_bed = (
+        motion_sfx.render_sfx_bed(resolved_sfx, want, work / "sfx-bed.wav")
+        if resolved_sfx
+        else None
+    )
+    _check_cancel()
+
+    if bed or sb_bed or sfx_bed:
         # sidechaincompress 的输出时长 = **先 EOF 的输入**（ffmpeg 8 实测，
         # 不是主输入时长）——试听型音乐床 796s、人声 510s，侧链先 EOF 会把
         # 音乐床尾部整段截掉（三审 S1'：natural 收尾 510-796s 静音消失）。
         # 侧链分支先 pad 到全轴：普通期 bed==voice 恒等长不踩，统一 pad 无害；
         # pad 出来的静音不触发压缩，旁白结束后的音乐段自然不被压。
-        want = float(music_plan["total_duration"]) if music_plan is not None else total
         mixed = work / "mixed.wav"
         mix_inputs: list[str] = []
-        if bed and sb_bed:
-            mix_inputs = ["-i", str(bed), "-i", str(voice), "-i", str(sb_bed)]
-        elif bed:
-            mix_inputs = ["-i", str(bed), "-i", str(voice)]
-        else:
-            mix_inputs = ["-i", str(voice), "-i", str(sb_bed)]
+        if bed is not None:
+            mix_inputs += ["-i", str(bed)]
+        mix_inputs += ["-i", str(voice)]
+        if sb_bed is not None:
+            mix_inputs += ["-i", str(sb_bed)]
+        if sfx_bed is not None:
+            mix_inputs += ["-i", str(sfx_bed)]
         mix_fg = build_stereo_mix_filter(
-            want, has_bgm=bed is not None, has_soundbite=sb_bed is not None,
+            want,
+            has_bgm=bed is not None,
+            has_soundbite=sb_bed is not None,
+            has_sfx=sfx_bed is not None,
         )
         subprocess.run(
             [ffmpeg_env.ffmpeg_cmd_name(), "-nostdin", "-y", "-loglevel", "error",
@@ -892,8 +923,15 @@ def prepare_audio(
         )
         voice = mixed
 
-    # 4.5 时间轴不变量：各音轨分别校验时长，防「有轨没接时间轴」。
+    # 4.5 时间轴不变量：各音轨分别校验时长，防「有轨没接时间轴」或动效音效越界拉长成片。
     _check_cancel()
+    if sfx_bed is not None:
+        got_sfx = probe.duration(sfx_bed)
+        if got_sfx > want + 0.05:
+            raise SystemExit(
+                f"FAIL 动效音效轨时长 {got_sfx:.2f}s > 成片总时长 {want:.2f}s"
+                f"（容差 0.05s）——音效越界拉长了时间轴"
+            )
     if music_plan is not None:
         want = music_plan["total_duration"]
         voice_end = max(s["start"] + s["dur"]
@@ -928,6 +966,13 @@ def prepare_audio(
                 raise SystemExit(
                     f"FAIL {name}时长 {got:.1f}s != 应达 {want_len:.1f}s"
                     f"（容差 {tol:.2f}s）——有轨没接时间轴")
+    elif sfx_bed is not None:
+        got_mix = probe.duration(voice)
+        if abs(got_mix - total) > 0.05:
+            raise SystemExit(
+                f"FAIL 混音轨时长 {got_mix:.2f}s != 应达 {total:.2f}s"
+                f"（容差 0.05s）——动效音效改变了成片总时长"
+            )
 
     # 响度归一两遍（2026-08-16 改）：先量整条音频，再线性增益重放——
     # 单次 loudnorm 动态模式会压掉音乐段后的旁白（实测差 5dB），

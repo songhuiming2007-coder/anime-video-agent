@@ -1934,6 +1934,9 @@ def _run_command(
         writer.send({"t": "command_result", "name": "scope", "ok": True,
                      "text": "已切回自动推导" if value is None else f"已切换到 {value} scope",
                      **({"rid": rid} if rid else {})})
+        target_ep = ep_dir if ep_dir is not None else host.ep_dir
+        if target_ep is not None and host.session_kind != "project":
+            _send_model_config(writer, host, target_ep, _try_inspect_episode(target_ep))
         return
     session = host.session(persist=False, scope_mode="creative")
     try:
@@ -1954,8 +1957,7 @@ def _context_window(host, ep_dir, status, scope: str | None = None) -> int | Non
     from pipeline import paths
     from pipeline.agent.compact import context_window
 
-    if scope is None:
-        scope = "idea" if ep_dir is None else _scope_of(status)
+    scope = _session_scope(host, ep_dir, status) if scope is None else scope
     try:
         # D91：分母按本会话实际模型查（换过模型就换窗口；表里没有就不显示）
         return context_window(scope, paths.ROOT, config=host.effective_llm_config(paths.ROOT))
@@ -1975,11 +1977,23 @@ def _is_model_command(text: str) -> bool:
     return is_command(text) or auth.is_auth_slash_command(text)
 
 
+def _try_inspect_episode(ep_dir: Path) -> Any:
+    """旁路读取期状态：目录或状态文件异常时回落 None，不中断协议主循环。"""
+    from pipeline.status import inspect_episode
+
+    try:
+        return inspect_episode(ep_dir)
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
 def _session_scope(host, ep_dir, status) -> str:
     if ep_dir is None:
         return "idea"
     if host.session_kind == "project":
         return "project"
+    if getattr(host, "scope_override", None):
+        return str(host.scope_override)
     return _scope_of(status) if status is not None else "creative"
 
 
@@ -2101,49 +2115,27 @@ def _run_model_command_turn(host, writer, slots, messages, ep_dir, text: str, ri
 def _run_model_command(host, writer, frame: dict[str, Any], rid) -> None:
     """command{models | model | thinking}（D91，桌面端按钮）：结果走 command_result。
 
-    `models` 额外带 `items`（代理的模型列表）与 `current`；切换成功后补一帧 model_config。
+    `models` 额外带 `items`（代理的模型列表）、`current` 与分档状态；切换成功后补一帧 model_config。
     """
     from pipeline import paths
     from pipeline.agent import llm, model_switch
-    from pipeline.status import inspect_episode
 
     tail = {"rid": rid} if rid else {}
     name = frame["name"]
     ep_dir = host.ep_dir
-    status = None if ep_dir is None or host.session_kind == "project" else inspect_episode(ep_dir)
+    status = None if ep_dir is None or host.session_kind == "project" else _try_inspect_episode(ep_dir)
     if name == "models":
-        from pipeline.agent import auth
-
         cfg = llm.load_llm_config(paths.ROOT)
+        purpose = llm.purpose_for_scope(_session_scope(host, ep_dir, status))
+        info = _model_info(host, ep_dir, status)
         try:
-            if cfg is None:
-                model_sources = auth.list_authenticated_model_sources(paths.ROOT, refresh=True)
-                items = list(model_sources.keys())
-                if not items:
-                    raise model_switch.ModelSwitchError("LLM 不可用（缺配置或密钥）")
-            else:
-                items, model_sources = model_switch.list_models_with_sources(cfg, root=paths.ROOT)
+            payload = model_switch.build_models_command_result(
+                cfg, host.model_override, purpose, info=info, root=paths.ROOT,
+            )
         except model_switch.ModelSwitchError as exc:
             writer.send({"t": "command_result", "name": name, "ok": False, "text": str(exc), **tail})
             return
-        info = _model_info(host, ep_dir, status)
-        cur_model = info.get("model")
-        active_source = (
-            model_sources.get(cur_model)
-            if isinstance(cur_model, str)
-            else None
-        ) or model_switch.describe_model_source(
-            cur_model if isinstance(cur_model, str) else None,
-            base_url=cfg.base_url if cfg is not None else None,
-            root=paths.ROOT,
-        )
-        writer.send({"t": "command_result", "name": name, "ok": True, "text": f"{len(items)} 个模型",
-                     "items": items,
-                     "efforts": list(model_switch.supported_efforts(info.get("model"))),
-                     "model_efforts": model_switch.efforts_map_for_models(items),
-                     "model_sources": model_sources,
-                     **({"active_model_source": active_source} if active_source else {}),
-                     **info, **tail})
+        writer.send({"t": "command_result", "name": name, "ok": True, **payload, **tail})
         return
     arg = str(frame.get("arg") or "").strip()
     if not arg:
