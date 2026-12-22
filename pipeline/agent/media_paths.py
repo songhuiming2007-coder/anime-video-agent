@@ -10,13 +10,12 @@ from __future__ import annotations
 
 import hashlib
 import os
-import re
 import stat
-import subprocess
 from dataclasses import dataclass
-from functools import lru_cache
 from pathlib import Path
 from typing import Any
+
+from pipeline import ffmpeg_env
 
 ALLOWED_AREAS: frozenset[str] = frozenset({"episode", "bgm", "raw"})
 ALLOWED_VIDEO_SUFFIXES: frozenset[str] = frozenset({".mp4", ".mov", ".webm", ".mkv"})
@@ -321,21 +320,6 @@ def resolve_verified_ref_path(ref: dict[str, Any]) -> Path | None:
     return resolved_src
 
 
-@lru_cache(maxsize=8)
 def ffmpeg_has_drawtext(ffmpeg_exe: str) -> bool:
-    """探测指定 ffmpeg 二进制是否编入 drawtext 滤镜（结果按路径缓存）。"""
-    try:
-        proc = subprocess.run(
-            [ffmpeg_exe, "-hide_banner", "-filters"],
-            check=False,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=10.0,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return proc.returncode == 0 and bool(
-        re.search(r"^\s*[A-Z.]{2,4}\s+drawtext\s+", proc.stdout or "", re.M)
-    )
+    """委托 `pipeline.ffmpeg_env.has_filter` 探测指定 ffmpeg 是否编入 drawtext 滤镜（按二进制签名缓存）。"""
+    return ffmpeg_env.has_filter("drawtext", ffmpeg_exe)
