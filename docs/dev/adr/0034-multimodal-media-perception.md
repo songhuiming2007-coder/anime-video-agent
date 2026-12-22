@@ -1,5 +1,5 @@
 ---
-related-issues: D90, D185
+related-issues: D90, D185, D186
 related-plans: 2026-12-21-multimodal-perception-motion-timing-model-roles
 status: accepted
 ---
@@ -93,3 +93,9 @@ status: accepted
 1. 真网实测表明某默认开启的原生协议/模型出现静默丢帧、无视音轨或系统性幻觉（须立即从 `media_caps.py` 默认白名单移出）；
 2. 日常自查频繁需要 >30 秒或 >12 MB 片段且内联 Base64 成为瓶颈（届时再评估引入 Gemini Files API 与生命周期清理）；
 3. 经人明示批准在 03.5 排查场景定向开放 `03-audio/seg*.wav` 窄白名单（须另行评估出网边界并写明隔离条件，绝不默许放宽 `READ_DENY_PARTS`）。
+
+## 修订记录（2026-12-22，D186 真片核查复盘）
+
+1. **新增只读 `area="raw"` 读域**：开放 `data/library/raw/`（支持 `.mp4/.mov/.webm/.mkv`，单集上限 10 GB，采用 `O_NOFOLLOW` 三段采样指纹与按需 seek 裁剪，零整集拷盘），解决 02/02.5 核查原片被迫手工切大量 `_scratch/*.mp4` 临时文件的问题；`.mkv` 自动转码为 `video/mp4` 内联发送。
+2. **能力矩阵与前置校验**：白名单补充官方无数字别名与多模态家族（`gemini-helium`/`gemini-omni-*` 等）并排除 `transcribe`/`computer-use`/`robotics`/`nano-banana`；能力校验前置到 `inspect_media` 执行期返回 `ok: false` 以便模型当场平滑回落 `view_image`，发包前 `preflight_check_turn_media` 与四家线协议守卫仍作为纵深防线保留。
+3. **紧邻步附媒与时间码增强**：`attach_media` 改为仅在紧邻该批 `inspect_media` 调用的下一次模型请求挂载（消除同回合后续非媒体步骤反复重传旧视频），Schema 明示单批最多 2 段 / 14 MB 上限；裁剪视频默认左上角叠加原片绝对时间码（可经 `timestamp_overlay=false` 关闭）并在转码阶段发送 `tools` 活动态提示。

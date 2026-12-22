@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+import time
 from typing import Any
 
 from pipeline.agent import media, media_caps, model_switch, vision
@@ -26,36 +27,36 @@ def estimate_projected_tokens(state: loop_state.LoopState, aged: list[dict[str, 
         prefix_chars = sum(message_chars(m) for m in aged[:anchor_len])
         anchor_media_tokens = media.estimate_turn_media_tokens(aged[:anchor_len])
         delta_img_tokens = max(0, cur_images - anchor_images) * settings.EST_TOKENS_PER_IMAGE
-        delta_media_tokens = max(0, cur_media_tokens - anchor_media_tokens)
         if prefix_chars == anchor_chars:
-            return (
+            anchor_non_media = (
                 anchor_tokens
+                if anchor_media_tokens == 0
+                else max(
+                    estimate_tokens(aged[:anchor_len]) + anchor_images * settings.EST_TOKENS_PER_IMAGE,
+                    anchor_tokens - anchor_media_tokens,
+                )
+            )
+            return (
+                anchor_non_media
                 + estimate_tokens(aged[anchor_len:])
                 + delta_img_tokens
-                + delta_media_tokens
+                + cur_media_tokens
             )
-        anchor_media_est = min(
+        anchor_prior_non_text = min(
             anchor_tokens,
-            min(cur_images, anchor_images) * settings.EST_TOKENS_PER_IMAGE
-            + min(cur_media_tokens, anchor_media_tokens),
+            anchor_images * settings.EST_TOKENS_PER_IMAGE + anchor_media_tokens,
         )
-        anchor_text_est = anchor_tokens - anchor_media_est
+        anchor_text_est = anchor_tokens - anchor_prior_non_text
         non_text_overhead = max(0, anchor_text_est - math.ceil(anchor_chars / CHARS_PER_TOKEN))
+        active_non_text = cur_images * settings.EST_TOKENS_PER_IMAGE + cur_media_tokens
         full_est = (
             estimate_tokens(aged)
-            + anchor_media_est
+            + active_non_text
             + non_text_overhead
-            + delta_img_tokens
-            + delta_media_tokens
         )
-        if non_text_overhead == 0 and anchor_chars > 0 and prefix_chars < anchor_chars:
-            scaled_prefix = anchor_media_est + math.ceil(anchor_text_est * (prefix_chars / anchor_chars))
-            scaled_est = (
-                scaled_prefix
-                + estimate_tokens(aged[anchor_len:])
-                + delta_img_tokens
-                + delta_media_tokens
-            )
+        if anchor_media_tokens == 0 and non_text_overhead == 0 and anchor_chars > 0 and prefix_chars < anchor_chars:
+            scaled_prefix = active_non_text + math.ceil(anchor_text_est * (prefix_chars / anchor_chars))
+            scaled_est = scaled_prefix + estimate_tokens(aged[anchor_len:])
             return min(full_est, scaled_est)
         return full_est
     return estimate_tokens(aged) + cur_images * settings.EST_TOKENS_PER_IMAGE + cur_media_tokens
@@ -308,19 +309,32 @@ def chat_once(
         }
         if eff_timeout is not None:
             call_kwargs["timeout"] = eff_timeout
-        if media.has_turn_media(aged):
+        has_media = (force_keep_batches != 0) and (wrapup_reason is None) and media.has_turn_media(aged)
+        if has_media:
             eff_cfg = settings.resolve_config_for_purpose(cfg, state.purpose, root=state.effective_root)
             media.preflight_check_turn_media(aged, eff_cfg, state.purpose, error_cls=settings.LLMError)
         projected = vision.attach_images(aged)
         omitted_media_cids: set[str] = set()
-        try:
-            projected = media.attach_media(projected, omitted_tool_call_ids=omitted_media_cids)
-        except (ValueError, OSError) as exc:
-            raise settings.LLMError(
-                f"媒体窗口裁剪或编码失败：{exc}",
-                retryable=False,
-                error_kind=media_caps.MEDIA_ERROR_KIND,  # type: ignore[arg-type]
-            ) from None
+        if has_media:
+            if wrapup_reason is None:
+                n_media = media.count_turn_media(aged)
+                state.emit_activity(
+                    "tools",
+                    active=[{
+                        "index": 0,
+                        "name": "inspect_media",
+                        "summary": f"正在准备/裁剪媒体（{n_media} 段）…",
+                        "started_ms": int(time.time() * 1000),
+                    }],
+                )
+            try:
+                projected = media.attach_media(projected, omitted_tool_call_ids=omitted_media_cids)
+            except (ValueError, OSError) as exc:
+                raise settings.LLMError(
+                    f"媒体窗口裁剪或编码失败：{exc}",
+                    retryable=False,
+                    error_kind=media_caps.MEDIA_ERROR_KIND,  # type: ignore[arg-type]
+                ) from None
         if omitted_media_cids:
             state.release_media_dedup_for_call_ids(omitted_media_cids)
         reply = transport.chat_complete(

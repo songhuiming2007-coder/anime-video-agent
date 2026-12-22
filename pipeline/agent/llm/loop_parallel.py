@@ -112,6 +112,7 @@ def _plan_parallel_batch(
         trace_args = loop_types.trace_tool_args(raw_arg, args)
         live["name"] = name
         key = loop_types.dedup_key(name, args)
+        state.maybe_release_stale_media_dedup(name, key)
         if key in state.dedup:
             state.tool_calls_made += 1
             state.turn_tally[name] = state.turn_tally.get(name, 0) + 1
@@ -161,7 +162,15 @@ def _plan_parallel_batch(
             live["call"] = None
             par_state["next_index"] = j
             break
-        exec_ctx = replace(state.context, confirmed=True, human_approved=False, bound=None)
+        eff_llm_cfg = settings.resolve_config_for_purpose(state.cfg, state.purpose, root=state.effective_root)
+        exec_ctx = replace(
+            state.context,
+            confirmed=True,
+            human_approved=False,
+            bound=None,
+            llm_config=eff_llm_cfg,
+            llm_purpose=state.purpose,
+        )
         entry = {
             "kind": "run",
             "index": j,
@@ -238,8 +247,14 @@ def _execute_human_tail(
     loop_types.trace(control, j, name, tail_trace_args)
     if control.on_exec_started is not None:
         control.on_exec_started(str(call.get("id", "")), name)
+    eff_llm_cfg = settings.resolve_config_for_purpose(state.cfg, state.purpose, root=state.effective_root)
     exec_ctx = replace(
-        state.context, confirmed=True, human_approved=True, bound=tail_decision.bind,
+        state.context,
+        confirmed=True,
+        human_approved=True,
+        bound=tail_decision.bind,
+        llm_config=eff_llm_cfg,
+        llm_purpose=state.purpose,
     )
     state.active_tools[j] = {
         "index": j,

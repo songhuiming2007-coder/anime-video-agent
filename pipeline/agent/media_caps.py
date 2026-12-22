@@ -59,12 +59,14 @@ _OPENAI_AUDIO_FMT_BY_MIME: dict[str, str] = {
 }
 
 _GEMINI_MULTIMODAL_RE = re.compile(
-    r"^gemini-(?:[2-9](?:\.\d+)?|flash-latest|pro-latest|flash-lite-latest)(?:$|[-_])",
+    r"^gemini-(?:[2-9](?:\.\d+)?|flash-latest|pro-latest|flash-lite-latest"
+    r"|helium|neon|carbon|hydrogen|argon|omni)(?:$|[-_])",
     re.IGNORECASE,
 )
 
 _GEMINI_NON_MEDIA_RE = re.compile(
-    r"(?:^|[-_])(?:embedding|imagen|veo|aqa|tts|bison|gecko)(?:$|[-_0-9])|-image(?:$|-)",
+    r"(?:^|[-_])(?:embedding|imagen|veo|aqa|tts|bison|gecko"
+    r"|transcribe|computer-use|robotics|nano-banana)(?:$|[-_0-9])|-image(?:$|-)",
     re.IGNORECASE,
 )
 

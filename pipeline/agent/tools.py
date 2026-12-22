@@ -1136,6 +1136,9 @@ class ToolContext:
     session_allow_key: str | None = None
     # D99：会话号，抓取留档记它作追溯（宿主填，不取模型参数）；无会话（单测、CLI 直调）为 None
     session_id: str | None = None
+    # D186：当前生效模型配置与用途（宿主填，不取模型参数），供 inspect_media 在工具执行期前置校验多模态能力
+    llm_config: Any = None
+    llm_purpose: str | None = None
 
     @property
     def base(self) -> Path:

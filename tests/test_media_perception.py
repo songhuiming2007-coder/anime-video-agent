@@ -684,19 +684,40 @@ def test_attach_media_pure_projection_history_purity_cap_and_freshness(
     proj_steer = media.attach_media(with_steer)
     assert len(_media_parts(proj_steer[4])) == 1
 
-    # 单回合最多 2 段：连续看 3 段时第 1 段省略、后 2 段附上
+    # 单批最多 2 段：同一工具批并发看 3 段时第 1 段省略、后 2 段附上
     msgs3 = [
         {"role": "user", "content": "看三段"},
-        _call_media("a"), _seen_media(repo, ep, "a", {"path": "motion/_scratch/splice-seg1.mp4"}),
-        _call_media("b"), _seen_media(repo, ep, "b", {"path": "patch_assets/intro-motion.mp4"}),
-        _call_media("c"), _seen_media(repo, ep, "c", {"path": "motion/_scratch/clip.wav"}),
+        _call_media("a", "b", "c"),
+        _seen_media(repo, ep, "a", {"path": "motion/_scratch/splice-seg1.mp4"}),
+        _seen_media(repo, ep, "b", {"path": "patch_assets/intro-motion.mp4"}),
+        _seen_media(repo, ep, "c", {"path": "motion/_scratch/clip.wav"}),
     ]
     assert media.count_turn_media(msgs3) == media.MAX_MEDIA_PER_TURN
     proj3 = media.attach_media(msgs3)
     host_msgs = [m for m in proj3 if m.get("role") == "user" and isinstance(m.get("content"), list)]
-    assert sum(len(_media_parts(m)) for m in host_msgs) == media.MAX_MEDIA_PER_TURN
-    assert not _media_parts(host_msgs[0]) and "已省略" in _texts(host_msgs[0])
-    assert len(_media_parts(host_msgs[1])) == 1 and len(_media_parts(host_msgs[2])) == 1
+    assert len(host_msgs) == 1
+    assert len(_media_parts(host_msgs[0])) == media.MAX_MEDIA_PER_TURN
+    assert "已省略" in _texts(host_msgs[0])
+
+    # D186：紧邻步挂载——同回合后续走非媒体工具或新一批 inspect_media 时绝不重复重传先前视频
+    after_other_tool = [
+        *msgs,
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "t_stat", "type": "function", "function": {"name": "read_status", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "t_stat", "content": "{\"ok\": true}"},
+    ]
+    assert media.has_turn_media(after_other_tool) is False
+    assert media.attach_media(after_other_tool) is after_other_tool
+
+    next_media_step = [
+        *msgs,
+        _call_media("m2"),
+        _seen_media(repo, ep, "m2", {"path": "patch_assets/intro-motion.mp4"}),
+    ]
+    assert media.count_turn_media(next_media_step) == 1
+    proj_next = media.attach_media(next_media_step)
+    host_next = [m for m in proj_next if m.get("role") == "user" and isinstance(m.get("content"), list)]
+    assert len(host_next) == 1 and len(_media_parts(host_next[0])) == 1
+    assert "intro-motion.mp4" in _texts(host_next[0]) and "splice-seg1.mp4" not in _texts(host_next[0])
 
     # 文件在查看之后被覆盖或删除（即使缓存已预热）→ 绝不发旧媒体
     _copy_tpl(sample_media_templates["mp4_3s_blue"], ep / "motion" / "_scratch" / "splice-seg1.mp4")
@@ -982,10 +1003,11 @@ def test_run_tool_loop_gemini_projects_media_and_keeps_history_and_trace_clean(
     assert "abs_path" not in json.dumps(end_frame, ensure_ascii=False)
 
 
-def test_run_tool_loop_unsupported_model_fails_preflight_before_transport(
+def test_run_tool_loop_unsupported_model_fails_in_tool_and_allows_fallback(
     ep_repo: tuple[Path, Path],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """D186 P0：不支持原生视频的模型在 inspect_media 执行期即返回 ok:false，不硬杀整回合、让模型可平滑回落。"""
     repo, ep = ep_repo
     unsupported_cfg = LLMConfig(
         base_url="https://api.openai.com/v1",
@@ -1006,20 +1028,63 @@ def test_run_tool_loop_unsupported_model_fails_preflight_before_transport(
             },
         }],
     }
-    script = LoopScript([inspect_call, {"role": "assistant", "content": "不该到达此处"}])
+    script = LoopScript([inspect_call, {"role": "assistant", "content": "当前模型不支持原生视频，改用 view_image 抽帧核查。"}])
+    probe_calls: list[Path] = []
+    orig_probe = media.probe_media_file
+
+    def _spy_probe(path: Path, expected_kind: str) -> media.MediaProbe:
+        probe_calls.append(path)
+        return orig_probe(path, expected_kind)
+
+    monkeypatch.setattr(media, "probe_media_file", _spy_probe)
     monkeypatch.setattr(llm_mod, "chat_complete", script)
 
     convo: list[dict[str, Any]] = [{"role": "system", "content": "s"}, {"role": "user", "content": "看视频"}]
     control = build_control(convo)
     out = run_tool_loop(convo, ctx=_ctx(repo, ep), config=unsupported_cfg, control=control)
 
+    assert out["stopped"] == "done", out.get("error")
+    assert probe_calls == [], "模型不支持原生视频时应在 ffprobe 探测前即前置拒收"
+    assert len(script.requests) == 2
+    tool_msg = next(m for m in convo if m.get("role") == "tool")
+    parsed = json.loads(tool_msg["content"])
+    assert parsed["ok"] is False and "不支持原生视频" in parsed["error"]
+    assert media.MEDIA_KEY not in tool_msg
+    assert "media_inline" not in json.dumps(script.requests[1]["messages"], ensure_ascii=False)
+    assert "media_inline" not in json.dumps(convo, ensure_ascii=False)
+
+
+def test_run_tool_loop_preflight_still_blocks_preexisting_turn_media_on_unsupported_model(
+    ep_repo: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """纵深防线保留：若对话末尾已携带 _ava_media（例如中途切到不支持模型），发包前预检仍硬拒且零网络请求。"""
+    repo, ep = ep_repo
+    unsupported_cfg = LLMConfig(
+        base_url="https://api.openai.com/v1",
+        model="gpt-4o",
+        api_key="sk-test",
+        api_protocol="openai-completions",
+        provider="openai",
+    )
+    tmsg = _seen_media(repo, ep, "m_pre", {"path": "motion/_scratch/splice-seg1.mp4"})
+    script = LoopScript([{"role": "assistant", "content": "不该到达此处"}])
+    monkeypatch.setattr(llm_mod, "chat_complete", script)
+
+    convo: list[dict[str, Any]] = [
+        {"role": "system", "content": "s"},
+        {"role": "user", "content": "看视频"},
+        _call_media("m_pre"),
+        tmsg,
+    ]
+    control = build_control(convo)
+    out = run_tool_loop(convo, ctx=_ctx(repo, ep), config=unsupported_cfg, control=control)
+
     assert out["stopped"] == "error"
     assert out["wrapup"] == "skipped"
     assert "不支持原生视频" in str(out.get("error") or "")
-    # 预检在发包前拦截：只发出第 1 次（工具调用）请求，不触发二次失败，也不污染 convo 塞入 _ava_wrapup
-    assert len(script.requests) == 1
+    assert len(script.requests) == 0
     assert all(_WRAPUP_KEY not in m for m in convo), "不应向 convo 写入悬空 _ava_wrapup 消息"
-    assert "media_inline" not in json.dumps(convo, ensure_ascii=False)
 
 
 def test_estimate_turn_media_tokens_accounts_for_video_and_audio(ep_repo: tuple[Path, Path]) -> None:
@@ -1257,7 +1322,7 @@ def test_loop_chat_estimate_projected_tokens_and_compact_hint_include_media_delt
     assert len(hints_seen) == 1 and hints_seen[0] is not None
     assert hints_seen[0] == est_anchor_with
 
-    # 3) 步骤 3 锚点已覆盖该视频且仅追加普通文本工具：delta_media == 0，不重复记账
+    # 3) 步骤 3 锚点已覆盖该视频且仅追加普通文本工具：紧邻步已卸掉该视频，必须扣除 anchor_media_tokens 避免幽灵虚高
     step3_msgs = [
         *aged_with_media,
         {"role": "assistant", "content": None, "tool_calls": [{"id": "t2", "type": "function", "function": {"name": "read_status", "arguments": "{}"}}]},
@@ -1270,7 +1335,7 @@ def test_loop_chat_estimate_projected_tokens_and_compact_hint_include_media_delt
     hints_seen.clear()
     loop_mod._maybe_compact_before_request(state)
     assert hints_seen == [est_step3]
-    assert est_step3 < 1500 + media_tok, "锚点已含该视频时不得重复累加媒体 token"
+    assert est_step3 < 1500, f"紧邻步卸掉视频后不得残留上一步媒体 token 虚高: {est_step3}"
 
     # 4) 老化前缀分支（prefix_chars < anchor_chars，且新增视频在锚点之后）：同样必须计入 delta_media
     state.usage_anchor = (800, len(base_prefix), anchor_chars + 400, 0)
@@ -1497,8 +1562,9 @@ def test_attach_media_combined_turn_inline_budget_prefers_most_recent(
 
     msgs = [
         {"role": "user", "content": "对比两段视频"},
-        _call_media("m_old"), tmsg_old,
-        _call_media("m_new"), tmsg_new,
+        _call_media("m_old", "m_new"),
+        tmsg_old,
+        tmsg_new,
     ]
 
     # 当总预算足以单独容纳任一段（max(len_old, len_new)）、但不足以同时容纳两段时：
@@ -1508,10 +1574,9 @@ def test_attach_media_combined_turn_inline_budget_prefers_most_recent(
     monkeypatch.setattr(media, "MAX_TURN_INLINE_BYTES", cap_single)
     proj_capped = media.attach_media(msgs)
     host_msgs = [m for m in proj_capped if m.get("role") == "user" and isinstance(m.get("content"), list)]
-    assert len(host_msgs) == 2
-    assert not _media_parts(host_msgs[0])
+    assert len(host_msgs) == 1
     assert "总预算上限" in _texts(host_msgs[0]) and "已省略" in _texts(host_msgs[0])
-    new_parts = _media_parts(host_msgs[1])
+    new_parts = _media_parts(host_msgs[0])
     assert len(new_parts) == 1
     assert base64.b64decode(new_parts[0]["data"]) == (ep / "patch_assets" / "intro-motion.mp4").read_bytes()
 
@@ -1519,7 +1584,7 @@ def test_attach_media_combined_turn_inline_budget_prefers_most_recent(
     monkeypatch.setattr(media, "MAX_TURN_INLINE_BYTES", len_old + len_new)
     proj_both = media.attach_media(msgs)
     host_both = [m for m in proj_both if m.get("role") == "user" and isinstance(m.get("content"), list)]
-    assert len(_media_parts(host_both[0])) == 1 and len(_media_parts(host_both[1])) == 1
+    assert len(host_both) == 1 and len(_media_parts(host_both[0])) == 2
 
 
 def test_clip_media_scales_landscape_and_portrait_within_720p_box_without_upscaling(tmp_path: Path) -> None:
@@ -1721,6 +1786,549 @@ def test_media_subprocesses_specify_utf8_encoding_and_handle_unicode_filenames(
         uni_path, kind="video", mime_type="video/mp4", start_s=0.2, duration_s=1.0
     )
     assert mime == "video/mp4" and len(clipped) > 500
+
+
+# ---------------------------------------------------------------------------
+# 9. D186 回归：官方无数字别名白名单、raw 原片直读（含 .mkv）、Schema 上限明示、
+#    紧邻步附媒防重传、原片时间码水印与转码活动状态提示
+# ---------------------------------------------------------------------------
+
+
+def test_d186_media_caps_allows_helium_omni_and_excludes_transcribe_computer_use() -> None:
+    for ok_model in (
+        "gemini-helium",
+        "gemini-4-helium",
+        "gemini-4-hydrogen",
+        "gemini-neon",
+        "gemini-carbon",
+        "gemini-argon",
+        "gemini-omni-1.1-flash",
+        "gemini-omni-flash-preview",
+    ):
+        cfg = LLMConfig(
+            base_url="https://generativelanguage.googleapis.com/v1beta",
+            model=ok_model,
+            api_key="k",
+            api_protocol="google-generative-ai",
+        )
+        assert media_caps.supports_video(cfg, "reasoning") is True, ok_model
+        assert media_caps.supports_audio(cfg, "reasoning") is True, ok_model
+
+    for bad_model in (
+        "gemini-3.5-transcribe",
+        "gemini-transcribe-1",
+        "gemini-2.5-computer-use-preview-10-2025",
+        "gemini-2.5-robotics-er-preview",
+        "gemini-robotics-er-2-preview",
+        "gemini-3-nano-banana",
+        "gemini-nano-banana-3",
+        "gemini-3.1-flash-image-preview",
+    ):
+        cfg = LLMConfig(
+            base_url="https://generativelanguage.googleapis.com/v1beta",
+            model=bad_model,
+            api_key="k",
+            api_protocol="google-generative-ai",
+        )
+        assert media_caps.supports_video(cfg, "reasoning") is False, bad_model
+        assert media_caps.supports_audio(cfg, "reasoning") is False, bad_model
+
+
+def test_d186_schema_declares_raw_area_mkv_batch_caps_and_timestamp_overlay() -> None:
+    desc = media.INSPECT_MEDIA_SCHEMA["description"]
+    props = media.INSPECT_MEDIA_SCHEMA["parameters"]["properties"]
+    assert "raw" in props["area"]["enum"]
+    assert "timestamp_overlay" in props and props["timestamp_overlay"]["type"] == "boolean"
+    assert "2 段" in desc and "14 MB" in desc and ".mkv" in desc and "紧邻" in desc
+
+
+def test_d186_raw_area_supports_mp4_mkv_external_data_and_blocks_escapes(
+    tmp_path: Path,
+    sample_media_templates: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 合成真实 .mkv 原片（容器 video/x-matroska，须自动转码成 video/mp4 内联）
+    ext_data = tmp_path / "ext_raw_volume"
+    raw_mp4 = _copy_tpl(sample_media_templates["mp4_3s"], ext_data / "library" / "raw" / "尼古喵喵" / "S00E14.mp4")
+    raw_mkv = ext_data / "library" / "raw" / "Aimer" / "SP204.mkv"
+    raw_mkv.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-y",
+            "-i", str(sample_media_templates["mp4_3s"]),
+            "-c", "copy",
+            str(raw_mkv),
+        ],
+        check=True,
+    )
+
+    repo = make_agent_root(tmp_path / "repo_raw", "https://generativelanguage.googleapis.com/v1beta")
+    (repo / "data").symlink_to(ext_data)
+
+    # 1) 无期会话（ep_dir=None）也可直读 area="raw"，且不触发全集拷盘到临时输入文件
+    out_mp4 = _inspect(repo, None, {"path": "尼古喵喵/S00E14.mp4", "area": "raw", "start": 0.5, "duration": 1.5})
+    assert out_mp4["ok"], out_mp4
+    assert out_mp4["result"]["path"] == "data/library/raw/尼古喵喵/S00E14.mp4"
+    assert out_mp4["result"]["clipped"] is True
+    assert out_mp4["result"]["timestamp_overlay"] is True
+
+    seen_srcs: list[Path] = []
+    orig_build = media.build_clip_ffmpeg_cmd
+
+    def _spy_build(src: Path, *args: Any, **kwargs: Any) -> list[str]:
+        seen_srcs.append(src)
+        return orig_build(src, *args, **kwargs)
+
+    monkeypatch.setattr(media, "build_clip_ffmpeg_cmd", _spy_build)
+    tmsg_mp4 = llm_mod._tool_message({"id": "raw_1"}, out_mp4)
+    proj_mp4 = media.attach_media([{"role": "user", "content": "看原片"}, _call_media("raw_1"), tmsg_mp4])
+    parts_mp4 = _media_parts(proj_mp4[-1])
+    assert len(parts_mp4) == 1 and parts_mp4[0]["mime_type"] == "video/mp4"
+    assert "原片 0.50+t 秒" in _texts(proj_mp4[-1])
+    assert len(seen_srcs) == 1
+    assert "ava-media-clip-" not in str(seen_srcs[0]), "raw 域裁剪不得将整集原片拷贝到临时目录"
+    if Path("/dev/fd").exists():
+        assert str(seen_srcs[0]).startswith("/dev/fd/"), f"POSIX 下 raw 域应经 /dev/fd 锁死已验证 inode，收到: {seen_srcs[0]}"
+
+    # 原地修改非采样区字节并人工恢复 mtime：内核 st_ctime_ns 必然变化，指纹必须检出
+    import os as _os
+    from pipeline.agent import media_paths as _mp
+
+    big_raw = ext_data / "library" / "raw" / "big_inplace.bin"
+    big_raw.write_bytes(b"A" * (300 * 1024))
+    st0 = big_raw.stat()
+    fp0, _ = _mp.fingerprint_raw_file(big_raw)
+    with big_raw.open("r+b") as fh:
+        fh.seek(90 * 1024)  # 避开首/中/尾各 64 KiB 采样点
+        fh.write(b"Z")
+    _os.utime(big_raw, ns=(st0.st_atime_ns, st0.st_mtime_ns))
+    fp1, _ = _mp.fingerprint_raw_file(big_raw)
+    assert fp1 != fp0, "原地改写非采样区字节并恢复 mtime 仍须被 st_ctime_ns 检出"
+
+    # 2) .mkv 原片即使不传裁剪窗也自动转码为 video/mp4 内联
+    out_mkv = _inspect(repo, None, {"path": "Aimer/SP204.mkv", "area": "raw"})
+    assert out_mkv["ok"], out_mkv
+    assert out_mkv["result"]["clipped"] is True and out_mkv["result"]["mime_type"] == "video/mp4"
+    tmsg_mkv = llm_mod._tool_message({"id": "raw_mkv"}, out_mkv)
+    proj_mkv = media.attach_media([{"role": "user", "content": "看 MKV"}, _call_media("raw_mkv"), tmsg_mkv])
+    parts_mkv = _media_parts(proj_mkv[-1])
+    assert len(parts_mkv) == 1 and parts_mkv[0]["mime_type"] == "video/mp4"
+    assert len(base64.b64decode(parts_mkv[0]["data"])) > 500
+
+    # 3) presentation 摘要正确展示 [raw]
+    raw_summary = presentation.tool_summary("inspect_media", {"path": "Aimer/SP204.mkv", "area": "raw", "start": 10, "duration": 15}, root=repo)
+    assert "[raw]" in raw_summary and "Aimer/SP204.mkv" in raw_summary and "10s+15s" in raw_summary
+
+    # 4) raw 软链逃逸必须拦截
+    outside = tmp_path / "outside_raw"
+    _copy_tpl(sample_media_templates["mp4_3s"], outside / "secret.mp4")
+    repo_esc = make_agent_root(tmp_path / "repo_raw_esc", "https://generativelanguage.googleapis.com/v1beta")
+    (repo_esc / "data" / "library").mkdir(parents=True, exist_ok=True)
+    (repo_esc / "data" / "library" / "raw").symlink_to(outside)
+    out_esc = _inspect(repo_esc, None, {"path": "secret.mp4", "area": "raw"})
+    assert not out_esc["ok"] and "越界" in out_esc["error"], out_esc
+
+    # 5) raw 源片在 inspect 后被替换内容 → attach_media 拒绝附旧片
+    _copy_tpl(sample_media_templates["mp4_3s_blue"], raw_mp4)
+    proj_stale = media.attach_media([{"role": "user", "content": "看原片"}, _call_media("raw_1"), tmsg_mp4])
+    assert not _media_parts(proj_stale[-1]) and "文件变了或不在了" in _texts(proj_stale[-1])
+
+
+def test_d186_timestamp_overlay_cmd_and_loop_no_retransmit_with_activity(
+    ep_repo: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, ep = ep_repo
+
+    # 1) 纯函数：timestamp_overlay=True 在 -vf 中包含带 start_s 偏移的 drawtext；False 不包含
+    cmd_on = media.build_clip_ffmpeg_cmd(
+        Path("in.mp4"), Path("out.mp4"),
+        kind="video", mime_type="video/mp4", start_s=24.5, duration_s=5.0,
+        ffmpeg_exe="ffmpeg", timestamp_overlay=True,
+    )
+    vf_on = cmd_on[cmd_on.index("-vf") + 1]
+    assert "drawtext=" in vf_on and "24.500" in vf_on
+
+    cmd_off = media.build_clip_ffmpeg_cmd(
+        Path("in.mp4"), Path("out.mp4"),
+        kind="video", mime_type="video/mp4", start_s=24.5, duration_s=5.0,
+        ffmpeg_exe="ffmpeg", timestamp_overlay=False,
+    )
+    vf_off = cmd_off[cmd_off.index("-vf") + 1]
+    assert "drawtext=" not in vf_off
+
+    # 2) run_tool_loop：Step 1 调 inspect_media 附视频并发出裁剪活动态；Step 2 调 read_status 不再重传视频
+    gemini_cfg = LLMConfig(
+        base_url="https://generativelanguage.googleapis.com/v1beta",
+        model="gemini-helium",
+        api_key="sk-test",
+        api_protocol="google-generative-ai",
+    )
+    call_inspect = {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [{
+            "id": "m_step1",
+            "type": "function",
+            "function": {
+                "name": "inspect_media",
+                "arguments": json.dumps({"path": "motion/_scratch/splice-seg1.mp4", "start": 0.5, "duration": 1.0}),
+            },
+        }],
+    }
+    call_status = {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [{
+            "id": "s_step2",
+            "type": "function",
+            "function": {"name": "read_status", "arguments": "{}"},
+        }],
+    }
+    script = LoopScript([call_inspect, call_status, {"role": "assistant", "content": "检查完毕。"}])
+    monkeypatch.setattr(llm_mod, "chat_complete", script)
+
+    activities: list[dict[str, Any]] = []
+    convo: list[dict[str, Any]] = [{"role": "system", "content": "s"}, {"role": "user", "content": "先看片再查状态"}]
+    control = build_control(convo)
+    control.on_activity = activities.append
+
+    out = run_tool_loop(convo, ctx=_ctx(repo, ep), config=gemini_cfg, control=control)
+    assert out["stopped"] == "done", out.get("error")
+    assert len(script.requests) == 3
+
+    # 第 2 次请求附带了 Step 1 的视频，第 3 次请求（Step 2 read_status 后）零 media_inline 重传
+    assert len(_media_parts(script.requests[1]["messages"][-1])) == 1
+    assert all(not _media_parts(m) for m in script.requests[2]["messages"]), "非媒体后续步绝不得重传旧视频"
+
+    # 活动态里包含转码/准备媒体的 tools 提示帧
+    assert any(
+        a.get("phase") == "tools"
+        and any(t.get("name") == "inspect_media" and "准备/裁剪媒体" in str(t.get("summary") or "") for t in (a.get("active") or []))
+        for a in activities
+    ), activities
+
+
+def test_d186_review_major1_no_phantom_media_tokens_on_eviction_and_prefix_aging() -> None:
+    """Major #1：Step 2 看完 2×30s 视频后，Step 3 走普通工具时精确前缀、compact hint 与老化前缀均不得残留 18,000 幽灵 token。"""
+    from pipeline.agent.compact import message_chars
+    from pipeline.agent.llm import loop as loop_mod
+    from pipeline.agent.llm import loop_chat, loop_state
+
+    cfg = LLMConfig(
+        base_url="https://generativelanguage.googleapis.com/v1beta",
+        model="gemini-2.5-pro",
+        api_key="k",
+        api_protocol="google-generative-ai",
+    )
+    ref = {"kind": "video", "duration_s": 30.0, "mime_type": "video/mp4", "start_s": 0.0, "end_s": 30.0}
+    s2: list[dict[str, Any]] = [
+        {"role": "system", "content": "s" * 2000},
+        {"role": "user", "content": "u" * 1000},
+        _call_media("m1", "m2"),
+        {"role": "tool", "tool_call_id": "m1", "content": "{\"ok\":true}", media.MEDIA_KEY: ref},
+        {"role": "tool", "tool_call_id": "m2", "content": "{\"ok\":true}", media.MEDIA_KEY: ref},
+    ]
+    s3: list[dict[str, Any]] = [
+        *s2,
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "read_status", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "t1", "content": "{\"ok\":true}"},
+    ]
+    hints_seen: list[int | None] = []
+    convo = list(s3)
+    control = build_control(convo)
+    control.compact = lambda _c, h: (hints_seen.append(h), None)[1]
+    st = loop_state.LoopState.create(
+        convo=convo,
+        context=ToolContext(),
+        effective_root=None,
+        cfg=cfg,
+        tools=[],
+        purpose="reasoning",
+        bare=False,
+        control=control,
+        egress_trusted=(),
+    )
+    s2_chars = sum(message_chars(m) for m in s2)
+    st.usage_anchor = (19000, len(s2), s2_chars, 0)
+
+    # 1) 精确前缀分支与 compact hint 均须卸掉上一步 18,000 视频 token
+    est = loop_chat.estimate_projected_tokens(st, s3)
+    assert est < 5000, f"phantom media tokens leaked into step 3: {est}"
+    loop_mod._maybe_compact_before_request(st)
+    assert hints_seen == [est]
+
+    # 2) 前缀老化分支（prefix_chars < anchor_chars）：不得把旧视频 token 错算为 non_text_overhead 锁死
+    s3_aged = copy.deepcopy(s3)
+    s3_aged[1]["content"] = "u" * 200  # 模拟前缀缩短
+    est_aged = loop_chat.estimate_projected_tokens(st, s3_aged)
+    assert est_aged < est, f"前缀缩短后预测值应随之下降而非锁死在幽灵高值: aged={est_aged}, full={est}"
+
+    # 3) 若服务商实测视频计费低于 300 tok/s（如 16,500 < 18,000），文本下界保护仍保证不为负数或接近零，
+    #    且前缀微老化时不得因 anchor_text_est 归零而把预测值坍缩到几十 token
+    from pipeline.agent.compact import estimate_tokens
+
+    st.usage_anchor = (16500, len(s2), s2_chars, 0)
+    est_low = loop_chat.estimate_projected_tokens(st, s3)
+    assert 1000 <= est_low < 5000, est_low
+    est_low_aged = loop_chat.estimate_projected_tokens(st, s3_aged)
+    assert est_low_aged >= estimate_tokens(s3_aged), f"aged prefix collapsed under low video rate: {est_low_aged}"
+
+    # 4) 纯文本回合（anchor_media_tokens == 0）：必须原样信任服务商实测 usage_anchor，不得被 1 char/tok 估算覆盖虚高
+    m_en: list[dict[str, Any]] = [
+        {"role": "system", "content": "You are a helpful assistant. " * 200},
+        {"role": "user", "content": "Please check carefully. " * 200},
+    ]
+    m_en2 = [*m_en, {"role": "assistant", "content": "ok"}, {"role": "user", "content": "next"}]
+    hints_en: list[int | None] = []
+    ctrl_en = build_control(m_en2)
+    ctrl_en.compact = lambda _c, h: (hints_en.append(h), None)[1]
+    st_en = loop_state.LoopState.create(
+        convo=m_en2,
+        context=ToolContext(),
+        effective_root=None,
+        cfg=cfg,
+        tools=[],
+        purpose="reasoning",
+        bare=False,
+        control=ctrl_en,
+        egress_trusted=(),
+    )
+    st_en.usage_anchor = (3200, len(m_en), sum(message_chars(m) for m in m_en), 0)
+    est_en_raw = loop_chat.estimate_projected_tokens(st_en, m_en2)
+    est_en_aged = loop_chat.estimate_projected_tokens(st_en, st_en.base_aged(m_en2, allow_pin=True))
+    loop_mod._maybe_compact_before_request(st_en)
+    assert 3200 <= est_en_raw < 4000, f"pure-text anchor overridden: est_raw={est_en_raw}"
+    assert 3200 <= est_en_aged < 4000 and hints_en == [est_en_aged], (
+        f"pure-text compact hint overridden: est_aged={est_en_aged}, hints={hints_en}"
+    )
+
+
+def test_d186_review_major2_drawtext_missing_font_falls_back_gracefully(
+    tmp_path: Path,
+    sample_media_templates: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Major #2 & Minor #5：空 fontconfig 致 drawtext 运行期失败时自动回退无水印，且 overlay_applied 如实为 False。"""
+    mp4 = _copy_tpl(sample_media_templates["mp4_3s"], tmp_path / "in.mp4")
+    fc = tmp_path / "empty.conf"
+    fc.write_text('<?xml version="1.0"?><fontconfig></fontconfig>', encoding="utf-8")
+    monkeypatch.setenv("FONTCONFIG_FILE", str(fc))
+
+    out, mime, applied = media._run_ffmpeg_clip_in_dir(
+        mp4,
+        tmp_path,
+        kind="video",
+        mime_type="video/mp4",
+        start_s=0.5,
+        duration_s=1.0,
+        max_bytes=media.MAX_INLINE_BYTES,
+        display_name="in.mp4",
+        timestamp_overlay=True,
+    )
+    assert len(out) > 500 and mime == "video/mp4" and applied is False
+
+
+def test_d186_review_major3_reinspect_allowed_after_non_media_step_but_immediate_repeat_blocked(
+    ep_repo: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Major #3：inspect(A) → read_status → inspect(A) 合法回看必须放行；紧邻原地重复 inspect(A) → inspect(A) 仍判重。"""
+    repo, ep = ep_repo
+    gemini_cfg = LLMConfig(
+        base_url="https://generativelanguage.googleapis.com/v1beta",
+        model="gemini-helium",
+        api_key="sk-test",
+        api_protocol="google-generative-ai",
+    )
+
+    def _m_call(cid: str) -> dict[str, Any]:
+        return {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{
+                "id": cid,
+                "type": "function",
+                "function": {"name": "inspect_media", "arguments": json.dumps({"path": "motion/_scratch/splice-seg1.mp4"})},
+            }],
+        }
+
+    status_call = {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [{
+            "id": "st_mid",
+            "type": "function",
+            "function": {"name": "read_status", "arguments": "{}"},
+        }],
+    }
+    # Step 1 inspect(A) -> Step 2 read_status -> Step 3 inspect(A)（合法回看放行）-> Step 4 紧邻原地再调 inspect(A)（判重拦截）
+    script = LoopScript([
+        _m_call("m1"),
+        status_call,
+        _m_call("m2_revisit"),
+        _m_call("m3_immediate_dup"),
+        {"role": "assistant", "content": "完成。"},
+    ])
+    monkeypatch.setattr(llm_mod, "chat_complete", script)
+
+    convo: list[dict[str, Any]] = [{"role": "system", "content": "s"}, {"role": "user", "content": "看片再回看"}]
+    out = run_tool_loop(convo, ctx=_ctx(repo, ep), config=gemini_cfg, control=build_control(convo))
+    assert out["stopped"] == "done", out.get("error")
+    assert out["tool_executions"] == 3  # m1 + read_status + m2_revisit
+    assert out["duplicates_rejected"] == 1  # m3_immediate_dup
+    by_cid = {m["tool_call_id"]: m for m in convo if m.get("role") == "tool"}
+    assert json.loads(by_cid["m1"]["content"])["ok"] is True
+    assert json.loads(by_cid["m2_revisit"]["content"])["ok"] is True and media.MEDIA_KEY in by_cid["m2_revisit"]
+    m3_out = json.loads(by_cid["m3_immediate_dup"]["content"])
+    assert m3_out["ok"] is False and "重复调用" in m3_out["error"]
+
+
+def test_d186_review_minor4_5_6_9_slim_wrapup_skips_media_and_red_paths(
+    ep_repo: tuple[Path, Path],
+    tmp_path: Path,
+    sample_media_templates: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """覆盖 Minor #4（减重收尾不重附媒体）、Minor #5（drawtext 无支持时回显 False）、Minor #6 & Nit #9 全部红路径。"""
+    from pipeline.agent import media_paths
+    from pipeline.agent.llm import loop_chat, loop_state
+
+    repo, ep = ep_repo
+
+    # 1) Minor #4：force_keep_batches == 0（超限/超时减重收尾）必须跳过 media.attach_media 与 preflight
+    tmsg = _seen_media(repo, ep, "m_wrap", {"path": "motion/_scratch/splice-seg1.mp4"})
+    convo: list[dict[str, Any]] = [
+        {"role": "system", "content": "s"},
+        {"role": "user", "content": "看片"},
+        _call_media("m_wrap"),
+        tmsg,
+        {"role": "user", "content": "请总结", _WRAPUP_KEY: True},
+    ]
+    seen_req_msgs: list[list[dict[str, Any]]] = []
+    monkeypatch.setattr(
+        llm_mod,
+        "chat_complete",
+        lambda msgs, **_kw: (seen_req_msgs.append(msgs), {"role": "assistant", "content": "已收尾"})[1],
+    )
+    st = loop_state.LoopState.create(
+        convo=convo,
+        context=_ctx(repo, ep),
+        effective_root=repo,
+        cfg=LLMConfig(
+            base_url="https://generativelanguage.googleapis.com/v1beta",
+            model="gemini-helium",
+            api_key="k",
+            api_protocol="google-generative-ai",
+        ),
+        tools=[],
+        purpose="reasoning",
+        bare=False,
+        control=build_control(convo),
+        egress_trusted=(),
+    )
+    preflight_calls: list[Any] = []
+    attach_calls: list[Any] = []
+    orig_preflight = media.preflight_check_turn_media
+    orig_attach = media.attach_media
+    monkeypatch.setattr(media, "preflight_check_turn_media", lambda *a, **kw: (preflight_calls.append(a), orig_preflight(*a, **kw))[1])
+    monkeypatch.setattr(media, "attach_media", lambda *a, **kw: (attach_calls.append(a), orig_attach(*a, **kw))[1])
+
+    # 减重收尾（force_keep_batches=0）与常规收尾（force_keep_batches=None, wrapup_reason="interrupted"）均须零调用 preflight 与 attach
+    for fkb, reason in ((0, "overflow"), (None, "interrupted")):
+        reply = loop_chat.chat_once(st, "none", force_keep_batches=fkb, wrapup_reason=reason)
+        assert reply["content"] == "已收尾"
+    assert len(seen_req_msgs) == 2
+    assert all(not _media_parts(m) for req in seen_req_msgs for m in req), "任何收尾请求绝不得重附大媒体"
+    assert preflight_calls == [], "收尾请求应跳过 preflight_check_turn_media"
+    assert attach_calls == [], "收尾请求应跳过 media.attach_media"
+
+    # 2) Minor #5：ffmpeg_has_drawtext 为 False 时 inspect_media 返回 timestamp_overlay=False
+    monkeypatch.setattr(media_paths, "ffmpeg_has_drawtext", lambda _exe: False)
+    out_no_dt = _inspect(repo, ep, {"path": "motion/_scratch/splice-seg1.mp4", "start": 0.5, "duration": 1.0})
+    assert out_no_dt["ok"] and out_no_dt["result"]["timestamp_overlay"] is False
+    monkeypatch.undo()
+
+    # 3) Minor #6：timestamp_overlay=False 端到端透传且宿主文本不含「左上角已叠加原片时间码」
+    out_off = _inspect(
+        repo, ep, {"path": "motion/_scratch/splice-seg1.mp4", "start": 0.5, "duration": 1.0, "timestamp_overlay": False}
+    )
+    assert out_off["ok"] and out_off["result"]["timestamp_overlay"] is False
+    tmsg_off = llm_mod._tool_message({"id": "m_off"}, out_off)
+    proj_off = media.attach_media([{"role": "user", "content": "看无水印"}, _call_media("m_off"), tmsg_off])
+    assert len(_media_parts(proj_off[-1])) == 1
+    assert "左上角已叠加原片时间码" not in _texts(proj_off[-1])
+
+    # 4) Minor #6 & Nit #9：OpenAI 音频模型读 .flac/.m4a 在 coarse_decision 即拒收且零 ffprobe；Gemini 放行 .mkv
+    flac_path = repo / "data" / "library" / "bgm" / "hi.flac"
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-y",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=16000:duration=1",
+            "-ac", "1", "-ar", "16000", "-c:a", "flac", str(flac_path),
+        ],
+        check=True,
+    )
+    oai_audio_cfg = LLMConfig(
+        base_url="https://api.openai.com/v1",
+        model="gpt-4o-audio-preview",
+        api_key="k",
+        api_protocol="openai-completions",
+        provider="openai",
+    )
+    probe_hits: list[Path] = []
+    orig_probe = media.probe_media_file
+    monkeypatch.setattr(media, "probe_media_file", lambda p, k: (probe_hits.append(p), orig_probe(p, k))[1])
+    out_oai_flac = _inspect(
+        repo, ep, {"path": "hi.flac", "area": "bgm"}, llm_config=oai_audio_cfg, llm_purpose="reasoning"
+    )
+    assert not out_oai_flac["ok"] and "audio/flac" in out_oai_flac["error"]
+    assert probe_hits == [], "音频 MIME 不支持时应在 ffprobe 前即前置拒收"
+
+    mkv_path = repo / "data" / "library" / "raw" / "demo.mkv"
+    mkv_path.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-i", str(sample_media_templates["mp4_3s"]), "-c", "copy", str(mkv_path)],
+        check=True,
+    )
+    gemini_cfg = LLMConfig(
+        base_url="https://generativelanguage.googleapis.com/v1beta",
+        model="gemini-helium",
+        api_key="k",
+        api_protocol="google-generative-ai",
+    )
+    out_g_mkv = _inspect(
+        repo, None, {"path": "demo.mkv", "area": "raw"}, llm_config=gemini_cfg, llm_purpose="reasoning"
+    )
+    assert out_g_mkv["ok"] and out_g_mkv["result"]["mime_type"] == "video/mp4"
+
+    # 5) Minor #6：Batch 1 inspect_media → Batch 2 view_image 组合顺序（不重传旧视频、正确附新图）
+    _make_png(ep / "07-cover" / "after.png")
+    img_msg = llm_mod._tool_message(
+        {"id": "v_after"}, execute_tool("view_image", {"path": "07-cover/after.png"}, _ctx(repo, ep))
+    )
+    med_then_img = [
+        {"role": "user", "content": "先看片再看图"},
+        _call_media("m_first"),
+        _seen_media(repo, ep, "m_first", {"path": "motion/_scratch/splice-seg1.mp4"}),
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "v_after", "type": "function", "function": {"name": "view_image", "arguments": "{}"}}]},
+        img_msg,
+    ]
+    for projected_combo in (
+        media.attach_media(vision.attach_images(med_then_img)),
+        vision.attach_images(media.attach_media(med_then_img)),
+    ):
+        assert all(not _media_parts(m) for m in projected_combo), "Batch 2 看图时不应重传 Batch 1 的视频"
+        img_count = sum(
+            1
+            for m in projected_combo
+            if isinstance(m.get("content"), list)
+            for p in m["content"]
+            if isinstance(p, dict) and p.get("type") == "image_url"
+        )
+        assert img_count == 1
+
+
 
 
 

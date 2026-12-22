@@ -31,17 +31,23 @@ def _maybe_compact_before_request(state: loop_state.LoopState) -> dict[str, Any]
         compact_base = state.base_aged(state.convo, allow_pin=True)
         anchor_chars = sum(message_chars(m) for m in compact_base[: usage_anchor[1]])
         if anchor_chars == usage_anchor[2]:
+            anchor_media = media.estimate_turn_media_tokens(compact_base[: usage_anchor[1]])
+            cur_media = media.estimate_turn_media_tokens(compact_base)
             delta_imgs = max(0, vision.count_turn_images(compact_base) - usage_anchor[3])
-            delta_media = max(
-                0,
-                media.estimate_turn_media_tokens(compact_base)
-                - media.estimate_turn_media_tokens(compact_base[: usage_anchor[1]]),
+            anchor_non_media = (
+                usage_anchor[0]
+                if anchor_media == 0
+                else max(
+                    estimate_tokens(compact_base[: usage_anchor[1]])
+                    + usage_anchor[3] * settings.EST_TOKENS_PER_IMAGE,
+                    usage_anchor[0] - anchor_media,
+                )
             )
             hint = (
-                usage_anchor[0]
+                anchor_non_media
                 + estimate_tokens(compact_base[usage_anchor[1] :])
                 + delta_imgs * settings.EST_TOKENS_PER_IMAGE
-                + delta_media
+                + cur_media
             )
     compacted = control.compact(state.convo, hint)
     if compacted is not None and compacted.get("ok"):
@@ -144,6 +150,7 @@ def _execute_serial_call(
     if control.on_exec_started is not None:
         control.on_exec_started(str(call.get("id", "")), name)
     live["outcome"] = None
+    eff_llm_cfg = settings.resolve_config_for_purpose(state.cfg, state.purpose, root=state.effective_root)
     exec_ctx = (
         replace(
             state.context,
@@ -154,9 +161,11 @@ def _execute_serial_call(
             session_allow_key=(
                 decision.allow_key if decision.ok and decision.provenance == "session_allow" else None
             ),
+            llm_config=eff_llm_cfg,
+            llm_purpose=state.purpose,
         )
         if (approve is not None or not state.bare)
-        else state.context
+        else replace(state.context, llm_config=eff_llm_cfg, llm_purpose=state.purpose)
     )
     state.active_tools[index] = {
         "index": index,
