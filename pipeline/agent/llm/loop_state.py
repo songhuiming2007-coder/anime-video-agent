@@ -202,14 +202,14 @@ class LoopState:
             self.dedup.pop(key, None)
             self.aged_exhausted.discard(key)
             return
-        # D186：媒体改为仅紧邻步挂载后，若期间已执行过 >= MAX_MEDIA_PER_TURN 次其他 inspect_media，
-        # 允许受配额保护地回看先前片段；紧邻连续同参重调仍严格判重防打转。
-        later_media_calls = sum(
+        # D186：媒体改为仅紧邻步挂载后，中间至少隔过一次其他推理步（later_assistants >= 2）
+        # 即确认该片已从上下文卸载，允许受配额保护地合法回看；同批或紧邻原地同参复调（<= 1）仍严格判重防打转。
+        later_assistants = sum(
             1
             for m in self.convo[prev_idx + 1 :]
-            if isinstance(m, dict) and m.get("role") == "tool" and isinstance(m.get(settings.MEDIA_KEY), dict)
+            if isinstance(m, dict) and m.get("role") == "assistant"
         )
-        if later_media_calls >= media.MAX_MEDIA_PER_TURN:
+        if later_assistants >= 2:
             count = self.aged_releases.get(key, 0)
             if count < settings.MAX_AGED_DEDUP_RELEASES:
                 self.aged_releases[key] = count + 1

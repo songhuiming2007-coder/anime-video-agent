@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import stat
 import subprocess
 from dataclasses import dataclass
@@ -315,4 +316,6 @@ def ffmpeg_has_drawtext(ffmpeg_exe: str) -> bool:
         )
     except (OSError, subprocess.SubprocessError):
         return False
-    return proc.returncode == 0 and " drawtext " in (proc.stdout or "")
+    return proc.returncode == 0 and bool(
+        re.search(r"^\s*[A-Z.]{2,4}\s+drawtext\s+", proc.stdout or "", re.M)
+    )

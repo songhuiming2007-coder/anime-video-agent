@@ -246,8 +246,14 @@ def _execute_human_tail(
     loop_types.trace(control, j, name, tail_trace_args)
     if control.on_exec_started is not None:
         control.on_exec_started(str(call.get("id", "")), name)
+    eff_llm_cfg = settings.resolve_config_for_purpose(state.cfg, state.purpose, root=state.effective_root)
     exec_ctx = replace(
-        state.context, confirmed=True, human_approved=True, bound=tail_decision.bind,
+        state.context,
+        confirmed=True,
+        human_approved=True,
+        bound=tail_decision.bind,
+        llm_config=eff_llm_cfg,
+        llm_purpose=state.purpose,
     )
     state.active_tools[j] = {
         "index": j,

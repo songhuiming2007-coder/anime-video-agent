@@ -31,17 +31,19 @@ def _maybe_compact_before_request(state: loop_state.LoopState) -> dict[str, Any]
         compact_base = state.base_aged(state.convo, allow_pin=True)
         anchor_chars = sum(message_chars(m) for m in compact_base[: usage_anchor[1]])
         if anchor_chars == usage_anchor[2]:
+            anchor_media = media.estimate_turn_media_tokens(compact_base[: usage_anchor[1]])
+            cur_media = media.estimate_turn_media_tokens(compact_base)
             delta_imgs = max(0, vision.count_turn_images(compact_base) - usage_anchor[3])
-            delta_media = max(
-                0,
-                media.estimate_turn_media_tokens(compact_base)
-                - media.estimate_turn_media_tokens(compact_base[: usage_anchor[1]]),
+            anchor_non_media = max(
+                estimate_tokens(compact_base[: usage_anchor[1]])
+                + usage_anchor[3] * settings.EST_TOKENS_PER_IMAGE,
+                usage_anchor[0] - anchor_media,
             )
             hint = (
-                usage_anchor[0]
+                anchor_non_media
                 + estimate_tokens(compact_base[usage_anchor[1] :])
                 + delta_imgs * settings.EST_TOKENS_PER_IMAGE
-                + delta_media
+                + cur_media
             )
     compacted = control.compact(state.convo, hint)
     if compacted is not None and compacted.get("ok"):

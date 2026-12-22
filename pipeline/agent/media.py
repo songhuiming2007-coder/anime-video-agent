@@ -370,10 +370,14 @@ def inspect_media(args: dict[str, Any], ctx: Any) -> dict[str, Any]:
     resolved = media_paths.resolve_media_path(raw, area, ctx)
 
     # D186 P0：能力校验前置到工具执行期，不支持时直接返回错误让模型当场回落 view_image，避免假成功后再硬杀整回合
+    # 音频裁剪前后永不改 MIME，可直接带上 orig_mime 在全盘哈希/ffprobe 前即拦截不支持的音频格式（如 OpenAI 拒 .flac/.m4a）
     llm_cfg = getattr(ctx, "llm_config", None)
     llm_purpose = getattr(ctx, "llm_purpose", None)
     if llm_cfg is not None:
-        coarse_decision = media_caps.check_media_capability(llm_cfg, llm_purpose, resolved.kind)
+        coarse_mime = resolved.orig_mime if resolved.kind == "audio" else None
+        coarse_decision = media_caps.check_media_capability(
+            llm_cfg, llm_purpose, resolved.kind, mime_type=coarse_mime
+        )
         if not coarse_decision.supported:
             raise PermissionError(coarse_decision.reason)
 
@@ -400,7 +404,12 @@ def inspect_media(args: dict[str, Any], ctx: Any) -> dict[str, Any]:
         if not fine_decision.supported:
             raise PermissionError(fine_decision.reason)
 
-    use_overlay = bool(timestamp_overlay and resolved.kind == "video" and needs_clip)
+    use_overlay = bool(
+        timestamp_overlay
+        and resolved.kind == "video"
+        and needs_clip
+        and media_paths.ffmpeg_has_drawtext(ffmpeg_env.ffmpeg_cmd_name(require_libass=False))
+    )
     out: dict[str, Any] = {
         "path": resolved.display_path,
         "area": area,
@@ -567,30 +576,38 @@ def _run_ffmpeg_clip_in_dir(
     overlay_applied = bool(
         timestamp_overlay and kind == "video" and media_paths.ffmpeg_has_drawtext(ffmpeg_exe)
     )
-    cmd = build_clip_ffmpeg_cmd(
-        src,
-        out_path,
-        kind=kind,
-        mime_type=out_mime,
-        start_s=start_s,
-        duration_s=duration_s,
-        ffmpeg_exe=ffmpeg_exe,
-        timestamp_overlay=overlay_applied,
-    )
-    try:
-        proc = subprocess.run(
-            cmd,
-            check=False,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=FFMPEG_TIMEOUT_S,
+    overlay_candidates = (True, False) if overlay_applied else (False,)
+    final_overlay = False
+    proc: subprocess.CompletedProcess[str] | None = None
+    for try_overlay in overlay_candidates:
+        cmd = build_clip_ffmpeg_cmd(
+            src,
+            out_path,
+            kind=kind,
+            mime_type=out_mime,
+            start_s=start_s,
+            duration_s=duration_s,
+            ffmpeg_exe=ffmpeg_exe,
+            timestamp_overlay=try_overlay,
         )
-    except FileNotFoundError as exc:
-        raise OSError("未找到 ffmpeg，无法裁剪媒体窗口") from exc
-    except subprocess.TimeoutExpired as exc:
-        raise ValueError(f"ffmpeg 裁剪超时（>{FFMPEG_TIMEOUT_S:.0f}s）: {display_name}") from exc
+        try:
+            proc = subprocess.run(
+                cmd,
+                check=False,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=FFMPEG_TIMEOUT_S,
+            )
+        except FileNotFoundError as exc:
+            raise OSError("未找到 ffmpeg，无法裁剪媒体窗口") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError(f"ffmpeg 裁剪超时（>{FFMPEG_TIMEOUT_S:.0f}s）: {display_name}") from exc
+        if proc.returncode == 0:
+            final_overlay = try_overlay
+            break
+    assert proc is not None
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "").strip()[:240]
         raise ValueError(f"ffmpeg 裁剪失败（退出 {proc.returncode}）: {err or display_name}")
@@ -603,7 +620,7 @@ def _run_ffmpeg_clip_in_dir(
         raise ValueError(
             f"裁剪后媒体体积 {out_size} 字节超过单次传输上限 {max_bytes} 字节，请进一步缩短 duration"
         )
-    return out_path.read_bytes(), out_mime, overlay_applied
+    return out_path.read_bytes(), out_mime, final_overlay
 
 
 def clip_media_to_bytes(
