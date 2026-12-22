@@ -89,28 +89,48 @@ def hash_file_bounded(path: Path, *, max_bytes: int = MAX_FILE_BYTES) -> tuple[s
     return h.hexdigest(), total
 
 
-def fingerprint_raw_file(path: Path, *, max_bytes: int = MAX_RAW_FILE_BYTES) -> tuple[str, int]:
-    """原片库毫秒级采样指纹：O_NOFOLLOW 打开后校验体积并采样首/中/尾各 64 KB + 元数据。"""
-    fd = open_regular_fd(path)
-    with os.fdopen(fd, "rb") as fh:
-        st = os.fstat(fh.fileno())
-        size = int(st.st_size)
-        if size <= 0:
-            raise ValueError(f"媒体文件为空: {path.name}")
-        if size > max_bytes:
-            raise ValueError(f"原片文件 {size} 字节，超过上限 {max_bytes}: {path.name}")
-        h = hashlib.sha256()
-        h.update(f"raw-v1:{size}:{st.st_mtime_ns}:{st.st_ino}:".encode("ascii"))
-        offsets = [0]
-        if size > RAW_SAMPLE_CHUNK_BYTES * 2:
-            offsets.append(max(0, (size - RAW_SAMPLE_CHUNK_BYTES) // 2))
-        if size > RAW_SAMPLE_CHUNK_BYTES:
-            offsets.append(max(0, size - RAW_SAMPLE_CHUNK_BYTES))
-        for off in offsets:
-            fh.seek(off)
-            h.update(f"@{off}:".encode("ascii"))
-            h.update(fh.read(RAW_SAMPLE_CHUNK_BYTES))
+def fingerprint_raw_fd(
+    fd: int,
+    display_name: str,
+    *,
+    max_bytes: int = MAX_RAW_FILE_BYTES,
+) -> tuple[str, int]:
+    """在已持有的 O_NOFOLLOW 常规文件描述符上计算快速新鲜度指纹（含不可伪造的 ctime_ns + 三段 64 KB 采样）。"""
+    st = os.fstat(fd)
+    size = int(st.st_size)
+    if size <= 0:
+        raise ValueError(f"媒体文件为空: {display_name}")
+    if size > max_bytes:
+        raise ValueError(f"原片文件 {size} 字节，超过上限 {max_bytes}: {display_name}")
+    h = hashlib.sha256()
+    # 纳入内核强制刷新的 st_ctime_ns：原地改写采样区外字节或恢复 mtime 均会改变 ctime_ns
+    h.update(f"raw-v2:{size}:{st.st_mtime_ns}:{st.st_ctime_ns}:{st.st_ino}:".encode("ascii"))
+    offsets = [0]
+    if size > RAW_SAMPLE_CHUNK_BYTES * 2:
+        offsets.append(max(0, (size - RAW_SAMPLE_CHUNK_BYTES) // 2))
+    if size > RAW_SAMPLE_CHUNK_BYTES:
+        offsets.append(max(0, size - RAW_SAMPLE_CHUNK_BYTES))
+    for off in offsets:
+        os.lseek(fd, off, os.SEEK_SET)
+        remaining = RAW_SAMPLE_CHUNK_BYTES
+        h.update(f"@{off}:".encode("ascii"))
+        while remaining > 0:
+            chunk = os.read(fd, remaining)
+            if not chunk:
+                break
+            h.update(chunk)
+            remaining -= len(chunk)
+    os.lseek(fd, 0, os.SEEK_SET)
     return f"raw-sample:{h.hexdigest()}", size
+
+
+def fingerprint_raw_file(path: Path, *, max_bytes: int = MAX_RAW_FILE_BYTES) -> tuple[str, int]:
+    """原片库毫秒级采样指纹：O_NOFOLLOW 打开后校验体积与 ctime_ns 并采样首/中/尾各 64 KB。"""
+    fd = open_regular_fd(path)
+    try:
+        return fingerprint_raw_fd(fd, path.name, max_bytes=max_bytes)
+    finally:
+        os.close(fd)
 
 
 def validate_library_subdir_root(repo_root: Path, subdir: str, raw: str) -> tuple[Path, Path, Path]:

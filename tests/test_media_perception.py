@@ -1885,7 +1885,25 @@ def test_d186_raw_area_supports_mp4_mkv_external_data_and_blocks_escapes(
     parts_mp4 = _media_parts(proj_mp4[-1])
     assert len(parts_mp4) == 1 and parts_mp4[0]["mime_type"] == "video/mp4"
     assert "原片 0.50+t 秒" in _texts(proj_mp4[-1])
-    assert seen_srcs == [raw_mp4.resolve()], "raw 域裁剪应直接 seek 原片而非整集拷贝到临时目录"
+    assert len(seen_srcs) == 1
+    assert "ava-media-clip-" not in str(seen_srcs[0]), "raw 域裁剪不得将整集原片拷贝到临时目录"
+    if Path("/dev/fd").exists():
+        assert str(seen_srcs[0]).startswith("/dev/fd/"), f"POSIX 下 raw 域应经 /dev/fd 锁死已验证 inode，收到: {seen_srcs[0]}"
+
+    # 原地修改非采样区字节并人工恢复 mtime：内核 st_ctime_ns 必然变化，指纹必须检出
+    import os as _os
+    from pipeline.agent import media_paths as _mp
+
+    big_raw = ext_data / "library" / "raw" / "big_inplace.bin"
+    big_raw.write_bytes(b"A" * (300 * 1024))
+    st0 = big_raw.stat()
+    fp0, _ = _mp.fingerprint_raw_file(big_raw)
+    with big_raw.open("r+b") as fh:
+        fh.seek(90 * 1024)  # 避开首/中/尾各 64 KiB 采样点
+        fh.write(b"Z")
+    _os.utime(big_raw, ns=(st0.st_atime_ns, st0.st_mtime_ns))
+    fp1, _ = _mp.fingerprint_raw_file(big_raw)
+    assert fp1 != fp0, "原地改写非采样区字节并恢复 mtime 仍须被 st_ctime_ns 检出"
 
     # 2) .mkv 原片即使不传裁剪窗也自动转码为 video/mp4 内联
     out_mkv = _inspect(repo, None, {"path": "Aimer/SP204.mkv", "area": "raw"})
@@ -2209,10 +2227,21 @@ def test_d186_review_minor4_5_6_9_slim_wrapup_skips_media_and_red_paths(
         control=build_control(convo),
         egress_trusted=(),
     )
-    reply = loop_chat.chat_once(st, "none", force_keep_batches=0, wrapup_reason="overflow")
-    assert reply["content"] == "已收尾"
-    assert len(seen_req_msgs) == 1
-    assert all(not _media_parts(m) for m in seen_req_msgs[0]), "减重收尾绝不得重附大媒体"
+    preflight_calls: list[Any] = []
+    attach_calls: list[Any] = []
+    orig_preflight = media.preflight_check_turn_media
+    orig_attach = media.attach_media
+    monkeypatch.setattr(media, "preflight_check_turn_media", lambda *a, **kw: (preflight_calls.append(a), orig_preflight(*a, **kw))[1])
+    monkeypatch.setattr(media, "attach_media", lambda *a, **kw: (attach_calls.append(a), orig_attach(*a, **kw))[1])
+
+    # 减重收尾（force_keep_batches=0）与常规收尾（force_keep_batches=None, wrapup_reason="interrupted"）均须零调用 preflight 与 attach
+    for fkb, reason in ((0, "overflow"), (None, "interrupted")):
+        reply = loop_chat.chat_once(st, "none", force_keep_batches=fkb, wrapup_reason=reason)
+        assert reply["content"] == "已收尾"
+    assert len(seen_req_msgs) == 2
+    assert all(not _media_parts(m) for req in seen_req_msgs for m in req), "任何收尾请求绝不得重附大媒体"
+    assert preflight_calls == [], "收尾请求应跳过 preflight_check_turn_media"
+    assert attach_calls == [], "收尾请求应跳过 media.attach_media"
 
     # 2) Minor #5：ffmpeg_has_drawtext 为 False 时 inspect_media 返回 timestamp_overlay=False
     monkeypatch.setattr(media_paths, "ffmpeg_has_drawtext", lambda _exe: False)

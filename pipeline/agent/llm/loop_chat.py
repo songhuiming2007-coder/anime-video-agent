@@ -309,7 +309,7 @@ def chat_once(
         }
         if eff_timeout is not None:
             call_kwargs["timeout"] = eff_timeout
-        has_media = (force_keep_batches != 0) and media.has_turn_media(aged)
+        has_media = (force_keep_batches != 0) and (wrapup_reason is None) and media.has_turn_media(aged)
         if has_media:
             eff_cfg = settings.resolve_config_for_purpose(cfg, state.purpose, root=state.effective_root)
             media.preflight_check_turn_media(aged, eff_cfg, state.purpose, error_cls=settings.LLMError)

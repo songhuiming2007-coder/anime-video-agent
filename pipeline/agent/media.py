@@ -425,6 +425,7 @@ def inspect_media(args: dict[str, Any], ctx: Any) -> dict[str, Any]:
         "has_audio": probe.has_audio,
         "note": (
             "媒体附在紧邻本批工具结果之后的下一次推理（仅当前批附，最多 2 段 / 总预算 14 MB；"
+            "裁剪视频默认叠加原片时间码，若运行环境缺字体将自动回退无水印，以附媒头说明为准；"
             "仅原生多模态协议/模型可读，结果仅作自查辅助不替代机器门禁与人工终审）"
         ),
         OUTCOME_MEDIA_KEY: {
@@ -569,6 +570,7 @@ def _run_ffmpeg_clip_in_dir(
     max_bytes: int,
     display_name: str,
     timestamp_overlay: bool = False,
+    pass_fds: tuple[int, ...] = (),
 ) -> tuple[bytes, str, bool]:
     ext, out_mime = _clip_extension_for(kind, mime_type)
     out_path = tmp_dir / f"clip{ext}"
@@ -580,6 +582,8 @@ def _run_ffmpeg_clip_in_dir(
     final_overlay = False
     proc: subprocess.CompletedProcess[str] | None = None
     for try_overlay in overlay_candidates:
+        for fd in pass_fds:
+            os.lseek(fd, 0, os.SEEK_SET)
         cmd = build_clip_ffmpeg_cmd(
             src,
             out_path,
@@ -599,6 +603,7 @@ def _run_ffmpeg_clip_in_dir(
                 encoding="utf-8",
                 errors="replace",
                 timeout=FFMPEG_TIMEOUT_S,
+                pass_fds=pass_fds,
             )
         except FileNotFoundError as exc:
             raise OSError("未找到 ffmpeg，无法裁剪媒体窗口") from exc
@@ -691,52 +696,69 @@ def _encode_raw_media_ref(
     needs_clip: bool,
     timestamp_overlay: bool,
 ) -> tuple[str, str, int, bool] | None:
-    """原片库直读编码：毫秒级采样指纹验真 + 按需 seek 裁剪（零整集拷贝），裁剪后再复核指纹与边界。"""
+    """原片库零 TOCTOU 编码：全程持有单次 O_NOFOLLOW 打开的 fd，经 /dev/fd/<fd> 锁死内核 inode 裁剪（零整集拷贝）。"""
     try:
-        fp_before, size = media_paths.fingerprint_raw_file(verified_src, max_bytes=MAX_RAW_FILE_BYTES)
-    except (OSError, RuntimeError, ValueError, PermissionError):
-        return None
-    if fp_before != expected_fp:
+        fd = media_paths.open_regular_fd(verified_src)
+    except (OSError, PermissionError):
         return None
 
-    cache_key = (str(verified_src), expected_fp, start_s, duration_s, wire_mime, timestamp_overlay)
-    if cache_key in _CACHE:
-        return _CACHE[cache_key]
-
-    overlay_applied = False
-    if not needs_clip and size <= MAX_INLINE_BYTES:
+    try:
         try:
-            fd = media_paths.open_regular_fd(verified_src)
-        except (OSError, PermissionError):
-            return None
-        with os.fdopen(fd, "rb") as fh:
-            raw = fh.read(MAX_INLINE_BYTES + 1)
-        if not raw or len(raw) > MAX_INLINE_BYTES:
-            return None
-        out_bytes, out_mime = raw, wire_mime
-    else:
-        with tempfile.TemporaryDirectory(prefix="ava-media-clip-") as tmp_dir:
-            out_bytes, out_mime, overlay_applied = _run_ffmpeg_clip_in_dir(
-                verified_src,
-                Path(tmp_dir),
-                kind=kind,
-                mime_type=wire_mime,
-                start_s=start_s,
-                duration_s=duration_s,
-                max_bytes=MAX_INLINE_BYTES,
-                display_name=verified_src.name,
-                timestamp_overlay=timestamp_overlay,
+            fp_before, size = media_paths.fingerprint_raw_fd(
+                fd, verified_src.name, max_bytes=MAX_RAW_FILE_BYTES
             )
+        except (OSError, RuntimeError, ValueError, PermissionError):
+            return None
+        if fp_before != expected_fp:
+            return None
 
-    verified_after = media_paths.resolve_verified_ref_path(ref)
-    if verified_after is None or verified_after != verified_src:
-        return None
-    try:
-        fp_after, _ = media_paths.fingerprint_raw_file(verified_after, max_bytes=MAX_RAW_FILE_BYTES)
-    except (OSError, RuntimeError, ValueError, PermissionError):
-        return None
-    if fp_after != expected_fp:
-        return None
+        cache_key = (str(verified_src), expected_fp, start_s, duration_s, wire_mime, timestamp_overlay)
+        if cache_key in _CACHE:
+            return _CACHE[cache_key]
+
+        overlay_applied = False
+        if not needs_clip and size <= MAX_INLINE_BYTES:
+            os.lseek(fd, 0, os.SEEK_SET)
+            chunks: list[bytes] = []
+            total = 0
+            while total <= MAX_INLINE_BYTES:
+                part = os.read(fd, min(1 << 20, MAX_INLINE_BYTES + 1 - total))
+                if not part:
+                    break
+                chunks.append(part)
+                total += len(part)
+            raw = b"".join(chunks)
+            if not raw or len(raw) > MAX_INLINE_BYTES:
+                return None
+            out_bytes, out_mime = raw, wire_mime
+        else:
+            dev_fd_path = Path(f"/dev/fd/{fd}")
+            use_dev_fd = dev_fd_path.exists()
+            with tempfile.TemporaryDirectory(prefix="ava-media-clip-") as tmp_dir:
+                out_bytes, out_mime, overlay_applied = _run_ffmpeg_clip_in_dir(
+                    dev_fd_path if use_dev_fd else verified_src,
+                    Path(tmp_dir),
+                    kind=kind,
+                    mime_type=wire_mime,
+                    start_s=start_s,
+                    duration_s=duration_s,
+                    max_bytes=MAX_INLINE_BYTES,
+                    display_name=verified_src.name,
+                    timestamp_overlay=timestamp_overlay,
+                    pass_fds=(fd,) if use_dev_fd else (),
+                )
+
+        # 对同一已持有 fd 复核指纹未在编码期间原地修改
+        try:
+            fp_after, _ = media_paths.fingerprint_raw_fd(
+                fd, verified_src.name, max_bytes=MAX_RAW_FILE_BYTES
+            )
+        except (OSError, RuntimeError, ValueError, PermissionError):
+            return None
+        if fp_after != expected_fp:
+            return None
+    finally:
+        os.close(fd)
 
     b64 = base64.b64encode(out_bytes).decode("ascii")
     return _put_cache(cache_key, (b64, out_mime, len(out_bytes), overlay_applied))

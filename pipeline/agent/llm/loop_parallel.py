@@ -112,6 +112,7 @@ def _plan_parallel_batch(
         trace_args = loop_types.trace_tool_args(raw_arg, args)
         live["name"] = name
         key = loop_types.dedup_key(name, args)
+        state.maybe_release_stale_media_dedup(name, key)
         if key in state.dedup:
             state.tool_calls_made += 1
             state.turn_tally[name] = state.turn_tally.get(name, 0) + 1
