@@ -60,6 +60,15 @@ STOP_LABELS: frozenset[str] = frozenset({
 })
 
 BRIDGE_BOT_LOGIN = "github-actions[bot]"
+AUTO_MERGE_WORKFLOW_FILE = "cloud-auto-merge.yml"
+AUTO_RESOLVABLE_BOT_AUTHORS: frozenset[str] = frozenset({
+    "sourcery-ai",
+    "sourcery-ai[bot]",
+})
+AUTO_RESOLVABLE_REPLY_AUTHORS: frozenset[str] = AUTO_RESOLVABLE_BOT_AUTHORS | frozenset({
+    "github-actions",
+    "github-actions[bot]",
+})
 TRUSTED_REVIEW_AUTHORS: frozenset[str] = frozenset({
     "sourcery-ai",
     "sourcery-ai[bot]",
@@ -263,6 +272,82 @@ def extract_unresolved_threads(
             "line": line,
             "is_outdated": bool(th.get("isOutdated")),
             "prompt": extract_sourcery_agent_prompt(body),
+        })
+    return out
+
+
+def find_auto_resolvable_outdated_bot_threads(
+    review_threads: Iterable[dict],
+    *,
+    head_sha: str,
+    check_runs: Iterable[dict],
+    l2_app: str = L2_APP_SLUG,
+) -> list[dict[str, str]]:
+    """找出在当前 commit 已过时且经 Sourcery 复审绿灯未再检出的纯 Bot 线程（绝不自动关闭人工评论）。
+
+    六重 fail-closed 约束必须同时满足：
+      1. 当前 head_sha 非空且 Sourcery check-run 已 completed + success；
+      2. 线程 isResolved=False 且 isOutdated=True（GitHub 确认对应行在后续提交中已被修改）；
+      3. 线程评论列表未截断（hasNextPage=False）且非空；
+      4. 线程内所有评论作者均属 AUTO_RESOLVABLE_BOT_AUTHORS（一旦有人类参与讨论，绝不自动关闭）；
+      5. 根评论 originalCommit.oid（回退 commit.oid）非空且严格不等于当前 head_sha（必为旧提交遗留）；
+      6. 线程拥有合法 GraphQL Node ID。
+    """
+    clean_sha = (head_sha or "").strip().lower()
+    if not clean_sha:
+        return []
+    _, by_app = latest_check_runs_by_name(check_runs)
+    l2_run = by_app.get(l2_app.lower())
+    if not isinstance(l2_run, dict):
+        return []
+    if str(l2_run.get("status") or "").strip().lower() != "completed":
+        return []
+    if str(l2_run.get("conclusion") or "").strip().lower() != "success":
+        return []
+
+    out: list[dict[str, str]] = []
+    for th in review_threads:
+        if not isinstance(th, dict):
+            continue
+        if bool(th.get("isResolved")) or not bool(th.get("isOutdated")):
+            continue
+        tid = str(th.get("id") or "").strip()
+        if not tid:
+            continue
+        comments_conn = th.get("comments") if isinstance(th.get("comments"), dict) else {}
+        page_info = comments_conn.get("pageInfo") if isinstance(comments_conn.get("pageInfo"), dict) else {}
+        if bool(page_info.get("hasNextPage")):
+            continue
+        nodes = comments_conn.get("nodes") if isinstance(comments_conn.get("nodes"), list) else []
+        if not nodes or not all(isinstance(n, dict) for n in nodes):
+            continue
+        authors = [
+            str(((n.get("author") or {}).get("login") or "")).strip().lower()
+            if isinstance(n.get("author"), dict)
+            else ""
+            for n in nodes
+        ]
+        if not authors or authors[0] not in AUTO_RESOLVABLE_BOT_AUTHORS:
+            continue
+        if not all(a in AUTO_RESOLVABLE_REPLY_AUTHORS for a in authors[1:]):
+            continue
+        first = nodes[0]
+        orig_commit = first.get("originalCommit") if isinstance(first.get("originalCommit"), dict) else {}
+        curr_commit = first.get("commit") if isinstance(first.get("commit"), dict) else {}
+        orig_sha = str(orig_commit.get("oid") or curr_commit.get("oid") or "").strip().lower()
+        if not orig_sha or orig_sha == clean_sha:
+            continue
+        short_sha_tag = f"`{clean_sha[:8]}`"
+        has_audit_note = any(
+            short_sha_tag in str(n.get("body") or "")
+            for n in nodes[1:]
+        )
+        out.append({
+            "id": tid,
+            "path": str(th.get("path") or first.get("path") or "").strip(),
+            "author": authors[0],
+            "original_sha": orig_sha,
+            "has_audit_note": "1" if has_audit_note else "",
         })
     return out
 
@@ -637,13 +722,16 @@ def _fetch_pr_graphql(repo: str, pr_number: int) -> dict:
                   path
                   line
                   originalLine
-                  comments(first: 1) {
+                  comments(first: 20) {
+                    pageInfo { hasNextPage }
                     nodes {
                       author { login }
                       path
                       line
                       originalLine
                       body
+                      originalCommit { oid }
+                      commit { oid }
                     }
                   }
                 }
@@ -745,6 +833,71 @@ def _commit_age_seconds(gql_pr: dict) -> float | None:
         return None
 
 
+def _resolve_outdated_bot_threads(
+    head_sha: str,
+    threads_to_resolve: Iterable[dict[str, str]],
+    *,
+    token_override: str | None = None,
+) -> list[str]:
+    """先用用户级 token 调 GraphQL resolveReviewThread 关闭已过时纯 Bot 线程，成功后再补审计说明。"""
+    reply_mutation = """
+    mutation($threadId: ID!, $body: String!) {
+      addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $threadId, body: $body}) {
+        comment { id }
+      }
+    }
+    """
+    resolve_mutation = """
+    mutation($threadId: ID!) {
+      resolveReviewThread(input: {threadId: $threadId}) {
+        thread { id isResolved }
+      }
+    }
+    """
+    note = (
+        f"✅ 后续提交 `{head_sha[:8]}` 已修改对应代码并通过 Sourcery 复审未再检出，"
+        "自动关闭该已过时 Bot 评审线程。"
+    )
+    resolved_ids: list[str] = []
+    for item in threads_to_resolve:
+        tid = str(item.get("id") or "").strip()
+        if not tid:
+            continue
+        res = json.loads(
+            _run_gh(
+                [
+                    "api",
+                    "graphql",
+                    "-f",
+                    f"query={resolve_mutation}",
+                    "-f",
+                    f"threadId={tid}",
+                ],
+                token_override=token_override,
+            ).stdout
+            or "{}"
+        )
+        is_resolved = bool((((res.get("data") or {}).get("resolveReviewThread") or {}).get("thread") or {}).get("isResolved"))
+        if not is_resolved:
+            continue
+        resolved_ids.append(tid)
+        if not item.get("has_audit_note"):
+            try:
+                _run_gh([
+                    "api",
+                    "graphql",
+                    "-f",
+                    f"query={reply_mutation}",
+                    "-f",
+                    f"threadId={tid}",
+                    "-f",
+                    f"body={note}",
+                ])
+            except RuntimeError as exc:
+                print(f"WARN: failed to reply to outdated thread {tid}: {exc}", file=sys.stderr)
+    return resolved_ids
+
+
 def _sync_single_pr(repo: str, pr: dict, *, head_sha: str, dispatch_token: str | None) -> str:
     pr_num = int(pr["number"])
     gql_pr = _fetch_pr_graphql(repo, pr_num)
@@ -771,6 +924,73 @@ def _sync_single_pr(repo: str, pr: dict, *, head_sha: str, dispatch_token: str |
         has_dispatch_token=bool(dispatch_token),
         commit_age_seconds=_commit_age_seconds(gql_pr),
     )
+    if decision.action in ("skip_not_target", "wait_pending", "clean"):
+        return f"PR #{pr_num}: {decision.action} ({decision.reason})"
+
+    # 若存在旧提交遗留的已过时 Sourcery 纯 Bot 线程且当前 head_sha 复审绿灯，先用 CLOUD_BOT_TOKEN 自动关闭再重评
+    outdated_bot = find_auto_resolvable_outdated_bot_threads(
+        threads,
+        head_sha=head_sha,
+        check_runs=check_runs,
+    )
+    resolved_ids: list[str] = []
+    if outdated_bot and dispatch_token:
+        fresh_pr_pre = json.loads(_run_gh(["api", f"repos/{repo}/pulls/{pr_num}"]).stdout or "{}")
+        if not wd.is_pr_still_target(fresh_pr_pre, head_sha=head_sha, repo=repo):
+            return f"PR #{pr_num}: skipped (PR head/state changed before resolving outdated threads)"
+        fresh_labels = {
+            str(lb.get("name") or "").strip().lower()
+            for lb in (fresh_pr_pre.get("labels") or [])
+            if isinstance(lb, dict)
+        }
+        if fresh_labels & STOP_LABELS:
+            return f"PR #{pr_num}: skip_not_target (stop_label_added_before_resolve)"
+        fresh_gql_pre = _fetch_pr_graphql(repo, pr_num)
+        if str(fresh_gql_pre.get("headRefOid") or "") != head_sha:
+            return f"PR #{pr_num}: skipped (head moved before resolving outdated threads)"
+        fresh_threads_pre = ((fresh_gql_pre.get("reviewThreads") or {}).get("nodes") or [])
+        outdated_bot = find_auto_resolvable_outdated_bot_threads(
+            fresh_threads_pre,
+            head_sha=head_sha,
+            check_runs=check_runs,
+        )
+        if outdated_bot:
+            resolved_ids = _resolve_outdated_bot_threads(
+                head_sha,
+                outdated_bot,
+                token_override=dispatch_token,
+            )
+        if resolved_ids:
+            gql_pr = _fetch_pr_graphql(repo, pr_num)
+            if str(gql_pr.get("headRefOid") or "") != head_sha:
+                return f"PR #{pr_num}: skipped (head moved after resolving outdated threads)"
+            threads = ((gql_pr.get("reviewThreads") or {}).get("nodes") or [])
+            reviews = ((gql_pr.get("latestReviews") or {}).get("nodes") or [])
+            decision = evaluate_feedback_action(
+                pr=fresh_pr_pre,
+                repo=repo,
+                check_runs=check_runs,
+                review_threads=threads,
+                reviews=reviews,
+                bridge_state=bridge_state,
+                has_dispatch_token=bool(dispatch_token),
+                commit_age_seconds=_commit_age_seconds(gql_pr),
+            )
+            if decision.action == "clean":
+                _run_gh(
+                    [
+                        "api",
+                        "-X",
+                        "POST",
+                        f"repos/{repo}/actions/workflows/{AUTO_MERGE_WORKFLOW_FILE}/dispatches",
+                        "--input",
+                        "-",
+                    ],
+                    input_text=json.dumps({"ref": "main", "inputs": {"pr_number": str(pr_num)}}, ensure_ascii=False),
+                    token_override=dispatch_token,
+                )
+                return f"PR #{pr_num}: resolved_outdated_bot_threads ({len(resolved_ids)}) -> dispatched_auto_merge"
+
     if decision.action in ("skip_not_target", "wait_pending", "clean", "skip_already_sent"):
         return f"PR #{pr_num}: {decision.action} ({decision.reason})"
 

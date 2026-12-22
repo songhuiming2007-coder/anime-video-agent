@@ -1630,6 +1630,10 @@ def test_egress_rejection_live_loop_blocks_turn(root, monkeypatch):
 
     def fake_urlopen(request, timeout=None):
         calls.append(json.loads(request.data.decode("utf-8")))
+        if len(calls) >= 2:
+            # D166 取消交互式轮数上限后，若出网断言被绕过并放行第 2 次请求，立刻返回普通收尾回复，
+            # 让下方 `stopped == "blocked"` / `len(calls) == 1` 立刻变红（而非无限循环挂死变异轮）。
+            return _Reply({"choices": [{"message": {"role": "assistant", "content": "未拦截第 2 次请求"}}]})
         return _Reply({"choices": [{"message": {
             "role": "assistant",
             "content": None,
