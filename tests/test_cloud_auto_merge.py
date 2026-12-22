@@ -240,3 +240,19 @@ def test_parse_sync_main_state_ignores_non_bot_comments() -> None:
         {"id": 20, "user": {"login": bridge.BRIDGE_BOT_LOGIN}, "body": f"<!-- ava-cloud-sync-main sha={SHA} count=1 -->"},
     ])
     assert st == {"comment_id": 20, "last_sha": SHA, "count": 1}
+
+
+def test_fetch_pr_merge_gql_retries_unknown_merge_state(monkeypatch) -> None:
+    states = iter(["UNKNOWN", "UNKNOWN", "BEHIND"])
+    sleeps: list[float] = []
+
+    monkeypatch.setattr(
+        bridge,
+        "_fetch_pr_graphql",
+        lambda _repo, _num: {"headRefOid": SHA, "mergeStateStatus": next(states)},
+    )
+    monkeypatch.setattr(am.time, "sleep", lambda sec: sleeps.append(sec))
+
+    res = am._fetch_pr_merge_gql(REPO, 15, max_unknown_retries=3, retry_delay_seconds=1.5)
+    assert res["mergeStateStatus"] == "BEHIND"
+    assert sleeps == [1.5, 1.5]

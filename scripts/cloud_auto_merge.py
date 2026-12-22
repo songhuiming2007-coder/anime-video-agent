@@ -22,6 +22,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
@@ -268,8 +269,23 @@ def _run_gh(args: list[str], *, input_text: str | None = None) -> subprocess.Com
     return proc
 
 
-def _fetch_pr_merge_gql(repo: str, pr_number: int) -> dict:
-    return bridge._fetch_pr_graphql(repo, pr_number)
+def _fetch_pr_merge_gql(
+    repo: str,
+    pr_number: int,
+    *,
+    max_unknown_retries: int = 3,
+    retry_delay_seconds: float = 3.0,
+) -> dict:
+    """拉取 PR GraphQL 状态；遇 GitHub 惰性重算 mergeStateStatus=UNKNOWN 时做有限退避重试。"""
+    gql = bridge._fetch_pr_graphql(repo, pr_number)
+    for _ in range(max(0, max_unknown_retries)):
+        ms = str(gql.get("mergeStateStatus") or "").strip().upper()
+        if ms not in ("UNKNOWN", ""):
+            break
+        if retry_delay_seconds > 0:
+            time.sleep(retry_delay_seconds)
+        gql = bridge._fetch_pr_graphql(repo, pr_number)
+    return gql
 
 
 def _fetch_changed_files(repo: str, pr_number: int) -> list[str]:
