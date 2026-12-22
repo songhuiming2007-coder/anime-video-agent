@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import subprocess
+
 from scripts import cloud_feedback_bridge as bridge
 
 REPO = "songhuiming2007-coder/anime-video-agent"
@@ -293,3 +296,133 @@ def test_log_scrubbing_and_repair_message_builder() -> None:
     assert "缺少必填章节 `rollback`" in msg
     assert "add an empty-string edge test" in msg
     assert "Please add empty path test" in msg
+
+
+def test_find_auto_resolvable_outdated_bot_threads_strict_invariants() -> None:
+    old_sha = "1111111111111111111111111111111111111111"
+
+    def _th(
+        tid: str,
+        *,
+        resolved: bool = False,
+        outdated: bool = True,
+        authors: list[str] | None = None,
+        orig_sha: str = old_sha,
+        has_next: bool = False,
+    ) -> dict:
+        return {
+            "id": tid,
+            "isResolved": resolved,
+            "isOutdated": outdated,
+            "path": "desktop/tests/shared/repoRoot.test.ts",
+            "comments": {
+                "pageInfo": {"hasNextPage": has_next},
+                "nodes": [
+                    {
+                        "author": {"login": a},
+                        "path": "desktop/tests/shared/repoRoot.test.ts",
+                        "originalCommit": {"oid": orig_sha},
+                        "commit": {"oid": orig_sha},
+                    }
+                    for a in (authors if authors is not None else ["sourcery-ai"])
+                ],
+            },
+        }
+
+    # 1. 合法命中：旧提交遗留 + isOutdated=True + 纯 Sourcery 作者 + 新 commit Sourcery 绿灯
+    hit = bridge.find_auto_resolvable_outdated_bot_threads(
+        [
+            _th("T-hit"),
+            _th("T-not-outdated", outdated=False),
+            _th("T-resolved", resolved=True),
+            _th("T-human-only", authors=["songhuiming2007-coder"]),
+            _th("T-human-replied", authors=["sourcery-ai", "songhuiming2007-coder"]),
+            _th("T-same-commit", orig_sha=SHA),
+            _th("T-no-sha", orig_sha=""),
+            _th("T-truncated", has_next=True),
+        ],
+        head_sha=SHA,
+        check_runs=_all_green_runs(),
+    )
+    assert [x["id"] for x in hit] == ["T-hit"]
+
+    # 2. Sourcery 检查缺失、进行中或失败 -> 一律 fail-closed 返回空
+    assert bridge.find_auto_resolvable_outdated_bot_threads(
+        [_th("T-hit")],
+        head_sha=SHA,
+        check_runs=_all_green_runs(sourcery_status="in_progress", sourcery_concl=None),
+    ) == []
+    assert bridge.find_auto_resolvable_outdated_bot_threads(
+        [_th("T-hit")],
+        head_sha=SHA,
+        check_runs=_all_green_runs(sourcery_concl="failure"),
+    ) == []
+    assert bridge.find_auto_resolvable_outdated_bot_threads(
+        [_th("T-hit")],
+        head_sha=SHA,
+        check_runs=_all_green_runs()[:-1],
+    ) == []
+
+
+def test_sync_single_pr_resolves_outdated_sourcery_thread_and_dispatches_auto_merge(monkeypatch) -> None:
+    old_sha = "1111111111111111111111111111111111111111"
+    outdated_thread = {
+        "id": "PRRT_outdated_1",
+        "isResolved": False,
+        "isOutdated": True,
+        "path": "desktop/tests/shared/repoRoot.test.ts",
+        "comments": {
+            "pageInfo": {"hasNextPage": False},
+            "nodes": [
+                {
+                    "author": {"login": "sourcery-ai"},
+                    "path": "desktop/tests/shared/repoRoot.test.ts",
+                    "body": "old comment",
+                    "originalCommit": {"oid": old_sha},
+                    "commit": {"oid": old_sha},
+                }
+            ],
+        },
+    }
+    resolved_thread = dict(outdated_thread, isResolved=True)
+    gql_calls = {"n": 0}
+    dispatched: list[tuple[list[str], str | None, str | None]] = []
+    resolved_called: list[list[dict[str, str]]] = []
+
+    def fake_fetch_gql(_repo: str, _pr: int) -> dict:
+        gql_calls["n"] += 1
+        th_list = [outdated_thread] if gql_calls["n"] == 1 else [resolved_thread]
+        return {
+            "headRefOid": SHA,
+            "mergeStateStatus": "CLEAN",
+            "commits": {"nodes": [{"commit": {"committedDate": "2026-12-21T13:00:00Z"}}]},
+            "reviewThreads": {"nodes": th_list},
+            "latestReviews": {"nodes": []},
+        }
+
+    def fake_run_gh(args: list[str], *, input_text: str | None = None, token_override: str | None = None):
+        if "check-runs" in " ".join(args):
+            return subprocess.CompletedProcess(args, 0, stdout=json.dumps([{"check_runs": _all_green_runs()}]), stderr="")
+        if "/issues/12/comments" in " ".join(args):
+            return subprocess.CompletedProcess(args, 0, stdout="[]", stderr="")
+        if "/pulls/12" in " ".join(args):
+            return subprocess.CompletedProcess(args, 0, stdout=json.dumps(_pr()), stderr="")
+        dispatched.append((args, input_text, token_override))
+        return subprocess.CompletedProcess(args, 0, stdout="{}", stderr="")
+
+    def fake_resolve(head_sha: str, items):
+        assert head_sha == SHA
+        items_list = list(items)
+        resolved_called.append(items_list)
+        return [x["id"] for x in items_list]
+
+    monkeypatch.setattr(bridge, "_fetch_pr_graphql", fake_fetch_gql)
+    monkeypatch.setattr(bridge, "_run_gh", fake_run_gh)
+    monkeypatch.setattr(bridge, "_resolve_outdated_bot_threads", fake_resolve)
+
+    msg = bridge._sync_single_pr(REPO, _pr(), head_sha=SHA, dispatch_token="tok-bot")
+    assert "resolved_outdated_bot_threads (1) -> dispatched_auto_merge" in msg
+    assert len(resolved_called) == 1 and resolved_called[0][0]["id"] == "PRRT_outdated_1"
+    assert len(dispatched) == 1
+    assert bridge.AUTO_MERGE_WORKFLOW_FILE in " ".join(dispatched[0][0])
+    assert dispatched[0][2] == "tok-bot"
