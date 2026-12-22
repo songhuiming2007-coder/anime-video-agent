@@ -34,10 +34,14 @@ def _maybe_compact_before_request(state: loop_state.LoopState) -> dict[str, Any]
             anchor_media = media.estimate_turn_media_tokens(compact_base[: usage_anchor[1]])
             cur_media = media.estimate_turn_media_tokens(compact_base)
             delta_imgs = max(0, vision.count_turn_images(compact_base) - usage_anchor[3])
-            anchor_non_media = max(
-                estimate_tokens(compact_base[: usage_anchor[1]])
-                + usage_anchor[3] * settings.EST_TOKENS_PER_IMAGE,
-                usage_anchor[0] - anchor_media,
+            anchor_non_media = (
+                usage_anchor[0]
+                if anchor_media == 0
+                else max(
+                    estimate_tokens(compact_base[: usage_anchor[1]])
+                    + usage_anchor[3] * settings.EST_TOKENS_PER_IMAGE,
+                    usage_anchor[0] - anchor_media,
+                )
             )
             hint = (
                 anchor_non_media

@@ -28,9 +28,13 @@ def estimate_projected_tokens(state: loop_state.LoopState, aged: list[dict[str, 
         anchor_media_tokens = media.estimate_turn_media_tokens(aged[:anchor_len])
         delta_img_tokens = max(0, cur_images - anchor_images) * settings.EST_TOKENS_PER_IMAGE
         if prefix_chars == anchor_chars:
-            anchor_non_media = max(
-                estimate_tokens(aged[:anchor_len]) + anchor_images * settings.EST_TOKENS_PER_IMAGE,
-                anchor_tokens - anchor_media_tokens,
+            anchor_non_media = (
+                anchor_tokens
+                if anchor_media_tokens == 0
+                else max(
+                    estimate_tokens(aged[:anchor_len]) + anchor_images * settings.EST_TOKENS_PER_IMAGE,
+                    anchor_tokens - anchor_media_tokens,
+                )
             )
             return (
                 anchor_non_media
@@ -50,7 +54,7 @@ def estimate_projected_tokens(state: loop_state.LoopState, aged: list[dict[str, 
             + active_non_text
             + non_text_overhead
         )
-        if non_text_overhead == 0 and anchor_chars > 0 and prefix_chars < anchor_chars:
+        if anchor_media_tokens == 0 and non_text_overhead == 0 and anchor_chars > 0 and prefix_chars < anchor_chars:
             scaled_prefix = active_non_text + math.ceil(anchor_text_est * (prefix_chars / anchor_chars))
             scaled_est = scaled_prefix + estimate_tokens(aged[anchor_len:])
             return min(full_est, scaled_est)

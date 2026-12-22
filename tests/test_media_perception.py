@@ -2046,10 +2046,44 @@ def test_d186_review_major1_no_phantom_media_tokens_on_eviction_and_prefix_aging
     est_aged = loop_chat.estimate_projected_tokens(st, s3_aged)
     assert est_aged < est, f"前缀缩短后预测值应随之下降而非锁死在幽灵高值: aged={est_aged}, full={est}"
 
-    # 3) 若服务商实测视频计费低于 300 tok/s（如 16,500 < 18,000），文本下界保护仍保证不为负数或接近零
+    # 3) 若服务商实测视频计费低于 300 tok/s（如 16,500 < 18,000），文本下界保护仍保证不为负数或接近零，
+    #    且前缀微老化时不得因 anchor_text_est 归零而把预测值坍缩到几十 token
+    from pipeline.agent.compact import estimate_tokens
+
     st.usage_anchor = (16500, len(s2), s2_chars, 0)
     est_low = loop_chat.estimate_projected_tokens(st, s3)
     assert 1000 <= est_low < 5000, est_low
+    est_low_aged = loop_chat.estimate_projected_tokens(st, s3_aged)
+    assert est_low_aged >= estimate_tokens(s3_aged), f"aged prefix collapsed under low video rate: {est_low_aged}"
+
+    # 4) 纯文本回合（anchor_media_tokens == 0）：必须原样信任服务商实测 usage_anchor，不得被 1 char/tok 估算覆盖虚高
+    m_en: list[dict[str, Any]] = [
+        {"role": "system", "content": "You are a helpful assistant. " * 200},
+        {"role": "user", "content": "Please check carefully. " * 200},
+    ]
+    m_en2 = [*m_en, {"role": "assistant", "content": "ok"}, {"role": "user", "content": "next"}]
+    hints_en: list[int | None] = []
+    ctrl_en = build_control(m_en2)
+    ctrl_en.compact = lambda _c, h: (hints_en.append(h), None)[1]
+    st_en = loop_state.LoopState.create(
+        convo=m_en2,
+        context=ToolContext(),
+        effective_root=None,
+        cfg=cfg,
+        tools=[],
+        purpose="reasoning",
+        bare=False,
+        control=ctrl_en,
+        egress_trusted=(),
+    )
+    st_en.usage_anchor = (3200, len(m_en), sum(message_chars(m) for m in m_en), 0)
+    est_en_raw = loop_chat.estimate_projected_tokens(st_en, m_en2)
+    est_en_aged = loop_chat.estimate_projected_tokens(st_en, st_en.base_aged(m_en2, allow_pin=True))
+    loop_mod._maybe_compact_before_request(st_en)
+    assert 3200 <= est_en_raw < 4000, f"pure-text anchor overridden: est_raw={est_en_raw}"
+    assert 3200 <= est_en_aged < 4000 and hints_en == [est_en_aged], (
+        f"pure-text compact hint overridden: est_aged={est_en_aged}, hints={hints_en}"
+    )
 
 
 def test_d186_review_major2_drawtext_missing_font_falls_back_gracefully(
