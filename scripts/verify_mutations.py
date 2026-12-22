@@ -815,7 +815,8 @@ MUTATIONS: list[dict] = [
      "new": '        "content": json.dumps(outcome, ensure_ascii=False),\n',
      "also": [{"file": LLM_SETTINGS,
                "old": "    if not any(isinstance(m, dict) and not _INTERNAL_KEYS.isdisjoint(m) for m in messages):\n        return messages\n",
-               "new": ("    messages = json.loads(scrub_restricted(json.dumps(messages, ensure_ascii=False)))\n"
+               "new": ("    from pipeline.agent.tools import scrub_restricted\n"
+                       "    messages = json.loads(scrub_restricted(json.dumps(messages, ensure_ascii=False)))\n"
                        "    if not any(isinstance(m, dict) and not _INTERNAL_KEYS.isdisjoint(m) for m in messages):\n        return messages\n")}]},
     {"id": "D52-MUT-4", "guard": "被拦回合发 egress_blocked notice", "file": PROTO,
      "old": '    if outcome.get("stopped") == "blocked":\n        # N52/D52',
