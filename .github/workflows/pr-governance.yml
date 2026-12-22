@@ -110,6 +110,7 @@ jobs:
           gov_spec = importlib.util.spec_from_file_location("gov_script", "/tmp/gov_script.py")
           assert gov_spec is not None and gov_spec.loader is not None
           gov_mod = importlib.util.module_from_spec(gov_spec)
+          sys.modules["gov_script"] = gov_mod
           gov_spec.loader.exec_module(gov_mod)
 
           def _is_base_sync_fallback(ev: dict, *, base_ref: str = "main") -> bool:
