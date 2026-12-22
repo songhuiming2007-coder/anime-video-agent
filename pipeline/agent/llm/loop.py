@@ -144,6 +144,7 @@ def _execute_serial_call(
     if control.on_exec_started is not None:
         control.on_exec_started(str(call.get("id", "")), name)
     live["outcome"] = None
+    eff_llm_cfg = settings.resolve_config_for_purpose(state.cfg, state.purpose, root=state.effective_root)
     exec_ctx = (
         replace(
             state.context,
@@ -154,9 +155,11 @@ def _execute_serial_call(
             session_allow_key=(
                 decision.allow_key if decision.ok and decision.provenance == "session_allow" else None
             ),
+            llm_config=eff_llm_cfg,
+            llm_purpose=state.purpose,
         )
         if (approve is not None or not state.bare)
-        else state.context
+        else replace(state.context, llm_config=eff_llm_cfg, llm_purpose=state.purpose)
     )
     state.active_tools[index] = {
         "index": index,

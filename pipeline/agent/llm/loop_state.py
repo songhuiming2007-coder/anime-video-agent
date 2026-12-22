@@ -190,7 +190,7 @@ class LoopState:
         self.aged_exhausted.clear()
 
     def maybe_release_stale_media_dedup(self, name: str, key: tuple[str, str]) -> None:
-        """若同回合先前 `inspect_media` 对应的媒体文件已变更、缺失或被软链替换，则释放判重键允许重读现状。"""
+        """若同回合先前 `inspect_media` 文件已变脏/缺失，或期间已看过其他媒体需要回看，则按配额释放判重键。"""
         if name != "inspect_media" or key not in self.dedup:
             return
         prev_idx = self.dedup[key]
@@ -201,6 +201,21 @@ class LoopState:
         if isinstance(prev_ref, dict) and not media.is_media_ref_fresh(prev_ref):
             self.dedup.pop(key, None)
             self.aged_exhausted.discard(key)
+            return
+        # D186：媒体改为仅紧邻步挂载后，若期间已执行过 >= MAX_MEDIA_PER_TURN 次其他 inspect_media，
+        # 允许受配额保护地回看先前片段；紧邻连续同参重调仍严格判重防打转。
+        later_media_calls = sum(
+            1
+            for m in self.convo[prev_idx + 1 :]
+            if isinstance(m, dict) and m.get("role") == "tool" and isinstance(m.get(settings.MEDIA_KEY), dict)
+        )
+        if later_media_calls >= media.MAX_MEDIA_PER_TURN:
+            count = self.aged_releases.get(key, 0)
+            if count < settings.MAX_AGED_DEDUP_RELEASES:
+                self.aged_releases[key] = count + 1
+                self.dedup.pop(key, None)
+            else:
+                self.aged_exhausted.add(key)
 
     def release_media_dedup_for_call_ids(self, call_ids: set[str]) -> None:
         """`attach_media` 因文件变脏或单回合段数/字节预算省略而未附媒时，按原因释放对应 `inspect_media` 判重键。"""

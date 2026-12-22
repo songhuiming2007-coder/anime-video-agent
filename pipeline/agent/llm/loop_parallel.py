@@ -161,7 +161,15 @@ def _plan_parallel_batch(
             live["call"] = None
             par_state["next_index"] = j
             break
-        exec_ctx = replace(state.context, confirmed=True, human_approved=False, bound=None)
+        eff_llm_cfg = settings.resolve_config_for_purpose(state.cfg, state.purpose, root=state.effective_root)
+        exec_ctx = replace(
+            state.context,
+            confirmed=True,
+            human_approved=False,
+            bound=None,
+            llm_config=eff_llm_cfg,
+            llm_purpose=state.purpose,
+        )
         entry = {
             "kind": "run",
             "index": j,

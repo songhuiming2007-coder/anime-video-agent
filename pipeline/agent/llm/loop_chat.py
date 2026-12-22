@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+import time
 from typing import Any
 
 from pipeline.agent import media, media_caps, model_switch, vision
@@ -308,11 +309,23 @@ def chat_once(
         }
         if eff_timeout is not None:
             call_kwargs["timeout"] = eff_timeout
-        if media.has_turn_media(aged):
+        has_media = media.has_turn_media(aged)
+        if has_media:
             eff_cfg = settings.resolve_config_for_purpose(cfg, state.purpose, root=state.effective_root)
             media.preflight_check_turn_media(aged, eff_cfg, state.purpose, error_cls=settings.LLMError)
         projected = vision.attach_images(aged)
         omitted_media_cids: set[str] = set()
+        if has_media and wrapup_reason is None:
+            n_media = media.count_turn_media(aged)
+            state.emit_activity(
+                "tools",
+                active=[{
+                    "index": 0,
+                    "name": "inspect_media",
+                    "summary": f"正在准备/裁剪媒体（{n_media} 段）…",
+                    "started_ms": int(time.time() * 1000),
+                }],
+            )
         try:
             projected = media.attach_media(projected, omitted_tool_call_ids=omitted_media_cids)
         except (ValueError, OSError) as exc:

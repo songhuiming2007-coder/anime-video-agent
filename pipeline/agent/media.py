@@ -1,14 +1,15 @@
-"""原生多模态看短片与听音频（M1 / ADR-0034）：`inspect_media` 工具与请求时纯投影。
+"""原生多模态看短片与听音频（M1 / ADR-0034 / D186）：`inspect_media` 工具与请求时纯投影。
 
-复刻 `vision.py`（ADR-0031）的核心纪律：
-1. `session.jsonl` 与对话历史仅记录路径、时间窗、`sha256`、模态与元信息（消息内部键 `_ava_media`），
+核心纪律：
+1. `session.jsonl` 与对话历史仅记录路径、时间窗、指纹、模态与元信息（消息内部键 `_ava_media`），
    媒体二进制与 Base64 永不落盘进会话史或工具帧；
-2. 仅附本回合媒体（最多 2 段），单片段时长 <= 30 秒，超长文件必须显式传 `start`/`duration` 裁剪窗，
-   由 `ffmpeg` 在临时目录裁剪后编码并确定性清理临时文件；
-3. 读域双端 `resolve()` 白名单对齐 `view_image`（当期目录硬排除 `READ_DENY_PARTS` 与 `READ_DENY_BASENAMES`，
-   另支持只读曲库音频 `area="bgm"` 严格限定在 `data/library/bgm/` 内），阻断软链逃逸；
-4. 附媒前核对文件仍在且 `sha256` 未变，绝不拿旧文件冒充现状；
-5. 发包前经 `media_caps` 硬守卫核验当前模型与协议能力，不支持即诚实拒发，绝不静默丢弃。
+2. 仅在**紧邻该批 `inspect_media` 调用的下一步模型请求**挂载媒体（单批最多 2 段、合计原始字节 <= 14 MB），
+   同回合后续非媒体步骤绝不重复重传旧视频；单段时长 <= 30 秒，超长文件必须显式传 `start`/`duration` 裁剪窗；
+3. 三域双端 `resolve()` 白名单（`episode` 当期目录、`raw` 只读原片库 `data/library/raw/`、`bgm` 只读曲库
+   `data/library/bgm/`），硬排除 `READ_DENY_PARTS` 与 `READ_DENY_BASENAMES`，阻断软链逃逸；
+4. 能力校验前置到 `inspect_media` 执行期返回 `ok: false` 让模型平滑回落 `view_image`，发包前 `media_caps` 硬守卫
+   与四家线协议继续保留为纵深兜底防线，绝不静默丢弃；
+5. 裁剪视频默认在左上角叠加原片绝对时间码（`HH:MM:SS.mmm`，可经 `timestamp_overlay=false` 关闭），并附文字时间映射。
 """
 
 from __future__ import annotations
@@ -18,7 +19,6 @@ import hashlib
 import json
 import math
 import os
-import stat
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from pipeline import ffmpeg_env
-from pipeline.agent import media_caps
+from pipeline.agent import media_caps, media_paths
 
 # 工具结果里的私有键：由 `loop_types.tool_message` 拆至消息内部键 `MEDIA_KEY`，绝不进模型可见 JSON 或工具帧
 OUTCOME_MEDIA_KEY = "_media"
@@ -34,29 +34,20 @@ OUTCOME_MEDIA_KEY = "_media"
 MEDIA_KEY = "_ava_media"
 MEDIA_PART_TYPE = media_caps.MEDIA_PART_TYPE
 
-ALLOWED_AREAS: frozenset[str] = frozenset({"episode", "bgm"})
-ALLOWED_VIDEO_SUFFIXES: frozenset[str] = frozenset({".mp4", ".mov", ".webm"})
-ALLOWED_AUDIO_SUFFIXES: frozenset[str] = frozenset({".wav", ".mp3", ".m4a", ".flac"})
-ALLOWED_MEDIA_SUFFIXES: frozenset[str] = ALLOWED_VIDEO_SUFFIXES | ALLOWED_AUDIO_SUFFIXES
-
-VIDEO_MIME_BY_SUFFIX: dict[str, str] = {
-    ".mp4": "video/mp4",
-    ".mov": "video/quicktime",
-    ".webm": "video/webm",
-}
-AUDIO_MIME_BY_SUFFIX: dict[str, str] = {
-    ".wav": "audio/wav",
-    ".mp3": "audio/mpeg",
-    ".m4a": "audio/mp4",
-    ".flac": "audio/flac",
-}
+ALLOWED_AREAS = media_paths.ALLOWED_AREAS
+ALLOWED_VIDEO_SUFFIXES = media_paths.ALLOWED_VIDEO_SUFFIXES
+ALLOWED_AUDIO_SUFFIXES = media_paths.ALLOWED_AUDIO_SUFFIXES
+ALLOWED_MEDIA_SUFFIXES = media_paths.ALLOWED_MEDIA_SUFFIXES
+VIDEO_MIME_BY_SUFFIX = media_paths.VIDEO_MIME_BY_SUFFIX
+AUDIO_MIME_BY_SUFFIX = media_paths.AUDIO_MIME_BY_SUFFIX
 
 MAX_CLIP_DURATION_S = 30.0
 MIN_CLIP_DURATION_S = 0.1
-MAX_FILE_BYTES = 200 * 1024 * 1024       # 源文件上限 200 MB（防止探针/裁剪误碰数 GB 整集蓝光原盘）
+MAX_FILE_BYTES = media_paths.MAX_FILE_BYTES
+MAX_RAW_FILE_BYTES = media_paths.MAX_RAW_FILE_BYTES
 MAX_INLINE_BYTES = 12 * 1024 * 1024      # 单段内联载荷上限 12 MB（Base64 约 16 MB，低于 Gemini 20 MB 限制）
-MAX_TURN_INLINE_BYTES = 14 * 1024 * 1024  # 单回合全部保留段合计原始字节上限 14 MB（Base64 约 18.7 MB < Gemini 20 MB 顶棚）
-MAX_MEDIA_PER_TURN = 2                   # 单回合最多附最近 2 段音视频，控制 token 与时延上界
+MAX_TURN_INLINE_BYTES = 14 * 1024 * 1024  # 单批全部保留段合计原始字节上限 14 MB（Base64 约 18.7 MB < Gemini 20 MB 顶棚）
+MAX_MEDIA_PER_TURN = 2                   # 单批最多附最近 2 段音视频，控制 token 与时延上界
 FFMPEG_TIMEOUT_S = 60.0
 FFPROBE_TIMEOUT_S = 20.0
 
@@ -67,8 +58,8 @@ EST_TOKENS_PER_AUDIO_SECOND = 32
 _HOST_IMAGE_PREFIX = "[宿主附图，不是人发的消息]"
 _HOST_MEDIA_PREFIX = "[宿主附媒体，不是人发的消息]"
 
-# (abs_path, sha256, start_s, duration_s, wire_mime) -> (b64_data, wire_mime, raw_bytes_len)
-_CACHE: dict[tuple[str, str, float, float, str], tuple[str, str, int]] = {}
+# (abs_path, fingerprint, start_s, duration_s, wire_mime, timestamp_overlay) -> (b64_data, wire_mime, raw_bytes_len, overlay_applied)
+_CACHE: dict[tuple[str, str, float, float, str, bool], tuple[str, str, int, bool]] = {}
 _CACHE_MAX = 8
 
 INSPECT_MEDIA_SCHEMA: dict[str, Any] = {
@@ -76,11 +67,15 @@ INSPECT_MEDIA_SCHEMA: dict[str, Any] = {
     "side_effect": False,
     "adr": "ADR-0034",
     "description": (
-        "查看受控短片或试听音频（视频 .mp4/.mov/.webm，音频 .wav/.mp3/.m4a/.flac；只读免卡）。"
-        "默认读当期目录（硬排除 03-audio/、04-patch/、session-trash/、script-sync/）；"
-        "传 area=\"bgm\" 时只读曲库 data/library/bgm/ 内音频。"
-        "单段上限 30 秒：超长文件必须传 start 与 duration 裁剪时间窗，禁止整集/整期长片直接送入。"
-        "媒体仅在当前回合由支持原生多模态的模型/协议（如 Gemini 原生协议）附上，不支持时显式报错。"
+        "查看受控短片或试听音频（视频 .mp4/.mov/.webm/.mkv，音频 .wav/.mp3/.m4a/.flac；只读免卡）。"
+        "支持三种读域：area=\"episode\"（默认，当期目录，硬排除 03-audio/、04-patch/、session-trash/、script-sync/）；"
+        "area=\"raw\"（只读原片库 data/library/raw/，无需先手工拷贝或切临时文件到 _scratch/，支持 .mkv 与整集原盘按时间窗裁剪）；"
+        "area=\"bgm\"（只读曲库 data/library/bgm/ 内音频）。"
+        "硬限制：①单段时长上限 30 秒，超长文件必须同时传 start 与 duration；"
+        "②单批最多附 2 段且合计原始体积上限 14 MB，切勿单次并发调用超过 2 段（超出的较早段会被省略）；"
+        "③媒体仅在紧邻本批调用的下一次推理附上（不跨步重复携带），需再看请重调；"
+        "④裁剪视频默认在左上角叠加原片绝对时间码（HH:MM:SS.mmm，可设 timestamp_overlay=false 关闭）。"
+        "仅支持原生多模态的模型/协议可用（不支持时直接返回错误便于回落 view_image 抽帧）；"
         "结果仅作自查辅助，不替代机器质检门禁（pipeline.qc）与 03.5/05 人工终审。"
     ),
     "parameters": {
@@ -90,13 +85,18 @@ INSPECT_MEDIA_SCHEMA: dict[str, Any] = {
                 "type": "string",
                 "description": (
                     "相对路径：area=episode 时相对当期目录（如 motion/_scratch/splice-seg3.mp4），"
+                    "area=raw 时相对 data/library/raw/（如 番名/S01/ep01.mp4 或 .mkv），"
                     "area=bgm 时相对 data/library/bgm/（如 track.mp3）"
                 ),
             },
             "area": {
                 "type": "string",
-                "enum": ["episode", "bgm"],
-                "description": "读域：episode（默认，当期目录音视频）或 bgm（data/library/bgm/ 曲库音频）",
+                "enum": ["episode", "raw", "bgm"],
+                "description": (
+                    "读域：episode（默认，当期目录音视频）、"
+                    "raw（data/library/raw/ 只读原片库音视频）或 "
+                    "bgm（data/library/bgm/ 曲库音频）"
+                ),
             },
             "start": {
                 "type": "number",
@@ -108,6 +108,10 @@ INSPECT_MEDIA_SCHEMA: dict[str, Any] = {
                 "minimum": 0.1,
                 "maximum": 30,
                 "description": "可选裁剪时长（0.1–30 秒）；源文件超过 30 秒时必传",
+            },
+            "timestamp_overlay": {
+                "type": "boolean",
+                "description": "可选，裁剪视频窗口时是否在左上角叠加原片绝对时间码（默认 true）",
             },
         },
         "required": ["path"],
@@ -140,56 +144,8 @@ class MediaWindow:
     is_subwindow: bool
 
 
-@dataclass(frozen=True)
-class _ResolvedMedia:
-    """读域白名单校验通过后的规范路径与边界根。"""
-
-    target: Path
-    root: Path
-    repo_root: Path | None
-    kind: str
-    orig_mime: str
-    display_path: str
-
-
 def _is_finite_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
-
-
-def _open_regular_fd(path: Path) -> int:
-    """以 O_NOFOLLOW 仅打开常规文件，阻断打开瞬间的软链替换竞态。"""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(path), flags)
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise PermissionError(f"媒体路径非常规文件: {path.name}")
-    except BaseException:
-        os.close(fd)
-        raise
-    return fd
-
-
-def _hash_file_bounded(path: Path, *, max_bytes: int = MAX_FILE_BYTES) -> tuple[str, int]:
-    """在单次 O_NOFOLLOW 打开句柄内有界校验体积并计算 sha256，消除 stat/read 间 TOCTOU。"""
-    fd = _open_regular_fd(path)
-    h = hashlib.sha256()
-    total = 0
-    with os.fdopen(fd, "rb") as fh:
-        st = os.fstat(fh.fileno())
-        if st.st_size > max_bytes:
-            raise ValueError(f"媒体文件 {st.st_size} 字节，超过源文件上限 {max_bytes}: {path.name}")
-        while True:
-            chunk = fh.read(1 << 20)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > max_bytes:
-                raise ValueError(f"媒体文件 {total} 字节，超过源文件上限 {max_bytes}: {path.name}")
-            h.update(chunk)
-    if total <= 0:
-        raise ValueError(f"媒体文件为空: {path.name}")
-    return h.hexdigest(), total
 
 
 def _parse_fps(raw: Any) -> float | None:
@@ -390,171 +346,61 @@ def plan_media_window(
     return MediaWindow(start_s=start_r, duration_s=dur_r, end_s=end_r, is_subwindow=is_subwindow)
 
 
-def _validate_bgm_root(repo_root: Path, raw: str) -> tuple[Path, Path, Path]:
-    """校验曲库根 `data/library/bgm`：允许单一外置盘挂载软链 `data/`，严禁 `library/` 或 `bgm/` 软链逃逸。
-
-    返回 `(bgm_resolved, data_resolved, repo_resolved)`。
-    """
-    try:
-        repo_resolved = repo_root.resolve()
-    except (OSError, RuntimeError) as exc:
-        raise ValueError(f"仓库根目录解析失败: {exc}") from exc
-
-    # 允许操作者将唯一存储根 `<repo>/data` 软链到外置盘（匹配 paths.require_data_at），仅拦截自指循环与悬空/缺失
-    data_dir = repo_root / "data"
-    try:
-        data_resolved = data_dir.resolve()
-    except (OSError, RuntimeError) as exc:
-        raise ValueError(f"曲库路径解析失败（可能存在循环软链）: {raw}（{exc}）") from exc
-    if data_resolved == repo_resolved:
-        raise PermissionError(f"越界被拒（data 目录指向仓库根目录自身）: {raw}")
-    if not data_dir.is_dir():
-        raise FileNotFoundError("曲库目录不存在: data/library/bgm/")
-
-    library_path = data_resolved / "library"
-    if library_path.is_symlink():
-        try:
-            lib_link = library_path.resolve()
-        except (OSError, RuntimeError) as exc:
-            raise ValueError(f"曲库路径解析失败（可能存在循环软链）: {raw}（{exc}）") from exc
-        if lib_link == data_resolved or not lib_link.is_relative_to(data_resolved):
-            raise PermissionError(f"越界被拒（曲库父目录 library 软链逃逸 data 根）: {raw}")
-    if not library_path.is_dir():
-        raise FileNotFoundError("曲库目录不存在: data/library/bgm/")
-    try:
-        library_resolved = library_path.resolve()
-    except (OSError, RuntimeError) as exc:
-        raise ValueError(f"曲库路径解析失败（可能存在循环软链）: {raw}（{exc}）") from exc
-    if library_resolved == data_resolved or not library_resolved.is_relative_to(data_resolved):
-        raise PermissionError(f"越界被拒（曲库父目录 library resolve 后不在 data 根内）: {raw}")
-
-    bgm_path = library_resolved / "bgm"
-    if bgm_path.is_symlink():
-        try:
-            bgm_link = bgm_path.resolve()
-        except (OSError, RuntimeError) as exc:
-            raise ValueError(f"曲库路径解析失败（可能存在循环软链）: {raw}（{exc}）") from exc
-        if bgm_link == library_resolved or not bgm_link.is_relative_to(library_resolved):
-            raise PermissionError(f"越界被拒（曲库目录 bgm 软链逃逸 data/library/）: {raw}")
-    if not bgm_path.is_dir():
-        raise FileNotFoundError("曲库目录不存在: data/library/bgm/")
-    try:
-        bgm_resolved = bgm_path.resolve()
-    except (OSError, RuntimeError) as exc:
-        raise ValueError(f"曲库路径解析失败（可能存在循环软链）: {raw}（{exc}）") from exc
-    if (
-        bgm_resolved == library_resolved
-        or not bgm_resolved.is_relative_to(library_resolved)
-        or not bgm_resolved.is_relative_to(data_resolved)
-    ):
-        raise PermissionError(f"越界被拒（曲库目录 resolve 后不在 data/library/ 内）: {raw}")
-    return bgm_resolved, data_resolved, repo_resolved
-
-
-def _resolve_media_path(raw: str, area: str, ctx: Any) -> _ResolvedMedia:
-    """双端 resolve() 读域白名单校验（返回规范目标路径、允许根、模态、MIME 与展示路径）。"""
-    from pipeline.agent.tools import (
-        NO_EPISODE_MESSAGE,
-        PROJECT_VOLUME_ONLY_MESSAGE,
-        READ_DENY_BASENAMES,
-        READ_DENY_PARTS,
-        deny_dir_hit,
-    )
-
-    if area not in ALLOWED_AREAS:
-        raise ValueError(f"area 只能是 {sorted(ALLOWED_AREAS)}，收到: {area!r}")
-
-    if not raw:
-        raise ValueError("path 不能为空")
-    if "\x00" in raw or "\\" in raw or any(ord(ch) < 0x20 for ch in raw):
-        raise PermissionError(f"媒体路径包含非法字符: {raw!r}")
-    rel = Path(raw)
-    if rel.is_absolute() or ".." in rel.parts:
-        raise PermissionError(f"只允许相对路径且不含 ..: {raw}")
-
-    repo_resolved: Path | None = None
-    if area == "episode":
-        if ctx.episode_dir is None:
-            raise PermissionError(NO_EPISODE_MESSAGE)
-        if ctx.session_kind == "project":
-            raise PermissionError(PROJECT_VOLUME_ONLY_MESSAGE.format(tool="inspect_media"))
-        try:
-            root = Path(ctx.episode_dir).resolve()
-            target = (root / rel).resolve()
-        except (OSError, RuntimeError) as exc:
-            raise ValueError(f"媒体路径解析失败（可能存在循环软链）: {raw}（{exc}）") from exc
-        if target == root or not target.is_relative_to(root):
-            raise PermissionError(f"越界被拒（resolve 后不在期目录内）: {raw}")
-        allowed_suffixes = ALLOWED_MEDIA_SUFFIXES
-        display_path = rel.as_posix()
-    else:
-        root, data_resolved, repo_resolved = _validate_bgm_root(Path(ctx.base), raw)
-        try:
-            target = (root / rel).resolve()
-        except (OSError, RuntimeError) as exc:
-            raise ValueError(f"曲库路径解析失败（可能存在循环软链）: {raw}（{exc}）") from exc
-        if target == root or not target.is_relative_to(root) or not target.is_relative_to(data_resolved):
-            raise PermissionError(f"越界被拒（resolve 后不在 data/library/bgm/ 内）: {raw}")
-        allowed_suffixes = ALLOWED_AUDIO_SUFFIXES
-        display_path = f"data/library/bgm/{rel.as_posix()}"
-
-    for p in (rel, target):
-        sfx = p.suffix.casefold()
-        if sfx not in allowed_suffixes:
-            kind_desc = "音频" if area == "bgm" else "音视频"
-            raise PermissionError(f"只允许{kind_desc} {sorted(allowed_suffixes)}，拒看: {raw}")
-        hit = deny_dir_hit(p)
-        if hit:
-            raise PermissionError(
-                f"读域硬排除 {hit}/（{sorted(READ_DENY_PARTS)} 与 view_image/read_artifact 同一清单），拒看: {raw}"
-            )
-        if p.name in READ_DENY_BASENAMES or p.name.endswith(".log.jsonl"):
-            raise PermissionError(f"受限文件不可读: {raw}")
-
-    if not target.is_file():
-        raise FileNotFoundError(f"媒体文件不存在: {raw}")
-
-    final_sfx = target.suffix.casefold()
-    if final_sfx in ALLOWED_VIDEO_SUFFIXES:
-        return _ResolvedMedia(
-            target=target,
-            root=root,
-            repo_root=repo_resolved,
-            kind="video",
-            orig_mime=VIDEO_MIME_BY_SUFFIX[final_sfx],
-            display_path=display_path,
-        )
-    return _ResolvedMedia(
-        target=target,
-        root=root,
-        repo_root=repo_resolved,
-        kind="audio",
-        orig_mime=AUDIO_MIME_BY_SUFFIX[final_sfx],
-        display_path=display_path,
-    )
+def _compute_fingerprint(path: Path, area: str) -> tuple[str, int, str]:
+    """按读域计算文件新鲜度指纹：episode/bgm 走全量 sha256，raw 走毫秒级三段采样指纹。"""
+    if area == "raw":
+        fp, size = media_paths.fingerprint_raw_file(path, max_bytes=MAX_RAW_FILE_BYTES)
+        return fp, size, "raw_sample"
+    sha, size = media_paths.hash_file_bounded(path, max_bytes=MAX_FILE_BYTES)
+    return sha, size, "sha256"
 
 
 def inspect_media(args: dict[str, Any], ctx: Any) -> dict[str, Any]:
-    """`inspect_media` 工具实现：校验读域/格式/时长窗口，返回轻量元数据；媒体体在请求时纯投影。"""
+    """`inspect_media` 工具实现：校验读域/模型能力/格式/时长窗口，返回轻量元数据；媒体体在请求时纯投影。"""
     raw = str(args.get("path", "")).strip()
     area = str(args.get("area") or "episode").strip().lower()
-    resolved = _resolve_media_path(raw, area, ctx)
+    raw_overlay = args.get("timestamp_overlay")
+    if raw_overlay is None:
+        timestamp_overlay = True
+    elif isinstance(raw_overlay, bool):
+        timestamp_overlay = raw_overlay
+    else:
+        raise ValueError(f"timestamp_overlay 必须是布尔值，收到: {raw_overlay!r}")
 
-    # 先哈希校验再探测，并在探测后复核读域边界与 sha256，阻断探测窗口内的文件替换/篡改竞态
-    sha_before, size = _hash_file_bounded(resolved.target, max_bytes=MAX_FILE_BYTES)
+    resolved = media_paths.resolve_media_path(raw, area, ctx)
+
+    # D186 P0：能力校验前置到工具执行期，不支持时直接返回错误让模型当场回落 view_image，避免假成功后再硬杀整回合
+    llm_cfg = getattr(ctx, "llm_config", None)
+    llm_purpose = getattr(ctx, "llm_purpose", None)
+    if llm_cfg is not None:
+        coarse_decision = media_caps.check_media_capability(llm_cfg, llm_purpose, resolved.kind)
+        if not coarse_decision.supported:
+            raise PermissionError(coarse_decision.reason)
+
+    # 先校验指纹再探测，探测后复核读域边界与指纹，阻断探测窗口内的文件替换/篡改竞态
+    fp_before, size, fp_mode = _compute_fingerprint(resolved.target, area)
     probe = probe_media_file(resolved.target, resolved.kind)
 
-    resolved_after = _resolve_media_path(raw, area, ctx)
+    resolved_after = media_paths.resolve_media_path(raw, area, ctx)
     if resolved_after.target != resolved.target or resolved_after.root != resolved.root:
         raise ValueError(f"媒体文件在探测期间路径发生变化或被软链替换，已中止校验: {raw}")
-    sha_after, size_after = _hash_file_bounded(resolved_after.target, max_bytes=MAX_FILE_BYTES)
-    if sha_after != sha_before or size_after != size:
+    fp_after, size_after, _ = _compute_fingerprint(resolved_after.target, area)
+    if fp_after != fp_before or size_after != size:
         raise ValueError(f"媒体文件在探测期间内容发生变化，已中止校验: {raw}")
 
     window = plan_media_window(probe.duration_s, args.get("start"), args.get("duration"))
-    needs_clip = window.is_subwindow or (size > MAX_INLINE_BYTES)
+    must_transcode = resolved.orig_mime == "video/x-matroska"
+    needs_clip = window.is_subwindow or (size > MAX_INLINE_BYTES) or must_transcode
     wire_mime = "video/mp4" if (needs_clip and resolved.kind == "video") else resolved.orig_mime
 
+    if llm_cfg is not None:
+        fine_decision = media_caps.check_media_capability(
+            llm_cfg, llm_purpose, resolved.kind, mime_type=wire_mime
+        )
+        if not fine_decision.supported:
+            raise PermissionError(fine_decision.reason)
+
+    use_overlay = bool(timestamp_overlay and resolved.kind == "video" and needs_clip)
     out: dict[str, Any] = {
         "path": resolved.display_path,
         "area": area,
@@ -565,10 +411,11 @@ def inspect_media(args: dict[str, Any], ctx: Any) -> dict[str, Any]:
         "duration_s": window.duration_s,
         "end_s": window.end_s,
         "clipped": needs_clip,
+        "timestamp_overlay": use_overlay,
         "source_bytes": size,
         "has_audio": probe.has_audio,
         "note": (
-            "媒体附在本批工具结果之后的宿主消息里（仅本回合附，最多 2 段；"
+            "媒体附在紧邻本批工具结果之后的下一次推理（仅当前批附，最多 2 段 / 总预算 14 MB；"
             "仅原生多模态协议/模型可读，结果仅作自查辅助不替代机器门禁与人工终审）"
         ),
         OUTCOME_MEDIA_KEY: {
@@ -577,7 +424,8 @@ def inspect_media(args: dict[str, Any], ctx: Any) -> dict[str, Any]:
             "repo_root": str(resolved.repo_root) if resolved.repo_root is not None else "",
             "path": resolved.display_path,
             "area": area,
-            "sha256": sha_before,
+            "sha256": fp_before,
+            "fingerprint_mode": fp_mode,
             "kind": resolved.kind,
             "mime_type": wire_mime,
             "source_mime_type": resolved.orig_mime,
@@ -586,6 +434,7 @@ def inspect_media(args: dict[str, Any], ctx: Any) -> dict[str, Any]:
             "end_s": window.end_s,
             "source_duration_s": probe.duration_s,
             "needs_clip": needs_clip,
+            "timestamp_overlay": use_overlay,
         },
     }
     if probe.width is not None and probe.height is not None:
@@ -621,22 +470,31 @@ def build_clip_ffmpeg_cmd(
     start_s: float,
     duration_s: float,
     ffmpeg_exe: str | None = None,
+    timestamp_overlay: bool = False,
 ) -> list[str]:
-    """纯函数：构造确定性 `ffmpeg` 裁剪/限流转码命令（经 `pipeline.ffmpeg_env` 解析二进制）。"""
+    """纯函数：构造确定性 `ffmpeg` 裁剪/限流转码命令（可选左上角叠加原片绝对时间码）。"""
     exe = ffmpeg_exe or ffmpeg_env.ffmpeg_cmd_name(require_libass=False)
+    start_val = max(0.0, float(start_s))
     base = [
         exe,
         "-v",
         "error",
         "-y",
         "-ss",
-        f"{max(0.0, float(start_s)):.3f}",
+        f"{start_val:.3f}",
         "-i",
         str(src),
         "-t",
         f"{float(duration_s):.3f}",
     ]
     if kind == "video":
+        vf = "scale='min(1280,iw)':'min(720,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2"
+        if timestamp_overlay:
+            vf += (
+                f",drawtext=text='%{{pts\\:hms\\:{start_val:.3f}}}'"
+                ":x=10:y=10:fontsize=max(12\\,min(26\\,h/24))"
+                ":fontcolor=white:box=1:boxcolor=black@0.65:boxborderw=4"
+            )
         return [
             *base,
             "-map",
@@ -644,7 +502,7 @@ def build_clip_ffmpeg_cmd(
             "-map",
             "0:a?",
             "-vf",
-            "scale='min(1280,iw)':'min(720,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+            vf,
             "-c:v",
             "libx264",
             "-preset",
@@ -701,9 +559,14 @@ def _run_ffmpeg_clip_in_dir(
     duration_s: float,
     max_bytes: int,
     display_name: str,
-) -> tuple[bytes, str]:
+    timestamp_overlay: bool = False,
+) -> tuple[bytes, str, bool]:
     ext, out_mime = _clip_extension_for(kind, mime_type)
     out_path = tmp_dir / f"clip{ext}"
+    ffmpeg_exe = ffmpeg_env.ffmpeg_cmd_name(require_libass=False)
+    overlay_applied = bool(
+        timestamp_overlay and kind == "video" and media_paths.ffmpeg_has_drawtext(ffmpeg_exe)
+    )
     cmd = build_clip_ffmpeg_cmd(
         src,
         out_path,
@@ -711,6 +574,8 @@ def _run_ffmpeg_clip_in_dir(
         mime_type=out_mime,
         start_s=start_s,
         duration_s=duration_s,
+        ffmpeg_exe=ffmpeg_exe,
+        timestamp_overlay=overlay_applied,
     )
     try:
         proc = subprocess.run(
@@ -738,7 +603,7 @@ def _run_ffmpeg_clip_in_dir(
         raise ValueError(
             f"裁剪后媒体体积 {out_size} 字节超过单次传输上限 {max_bytes} 字节，请进一步缩短 duration"
         )
-    return out_path.read_bytes(), out_mime
+    return out_path.read_bytes(), out_mime, overlay_applied
 
 
 def clip_media_to_bytes(
@@ -749,10 +614,11 @@ def clip_media_to_bytes(
     start_s: float,
     duration_s: float,
     max_bytes: int = MAX_INLINE_BYTES,
+    timestamp_overlay: bool = False,
 ) -> tuple[bytes, str]:
     """在临时目录运行真实 `ffmpeg` 裁剪并校验体积上限，退出后确定性清理临时文件。"""
     with tempfile.TemporaryDirectory(prefix="ava-media-clip-") as tmp_dir:
-        return _run_ffmpeg_clip_in_dir(
+        out_bytes, out_mime, _ = _run_ffmpeg_clip_in_dir(
             src,
             Path(tmp_dir),
             kind=kind,
@@ -761,89 +627,145 @@ def clip_media_to_bytes(
             duration_s=duration_s,
             max_bytes=max_bytes,
             display_name=src.name,
+            timestamp_overlay=timestamp_overlay,
         )
-
-
-def _resolve_verified_ref_path(ref: dict[str, Any]) -> Path | None:
-    """复核媒体引用仍严格落在允许读域内，未在 inspect 与附媒之间被替换为软链或逃逸目录。"""
-    from pipeline.agent.tools import READ_DENY_BASENAMES, deny_dir_hit
-
-    abs_path = str(ref.get("abs_path") or "")
-    allowed_root_s = str(ref.get("allowed_root") or "")
-    area = str(ref.get("area") or "")
-    if not abs_path or not allowed_root_s or area not in ALLOWED_AREAS:
-        return None
-    try:
-        allowed_root = Path(allowed_root_s).resolve()
-        if area == "bgm":
-            repo_root_s = str(ref.get("repo_root") or "")
-            if not repo_root_s:
-                return None
-            bgm_root, _data_resolved, _repo_resolved = _validate_bgm_root(
-                Path(repo_root_s), str(ref.get("path") or abs_path)
-            )
-            if bgm_root != allowed_root:
-                return None
-        src_path = Path(abs_path)
-        if src_path.is_symlink():
-            return None
-        resolved_src = src_path.resolve()
-    except (OSError, RuntimeError, ValueError, PermissionError):
-        return None
-
-    if resolved_src != src_path:
-        return None
-    if resolved_src == allowed_root or not resolved_src.is_relative_to(allowed_root):
-        return None
-    allowed_suffixes = ALLOWED_AUDIO_SUFFIXES if area == "bgm" else ALLOWED_MEDIA_SUFFIXES
-    if resolved_src.suffix.casefold() not in allowed_suffixes:
-        return None
-    if deny_dir_hit(resolved_src) is not None:
-        return None
-    if resolved_src.name in READ_DENY_BASENAMES or resolved_src.name.endswith(".log.jsonl"):
-        return None
-    return resolved_src
+        return out_bytes, out_mime
 
 
 def is_media_ref_fresh(ref: dict[str, Any]) -> bool:
-    """校验历史媒体引用当前仍在允许读域内、未被软链替换且内容 `sha256` 未变。"""
-    sha = str(ref.get("sha256") or "")
-    if not sha:
+    """校验历史媒体引用当前仍在允许读域内、未被软链替换且内容指纹未变。"""
+    expected_fp = str(ref.get("sha256") or "")
+    area = str(ref.get("area") or "")
+    fp_mode = str(ref.get("fingerprint_mode") or ("raw_sample" if area == "raw" else "sha256"))
+    if not expected_fp:
         return False
-    verified = _resolve_verified_ref_path(ref)
+    verified = media_paths.resolve_verified_ref_path(ref)
     if verified is None:
         return False
     try:
-        sha_now, _ = _hash_file_bounded(verified, max_bytes=MAX_FILE_BYTES)
+        if fp_mode == "raw_sample":
+            fp_now, _ = media_paths.fingerprint_raw_file(verified, max_bytes=MAX_RAW_FILE_BYTES)
+        else:
+            fp_now, _ = media_paths.hash_file_bounded(verified, max_bytes=MAX_FILE_BYTES)
     except (OSError, RuntimeError, ValueError, PermissionError):
         return False
-    return sha_now == sha
+    return fp_now == expected_fp
 
 
-def _encode_media_ref(ref: dict[str, Any]) -> tuple[str, str, int] | None:
-    """零 TOCTOU 附媒编码：复核读域边界 + O_NOFOLLOW 打开 + 同批字节验 sha 后直读或隔离快照裁剪。
+def _put_cache(
+    key: tuple[str, str, float, float, str, bool],
+    val: tuple[str, str, int, bool],
+) -> tuple[str, str, int, bool]:
+    if len(_CACHE) >= _CACHE_MAX:
+        _CACHE.pop(next(iter(_CACHE)))
+    _CACHE[key] = val
+    return val
+
+
+def _encode_raw_media_ref(
+    verified_src: Path,
+    ref: dict[str, Any],
+    *,
+    expected_fp: str,
+    kind: str,
+    wire_mime: str,
+    start_s: float,
+    duration_s: float,
+    needs_clip: bool,
+    timestamp_overlay: bool,
+) -> tuple[str, str, int, bool] | None:
+    """原片库直读编码：毫秒级采样指纹验真 + 按需 seek 裁剪（零整集拷贝），裁剪后再复核指纹与边界。"""
+    try:
+        fp_before, size = media_paths.fingerprint_raw_file(verified_src, max_bytes=MAX_RAW_FILE_BYTES)
+    except (OSError, RuntimeError, ValueError, PermissionError):
+        return None
+    if fp_before != expected_fp:
+        return None
+
+    cache_key = (str(verified_src), expected_fp, start_s, duration_s, wire_mime, timestamp_overlay)
+    if cache_key in _CACHE:
+        return _CACHE[cache_key]
+
+    overlay_applied = False
+    if not needs_clip and size <= MAX_INLINE_BYTES:
+        try:
+            fd = media_paths.open_regular_fd(verified_src)
+        except (OSError, PermissionError):
+            return None
+        with os.fdopen(fd, "rb") as fh:
+            raw = fh.read(MAX_INLINE_BYTES + 1)
+        if not raw or len(raw) > MAX_INLINE_BYTES:
+            return None
+        out_bytes, out_mime = raw, wire_mime
+    else:
+        with tempfile.TemporaryDirectory(prefix="ava-media-clip-") as tmp_dir:
+            out_bytes, out_mime, overlay_applied = _run_ffmpeg_clip_in_dir(
+                verified_src,
+                Path(tmp_dir),
+                kind=kind,
+                mime_type=wire_mime,
+                start_s=start_s,
+                duration_s=duration_s,
+                max_bytes=MAX_INLINE_BYTES,
+                display_name=verified_src.name,
+                timestamp_overlay=timestamp_overlay,
+            )
+
+    verified_after = media_paths.resolve_verified_ref_path(ref)
+    if verified_after is None or verified_after != verified_src:
+        return None
+    try:
+        fp_after, _ = media_paths.fingerprint_raw_file(verified_after, max_bytes=MAX_RAW_FILE_BYTES)
+    except (OSError, RuntimeError, ValueError, PermissionError):
+        return None
+    if fp_after != expected_fp:
+        return None
+
+    b64 = base64.b64encode(out_bytes).decode("ascii")
+    return _put_cache(cache_key, (b64, out_mime, len(out_bytes), overlay_applied))
+
+
+def _encode_media_ref(ref: dict[str, Any]) -> tuple[str, str, int, bool] | None:
+    """附媒编码：复核读域边界 + 指纹/sha 验真后直读或隔离快照裁剪。
 
     文件消失、被软链替换或内容已变更返回 None（绝不发旧媒体或逃逸文件）；裁剪/体积超限显式抛异常。
     """
     sha = str(ref.get("sha256") or "")
+    area = str(ref.get("area") or "")
+    fp_mode = str(ref.get("fingerprint_mode") or ("raw_sample" if area == "raw" else "sha256"))
     kind = str(ref.get("kind") or "")
     wire_mime = str(ref.get("mime_type") or "")
     start_s = float(ref.get("start_s") or 0.0)
     duration_s = float(ref.get("duration_s") or 0.0)
     needs_clip = bool(ref.get("needs_clip"))
+    timestamp_overlay = bool(ref.get("timestamp_overlay"))
     if not sha or kind not in ("video", "audio") or not wire_mime:
         return None
 
-    verified_src = _resolve_verified_ref_path(ref)
+    verified_src = media_paths.resolve_verified_ref_path(ref)
     if verified_src is None:
         return None
 
+    if fp_mode == "raw_sample":
+        return _encode_raw_media_ref(
+            verified_src,
+            ref,
+            expected_fp=sha,
+            kind=kind,
+            wire_mime=wire_mime,
+            start_s=start_s,
+            duration_s=duration_s,
+            needs_clip=needs_clip,
+            timestamp_overlay=timestamp_overlay,
+        )
+
     try:
-        fd = _open_regular_fd(verified_src)
+        fd = media_paths.open_regular_fd(verified_src)
     except (OSError, PermissionError):
         return None
 
-    cache_key = (str(verified_src), sha, start_s, duration_s, wire_mime)
+    cache_key = (str(verified_src), sha, start_s, duration_s, wire_mime, timestamp_overlay)
+    overlay_applied = False
     with os.fdopen(fd, "rb") as fh:
         st = os.fstat(fh.fileno())
         if st.st_size <= 0 or st.st_size > MAX_FILE_BYTES:
@@ -888,7 +810,7 @@ def _encode_media_ref(ref: dict[str, Any]) -> tuple[str, str, int] | None:
                         snap_fh.write(chunk)
                 if copied <= 0 or h.hexdigest() != sha:
                     return None
-                out_bytes, out_mime = _run_ffmpeg_clip_in_dir(
+                out_bytes, out_mime, overlay_applied = _run_ffmpeg_clip_in_dir(
                     snap_path,
                     tmp_path,
                     kind=kind,
@@ -897,17 +819,15 @@ def _encode_media_ref(ref: dict[str, Any]) -> tuple[str, str, int] | None:
                     duration_s=duration_s,
                     max_bytes=MAX_INLINE_BYTES,
                     display_name=verified_src.name,
+                    timestamp_overlay=timestamp_overlay,
                 )
 
     b64 = base64.b64encode(out_bytes).decode("ascii")
-    if len(_CACHE) >= _CACHE_MAX:
-        _CACHE.pop(next(iter(_CACHE)))
-    _CACHE[cache_key] = (b64, out_mime, len(out_bytes))
-    return _CACHE[cache_key]
+    return _put_cache(cache_key, (b64, out_mime, len(out_bytes), overlay_applied))
 
 
 def _is_host_attachment_user_msg(msg: dict[str, Any]) -> bool:
-    """识别 `vision.attach_images` 或 `media.attach_media` 注入的宿主 user 消息，避免误判为新回合起点。"""
+    """识别 `vision.attach_images` 或 `media.attach_media` 注入的宿主 user 消息，避免误判批次边界。"""
     content = msg.get("content")
     if not isinstance(content, list) or not content:
         return False
@@ -918,49 +838,57 @@ def _is_host_attachment_user_msg(msg: dict[str, Any]) -> bool:
     return txt.startswith(_HOST_IMAGE_PREFIX) or txt.startswith(_HOST_MEDIA_PREFIX)
 
 
-def _turn_boundary(messages: list[Any]) -> int:
-    """本回合起点：最后一条真正的人类 user 消息（跳过收尾/排队/文件同步/宿主附图等内部消息）。"""
+def _is_trailing_internal_user_msg(msg: Any) -> bool:
+    """识别可尾随在最新工具批之后的宿主内部 user 消息（收尾/排队/文件同步/切换模型/宿主附图）。"""
     from pipeline.agent import compact, llm
 
-    for i in range(len(messages) - 1, -1, -1):
-        m = messages[i]
-        if (
-            isinstance(m, dict)
-            and m.get("role") == "user"
-            and llm.WRAPUP_KEY not in m
-            and llm.STEER_KEY not in m
-            and compact.FILE_SYNC_KEY not in m
-            and compact.MODEL_HANDOFF_KEY not in m
-            and not _is_host_attachment_user_msg(m)
-        ):
-            return i
-    return 0
+    if not isinstance(msg, dict) or msg.get("role") != "user":
+        return False
+    return (
+        llm.WRAPUP_KEY in msg
+        or llm.STEER_KEY in msg
+        or compact.FILE_SYNC_KEY in msg
+        or compact.MODEL_HANDOFF_KEY in msg
+        or _is_host_attachment_user_msg(msg)
+    )
 
 
-def _current_turn_ref_indices(messages: list[Any]) -> list[int]:
-    start = _turn_boundary(messages)
-    return [
-        i
-        for i in range(start, len(messages))
-        if isinstance(messages[i], dict)
-        and messages[i].get("role") == "tool"
-        and isinstance(messages[i].get(MEDIA_KEY), dict)
-    ]
+def active_media_indices(messages: list[Any]) -> list[int]:
+    """返回最新待消费工具批内的全部媒体 tool 消息索引（仅紧邻下一步挂载，不跨步重传）。"""
+    pos = len(messages) - 1
+    while pos >= 0 and _is_trailing_internal_user_msg(messages[pos]):
+        pos -= 1
+    if pos < 0 or not (isinstance(messages[pos], dict) and messages[pos].get("role") == "tool"):
+        return []
+
+    found: list[int] = []
+    while pos >= 0:
+        m = messages[pos]
+        if isinstance(m, dict) and m.get("role") == "tool":
+            if isinstance(m.get(MEDIA_KEY), dict):
+                found.append(pos)
+            pos -= 1
+        elif isinstance(m, dict) and _is_host_attachment_user_msg(m):
+            pos -= 1
+        else:
+            break
+    found.reverse()
+    return found
 
 
 def has_turn_media(messages: list[Any]) -> bool:
-    """当前回合是否存在待挂载的媒体引用（零磁盘 I/O）。"""
-    return bool(_current_turn_ref_indices(messages))
+    """当前待发请求是否存在紧邻工具批的待挂载媒体引用（零磁盘 I/O）。"""
+    return bool(active_media_indices(messages))
 
 
 def count_turn_media(messages: list[Any]) -> int:
-    """统计当前回合实际上网挂载的媒体段数（封顶 `MAX_MEDIA_PER_TURN`，零磁盘 I/O）。"""
-    return min(len(_current_turn_ref_indices(messages)), MAX_MEDIA_PER_TURN)
+    """统计当前待发请求实际挂载的媒体段数（封顶 `MAX_MEDIA_PER_TURN`，零磁盘 I/O）。"""
+    return min(len(active_media_indices(messages)), MAX_MEDIA_PER_TURN)
 
 
 def estimate_turn_media_tokens(messages: list[Any]) -> int:
-    """估算当前回合待挂载音视频的 token 预算（零磁盘 I/O，供上下文护栏计入）。"""
-    refs = _current_turn_ref_indices(messages)
+    """估算当前待发请求待挂载音视频的 token 预算（零磁盘 I/O，供上下文护栏计入）。"""
+    refs = active_media_indices(messages)
     if not refs:
         return 0
     kept = refs[-MAX_MEDIA_PER_TURN:]
@@ -981,8 +909,8 @@ def preflight_check_turn_media(
     *,
     error_cls: type[Exception] | None = None,
 ) -> None:
-    """发包与裁剪前的能力硬守卫：本回合所有保留媒体引用须先通过模型/协议能力核查。"""
-    refs = _current_turn_ref_indices(messages)
+    """发包与裁剪前的能力硬守卫：当前待挂载媒体引用须先通过模型/协议能力核查。"""
+    refs = active_media_indices(messages)
     if not refs:
         return
     for idx in refs[-MAX_MEDIA_PER_TURN:]:
@@ -1012,21 +940,22 @@ def attach_media(
     *,
     omitted_tool_call_ids: set[str] | None = None,
 ) -> list[Any]:
-    """请求时媒体纯投影。没有本回合媒体 → 原样返回同一个列表对象；绝不修改原 messages / session.jsonl。
+    """请求时媒体纯投影。无当前批待挂载媒体 → 原样返回同一个列表对象；绝不修改原 messages / session.jsonl。
 
-    行为对齐 `vision.attach_images`：
-    - 仅附本回合内最后 `MAX_MEDIA_PER_TURN`（2）段，且合计原始字节不超过 `MAX_TURN_INLINE_BYTES`（14 MB，优先保留最新段）；
-    - 在每批连续 `role:"tool"` 消息之后插入一条宿主 `role:"user"` 消息；
-    - 每段校验读域边界与 `sha256` 未变后再直读或隔离快照裁剪编码为 `media_inline` 部件。
+    行为：
+    - 仅附紧邻当前请求的最新工具批内最后 `MAX_MEDIA_PER_TURN`（2）段，且合计原始字节不超过 `MAX_TURN_INLINE_BYTES`（14 MB，优先保留最新段）；
+    - 同回合后续非媒体步骤绝不重复重传旧视频；
+    - 在该批连续 `role:"tool"` 消息之后插入一条宿主 `role:"user"` 消息；
+    - 每段校验读域边界与指纹未变后再编码为 `media_inline` 部件，裁窗视频附带原片绝对时间码映射说明。
     """
-    refs = _current_turn_ref_indices(messages)
+    refs = active_media_indices(messages)
     if not refs:
         return messages
     kept_indices = refs[-MAX_MEDIA_PER_TURN:]
     keep = set(kept_indices)
 
-    # 从最新到较早依次编码并扣减单回合总内联字节预算（优先保留最新媒体，低于 Gemini 20 MB 内联总顶棚）
-    encoded_by_idx: dict[int, tuple[str, str, int] | None] = {}
+    # 从最新到较早依次编码并扣减单批总内联字节预算（优先保留最新媒体，低于 Gemini 20 MB 内联总顶棚）
+    encoded_by_idx: dict[int, tuple[str, str, int, bool] | None] = {}
     budget_omitted: set[int] = set()
     used_turn_bytes = 0
     for idx in reversed(kept_indices):
@@ -1034,7 +963,7 @@ def attach_media(
         encoded_by_idx[idx] = enc
         if enc is None:
             continue
-        _b64, _wire_mime, raw_len = enc
+        _b64, _wire_mime, raw_len, _overlay = enc
         if used_turn_bytes + raw_len > MAX_TURN_INLINE_BYTES:
             budget_omitted.add(idx)
         else:
@@ -1059,7 +988,7 @@ def attach_media(
                 pending.append({
                     "type": "text",
                     "text": (
-                        f"{label}：本回合较早查看过的媒体，已省略（单回合最多附 {MAX_MEDIA_PER_TURN} 段）；"
+                        f"{label}：本批较早查看的媒体，已省略（单批最多附 {MAX_MEDIA_PER_TURN} 段）；"
                         "需要再看请重新调用 inspect_media"
                     ),
                 })
@@ -1076,24 +1005,29 @@ def attach_media(
                     pending.append({
                         "type": "text",
                         "text": (
-                            f"{label}：本回合较早查看过的媒体，已省略（本回合内联媒体总预算上限 "
+                            f"{label}：本批较早查看的媒体，已省略（单批内联媒体总预算上限 "
                             f"{_format_budget_bytes(MAX_TURN_INLINE_BYTES)}，已优先保留最新媒体）；"
                             "需要再看请缩短窗口或重新调用 inspect_media"
                         ),
                     })
                 else:
-                    b64, wire_mime, raw_len = enc
+                    b64, wire_mime, raw_len, overlay_applied = enc
                     kind = str(ref.get("kind") or "")
                     kind_zh = "视频" if kind == "video" else "音频"
                     start_s = float(ref.get("start_s") or 0.0)
                     dur_s = float(ref.get("duration_s") or 0.0)
                     end_s = float(ref.get("end_s") or (start_s + dur_s))
                     kb = max(1, round(raw_len / 1024))
+                    tc_note = ""
+                    if start_s > 1e-6:
+                        tc_note = f"，片段第 t 秒对应原片 {start_s:.2f}+t 秒"
+                    if overlay_applied:
+                        tc_note += "，左上角已叠加原片时间码"
                     pending.append({
                         "type": "text",
                         "text": (
-                            f"{label}（{kind_zh}，窗口 {start_s:.2f}s–{end_s:.2f}s，"
-                            f"时长 {dur_s:.2f}s，{wire_mime}，约 {kb} KB）："
+                            f"{label}（{kind_zh}，原片窗口 {start_s:.2f}s–{end_s:.2f}s，"
+                            f"时长 {dur_s:.2f}s{tc_note}，{wire_mime}，约 {kb} KB）："
                         ),
                     })
                     pending.append({
