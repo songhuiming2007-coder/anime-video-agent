@@ -859,6 +859,26 @@ class PolicyResult:
         }
 
 
+def is_base_sync_merge_commit(event: dict, *, base_ref: str = "main") -> bool:
+    """判断 GitHub PR timeline 的 `committed` 事件是否为纯基线同步合入提交（不计入云端返修轮次）。
+
+    仅接受真实多父提交（len(parents) >= 2）且消息前缀严格匹配 base_ref 合并格式，
+    防止单父普通修复 commit 伪造提交消息逃逸 3 轮熔断计数。
+    """
+    if not isinstance(event, dict):
+        return False
+    parents = event.get("parents")
+    if not isinstance(parents, list) or len(parents) < 2:
+        return False
+    ref = (base_ref or "main").strip()
+    if not ref:
+        return False
+    first_line = str(event.get("message") or "").strip().splitlines()[0] if str(event.get("message") or "").strip() else ""
+    return first_line.startswith(f"Merge branch '{ref}'") or first_line.startswith(
+        f"Merge remote-tracking branch 'origin/{ref}'"
+    )
+
+
 def evaluate_pr_policy(
     *,
     changed_files: Iterable[str],

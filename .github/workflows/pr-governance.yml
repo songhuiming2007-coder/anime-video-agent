@@ -99,6 +99,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
+          import importlib.util
           import json
           import os
           import subprocess
@@ -106,12 +107,30 @@ jobs:
           from datetime import datetime
           from pathlib import Path
 
+          gov_spec = importlib.util.spec_from_file_location("gov_script", "/tmp/gov_script.py")
+          assert gov_spec is not None and gov_spec.loader is not None
+          gov_mod = importlib.util.module_from_spec(gov_spec)
+          sys.modules["gov_script"] = gov_mod
+          gov_spec.loader.exec_module(gov_mod)
+
+          def _is_base_sync_fallback(ev: dict, *, base_ref: str = "main") -> bool:
+              parents = ev.get("parents")
+              if not isinstance(parents, list) or len(parents) < 2:
+                  return False
+              first_line = (str(ev.get("message") or "").strip().splitlines() or [""])[0]
+              return first_line.startswith(f"Merge branch '{base_ref}'") or first_line.startswith(
+                  f"Merge remote-tracking branch 'origin/{base_ref}'"
+              )
+
+          is_base_sync = getattr(gov_mod, "is_base_sync_merge_commit", _is_base_sync_fallback)
+
           Path("/tmp/pr_body.md").write_text(os.environ.get("PR_BODY", ""), encoding="utf-8")
           labels = json.loads(os.environ.get("PR_LABELS_JSON", "[]") or "[]")
           Path("/tmp/pr_labels.txt").write_text(",".join(labels), encoding="utf-8")
 
           repo = os.environ["REPO"]
           pr = os.environ["PR_NUMBER"]
+          base_ref = os.environ.get("PR_BASE_REF", "main") or "main"
           created_raw = os.environ.get("PR_CREATED_AT", "")
 
           def gh_json(endpoint: str) -> tuple[list, bool]:
@@ -171,6 +190,8 @@ jobs:
                   if t and (first_feedback_ts is None or t < first_feedback_ts):
                       first_feedback_ts = t
               elif etype == "committed":
+                  if is_base_sync(ev, base_ref=base_ref):
+                      continue
                   cdate = str(((ev.get("committer") or {}).get("date") or (ev.get("author") or {}).get("date") or ""))
                   t = parse_ts(cdate)
                   if t:

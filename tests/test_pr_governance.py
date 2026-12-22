@@ -752,3 +752,29 @@ def test_codeowners_matches_t2_t3_patterns_without_global_wildcard() -> None:
         if _to_codeowner_pattern(pat) not in entries
     ]
     assert not missing, f".github/CODEOWNERS 漏锁以下 T2/T3 路径（与 pr_governance.py 漂移）：{missing}"
+
+
+def test_is_base_sync_merge_commit_and_workflow_wiring() -> None:
+    # 1. 真实双父 main 同步提交不计入云端返修轮次
+    assert gov.is_base_sync_merge_commit({
+        "parents": [{"sha": "a1"}, {"sha": "b2"}],
+        "message": "Merge remote-tracking branch 'origin/main' into cloud/issue-9-foo",
+    }) is True
+    assert gov.is_base_sync_merge_commit({
+        "parents": [{"sha": "a1"}, {"sha": "b2"}],
+        "message": "Merge branch 'main' into cloud/issue-9-foo",
+    }) is True
+
+    # 2. 单父普通提交即使伪造 Merge 消息也绝不可逃逸轮次计数；合并非 base 分支也不可豁免
+    assert gov.is_base_sync_merge_commit({
+        "parents": [{"sha": "a1"}],
+        "message": "Merge branch 'main' into cloud/issue-9-foo",
+    }) is False
+    assert gov.is_base_sync_merge_commit({
+        "parents": [{"sha": "a1"}, {"sha": "b2"}],
+        "message": "Merge branch 'feature/other' into cloud/issue-9-foo",
+    }) is False
+
+    # 3. 静态锁定 pr-governance.yml 已接线调用 is_base_sync_merge_commit
+    wf_raw = (REPO_ROOT / ".github" / "workflows" / "pr-governance.yml").read_text(encoding="utf-8")
+    assert "is_base_sync_merge_commit" in wf_raw
