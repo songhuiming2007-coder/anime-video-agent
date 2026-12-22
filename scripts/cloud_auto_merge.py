@@ -50,7 +50,7 @@ AUTO_MERGE_BLOCKING_LABELS: frozenset[str] = frozenset({
 SYNC_MAIN_MARKER_RE = re.compile(
     r"<!--\s*ava-cloud-sync-main\s+sha=([0-9a-fA-F]{7,40})\s+count=(\d+)\s*-->"
 )
-MAX_SYNC_MAIN_NUDGES = 2
+MAX_SYNC_MAIN_NUDGES = 5
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 
 
