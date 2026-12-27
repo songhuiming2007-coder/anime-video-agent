@@ -626,43 +626,49 @@ SUMMARIZER_INSTRUCTION = """你在为一段长对话做上下文压缩：下面�
 - 只写区间里真实出现过的内容；不评价、不建议、不寒暄。"""
 
 
-def facts_disk_anchor(target_dir: Path | str | None) -> str | None:
-    """D106：若目标目录磁盘存在 `facts.jsonl`，返回确定性的条目分级计数锚点，防压缩摘要脱离事实库。"""
-    if target_dir is None:
-        return None
-    fp = Path(target_dir) / "facts.jsonl"
-    if not fp.is_file():
-        return None
-    try:
-        lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return None
-    counts = {"一手": 0, "二手": 0, "待核": 0, "未核实": 0, "其他": 0}
-    total = 0
-    for line in lines:
-        s = line.strip()
-        if not s:
-            continue
-        try:
-            obj = json.loads(s)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(obj, dict):
-            continue
-        total += 1
-        lvl = str(obj.get("level") or "")
-        if lvl in counts:
-            counts[lvl] += 1
-        else:
-            counts["其他"] += 1
-    if total == 0:
-        return None
-    breakdown = " / ".join(f"{k} {v}" for k, v in counts.items() if v > 0)
-    detail = f"（{breakdown}）" if breakdown else ""
-    return (
-        f"[磁盘事实库锚点] facts.jsonl 现存 {total} 条{detail}；"
-        "具体事实与编号以磁盘 facts.jsonl 为准，复核请调 read_artifact(path='facts.jsonl', query=...)，勿凭摘要补编。"
-    )
+def facts_disk_anchor(
+    target_dir: Path | str | None,
+    *,
+    sources_dir: Path | str | None = None,
+    sources_area: str = "episode",
+) -> str | None:
+    """D106：返回磁盘 `facts.jsonl` 与未关闭 `sources.jsonl` 的确定性计数锚点，防压缩摘要脱离磁盘事实与调研边界。"""
+    from pipeline import sources as sources_mod
+
+    anchors: list[str] = []
+    if target_dir is not None:
+        fp = Path(target_dir) / "facts.jsonl"
+        if fp.is_file():
+            try:
+                lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                lines = []
+            counts = {"一手": 0, "二手": 0, "待核": 0, "未核实": 0, "其他": 0}
+            total = 0
+            for line in lines:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    obj = json.loads(s)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                total += 1
+                lvl = str(obj.get("level") or "")
+                counts[lvl if lvl in counts else "其他"] += 1
+            if total > 0:
+                breakdown = " / ".join(f"{k} {v}" for k, v in counts.items() if v > 0)
+                detail = f"（{breakdown}）" if breakdown else ""
+                anchors.append(
+                    f"[磁盘事实库锚点] facts.jsonl 现存 {total} 条{detail}；"
+                    "具体事实与编号以磁盘 facts.jsonl 为准，复核请调 read_artifact(path='facts.jsonl', query=...)，勿凭摘要补编。"
+                )
+    src_anchor = sources_mod.disk_anchor(sources_dir if sources_dir is not None else target_dir, area=sources_area)
+    if src_anchor:
+        anchors.append(src_anchor)
+    return "\n".join(anchors) if anchors else None
 
 
 def render_transcript(

@@ -5,7 +5,7 @@ import { contextText, tokensText, type ContextReading, type ConvRow, type ToolRo
 import type { ActiveToolInfo, ConvActivity } from "./convFrames";
 import { stringifyLossless } from "./losslessJson";
 
-/** 工具名 → 中文类别词。20 个名字与 config/agent/tools.json 逐一核对；未登记的原样显示 */
+/** 工具名 → 中文类别词。21 个名字与 config/agent/tools.json 逐一核对；未登记的原样显示 */
 export const TOOL_CATEGORY: Readonly<Record<string, string>> = {
   bash: "终端",
   read_artifact: "读取",
@@ -18,6 +18,7 @@ export const TOOL_CATEGORY: Readonly<Record<string, string>> = {
   write_memory: "写入",
   cover_edit: "写入",
   fact_add: "写入",
+  source_track: "调研",
   create_episode: "立项",
   run_pipeline: "流水线",
   web_search: "搜索",
@@ -213,7 +214,7 @@ export interface CompactPreview {
 }
 
 const TAIL_PREVIEW_TOOLS = new Set(["bash", "run_pipeline"]);
-const HEAD_PREVIEW_TOOLS = new Set(["write_episode_file", "write_note", "fact_add"]);
+const HEAD_PREVIEW_TOOLS = new Set(["write_episode_file", "write_note", "fact_add", "source_track"]);
 const SEARCH_PREVIEW_TOOLS = new Set(["web_search", "search_notes"]);
 const OMIT_HEAD_LINE_RE = /^…（省略前 \d+ 行）$/;
 const TRUNC_START_RE = /^…（省略前 \d+ 行）|^…/;

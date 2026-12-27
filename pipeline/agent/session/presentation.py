@@ -379,6 +379,18 @@ def tool_summary(
             summary = f"entries={type(entries).__name__}"
         else:
             summary = json.dumps(args, ensure_ascii=False)[:60] if args else ""
+    elif name == "source_track":
+        act = str(args.get("action") or "").strip()
+        if act == "record" and isinstance(args.get("entries"), list):
+            summary = f"record · {len(args['entries'])} 源"
+        elif act == "diff_serial":
+            cur = args.get("current_items")
+            n_cur = len(cur) if isinstance(cur, list) else 0
+            u = _short_piece(str(args.get("url") or ""), 48)
+            summary = f"diff_serial · {n_cur} 篇" + (f" · {u}" if u else "")
+        else:
+            u = _short_piece(str(args.get("url") or ""), 48)
+            summary = " · ".join(p for p in (act, u) if p)
     elif name == "acquire_propose":
         raw_cands = args.get("candidates")
         items = [c for c in raw_cands if isinstance(c, dict)] if isinstance(raw_cands, list) else []
@@ -922,11 +934,15 @@ def tool_result_preview(
         raw_entries = safe_args.get("entries") if isinstance(safe_args.get("entries"), list) else []
         if items:
             ok_items = [x for x in items if isinstance(x, dict) and x.get("ok") is True]
+            dup_items = [x for x in ok_items if x.get("duplicate") is True]
+            new_items = [x for x in ok_items if x.get("duplicate") is not True]
             fail_items = [x for x in items if isinstance(x, dict) and x.get("ok") is False]
-            exact_cnt = sum(1 for x in ok_items if x.get("match") == "exact")
+            exact_cnt = sum(1 for x in new_items if x.get("match") == "exact")
             meta_parts: list[str] = []
-            if ok_items:
-                meta_parts.append(f"写入 {len(ok_items)} 条" + (f"（逐字命中 {exact_cnt}）" if exact_cnt else ""))
+            if new_items:
+                meta_parts.append(f"写入 {len(new_items)} 条" + (f"（逐字命中 {exact_cnt}）" if exact_cnt else ""))
+            if dup_items:
+                meta_parts.append(f"去重跳过 {len(dup_items)} 条")
             if fail_items:
                 meta_parts.append(f"失败 {len(fail_items)} 条")
             meta = " · ".join(meta_parts) if meta_parts else None
@@ -946,6 +962,31 @@ def tool_result_preview(
                 cl = clean(entry_arg.get("claim") or x.get("claim") or "").strip()
                 lines.append(" · ".join(p for p in (fid, lvl, m_tag, cl[:80]) if p))
             preview = _clip_preview("\n".join(x for x in lines if x), keep="start")
+    elif name == "source_track":
+        act = str(safe_args.get("action") or "").strip()
+        if act == "record" and isinstance(res.get("results"), list):
+            items = [x for x in res["results"] if isinstance(x, dict)]
+            ok_n = sum(1 for x in items if x.get("ok") is True)
+            fail_n = sum(1 for x in items if x.get("ok") is False)
+            meta = f"登记 {ok_n} 源" + (f" · 失败 {fail_n}" if fail_n else "")
+            preview = _clip_preview(
+                "\n".join(
+                    f"{x.get('id', '?')} · {x.get('kind', '')} · {x.get('url', '')}"
+                    if x.get("ok") else f"✗ {clean(x.get('error') or '失败')[:80]}"
+                    for x in items
+                ),
+                keep="start",
+            )
+        elif act == "diff_serial":
+            nc = res.get("new_count")
+            tc = res.get("total_current")
+            meta = f"新增 {nc} / 共 {tc} 篇" if isinstance(nc, int) and isinstance(tc, int) else "已比对"
+            ni = res.get("new_items") if isinstance(res.get("new_items"), list) else []
+            preview = _clip_preview("\n".join(str(x) for x in ni[:20]), keep="start")
+        elif act == "mark_seen":
+            meta = f"推进水位 +{res.get('added', 0)}（累计 {res.get('seen_count', 0)} 篇）"
+        elif act == "resolve":
+            meta = f"{res.get('id', '')} → {res.get('status', '')}".strip()
     elif name == "acquire_propose":
         added = res.get("added")
         skipped = res.get("skipped")

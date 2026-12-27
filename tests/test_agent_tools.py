@@ -456,6 +456,7 @@ SPEC_TOOLS = [
     "view_image",
     "inspect_media",
     "fact_add",
+    "source_track",
     "create_episode",
 ]
 

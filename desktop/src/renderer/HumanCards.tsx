@@ -55,6 +55,7 @@ export const TOOL_TITLES: Readonly<Record<string, string>> = {
   acquire_propose: "素材获取方案",
   cover_edit: "编辑封面",
   fact_add: "写入事实库",
+  source_track: "登记调研覆盖",
   create_episode: "新建一期（带入当前选题对话）",
   browser: "浏览器操作",
   chrome: "浏览器操作",

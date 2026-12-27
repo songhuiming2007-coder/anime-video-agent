@@ -238,6 +238,49 @@ class TestTool:
         _tool_fact_add(args, ToolContext(episode_dir=proj, project_dir=proj, session_kind="project", root=root))
         assert len(facts.load(proj)) == 1 and len(facts.load(vol)) == 1
 
+    def test_卷会话可显式target_project跨卷写企划库_独立期拒绝(self, root, vol):
+        from pipeline.agent.tools import ToolContext, _tool_fact_add
+
+        proj = vol.parent
+        args = {
+            "target": "project",
+            "entries": [E("跨卷访谈事实", URL["note17"], "当時、自分は全部、感覚だけで曲を作っていた。")],
+        }
+        out = _tool_fact_add(args, ToolContext(episode_dir=vol, project_dir=proj, session_kind="volume", root=root, session_id="v1"))
+        assert out["scope"] == "project"
+        assert len(facts.load(proj)) == 1 and len(facts.load(vol)) == 0
+        assert facts.load(proj)[0]["claim"] == "跨卷访谈事实"
+
+        # 独立单期没有 project_dir，显式 target=project 必须诚实拒绝
+        with pytest.raises(ValueError, match="不属于任何企划"):
+            _tool_fact_add(args, ToolContext(episode_dir=vol, project_dir=None, session_kind="episode", root=root))
+
+        # 非法 target 拒绝
+        with pytest.raises(ValueError, match="target"):
+            _tool_fact_add({"target": "global", "entries": args["entries"]}, ToolContext(episode_dir=vol, root=root))
+
+    def test_重复事实去重跳过_但抄错重抄逐字仍放行(self, root, vol):
+        # 1. 首次 exact 写入 F001
+        e1 = E("早年靠感觉作曲", URL["note17"], "当時、自分は全部、感覚だけで曲を作っていた。")
+        r1 = facts.add([e1], target=vol, sid="s1", root=root)
+        assert r1["results"][0]["id"] == "F001" and not r1["results"][0].get("duplicate")
+
+        # 2. 同 URL + 同 claim 再次提交（即使 URL 带尾斜杠/fragment 差异）→ 跳过，不分配 F002
+        e_dup = E("早年靠感觉作曲", URL["note17"] + "#sec", "当時、自分は全部、感覚だけで曲を作っていた。")
+        r2 = facts.add([e_dup], target=vol, sid="s2", root=root)
+        assert r2["results"][0]["duplicate"] is True
+        assert r2["results"][0]["id"] == "F001"
+        assert len(facts.load(vol)) == 1
+
+        # 3. 先写一条标点抄错（approx）→ 再提交逐字重抄（exact）必须放行，不误吞修正
+        e_bad = E("靠感觉写的歌", URL["note17"], "当時自分は全部感覚だけで曲を作っていた")
+        r_bad = facts.add([e_bad], target=vol, sid="s3", root=root)
+        assert r_bad["results"][0]["match"] == "approx"
+        e_fix = E("靠感觉写的歌", URL["note17"], "当時、自分は全部、感覚だけで曲を作っていた。")
+        r_fix = facts.add([e_fix], target=vol, sid="s4", root=root)
+        assert r_fix["results"][0]["match"] == "exact" and not r_fix["results"][0].get("duplicate")
+        assert len(facts.load(vol)) == 3
+
     def test_没有期目录的会话拒绝(self, root):
         from pipeline.agent.tools import NO_EPISODE_MESSAGE, ToolContext, _tool_fact_add
 

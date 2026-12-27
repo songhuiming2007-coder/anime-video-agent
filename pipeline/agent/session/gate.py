@@ -19,7 +19,7 @@ def proposed_urls(args: dict[str, Any]) -> list[str]:
 # 其余期文件）与记忆日志的 before/after；browser 用独立 profile。未登记的新工具照旧按 side_effect fail-closed
 AUTO_APPROVED_TOOLS = frozenset(
     {"write_episode_file", "write_note", "write_memory", "cover_edit", "acquire_propose", "browser",
-     "fact_add"}  # D99：写的是本卷事实库（锁内追加、可人工核查），拒写由校验本身完成
+     "fact_add", "source_track"}  # D99：事实库与调研覆盖台账（锁内写、可人工核查），拒写由校验本身完成
 )
 
 # ADR-0030 决策 2（修订）：run_pipeline 只有这些 cloud 子命令弹卡——开机 / 跑任务花钱，down / 清理销毁云端东西；
