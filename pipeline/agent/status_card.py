@@ -177,7 +177,7 @@ def build_status_card(
     except Exception:
         pass
     from pipeline import sources as sources_mod
-    if src_line := sources_mod.status_card_line(project_dir if project_dir is not None else d, area="project" if project_dir is not None else "episode"):
+    if src_line := sources_mod.status_card_line(project_dir if project_dir is not None else d, area="project" if project_dir is not None else "episode", max_chars=max(0, 400 - len(card) - 1)):
         card = card + "\n" + src_line
     card = scrub_restricted(card)
     return card

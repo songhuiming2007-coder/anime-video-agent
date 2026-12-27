@@ -215,11 +215,31 @@ def add(raw_entries: list[Any], *, target: Path, sid: str | None, root: Path | N
                 check = _verify(e["url"], e["excerpts"], root, fetcher=fetcher)
                 dup = _dup_match(entries, e, check["match"])
                 if dup is not None:
+                    old_match = str((dup.get("check") or {}).get("match") or "none")
+                    if (
+                        dup.get("level_by") != "human"
+                        and _RANK.get(check["match"], 2) < _RANK.get(old_match, 2)
+                    ):
+                        dup["check"] = check
+                        dup["level"] = _level_for(e["proposed_level"], check["match"])
+                        dup["level_by"] = "system"
+                        dup["proposed_level"] = e["proposed_level"]
+                        dup["ts"] = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+                        dup["sid"] = sid
+                        results.append({
+                            "ok": True,
+                            "id": dup["id"],
+                            "level": dup["level"],
+                            "match": check["match"],
+                            "updated": True,
+                            "hint": f"已用更强核验结果刷新已有条目 {dup['id']}：" + _hint(dup),
+                        })
+                        continue
                     results.append({
                         "ok": True,
                         "id": dup["id"],
                         "level": dup["level"],
-                        "match": (dup.get("check") or {}).get("match", "none"),
+                        "match": old_match,
                         "duplicate": True,
                         "hint": f"与已有条目 {dup['id']}（{dup['level']}）重复，已跳过追加",
                     })

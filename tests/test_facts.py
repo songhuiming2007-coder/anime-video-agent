@@ -281,6 +281,21 @@ class TestTool:
         assert r_fix["results"][0]["match"] == "exact" and not r_fix["results"][0].get("duplicate")
         assert len(facts.load(vol)) == 3
 
+        # 4. 同摘录最初因缺留档落「未核实（none）」，补齐留档后重新 fact_add → 原地刷新为待核（exact）不留死未核实
+        late_url = "https://example.com/late-archive"
+        late_ex = "这是后来才补抓到的原始访谈句子。"
+        e_late = E("补抓后可核验的事实", late_url, late_ex)
+        r_miss = facts.add([e_late], target=vol, sid="s5", root=root, fetcher=lambda _u: "403 Forbidden")
+        assert r_miss["results"][0]["id"] == "F004" and r_miss["results"][0]["level"] == "未核实"
+        fetch_log.record(kind="fetch", url=late_url, final_url=late_url, text=late_ex, sid="s6", root=root)
+        r_refresh = facts.add([e_late], target=vol, sid="s6", root=root)
+        assert r_refresh["results"][0]["id"] == "F004"
+        assert r_refresh["results"][0]["updated"] is True
+        assert r_refresh["results"][0]["level"] == "待核"
+        assert r_refresh["results"][0]["match"] == "exact"
+        assert len(facts.load(vol)) == 4
+        assert facts.load(vol)[-1]["level"] == "待核"
+
     def test_没有期目录的会话拒绝(self, root):
         from pipeline.agent.tools import NO_EPISODE_MESSAGE, ToolContext, _tool_fact_add
 

@@ -640,7 +640,12 @@ class SessionContextOps:
         facts_dir = host.project_dir if host.session_kind == "project" else ep_for_pin
         src_dir = host.project_dir if host.project_dir is not None else ep_for_pin
         src_area = "project" if host.project_dir is not None else "episode"
-        facts_anchor = cp.facts_disk_anchor(facts_dir, sources_dir=src_dir, sources_area=src_area)
+        facts_anchor = cp.facts_disk_anchor(
+            facts_dir,
+            project_facts_dir=host.project_dir if host.session_kind == "volume" else None,
+            sources_dir=src_dir,
+            sources_area=src_area,
+        )
         request, input_hits = cp.build_summary_request(
             summary_region,
             status_card=status_card,
