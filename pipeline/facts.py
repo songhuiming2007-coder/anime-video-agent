@@ -169,9 +169,27 @@ def _validate(raw: Any) -> dict[str, Any]:
             "proposed_level": proposed, "topic": str(raw.get("topic") or "").strip()}
 
 
+def _dup_match(entries: list[dict[str, Any]], candidate: dict[str, Any], new_match: str) -> dict[str, Any] | None:
+    """判定待写入条目是否与已有条目重复：防连载重扫与重复调用污染事实库，同时放行「标点抄错→逐字重抄」修正。"""
+    c_url = fetch_log.norm_url(candidate["url"]) if candidate["url"] else ""
+    c_claim = norm_exact(candidate["claim"])
+    c_ex = tuple(norm_exact(x) for x in candidate["excerpts"])
+    for old in entries:
+        o_url = fetch_log.norm_url(str(old.get("url") or "")) if old.get("url") else ""
+        if o_url != c_url or norm_exact(str(old.get("claim") or "")) != c_claim:
+            continue
+        o_match = str((old.get("check") or {}).get("match") or "none")
+        o_ex = tuple(norm_exact(str(x)) for x in (old.get("excerpts") or []))
+        if c_url and o_match == "exact" and _RANK.get(o_match, 2) <= _RANK.get(new_match, 2):
+            return old
+        if o_ex == c_ex:
+            return old
+    return None
+
+
 def add(raw_entries: list[Any], *, target: Path, sid: str | None, root: Path | None = None,
         fetcher: Callable[[str], str | None] | None = None) -> dict[str, Any]:
-    """校验并追加事实条目；逐条回执。整批在 facts.lock 内完成（编号不撞）。
+    """校验并追加事实条目；逐条回执。整批在 facts.lock 内完成（编号不撞、重复自动跳过）。
 
     出处 URL 没有留档时由系统当场抓（D136，fetcher 缺省用 `pipeline.agent.fetch.system_fetcher`）。
     """
@@ -195,6 +213,37 @@ def add(raw_entries: list[Any], *, target: Path, sid: str | None, root: Path | N
                     results.append({"ok": False, "error": str(exc)})
                     continue
                 check = _verify(e["url"], e["excerpts"], root, fetcher=fetcher)
+                dup = _dup_match(entries, e, check["match"])
+                if dup is not None:
+                    old_match = str((dup.get("check") or {}).get("match") or "none")
+                    if (
+                        dup.get("level_by") != "human"
+                        and _RANK.get(check["match"], 2) < _RANK.get(old_match, 2)
+                    ):
+                        dup["check"] = check
+                        dup["level"] = _level_for(e["proposed_level"], check["match"])
+                        dup["level_by"] = "system"
+                        dup["proposed_level"] = e["proposed_level"]
+                        dup["ts"] = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+                        dup["sid"] = sid
+                        results.append({
+                            "ok": True,
+                            "id": dup["id"],
+                            "level": dup["level"],
+                            "match": check["match"],
+                            "updated": True,
+                            "hint": f"已用更强核验结果刷新已有条目 {dup['id']}：" + _hint(dup),
+                        })
+                        continue
+                    results.append({
+                        "ok": True,
+                        "id": dup["id"],
+                        "level": dup["level"],
+                        "match": old_match,
+                        "duplicate": True,
+                        "hint": f"与已有条目 {dup['id']}（{dup['level']}）重复，已跳过追加",
+                    })
+                    continue
                 n += 1
                 entry = {"id": f"F{n:03d}", **e, "level": _level_for(e["proposed_level"], check["match"]),
                          "level_by": "system", "check": check,

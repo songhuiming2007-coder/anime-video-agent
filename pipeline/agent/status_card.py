@@ -176,10 +176,10 @@ def build_status_card(
             card = card + "\n" + "\n".join(guidance_lines)
     except Exception:
         pass
-
-    # 返回前对整串做一次 RESTRICTED_EGRESS_PATTERNS 清洗（casefold 判定，命中替换为 [已脱敏]）
+    from pipeline import sources as sources_mod
+    if src_line := sources_mod.status_card_line(project_dir if project_dir is not None else d, area="project" if project_dir is not None else "episode", max_chars=max(0, 400 - len(card) - 1)):
+        card = card + "\n" + src_line
     card = scrub_restricted(card)
-
     return card
 
 
@@ -215,12 +215,12 @@ def build_project_card(project_dir: Path | str) -> str:
         hints = project_mod.members_vs_table(pdir, doc)
         if hints:
             lines.append("提示: " + "；".join(hints))
-    # D81 §9.3 ⑦：上次 `crosscheck --write` 的汇总（没写过报告则不显示）
-    from pipeline import crosscheck
-
+    from pipeline import crosscheck, sources as sources_mod
     last = crosscheck.read_summary(pdir)
     if last is not None:
         lines.append(f"上次跨卷检查: {last}")
+    if src_line := sources_mod.status_card_line(pdir, area="project"):
+        lines.append(src_line)
     lines.append("企划会话只做规划、跨卷审查与总装；卷级工序到卷的会话里跑")
     return scrub_restricted("\n".join(lines))
 

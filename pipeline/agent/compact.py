@@ -626,8 +626,7 @@ SUMMARIZER_INSTRUCTION = """你在为一段长对话做上下文压缩：下面�
 - 只写区间里真实出现过的内容；不评价、不建议、不寒暄。"""
 
 
-def facts_disk_anchor(target_dir: Path | str | None) -> str | None:
-    """D106：若目标目录磁盘存在 `facts.jsonl`，返回确定性的条目分级计数锚点，防压缩摘要脱离事实库。"""
+def _single_facts_anchor(target_dir: Path | str | None, *, label: str, area: str | None) -> str | None:
     if target_dir is None:
         return None
     fp = Path(target_dir) / "facts.jsonl"
@@ -651,18 +650,51 @@ def facts_disk_anchor(target_dir: Path | str | None) -> str | None:
             continue
         total += 1
         lvl = str(obj.get("level") or "")
-        if lvl in counts:
-            counts[lvl] += 1
-        else:
-            counts["其他"] += 1
+        counts[lvl if lvl in counts else "其他"] += 1
     if total == 0:
         return None
     breakdown = " / ".join(f"{k} {v}" for k, v in counts.items() if v > 0)
     detail = f"（{breakdown}）" if breakdown else ""
-    return (
-        f"[磁盘事实库锚点] facts.jsonl 现存 {total} 条{detail}；"
-        "具体事实与编号以磁盘 facts.jsonl 为准，复核请调 read_artifact(path='facts.jsonl', query=...)，勿凭摘要补编。"
+    read_call = (
+        f"read_artifact(path='facts.jsonl', area='{area}', query=...)"
+        if area
+        else "read_artifact(path='facts.jsonl', query=...)"
     )
+    return (
+        f"[{label}] facts.jsonl 现存 {total} 条{detail}；"
+        f"具体事实与编号以磁盘 facts.jsonl 为准，复核请调 {read_call}，勿凭摘要补编。"
+    )
+
+
+def facts_disk_anchor(
+    target_dir: Path | str | None,
+    *,
+    project_facts_dir: Path | str | None = None,
+    sources_dir: Path | str | None = None,
+    sources_area: str = "episode",
+) -> str | None:
+    """D106：返回磁盘 `facts.jsonl`（含卷会话所属企划库）与未关闭 `sources.jsonl` 的确定性计数锚点。"""
+    from pipeline import sources as sources_mod
+
+    anchors: list[str] = []
+    main_anchor = _single_facts_anchor(target_dir, label="磁盘事实库锚点", area=None)
+    if main_anchor:
+        anchors.append(main_anchor)
+    if project_facts_dir is not None:
+        same = False
+        if target_dir is not None:
+            try:
+                same = Path(project_facts_dir).resolve() == Path(target_dir).resolve()
+            except OSError:
+                same = Path(project_facts_dir) == Path(target_dir)
+        if not same:
+            proj_anchor = _single_facts_anchor(project_facts_dir, label="磁盘企划事实库锚点", area="project")
+            if proj_anchor:
+                anchors.append(proj_anchor)
+    src_anchor = sources_mod.disk_anchor(sources_dir if sources_dir is not None else target_dir, area=sources_area)
+    if src_anchor:
+        anchors.append(src_anchor)
+    return "\n".join(anchors) if anchors else None
 
 
 def render_transcript(

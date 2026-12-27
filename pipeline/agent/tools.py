@@ -24,6 +24,7 @@ from pipeline import align, paths
 from pipeline.agent.idea_ops import CREATE_EPISODE_SCHEMA, tool_create_episode
 from pipeline.agent.media import INSPECT_MEDIA_SCHEMA, inspect_media as tool_inspect_media
 from pipeline.agent.vision import VIEW_IMAGE_SCHEMA, view_image as tool_view_image
+from pipeline.sources import SOURCE_TRACK_SCHEMA, tool_source_track
 
 # 期文件写入白名单（§2.4）。D43 / Spec 17（ADR-0027）：所有模式开放全部工具，
 # 白名单不再按 scope 收窄——任何模式可写这三份。审卡：01-topic.md、07-titles.md 每次弹卡；
@@ -1612,11 +1613,13 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
                         "additionalProperties": False,
                     },
                 },
+                "target": {"type": "string", "enum": ["episode", "project"], "description": "写入目录：默认 episode（当前卷/期；企划会话固定企划目录）；卷会话填 project 可把跨卷事实直写企划 facts.jsonl"},
             },
             "required": ["entries"],
             "additionalProperties": False,
         },
     },
+    "source_track": SOURCE_TRACK_SCHEMA,
     "create_episode": CREATE_EPISODE_SCHEMA,
 }
 
@@ -2901,16 +2904,23 @@ def _keep_record(res: dict[str, Any], kind: str, url: str, ctx: ToolContext) -> 
 
 
 def _tool_fact_add(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
-    """D99：事实库写入。目录取自宿主绑定（卷 / 期目录；企划会话取企划目录），不取模型参数。"""
+    """D99：事实库写入。目录由宿主绑定（卷会话支持 target='project' 直写企划库），不取路径参数。"""
     from pipeline import facts
-
-    target = ctx.project_dir if ctx.session_kind == "project" else ctx.episode_dir
+    req_target = str(args.get("target") or "episode").strip()
+    if req_target not in ("episode", "project"):
+        raise ValueError(f"target 只能是 'episode' 或 'project'（实际收到 {req_target!r}）")
+    use_project = ctx.session_kind == "project" or req_target == "project"
+    if req_target == "project" and ctx.project_dir is None:
+        raise ValueError("当前会话不属于任何企划（无 00-project.md），无法写入 target='project'")
+    target = ctx.project_dir if use_project else ctx.episode_dir
     if target is None:
         raise PermissionError(NO_EPISODE_MESSAGE)
     entries = args.get("entries")
     if not isinstance(entries, list) or not entries:
         raise ValueError(f"entries 必须是非空数组（实际收到 {type(entries).__name__}，传参键 {sorted(args.keys())}）")
-    return facts.add(entries, target=Path(target), sid=ctx.session_id, root=ctx.root)
+    return {**facts.add(entries, target=Path(target), sid=ctx.session_id, root=ctx.root), "scope": "project" if use_project else "episode"}
+def _tool_source_track(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    return tool_source_track(args, ctx, no_episode_message=NO_EPISODE_MESSAGE)
 
 
 def _slim_web_refs(res: dict[str, Any], *, include_refs: bool) -> dict[str, Any]:
@@ -3357,6 +3367,7 @@ _TOOL_IMPLS: dict[str, Callable[[dict[str, Any], ToolContext], Any]] = {
     "view_image": tool_view_image,
     "inspect_media": tool_inspect_media,
     "fact_add": _tool_fact_add,
+    "source_track": _tool_source_track,
     "create_episode": tool_create_episode,
 }
 

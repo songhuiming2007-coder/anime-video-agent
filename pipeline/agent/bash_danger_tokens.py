@@ -291,7 +291,7 @@ def is_facts_path(norm_path: str) -> bool:
     p = norm_path.rstrip("/")
     base = posixpath.basename(p)
     return (
-        base == "facts.jsonl"
+        base in ("facts.jsonl", "sources.jsonl")
         or p == "fetch-log"
         or p.startswith("fetch-log/")
         or "/fetch-log/" in p

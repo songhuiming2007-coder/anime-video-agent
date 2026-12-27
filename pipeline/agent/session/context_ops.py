@@ -638,7 +638,14 @@ class SessionContextOps:
             except PermissionError as exc:
                 return fail("egress", f"压缩后留下的原文过不了出网断言（{exc}），不压")
         facts_dir = host.project_dir if host.session_kind == "project" else ep_for_pin
-        facts_anchor = cp.facts_disk_anchor(facts_dir)
+        src_dir = host.project_dir if host.project_dir is not None else ep_for_pin
+        src_area = "project" if host.project_dir is not None else "episode"
+        facts_anchor = cp.facts_disk_anchor(
+            facts_dir,
+            project_facts_dir=host.project_dir if host.session_kind == "volume" else None,
+            sources_dir=src_dir,
+            sources_area=src_area,
+        )
         request, input_hits = cp.build_summary_request(
             summary_region,
             status_card=status_card,

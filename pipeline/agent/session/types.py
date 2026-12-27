@@ -23,6 +23,7 @@ CRITICAL_TOOLS = frozenset(
         "cover_edit",
         "write_note",
         "fact_add",
+        "source_track",
         "create_episode",
     }
 )
