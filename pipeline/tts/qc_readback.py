@@ -26,7 +26,7 @@ KANA = re.compile(r"[\u3040-\u30ff]")
 
 def _ref_tokens_without_titles(text: str) -> tuple[str, str, list[str]]:
     """与 `cer()` 同口径归一化 `text` 并剔除本句命中的 `titles` 豁免歌名，返回 `(norm, cased, syls)`。"""
-    cased = _unify_numbers(_DROP.sub("", text)).translate(_FOLD)
+    cased = _unify_numbers(_DROP.sub("", settings.normalize_adverbial_di(text))).translate(_FOLD)
     norm = cased.lower()
     if len(cased) != len(norm):
         cased = norm

@@ -5285,11 +5285,12 @@ class TestNormalizeAdverbialDi:
             ("冷静地道出了真相", "冷静的道出了真相"),
             ("不可思议地上下各扩宽", "不可思议的上下各扩宽"),
             ("一点滤镜不留地摊在桌面", "一点滤镜不留的摊在桌面"),
+            ("她缓缓地走来", "她缓缓的走来"),
         ]
         for src, want in adv_cases:
             assert t.normalize_adverbial_di(src) == want, f"状语未正确转换: {src}"
 
-        # 名词、处所、四字成语与读 dì 的「特地」绝不误改
+        # 名词、处所、四字成语、日文姓氏与读 dì 的「特地」绝不误改
         noun_cases = [
             "在当地的录音棚里",
             "去一个陌生地方",
@@ -5308,6 +5309,9 @@ class TestNormalizeAdverbialDi:
             "立足之地被抹掉",
             "对特地来送行的少女",
             "被业界称为地狱吉他手",
+            "他心地善良。",
+            "这首歌很接地气。",
+            "菊地创负责作曲。",
             "的得地",
         ]
         for src in noun_cases:
@@ -5322,9 +5326,31 @@ class TestNormalizeAdverbialDi:
         # 2. 回读质检：稿件写「地」、TTS 念成「的」被 Whisper 转写为「的」→ 0 编辑距离
         assert t.cer("不停地拍手", "不停的拍手") == (0, 0.0)
         assert t.cer("真切地需要", "真切的需要") == (0, 0.0)
-        # 3. 名词「地」若真被念成「的」（dì→de），cer 必须抓出 1 处音节错误
+        # 3. 含未豁免拉丁词的回退路径（_ref_tokens_without_titles / non_latin_readback_passes）同口径一致
+        assert t._non_latin_readback_passes("Aimer 静静地唱完了这首歌", "Aimer 静静的唱完了这首歌")
+        # 4. 名词「地」若真被念成「的」（dì→de），cer 必须抓出 1 处音节错误
         edits, _ = t.cer("当地录音棚", "当的录音棚")
         assert edits == 1
+
+    def test_显式readings与pinyin_injections与overlay优先于状语地归一(self, monkeypatch):
+        # 1. pinyin_injections 含「地」的键必须按原文命中，不能先被改成「的」导致失配
+        monkeypatch.setattr(t.settings, "_readings", lambda: {"心地": "心弟", "深情地": "同键应跳过"})
+        monkeypatch.setattr(t.settings, "_injections", lambda: {"深情地": "shen1 qing2 de5"})
+        out, applied = t.speakable_traced("他心地善良，深情地唱着，又静静地退场。", "indextts")
+        assert "心弟善良" in out, "readings 键必须按原文命中且产出不被后续改写"
+        assert any(a["from"] == "深情地" for a in applied), "同键交拼音注入，原文含地键不可失配"
+        assert "静静的退场" in out, "未被覆写的其他状语地仍正常归一"
+
+        # 2. readings 替换产物含「地」时受保护；段级 overlay 含「地」键同样受保护
+        monkeypatch.setattr(t.settings, "_readings", lambda: {"缓缓地": "慢慢地"})
+        monkeypatch.setattr(t.settings, "_injections", lambda: {})
+        overlay = {"injections": {"3": {"认真地": "ren4 zhen1 de5"}}}
+        out2, applied2 = t.speakable_traced(
+            "他缓缓地走来，认真地唱完，又轻声地告别。", "indextts", overlay=overlay, label="3"
+        )
+        assert "慢慢地走来" in out2, "readings 替换结果里的地不可被再次覆写"
+        assert any(a["from"] == "认真地" for a in applied2), "段级 overlay 含地键必须命中"
+        assert "轻声的告别" in out2, "其余状语地照常归一"
 
 
 

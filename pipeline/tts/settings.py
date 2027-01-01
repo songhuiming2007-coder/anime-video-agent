@@ -382,8 +382,8 @@ _DI_NOUN_RE = re.compile(
     r"天南地北|天长地久|天经地义|天寒地冻|天诛地灭|"
     r"脚踏实地|设身处地|置之死地|无地自容|一败涂地|肝脑涂地|五体投地|扫地出门|"
     r"画地为牢|拔地而起|席地而坐|就地正法|就地取材|原地不动|原地踏步|实地考察|"
-    # 明确读 dì 的副词
-    r"特地|"
+    # 明确读 dì 的副词与常用复合词/日文姓氏
+    r"特地|接地|心地|地气|菊地|宫地|福地|伊地|筑地|赤地|横地|恩地|下地|上地|"
     # 之地 / 在地 / 三字+处所名词
     r"之地|在地|发源地|诞生地|目的地|所在地|落脚地|殖民地|根据地|出身地|出生地|"
     r"栖息地|聚集地|集散地|自留地|处女地|主产地|居住地|避难地|流放地|取景地|拍摄地|事发地|案发地|"
@@ -403,21 +403,24 @@ _DI_ADV_OVERRIDE_RE = re.compile(
     r")地(?=[\u4e00-\u9fff])"
 )
 
-def normalize_adverbial_di(s: str) -> str:
+def normalize_adverbial_di(s: str, *, protected_mask: list[bool] | None = None) -> str:
     """将口播文本中的状语助词「地」（读 de）转为「的」，保护名词/成语中的「地」（读 dì）。
 
     防云端/本地 TTS 将「真切地需要」「不停地拍手」误读为 `dì`；仅作用于合成侧 `speakable`
-    与回读归一 `qc_readback.normalize`，字幕仍保持稿件原文中的规范「地」。纯函数。
+    与回读归一 `qc_readback.normalize`，字幕仍保持稿件原文中的规范「地」。
+    传入 `protected_mask`（与 `s` 等长）时，对应位置跳过自动改写，保护显式读音覆写键与结果。纯函数。
     """
     if "地" not in s:
         return s
-    protected = [False] * len(s)
+    protected = list(protected_mask) if protected_mask is not None else [False] * len(s)
     for m in _DI_NOUN_RE.finditer(s):
         for i in range(m.start(), m.end()):
             if s[i] == "地":
                 protected[i] = True
     for m in _DI_ADV_OVERRIDE_RE.finditer(s):
-        protected[m.end() - 1] = False
+        di_pos = m.end() - 1
+        if protected_mask is None or not protected_mask[di_pos]:
+            protected[di_pos] = False
     out = list(s)
     for i, ch in enumerate(s):
         if ch != "地" or protected[i]:
@@ -425,6 +428,34 @@ def normalize_adverbial_di(s: str) -> str:
         if i > 0 and i + 1 < len(s) and "\u4e00" <= s[i + 1] <= "\u9fff":
             out[i] = "的"
     return "".join(out)
+
+def _apply_readings_with_mask(
+    s: str, readings: dict[str, str], inj: dict[str, str]
+) -> tuple[str, list[bool]]:
+    """按 `readings` 顺序做替换（跳过与 `inj` 同键条目），同时返回替换产出的受保护字符掩码。"""
+    mask = [False] * len(s)
+    for src, rep in readings.items():
+        if not src or src in inj or src not in s:
+            continue
+        out_chars: list[str] = []
+        out_mask: list[bool] = []
+        i = 0
+        src_len = len(src)
+        rep_mask = [True] * len(rep)
+        while True:
+            pos = s.find(src, i)
+            if pos == -1:
+                out_chars.append(s[i:])
+                out_mask.extend(mask[i:])
+                break
+            out_chars.append(s[i:pos])
+            out_mask.extend(mask[i:pos])
+            out_chars.append(rep)
+            out_mask.extend(rep_mask)
+            i = pos + src_len
+        s = "".join(out_chars)
+        mask = out_mask
+    return s, mask
 
 def _mute_for_speech(s: str) -> str:
     """剥除纯书面符号，同时在中文书名号/引号边界保留逗号气口（D180）。纯函数。"""
@@ -512,17 +543,28 @@ def speakable_traced(
     顺序反过来（readings 全覆盖在前）也不行：那会把 60 余个已在拼音表里的词
     从「拼音直注」降级成「同音字替换」，是拿强手段换弱手段。
     """
-    s = normalize_adverbial_di(_mute_for_speech(s))
+    s = _mute_for_speech(s)
     inj = _injections()
     if overlay:
         from .. import corrections
 
         eff = corrections.effective_injections(overlay, label)
         inj = {**inj, **eff}
-    for src, rep in _readings().items():
-        if src in inj:
-            continue           # 同键：交拼音直注，见上
-        s = s.replace(src, rep)
+    s, locked = _apply_readings_with_mask(s, _readings(), inj)
+    if "地" in s:
+        for key in inj:
+            if "地" not in key:
+                continue
+            start = 0
+            klen = len(key)
+            while True:
+                pos = s.find(key, start)
+                if pos == -1:
+                    break
+                for idx in range(pos, pos + klen):
+                    locked[idx] = True
+                start = pos + 1
+        s = normalize_adverbial_di(s, protected_mask=locked)
     s, applied = g2p.inject(s, inj, engine_kind)
     return s, applied
 
