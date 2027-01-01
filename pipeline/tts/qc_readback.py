@@ -622,7 +622,7 @@ def expected_duration(text: str, cpm: float | None = None) -> float:
     """
     eff_cpm = settings.CPM if cpm is None else parse_positive_cpm(cpm, owner="cpm")
     measured_secs = 0.0
-    rem = _unify_numbers(text).translate(_FOLD)
+    rem = _unify_numbers(settings.normalize_adverbial_di(text)).translate(_FOLD)
     drop_opt = _DROP.pattern[:-1] + "*" if _DROP.pattern.endswith("+") else ""
     for t, secs in sorted(_title_durs().items(), key=lambda kv: len(normalize(kv[0])), reverse=True):
         nt = normalize(t)

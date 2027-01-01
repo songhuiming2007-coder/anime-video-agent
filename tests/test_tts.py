@@ -5286,6 +5286,7 @@ class TestNormalizeAdverbialDi:
             ("不可思议地上下各扩宽", "不可思议的上下各扩宽"),
             ("一点滤镜不留地摊在桌面", "一点滤镜不留的摊在桌面"),
             ("她缓缓地走来", "她缓缓的走来"),
+            ("悄悄地产生变化", "悄悄的产生变化"),
         ]
         for src, want in adv_cases:
             assert t.normalize_adverbial_di(src) == want, f"状语未正确转换: {src}"
@@ -5312,6 +5313,9 @@ class TestNormalizeAdverbialDi:
             "他心地善良。",
             "这首歌很接地气。",
             "菊地创负责作曲。",
+            "房地产公司",
+            "在海地的演出",
+            "随地吐痰",
             "的得地",
         ]
         for src in noun_cases:
@@ -5328,7 +5332,10 @@ class TestNormalizeAdverbialDi:
         assert t.cer("真切地需要", "真切的需要") == (0, 0.0)
         # 3. 含未豁免拉丁词的回退路径（_ref_tokens_without_titles / non_latin_readback_passes）同口径一致
         assert t._non_latin_readback_passes("Aimer 静静地唱完了这首歌", "Aimer 静静的唱完了这首歌")
-        # 4. 名词「地」若真被念成「的」（dì→de），cer 必须抓出 1 处音节错误
+        # 4. expected_duration 对含状语「地」的已标定歌名保持命中
+        monkeypatch.setattr(t.qc_readback, "_title_durs", lambda: {"轻轻地告诉你": 4.0})
+        assert t.expected_duration("轻轻地告诉你", cpm=240) == pytest.approx(4.0)
+        # 5. 名词「地」若真被念成「的」（dì→de），cer 必须抓出 1 处音节错误
         edits, _ = t.cer("当地录音棚", "当的录音棚")
         assert edits == 1
 
