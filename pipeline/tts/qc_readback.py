@@ -415,13 +415,12 @@ def _unify_numbers(s: str) -> str:
     return _CN_NUM_ONE.sub(lambda m: _cn_number_to_arabic(m.group()), s)
 
 def normalize(s: str) -> str:
-    """回读比对与字数统计的统一口径：去标点、转小写、折叠同音字。
+    """回读比对与字数统计的统一口径：状语「地」同口径归一、去标点、转小写、折叠同音字。
 
-    折叠放在这里而不是只放在 `cer` 里，是因为它长度不变，字数统计不受影响，
-    而放在一处能保证参考文本和回读文本走的是同一条路——两边口径不一致
-    才是这类比对最容易出的错。
+    先对未去标点文本执行 `normalize_adverbial_di`（保留句末标点边界，不误伤「翻在地。」等名词「地」），
+    使合成侧把状语「地」念成 `de` 后，与参考稿及 ASR 转写走同一口径；名词「当地/地上/天地」仍保留 `di4` 严格校音。
     """
-    return _unify_numbers(_DROP.sub("", s)).lower().translate(_FOLD)
+    return _unify_numbers(_DROP.sub("", settings.normalize_adverbial_di(s))).lower().translate(_FOLD)
 
 def syllables(s: str) -> list[str]:
     """归一化后的文本 → 音节序列。汉字取**带声调**拼音，其余字符按原样逐个保留。
