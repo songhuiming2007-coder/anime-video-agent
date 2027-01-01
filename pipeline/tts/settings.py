@@ -374,67 +374,95 @@ _SILENT_MUTE = re.compile(r"[\"'（）()\[\]]")
 
 _BOUNDARY_PUNCT = frozenset("，。！？；：、—…,.!?;: \t\n")
 
-_DI_NOUN_RE = re.compile(
+# 状语助词「地」（读 de）正向白名单架构：只改写高置信状语模式，绝不默认把未收录名词/专名改成「的」。
+# 1) 叠词状语：覆盖 AA（轻轻/缓缓/静静）、ABB（冷冰冰/急匆匆）、AABB（清清楚楚/原原本本）、
+#    ABCC（小心翼翼）以及 一X一X / 一个X一个X（一句一句/一个字一个字）。
+_DI_REDUPLICATED_ADV_RE = re.compile(
     r"(?:"
-    # 固定四字成语（含 天/地 等读 dì 的固定词）
-    r"铺天盖地|哭天抢地|惊天动地|翻天覆地|改天换地|昏天黑地|顶天立地|欢天喜地|"
-    r"谢天谢地|冰天雪地|花天酒地|天昏地暗|天崩地裂|天翻地覆|天罗地网|天高地厚|"
-    r"天南地北|天长地久|天经地义|天寒地冻|天诛地灭|"
-    r"脚踏实地|设身处地|置之死地|无地自容|一败涂地|肝脑涂地|五体投地|扫地出门|"
-    r"画地为牢|拔地而起|席地而坐|就地正法|就地取材|原地不动|原地踏步|实地考察|"
-    # 明确读 dì 的副词与常用复合词/地名/日文姓氏
-    r"特地|随地|海地|接地|心地|地气|菊地|宫地|福地|伊地|筑地|赤地|横地|恩地|下地|上地|"
-    # 之地 / 在地 / 三字+处所名词
-    r"之地|在地|发源地|诞生地|目的地|所在地|落脚地|殖民地|根据地|出身地|出生地|"
-    r"栖息地|聚集地|集散地|自留地|处女地|主产地|居住地|避难地|流放地|取景地|拍摄地|事发地|案发地|"
-    # 二字 X地（真实名词/动词；排除 远/白/红/黑/心地 等高频状语碰撞字）
-    r"(?:原|当|本|异|外|内|各|两|多|实|平|高|洼|腹|荒|极|营|工|产|基|场|阵|领|圣|墓|草|雪|湿|空|绝|田|菜|耕|林|沙|山|盆|陆|大|土|天|境|余|质|扫|落|满|遍|一|倒|伏|趴|跪|席|就|占|征|圈|拓|驻|故|旧|宝|福|险|死|禁|秘|要|僻|易|此|某|何|贵)地|"
-    # 二字 地X（对易撞动词的 地上/地表/地道/地摊/地心 加负向前瞻）
-    r"地(?:方|下|面|板|球|震|狱|盘|平|步|区|图|位|基|底|段|标|带|名|址|点|毯|铁|砖|缝|窖|雷|壳|形|理|貌|势|主|痞|沟|瓜|鼠|精|牢|租|税|亩|契|界|缘|域|藏|府|宫|库|穴|洞|坑|堰|坝|堤|埂|垄|脉|热|磁|核|幔|委|市|县|厅|级)"
-    r"|地上(?!下)|地表(?!示|达|现|态|明|决|演|白)|地道(?!出|破|明|来|谢|歉|别|喜)|地摊(?!在|开|上|平)|地心(?!里|中)|地产(?!生)"
-    r")"
+    r"([\u4e00-\u9fff])\1"
+    r"|一([\u4e00-\u9fff])一\2"
+    r"|一个([\u4e00-\u9fff])一个\3"
+    r")地(?=[\u4e00-\u9fff，、])"
 )
 
-# 语法结构保护：状语「地」修饰后续谓词，绝不会紧跟结构助词「的/之」或方位词「里/旁」
-_DI_NON_ADV_FOLLOWERS = frozenset("的之里旁")
-
-# 明确状语短语覆写（解除 心地/本地/当地/落地/荒地 等后缀碰撞保护）
-_DI_ADV_OVERRIDE_RE = re.compile(
+# 2) 多字固定状语与四字成语前缀
+_DI_MULTI_ADV_RE = re.compile(
     r"(?:"
-    r"破天荒|直截了当|原原本本|干脆利落|一件不落|一字不落|一个不落|漫不经心|"
-    r"耐心|诚心|真心|专心|细心|小心|开心|伤心|放心|热心|虚心|狠心|静心|齐心|甘心|违心|苦心|痛心|死心|安心|全心|一心|发自内心"
-    r")地(?=[\u4e00-\u9fff])"
+    r"毫不[\u4e00-\u9fff]{2}|毫无[\u4e00-\u9fff]{2}|不可[\u4e00-\u9fff]{2}|不知[\u4e00-\u9fff]{2}|"
+    r"不约而同|理所当然|理直气壮|严丝合缝|原封不动|声嘶力竭|撕心裂肺|马不停蹄|煞有介事|"
+    r"直截了当|干脆利落|心照不宣|漫不经心|破天荒|不自觉|不疾不徐|一动不动|一字不差|"
+    r"一件不落|一字不落|一个不落|毫秒不差|有意识|无意识|下意识|无预兆|不漏气|闪闪发光|"
+    r"满眼笑意|眼眶通红|无心理防线|发自内心|真心实意|全神贯注|目不转睛|不动声色|不以为然|"
+    r"津津有味|聚精会神|一点不留|滤镜不留|同样|一样|奇迹般|魔术般|本能般"
+    r")地(?=[\u4e00-\u9fff，、])"
 )
+
+# 3) 高频纯副词词干（刻意排除「小心」「伤心」等可直接带名词宾语/定语的词，防误伤「小心地雷」「伤心地带」）
+_DI_STEM_ADV_RE = re.compile(
+    r"(?:"
+    r"真切|真实|真诚|平静|冷静|坚定|坚决|愤怒|冷漠|冷淡|笨拙|熟练|完整|直接|彻底|真正|"
+    r"罕见|巧妙|精准|准确|自然|本能|机械|麻木|贪婪|艰难|自豪|惊讶|惊喜|激动|无声|平淡|"
+    r"安静|干脆|粗暴|严密|严厉|严肃|严格|耐心|诚心|真心|专心|细心|开心|放心|热心|虚心|"
+    r"狠心|静心|温柔|温和|温暖|腼腆|害羞|礼貌|认真|仔细|细致|清楚|清晰|明确|直白|坦诚|"
+    r"纯粹|由衷|不停|不断|持续|连续|永远|永久|长久|深情|热情|淡定|从容|优雅|轻快|轻松|"
+    r"轻盈|轻声|大声|小声|低声|高声|放声|失声|打趣|漂亮|精彩|完美|成片|成群|主动|被动|"
+    r"刻意|故意|有意|无意|暗自|独自|单独|共同|联合|公开|秘密|正式|完全|充分|广泛|深入|"
+    r"全面|迅速|快速|飞快|急速|缓慢|逐渐|逐步|反复|频繁|偶尔|偶然|意外|突然|骤然|猛然|"
+    r"悄然|毅然|欣然|坦然|默然|黯然|断然|公然|悍然|赫然|贸然|徒然|凄然|恍然|浑然|天然|"
+    r"显然|必然|竟然|居然|依然|仍然|照常|正常|异常|格外|特别|尤其|极力|尽力|全力|拼命|"
+    r"奋力|用力|使劲|吃力|费力|轻易|顺利|成功|圆满|遗憾|无奈|痛苦|悲伤|悲痛|绝望|疯狂|"
+    r"狂热|痴迷|专注|投入|沉浸|积极|消极|猛烈|剧烈|强烈|激烈|热烈|天真|幼稚|单纯|固执|"
+    r"倔强|拼死|死命|肆意|随意|任意|放肆|克制|谨慎|审慎|客气|友好|冷酷|无情|残酷|狠毒|"
+    r"恶毒|轻柔|柔和|猛"
+    r")地(?=[\u4e00-\u9fff，、])"
+)
+
+# 语法结构保护：状语「地」绝不会紧跟「的/之/里」；强名词首字保护防「发生猛烈地震」「扫扫地面」等跨词碰撞
+_DI_NON_ADV_FOLLOWERS = frozenset("的之里")
+_DI_STRONG_NOUN_TAIL = re.compile(r"地(?:方|雷|面|带|球|狱|盘|基|图|位|址|区|板|毯|铁|步|平|产(?!生)|震(?!动))")
+_DI_REDUPLICATED_NOUN_TAIL = re.compile(r"地(?:方|雷|球|狱|盘|基|图|位|址|区|板|毯|铁)")
+_DI_VERB_REDUP_CHARS = frozenset("看听走试想找问说扫拖擦挖拍摸踩踏逛跑坐站躺睡画写查测量选买租卖建修盖种耕")
 
 def normalize_adverbial_di(s: str, *, protected_mask: list[bool] | None = None) -> str:
-    """将口播文本中的状语助词「地」（读 de）转为「的」，保护名词/成语中的「地」（读 dì）。
+    """将口播文本中的状语助词「地」（读 de）转为「的」，默认不触碰任何名词/专名中的「地」（读 dì）。
 
-    防云端/本地 TTS 将「真切地需要」「不停地拍手」误读为 `dì`；仅作用于合成侧 `speakable`
-    与回读归一 `qc_readback.normalize`，字幕仍保持稿件原文中的规范「地」。
-    传入 `protected_mask`（与 `s` 等长）时，对应位置跳过自动改写，保护显式读音覆写键与结果。纯函数。
+    采用正向高置信状语白名单（叠词 + 多字固定状语 + 高频纯副词词干），避免黑名单法漏掉未收录名词
+    （如「房地产」「海地」「随地」「菊地创」「小心地雷」「伤心地带」）导致静默误改；同时支持
+    `protected_mask` 跳过显式 `readings`/`pinyin_injections`/段级 `overlay` 覆盖区间。纯函数。
     """
     if "地" not in s:
         return s
-    protected = list(protected_mask) if protected_mask is not None else [False] * len(s)
-    for m in _DI_NOUN_RE.finditer(s):
-        for i in range(m.start(), m.end()):
-            if s[i] == "地":
-                protected[i] = True
-    for m in _DI_ADV_OVERRIDE_RE.finditer(s):
-        di_pos = m.end() - 1
-        if protected_mask is None or not protected_mask[di_pos]:
-            protected[di_pos] = False
     out = list(s)
-    for i, ch in enumerate(s):
-        if ch != "地" or protected[i]:
-            continue
-        if (
-            i > 0
-            and i + 1 < len(s)
-            and "\u4e00" <= s[i + 1] <= "\u9fff"
-            and s[i + 1] not in _DI_NON_ADV_FOLLOWERS
-        ):
-            out[i] = "的"
+    strong_noun_di = {m.start() for m in _DI_STRONG_NOUN_TAIL.finditer(s)}
+    redup_noun_di = {m.start() for m in _DI_REDUPLICATED_NOUN_TAIL.finditer(s)}
+
+    def _can_rewrite(di_pos: int, *, redup: bool = False) -> bool:
+        if protected_mask is not None and protected_mask[di_pos]:
+            return False
+        if di_pos <= 0 or di_pos + 1 >= len(s):
+            return False
+        if s[di_pos + 1] in _DI_NON_ADV_FOLLOWERS:
+            return False
+        if redup:
+            if s[di_pos - 1] == "地" or di_pos in redup_noun_di:
+                return False
+            # 动词叠词（如「扫扫地面」「看看地下」）后接名词首字不转换
+            if s[di_pos - 1] in _DI_VERB_REDUP_CHARS and (
+                di_pos in strong_noun_di or s[di_pos + 1] in ("下", "上")
+            ):
+                return False
+            return True
+        return di_pos not in strong_noun_di
+
+    for m in _DI_REDUPLICATED_ADV_RE.finditer(s):
+        di_pos = m.end() - 1
+        if _can_rewrite(di_pos, redup=True):
+            out[di_pos] = "的"
+    for pat in (_DI_MULTI_ADV_RE, _DI_STEM_ADV_RE):
+        for m in pat.finditer(s):
+            di_pos = m.end() - 1
+            if _can_rewrite(di_pos, redup=False):
+                out[di_pos] = "的"
     return "".join(out)
 
 def _apply_readings_with_mask(
