@@ -374,131 +374,6 @@ _SILENT_MUTE = re.compile(r"[\"'（）()\[\]]")
 
 _BOUNDARY_PUNCT = frozenset("，。！？；：、—…,.!?;: \t\n")
 
-# 状语助词「地」（读 de）正向白名单架构：只改写高置信状语模式，绝不默认把未收录名词/专名改成「的」。
-# 1) 叠词状语：覆盖 AA（轻轻/缓缓/静静）、ABB（冷冰冰/急匆匆）、AABB（清清楚楚/原原本本）、
-#    ABCC（小心翼翼）以及 一X一X / 一个X一个X（一句一句/一个字一个字）。
-_DI_REDUPLICATED_ADV_RE = re.compile(
-    r"(?:"
-    r"([\u4e00-\u9fff])\1"
-    r"|一([\u4e00-\u9fff])一\2"
-    r"|一个([\u4e00-\u9fff])一个\3"
-    r")地(?=[\u4e00-\u9fff，、])"
-)
-
-# 2) 多字固定状语与四字成语前缀
-_DI_MULTI_ADV_RE = re.compile(
-    r"(?:"
-    r"毫不[\u4e00-\u9fff]{2}|毫无[\u4e00-\u9fff]{2}|不可[\u4e00-\u9fff]{2}|不知[\u4e00-\u9fff]{2}|"
-    r"不约而同|理所当然|理直气壮|严丝合缝|原封不动|声嘶力竭|撕心裂肺|马不停蹄|煞有介事|"
-    r"直截了当|干脆利落|心照不宣|漫不经心|破天荒|不自觉|不疾不徐|一动不动|一字不差|"
-    r"一件不落|一字不落|一个不落|毫秒不差|有意识|无意识|下意识|无预兆|不漏气|闪闪发光|"
-    r"满眼笑意|眼眶通红|无心理防线|发自内心|真心实意|全神贯注|目不转睛|不动声色|不以为然|"
-    r"津津有味|聚精会神|一点不留|滤镜不留|同样|一样|奇迹般|魔术般|本能般"
-    r")地(?=[\u4e00-\u9fff，、])"
-)
-
-# 3) 高频纯副词词干（刻意排除「小心」「伤心」等可直接带名词宾语/定语的词，防误伤「小心地雷」「伤心地带」）
-_DI_STEM_ADV_RE = re.compile(
-    r"(?:"
-    r"真切|真实|真诚|平静|冷静|坚定|坚决|愤怒|冷漠|冷淡|笨拙|熟练|完整|直接|彻底|真正|"
-    r"罕见|巧妙|精准|准确|自然|本能|机械|麻木|贪婪|艰难|自豪|惊讶|惊喜|激动|无声|平淡|"
-    r"安静|干脆|粗暴|严密|严厉|严肃|严格|耐心|诚心|真心|专心|细心|开心|放心|热心|虚心|"
-    r"狠心|静心|温柔|温和|温暖|腼腆|害羞|礼貌|认真|仔细|细致|清楚|清晰|明确|直白|坦诚|"
-    r"纯粹|由衷|不停|不断|持续|连续|永远|永久|长久|深情|热情|淡定|从容|优雅|轻快|轻松|"
-    r"轻盈|轻声|大声|小声|低声|高声|放声|失声|打趣|漂亮|精彩|完美|成片|成群|主动|被动|"
-    r"刻意|故意|有意|无意|暗自|独自|单独|共同|联合|公开|秘密|正式|完全|充分|广泛|深入|"
-    r"全面|迅速|快速|飞快|急速|缓慢|逐渐|逐步|反复|频繁|偶尔|偶然|意外|突然|骤然|猛然|"
-    r"悄然|毅然|欣然|坦然|默然|黯然|断然|公然|悍然|赫然|贸然|徒然|凄然|恍然|浑然|天然|"
-    r"显然|必然|竟然|居然|依然|仍然|照常|正常|异常|格外|特别|尤其|极力|尽力|全力|拼命|"
-    r"奋力|用力|使劲|吃力|费力|轻易|顺利|成功|圆满|遗憾|无奈|痛苦|悲伤|悲痛|绝望|疯狂|"
-    r"狂热|痴迷|专注|投入|沉浸|积极|消极|猛烈|剧烈|强烈|激烈|热烈|天真|幼稚|单纯|固执|"
-    r"倔强|拼死|死命|肆意|随意|任意|放肆|克制|谨慎|审慎|客气|友好|冷酷|无情|残酷|狠毒|"
-    r"恶毒|轻柔|柔和|猛"
-    r")地(?=[\u4e00-\u9fff，、])"
-)
-
-# 语法结构保护：状语「地」绝不会紧跟「的/之/里」；亲属/时间/量词/频度叠词（爸爸/家家/常常等）绝非状语 AA地；
-# 统一 `地X` 强名词/固定动词尾保护（对动词 面对/下降/震动/表示/道出/产生 等精准放行）。
-_DI_NON_ADV_FOLLOWERS = frozenset("的之里")
-_DI_NON_ADV_AA_CHARS = frozenset("地爸妈哥姐弟妹爷奶叔伯姨姑舅婆公娃宝家户人年天日夜月岁时处事往常每各")
-_DI_STRONG_NOUN_TAIL = re.compile(
-    r"地(?:"
-    r"方|雷|带|球|狱|盘|基|图|位|址|区|板|毯|铁|步|平|点|理|貌|热|形|势|壳|脉|磁|核|幔|"
-    r"标|段|名|底|缝|窖|主|痞|沟|瓜|鼠|精|牢|租|税|亩|契|界|缘|域|藏|府|宫|库|穴|洞|坑|气|质|层|皮|"
-    r"暖|砖|处|井|漏|坪|膜|胶|垫|籍|价|动山摇|"
-    r"面(?!对|向|临|朝|带|露)|产(?!生)|震(?!动)|"
-    r"表(?!示|达|现|态|明|决|演|白)|道(?!出|破|明|来|谢|歉|别|喜)|摊(?!在|开|上|平)|"
-    r"上(?!下|升|涨|扬|前|去|来)|下(?!降|落|沉|滑|跌|坠|去|来)"
-    r")"
-)
-_DI_VERB_REDUP_CHARS = frozenset("看听走试想找问说扫拖擦挖拍摸踩踏逛跑坐站躺睡画写查测量选买租卖建修盖种耕")
-
-def normalize_adverbial_di(s: str, *, protected_mask: list[bool] | None = None) -> str:
-    """将口播文本中的状语助词「地」（读 de）转为「的」，默认不触碰任何名词/专名中的「地」（读 dì）。
-
-    采用正向高置信状语白名单（叠词 + 多字固定状语 + 高频纯副词词干），避免黑名单法漏掉未收录名词
-    （如「房地产」「海地」「随地」「菊地创」「小心地雷」「伤心地带」）导致静默误改；同时支持
-    `protected_mask` 跳过显式 `readings`/`pinyin_injections`/段级 `overlay` 覆盖区间。纯函数。
-    """
-    if "地" not in s:
-        return s
-    out = list(s)
-    strong_noun_di = {m.start() for m in _DI_STRONG_NOUN_TAIL.finditer(s)}
-
-    def _can_rewrite(di_pos: int, *, redup: bool = False) -> bool:
-        if protected_mask is not None and protected_mask[di_pos]:
-            return False
-        if di_pos <= 0 or di_pos + 1 >= len(s):
-            return False
-        if s[di_pos + 1] in _DI_NON_ADV_FOLLOWERS or di_pos in strong_noun_di:
-            return False
-        if redup:
-            if s[di_pos - 1] in _DI_NON_ADV_AA_CHARS:
-                return False
-            # 动词叠词（如「扫扫地面」「看看地下」）后接方位字不转换
-            if s[di_pos - 1] in _DI_VERB_REDUP_CHARS and s[di_pos + 1] in ("面", "下", "上"):
-                return False
-        return True
-
-    for m in _DI_REDUPLICATED_ADV_RE.finditer(s):
-        di_pos = m.end() - 1
-        if _can_rewrite(di_pos, redup=True):
-            out[di_pos] = "的"
-    for pat in (_DI_MULTI_ADV_RE, _DI_STEM_ADV_RE):
-        for m in pat.finditer(s):
-            di_pos = m.end() - 1
-            if _can_rewrite(di_pos, redup=False):
-                out[di_pos] = "的"
-    return "".join(out)
-
-def _apply_readings_with_mask(
-    s: str, readings: dict[str, str], inj: dict[str, str]
-) -> tuple[str, list[bool]]:
-    """按 `readings` 顺序做替换（跳过与 `inj` 同键条目），同时返回替换产出的受保护字符掩码。"""
-    mask = [False] * len(s)
-    for src, rep in readings.items():
-        if not src or src in inj or src not in s:
-            continue
-        out_chars: list[str] = []
-        out_mask: list[bool] = []
-        i = 0
-        src_len = len(src)
-        rep_mask = [True] * len(rep)
-        while True:
-            pos = s.find(src, i)
-            if pos == -1:
-                out_chars.append(s[i:])
-                out_mask.extend(mask[i:])
-                break
-            out_chars.append(s[i:pos])
-            out_mask.extend(mask[i:pos])
-            out_chars.append(rep)
-            out_mask.extend(rep_mask)
-            i = pos + src_len
-        s = "".join(out_chars)
-        mask = out_mask
-    return s, mask
-
 def _mute_for_speech(s: str) -> str:
     """剥除纯书面符号，同时在中文书名号/引号边界保留逗号气口（D180）。纯函数。"""
     s = _SILENT_MUTE.sub("", s)
@@ -592,21 +467,10 @@ def speakable_traced(
 
         eff = corrections.effective_injections(overlay, label)
         inj = {**inj, **eff}
-    s, locked = _apply_readings_with_mask(s, _readings(), inj)
-    if "地" in s:
-        for key in inj:
-            if "地" not in key:
-                continue
-            start = 0
-            klen = len(key)
-            while True:
-                pos = s.find(key, start)
-                if pos == -1:
-                    break
-                for idx in range(pos, pos + klen):
-                    locked[idx] = True
-                start = pos + 1
-        s = normalize_adverbial_di(s, protected_mask=locked)
+    for src, rep in _readings().items():
+        if src in inj:
+            continue           # 同键：交拼音直注，见上
+        s = s.replace(src, rep)
     s, applied = g2p.inject(s, inj, engine_kind)
     return s, applied
 
