@@ -417,18 +417,19 @@ _DI_STEM_ADV_RE = re.compile(
     r")地(?=[\u4e00-\u9fff，、])"
 )
 
-# 语法结构保护：状语「地」绝不会紧跟「的/之/里」；强名词首字保护防「自然地理」「天然地貌」「秘密地点」「发生猛烈地震」等跨词碰撞
+# 语法结构保护：状语「地」绝不会紧跟「的/之/里」；亲属/时间/量词/频度叠词（爸爸/家家/常常等）绝非状语 AA地；
+# 统一 `地X` 强名词/固定动词尾保护（对动词 面对/下降/震动/表示/道出/产生 等精准放行）。
 _DI_NON_ADV_FOLLOWERS = frozenset("的之里")
+_DI_NON_ADV_AA_CHARS = frozenset("地爸妈哥姐弟妹爷奶叔伯姨姑舅婆公娃宝家户人年天日夜月岁时处事往常每各")
 _DI_STRONG_NOUN_TAIL = re.compile(
     r"地(?:"
-    r"方|雷|面|带|球|狱|盘|基|图|位|址|区|板|毯|铁|步|平|点|理|貌|热|形|势|壳|脉|磁|核|幔|"
+    r"方|雷|带|球|狱|盘|基|图|位|址|区|板|毯|铁|步|平|点|理|貌|热|形|势|壳|脉|磁|核|幔|"
     r"标|段|名|底|缝|窖|主|痞|沟|瓜|鼠|精|牢|租|税|亩|契|界|缘|域|藏|府|宫|库|穴|洞|坑|气|质|层|皮|"
-    r"产(?!生)|震(?!动)|表(?!示|达|现|态|明|决|演|白)|道(?!出|破|明|来|谢|歉|别|喜)|摊(?!在|开|上|平)|"
+    r"暖|砖|处|井|漏|坪|膜|胶|垫|籍|价|动山摇|"
+    r"面(?!对|向|临|朝|带|露)|产(?!生)|震(?!动)|"
+    r"表(?!示|达|现|态|明|决|演|白)|道(?!出|破|明|来|谢|歉|别|喜)|摊(?!在|开|上|平)|"
     r"上(?!下|升|涨|扬|前|去|来)|下(?!降|落|沉|滑|跌|坠|去|来)"
     r")"
-)
-_DI_REDUPLICATED_NOUN_TAIL = re.compile(
-    r"地(?:方|雷|球|狱|盘|基|图|位|址|区|板|毯|铁|点|理|貌|热|形|势|壳|脉|磁|核|幔|标|段|名|底|缝|窖|主|痞|沟|瓜|鼠|精|牢|租|税|亩|契|界|缘|域|藏|府|宫|库|穴|洞|坑|气|质|层|皮)"
 )
 _DI_VERB_REDUP_CHARS = frozenset("看听走试想找问说扫拖擦挖拍摸踩踏逛跑坐站躺睡画写查测量选买租卖建修盖种耕")
 
@@ -443,25 +444,21 @@ def normalize_adverbial_di(s: str, *, protected_mask: list[bool] | None = None) 
         return s
     out = list(s)
     strong_noun_di = {m.start() for m in _DI_STRONG_NOUN_TAIL.finditer(s)}
-    redup_noun_di = {m.start() for m in _DI_REDUPLICATED_NOUN_TAIL.finditer(s)}
 
     def _can_rewrite(di_pos: int, *, redup: bool = False) -> bool:
         if protected_mask is not None and protected_mask[di_pos]:
             return False
         if di_pos <= 0 or di_pos + 1 >= len(s):
             return False
-        if s[di_pos + 1] in _DI_NON_ADV_FOLLOWERS:
+        if s[di_pos + 1] in _DI_NON_ADV_FOLLOWERS or di_pos in strong_noun_di:
             return False
         if redup:
-            if s[di_pos - 1] == "地" or di_pos in redup_noun_di:
+            if s[di_pos - 1] in _DI_NON_ADV_AA_CHARS:
                 return False
-            # 动词叠词（如「扫扫地面」「看看地下」）后接名词首字不转换
-            if s[di_pos - 1] in _DI_VERB_REDUP_CHARS and (
-                di_pos in strong_noun_di or s[di_pos + 1] in ("下", "上")
-            ):
+            # 动词叠词（如「扫扫地面」「看看地下」）后接方位字不转换
+            if s[di_pos - 1] in _DI_VERB_REDUP_CHARS and s[di_pos + 1] in ("面", "下", "上"):
                 return False
-            return True
-        return di_pos not in strong_noun_di
+        return True
 
     for m in _DI_REDUPLICATED_ADV_RE.finditer(s):
         di_pos = m.end() - 1
